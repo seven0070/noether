@@ -36,12 +36,21 @@ func cmdVerifyAI(args []string) int {
 	allowImport := fs.String("allow-import", "", "comma-separated directories allowed for import")
 	engine := fs.String("engine", defaultEngine, "execution engine: vm or tree")
 	demoLoop := fs.Bool("demo-loop", false, "run deterministic offline conjecture-verify-repair loop")
-	asJSON := fs.Bool("json", false, "emit structured JSON output for --demo-loop")
+	swarm := fs.Bool("swarm", false, "run a verified planner/proposer/verifier/repairer/assessor session")
+	batch := fs.Bool("batch", false, "verify independent NDJSON requests, optionally in parallel")
+	maxTurns := fs.Int("max-turns", aibridge.DefaultSwarmMaxTurns, "maximum verified turns for --swarm")
+	workers := fs.Int("workers", 1, "parallel workers for --batch")
+	tracePath := fs.String("trace", "", "write --swarm audit events as JSON Lines")
+	asJSON := fs.Bool("json", false, "emit structured JSON output for --demo-loop or --swarm")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if fs.NArg() != 0 {
-		fmt.Fprintf(os.Stderr, "usage: noether verify-ai [--mode=auto|json|ndjson|rpc] [--file=<p>] [--worker] [--allow-import=<dirs>] [--engine=vm|tree] [--demo-loop]\n")
+		fmt.Fprintf(os.Stderr, "usage: noether verify-ai [--mode=auto|json|ndjson|rpc] [--file=<p>] [--worker] [--allow-import=<dirs>] [--engine=vm|tree] [--demo-loop] [--swarm] [--batch] [--max-turns=N] [--workers=N] [--trace=<p>] [--json]\n")
+		return 2
+	}
+	if (*demoLoop && *swarm) || (*demoLoop && *batch) || (*swarm && *batch) {
+		fmt.Fprintln(os.Stderr, "error: use only one of --demo-loop, --swarm, or --batch")
 		return 2
 	}
 	if err := validateEngine(*engine, false); err != nil {
@@ -58,6 +67,13 @@ func cmdVerifyAI(args []string) int {
 	opts := aibridge.VerifyOptions{
 		Engine:          *engine,
 		AllowImportDirs: splitCSVStrings(*allowImport),
+	}
+
+	if *swarm {
+		return runVerifyAISwarm(opts, *maxTurns, *tracePath, *asJSON || *mode == "json")
+	}
+	if *batch {
+		return runVerifyAIBatch(*file, opts, *workers)
 	}
 
 	if *demoLoop {
@@ -125,6 +141,76 @@ func cmdVerifyAI(args []string) int {
 		return runVerifyAIAuto(in, opts)
 	}
 	return 2
+}
+
+func runVerifyAISwarm(opts aibridge.VerifyOptions, maxTurns int, tracePath string, asJSON bool) int {
+	var trace *os.File
+	if tracePath != "" {
+		f, err := os.Create(tracePath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error creating trace %q: %v\n", tracePath, err)
+			return 1
+		}
+		defer f.Close()
+		trace = f
+	}
+	session, err := aibridge.RunSwarm(aibridge.NewOfflineProposer(), aibridge.SwarmOptions{
+		Verify:   opts,
+		MaxTurns: maxTurns,
+		Trace:    trace,
+	})
+	if asJSON {
+		writeJSON(session)
+	} else {
+		fmt.Printf("swarm halt=%s honest=%t turns=%d steps=%d wall_ms=%.3f\n",
+			session.Halt, session.Honest, len(session.Turns), session.Meter.Steps, session.Meter.WallMS)
+		for _, turn := range session.Turns {
+			fmt.Printf("[%d] %s status=%s accepted=%t tcb_verified=%t repaired=%t\n",
+				turn.Iteration, turn.Request.ID, turn.Response.Status,
+				turn.Assessment.Accepted, turn.Response.TCBVerified, turn.Repaired)
+		}
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: swarm failed: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func runVerifyAIBatch(file string, opts aibridge.VerifyOptions, workers int) int {
+	var in io.Reader = os.Stdin
+	if file != "" {
+		f, err := os.Open(file)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error opening %q: %v\n", file, err)
+			return 1
+		}
+		defer f.Close()
+		in = f
+	}
+	reqs, invalid, err := aibridge.ReadNDJSONRequests(in)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	verified := aibridge.VerifyIndependent(reqs, opts, workers)
+	out := make([]aibridge.Response, 0, len(verified)+len(invalid))
+	vi := 0
+	for _, slot := range invalid {
+		if slot != nil {
+			out = append(out, *slot)
+			continue
+		}
+		out = append(out, verified[vi])
+		vi++
+	}
+	for _, resp := range out {
+		if err := json.NewEncoder(os.Stdout).Encode(resp); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+	}
+	return 0
 }
 
 func runVerifyAIJSON(in io.Reader, opts aibridge.VerifyOptions) int {
@@ -609,19 +695,19 @@ func writeFileAtomicDirs(path string, data []byte) error {
 // --- discover ---
 
 type discoverySpec struct {
-	ID            string
-	Track         string // "track_a" | "track_b" | "track_c"
-	Family        string
-	Params        string
-	Kind          string // "rado" | "vdw_asym"
-	Colors        int
-	A, B, C, D    int
-	Distinct      bool
-	Ks            []int
-	ExpectedM     int
-	LitStatus     string
-	LitRef        string
-	AllowWlogSym  bool
+	ID           string
+	Track        string // "track_a" | "track_b" | "track_c"
+	Family       string
+	Params       string
+	Kind         string // "rado" | "vdw_asym"
+	Colors       int
+	A, B, C, D   int
+	Distinct     bool
+	Ks           []int
+	ExpectedM    int
+	LitStatus    string
+	LitRef       string
+	AllowWlogSym bool
 }
 
 type discoveryEntry struct {
@@ -859,10 +945,10 @@ func cmdDiscover(args []string) int {
 			}
 
 			var (
-				ob         kernel.Obligation
-				obErr      error
-				dratBytes  int
-				rupClauses int
+				ob          kernel.Obligation
+				obErr       error
+				dratBytes   int
+				rupClauses  int
 				verifyStart = time.Now()
 			)
 

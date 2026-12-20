@@ -12,7 +12,7 @@ CERT_OUT="/tmp/14_ai.cert.json"
 ESC_SVG="/tmp/noether-should-never-exist.svg"
 
 cleanup() {
-  rm -f "${CERT_OUT}" "${ESC_SVG}"
+  rm -f "${CERT_OUT}" "${ESC_SVG}" "/tmp/noether-swarm.jsonl"
 }
 trap cleanup EXIT
 
@@ -72,7 +72,7 @@ PY
 echo "=== Noether v3.0 AI Conjecture-and-Verify Demo ==="
 
 echo ""
-echo "[1/4] Running offline conjecture-and-verify loop: bin/noether verify-ai --demo-loop"
+echo "[1/5] Running offline conjecture-and-verify loop: bin/noether verify-ai --demo-loop"
 demo_out="$("${NOETHER_BIN}" verify-ai --demo-loop)"
 echo "${demo_out}"
 if ! grep -q "REFUTED" <<< "${demo_out}"; then
@@ -90,7 +90,7 @@ fi
 echo "  PASS [demo-loop]: REFUTED -> repaired -> PROVED with tcb_verified=true"
 
 echo ""
-echo "[2/4] Testing sandbox escape rejection (plot_svg & host import)"
+echo "[2/5] Testing sandbox escape rejection (plot_svg & host import)"
 rm -f "${ESC_SVG}"
 run_sandbox_escape_check "sandbox_escape_plot_svg" "${ESC_PLOT}" "esc-plot-14"
 if [[ -e "${ESC_SVG}" ]]; then
@@ -102,7 +102,7 @@ echo "  PASS [no-file]: confirmed ${ESC_SVG} does NOT exist"
 run_sandbox_escape_check "sandbox_escape_import" "${ESC_IMPORT}" "esc-import-14b"
 
 echo ""
-echo "[3/4] Running Demo 14 end-to-end with standalone TCB verification & fmt check"
+echo "[3/5] Running Demo 14 end-to-end with standalone TCB verification & fmt check"
 rm -f "${CERT_OUT}"
 "${NOETHER_BIN}" fmt --check "${DEMO_FILE}"
 "${NOETHER_BIN}" check "${DEMO_FILE}"
@@ -111,7 +111,23 @@ rm -f "${CERT_OUT}"
 echo "  PASS [demo14]: fmt --check, check, run --cert, and noether-verify --cert passed"
 
 echo ""
-echo "[4/4] Optional live LLM proposer note"
+echo "[4/5] Running verified swarm session (planner, proposer, verifier, repairer, assessor)"
+SWARM_TRACE="/tmp/noether-swarm.jsonl"
+rm -f "${SWARM_TRACE}"
+swarm_out="$("${NOETHER_BIN}" verify-ai --swarm --trace "${SWARM_TRACE}")"
+printf "%s\n" "${swarm_out}"
+if ! printf "%s\n" "${swarm_out}" | grep -q "halt=complete honest=true"; then
+  echo "FAIL: swarm session did not complete honestly" >&2
+  exit 1
+fi
+if ! grep -q '"role":"verifier"' "${SWARM_TRACE}" || ! grep -q '"role":"assessor"' "${SWARM_TRACE}"; then
+  echo "FAIL: swarm trace missing verifier or assessor events" >&2
+  exit 1
+fi
+echo "  PASS [swarm]: assessor accepted only trusted verdicts"
+
+echo ""
+echo "[5/5] Optional live LLM proposer note"
 if [[ -n "${NOETHER_AI_ENDPOINT:-}" ]]; then
   echo "  NOETHER_AI_ENDPOINT is set (${NOETHER_AI_ENDPOINT})."
   echo "  Live OpenAI-compatible proposer mode runs outside the sandbox using Go stdlib net/http"

@@ -88,7 +88,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  fmt          [--check|--write] <paths...>")
 	fmt.Fprintln(os.Stderr, "  doc          [--json] <file|dir|builtin>")
 	fmt.Fprintln(os.Stderr, "  bench        [--engine=vm|tree|all] [--workers=1,4] [--runs=N] [--json] <file.noe>")
-	fmt.Fprintln(os.Stderr, "  verify-ai    [--mode=auto|json|ndjson|rpc] [--file=<p>] [--worker] [--allow-import=<dirs>] [--engine=vm|tree] [--demo-loop]")
+	fmt.Fprintln(os.Stderr, "  verify-ai    [--mode=auto|json|ndjson|rpc] [--file=<p>] [--worker] [--allow-import=<dirs>] [--engine=vm|tree] [--demo-loop] [--swarm] [--batch] [--max-turns=N] [--workers=N] [--trace=<p>] [--json]")
 	fmt.Fprintln(os.Stderr, "  export-cnf   --kind=<php|schur|rado|vdw|vdw_asym|ramsey> [params...] --out=<path.cnf>")
 	fmt.Fprintln(os.Stderr, "  solve-dimacs [--mode=v2|v3|cnc] [--workers=N] [--depth=D] [--restart=glucose|luby] [--drat=<p>] [--model=<p>] [--json] [--max-conflicts=N] [--timeout=S] <file.cnf>")
 	fmt.Fprintln(os.Stderr, "  discover     --track=<a|b|c|all> --out-dir=<dir> [--mode=v3|cnc] [--workers=N] [--wlog-first-zero] [--raw]")
