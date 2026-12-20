@@ -20,3 +20,7 @@ jobs:
         run: ./scripts/validate_discovery_pair.sh
       - name: Repeated certified search
         run: ./scripts/discovery_cycle.sh
+      - name: Autonomous discovery campaign
+        run: ./scripts/autonomous_discover.sh
+      - name: Stored autonomous certificates
+        run: ./scripts/check_autonomous_proofs.sh

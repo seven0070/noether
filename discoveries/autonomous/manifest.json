@@ -1,0 +1,142 @@
+[
+  {
+    "path": "discoveries/autonomous/proofs/family-3color-x-2y-1z_n57.cnf",
+    "sha256": "870ead1536d9ad40e9883411ff28a9b53af6559779b6726dd398098b7f224121",
+    "bytes": 35995
+  },
+  {
+    "path": "discoveries/autonomous/proofs/family-3color-x-2y-1z_n57.model.json",
+    "sha256": "d056992f205a896a986da6b6634ed33b19ab5960e3783c26f216d5a00068b08c",
+    "bytes": 1844
+  },
+  {
+    "path": "discoveries/autonomous/proofs/family-3color-x-2y-1z_n58.cnf",
+    "sha256": "c4c7a25134458b07d4fd98ead459116886719d00dc6e6bde1c02c7069f91b049",
+    "bytes": 37329
+  },
+  {
+    "path": "discoveries/autonomous/proofs/family-3color-x-2y-1z_n58.drat",
+    "sha256": "e5fd7f32290d9b30eca7b0dda1ca685994d94b5c5163d2126008801974bdcd90",
+    "bytes": 62157
+  },
+  {
+    "path": "discoveries/autonomous/proofs/family-3color-x-2y-2z_n23.cnf",
+    "sha256": "ab1a4eb1b79ddb480fe39c238c66ebb7305a0efef0aa324dd576a4c8b55e62d6",
+    "bytes": 7827
+  },
+  {
+    "path": "discoveries/autonomous/proofs/family-3color-x-2y-2z_n23.model.json",
+    "sha256": "cb8d937291b5d8a61ec1391c137d24b62a1dc05530047bedd98d5b66c9be862e",
+    "bytes": 756
+  },
+  {
+    "path": "discoveries/autonomous/proofs/family-3color-x-2y-2z_n24.cnf",
+    "sha256": "f8ad8ecd3f2fb06da3c9cf5ebeb557590036f8bfc6b95076928dddd98d7e681c",
+    "bytes": 8696
+  },
+  {
+    "path": "discoveries/autonomous/proofs/family-3color-x-2y-2z_n24.drat",
+    "sha256": "a26b0a332eb2c3e18b06f31a5b596c9d877972ac769ba1da90dd6cd99676eb18",
+    "bytes": 42724
+  },
+  {
+    "path": "discoveries/autonomous/proofs/family-3color-x-2y-3z_n28.cnf",
+    "sha256": "e6dde6c354dee803610b46f65c952f23c618d72ee33ece4b39a9f8324d70c0f0",
+    "bytes": 10873
+  },
+  {
+    "path": "discoveries/autonomous/proofs/family-3color-x-2y-3z_n28.model.json",
+    "sha256": "93c8f8975b50c99f6e82a81f740dd23f21ede7b060978f4db62bcbf6d654d7de",
+    "bytes": 916
+  },
+  {
+    "path": "discoveries/autonomous/proofs/family-3color-x-2y-3z_n29.cnf",
+    "sha256": "0ee089138217bc2b903006d30de02ac39b8e0b6ba48661406efca99d0629f05b",
+    "bytes": 11664
+  },
+  {
+    "path": "discoveries/autonomous/proofs/family-3color-x-2y-3z_n29.drat",
+    "sha256": "7c265346e645cdf2f50820cf9f05d73d6f08b8b933d0cf1c492eec7608743be7",
+    "bytes": 131656
+  },
+  {
+    "path": "discoveries/autonomous/proofs/family-3color-x-2y-5z_n84.cnf",
+    "sha256": "99692a6c5d106165e419605d8c0259c05d12a233b1684695ed701d4bba39ec71",
+    "bytes": 65218
+  },
+  {
+    "path": "discoveries/autonomous/proofs/family-3color-x-2y-5z_n84.model.json",
+    "sha256": "d274e1fe0d79d14bae0e6a35748cdcc333dd981485602e0731da75b94590e3cb",
+    "bytes": 2708
+  },
+  {
+    "path": "discoveries/autonomous/proofs/family-3color-x-2y-5z_n85.cnf",
+    "sha256": "3a2d7a5a5ab6849e56b1688d58bf5335c92fc63d1d9feed1ff00b6a957589152",
+    "bytes": 66840
+  },
+  {
+    "path": "discoveries/autonomous/proofs/family-3color-x-2y-5z_n85.drat",
+    "sha256": "301f8590bdadebdffb86b43780232c3c40d969f15a9972f866fe3546c863cb42",
+    "bytes": 1902405
+  },
+  {
+    "path": "discoveries/autonomous/proofs/family-3color-x-2y-6z_n87.cnf",
+    "sha256": "e0f7285aeb20d998858cfa6fad8c26a45c3976225df1ee908f0424de33114d54",
+    "bytes": 57640
+  },
+  {
+    "path": "discoveries/autonomous/proofs/family-3color-x-2y-6z_n87.model.json",
+    "sha256": "b9e2f3190974783bd2c205168dcbd6c90dab410b7e2632062322d1928c7fb0ed",
+    "bytes": 2804
+  },
+  {
+    "path": "discoveries/autonomous/proofs/family-3color-x-2y-6z_n88.cnf",
+    "sha256": "3607b561f7e9cc94d291f8e7c636c7c971bdac227f8c5492b599c9b1cb95c82a",
+    "bytes": 59718
+  },
+  {
+    "path": "discoveries/autonomous/proofs/family-3color-x-2y-6z_n88.drat",
+    "sha256": "d16b9f5cc7c487f74a48e5c2620151637165b182055de1181afae056bcf3c748",
+    "bytes": 344397
+  },
+  {
+    "path": "discoveries/autonomous/proofs/family-3color-x-2y-7z_n182.cnf",
+    "sha256": "26f186b4ee9b989ef5b84f03fbbe249757a253300fbdb1154d63647affbe08f4",
+    "bytes": 233173
+  },
+  {
+    "path": "discoveries/autonomous/proofs/family-3color-x-2y-7z_n182.model.json",
+    "sha256": "20b69c80f345f11fc1ed879349047a4b57d6d0c95915792ecb13c3cdd6b6c7c0",
+    "bytes": 5844
+  },
+  {
+    "path": "discoveries/autonomous/proofs/family-3color-x-2y-7z_n183.cnf",
+    "sha256": "29020c8f9f0b8e02845526933ecb69148ff16f0da1edaeb4bfec86e7f0ad44cb",
+    "bytes": 235779
+  },
+  {
+    "path": "discoveries/autonomous/proofs/family-3color-x-2y-7z_n183.drat",
+    "sha256": "b9423b5a5b3a9ea0b3c4d44aa23d230f187e1844946c83bb2a0d8ed5a2f0f2b5",
+    "bytes": 2922430
+  },
+  {
+    "path": "discoveries/autonomous/proofs/family-3color-x-2y-4z_n220.cnf",
+    "sha256": "f1ae155e00598216d993c71f53d261aa24a36aa39f1730c84e3e9a9638e78fa6",
+    "bytes": 600635
+  },
+  {
+    "path": "discoveries/autonomous/proofs/family-3color-x-2y-4z_n220.model.json",
+    "sha256": "8d8fce254632e467b667ec7e85ae76270b396ceea995f122c83ed9107e01c06e",
+    "bytes": 7060
+  },
+  {
+    "path": "discoveries/autonomous/proofs/family-3color-x-2y-8z_n220.cnf",
+    "sha256": "e81e7b4bfcd978a2207fdcf79904680779d79e652db0f58420ed9abb8b8b1a34",
+    "bytes": 302510
+  },
+  {
+    "path": "discoveries/autonomous/proofs/family-3color-x-2y-8z_n220.model.json",
+    "sha256": "5c6e359cd7962929b10190dd4319814d9e442795effee550e32f6601f7307c03",
+    "bytes": 7060
+  }
+]

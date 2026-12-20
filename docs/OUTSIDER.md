@@ -1,0 +1,40 @@
+# Checking a Noether discovery without joining the project
+
+This page is for a researcher who did not build Noether. It explains how to recheck the stored certificates and how to run the same search on another equation. It does not record any outside discovery. None has been submitted here.
+
+## Recheck the stored certificates
+
+```bash
+make build
+./scripts/check_autonomous_proofs.sh
+```
+
+The script checks file digests, asks `bin/noether-verify` to accept each stored model or DRAT proof, and asks `scripts/rado_witness` to confirm that each stored coloring has no monochromatic pairwise-distinct solution. If `drat-trim` is installed, the same script also requires that external checker to print `s VERIFIED`.
+
+The mathematical claims and the literature caveats are in [`discoveries/autonomous/RESULTS.md`](../discoveries/autonomous/RESULTS.md).
+
+## Repeat the search
+
+```bash
+make build
+./scripts/autonomous_discover.sh
+```
+
+The campaign proposes equations, raises a bound after each checked coloring, and stops a bound only after a checked UNSAT proof. Two runs must agree. A lesson is kept only when the checker accepts it.
+
+## Try another equation
+
+The encoder accepts `a*x + b*y + d = c*z`. One bound can be exported and checked directly:
+
+```bash
+./bin/noether export-cnf --kind=rado --n=57 --colors=3 --a=1 --b=2 --c=1 --d=0 --distinct --out=/tmp/rado.cnf
+./bin/noether solve-dimacs --mode=v3 --model=/tmp/rado.model.json --drat=/tmp/rado.drat --json /tmp/rado.cnf
+./bin/noether-verify --dimacs /tmp/rado.cnf --model /tmp/rado.model.json
+go run ./scripts/rado_witness --n=57 --colors=3 --a=1 --b=2 --c=1 --d=0 --distinct=true --model=/tmp/rado.model.json
+```
+
+A SAT result needs the model check and the witness check. An UNSAT result needs the DRAT check. Solver output alone is not a verdict.
+
+## What would count as outside use
+
+An outside discovery would be a result obtained by someone who did not build Noether, with certificates that another checker accepts. Publishing that result, or sending the certificate record, is what would change the adoption status in [`MATURITY.md`](MATURITY.md).
