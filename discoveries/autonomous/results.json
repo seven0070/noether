@@ -315,7 +315,7 @@
         "b": 2,
         "c": 1,
         "family": "x+2y=kz",
-        "limit_n": 220,
+        "limit_n": 800,
         "purpose": "family search"
       },
       "kind": "exact",
@@ -402,7 +402,7 @@
         "b": 2,
         "c": 2,
         "family": "x+2y=kz",
-        "limit_n": 220,
+        "limit_n": 800,
         "purpose": "family search"
       },
       "kind": "exact",
@@ -475,7 +475,7 @@
         "b": 2,
         "c": 3,
         "family": "x+2y=kz",
-        "limit_n": 220,
+        "limit_n": 800,
         "purpose": "family search"
       },
       "kind": "exact",
@@ -548,12 +548,22 @@
         "b": 2,
         "c": 4,
         "family": "x+2y=kz",
-        "limit_n": 220,
+        "limit_n": 800,
         "purpose": "family search"
       },
       "kind": "lower-bound",
-      "lower_bound": 221,
-      "sat_n": 220,
+      "lower_bound": 801,
+      "sat_n": 800,
+      "coloring": {
+        "prime": 2,
+        "colors": 3,
+        "scan_n": 800,
+        "valuation_a": 0,
+        "valuation_b": 1,
+        "valuation_c": 2,
+        "hypothesis": true,
+        "monochromatic_solutions": 0
+      },
       "lessons": [
         {
           "equation": "family-3color-x-2y-4z",
@@ -592,9 +602,30 @@
         },
         {
           "equation": "family-3color-x-2y-4z",
-          "n": 220,
+          "n": 256,
+          "verdict": "SAT",
+          "lesson": "checked coloring exists; threshold is higher",
+          "checker": "accepted"
+        },
+        {
+          "equation": "family-3color-x-2y-4z",
+          "n": 512,
+          "verdict": "SAT",
+          "lesson": "checked coloring exists; threshold is higher",
+          "checker": "accepted"
+        },
+        {
+          "equation": "family-3color-x-2y-4z",
+          "n": 800,
           "verdict": "SAT",
           "lesson": "checked coloring at the search limit; exact threshold remains open",
+          "checker": "accepted"
+        },
+        {
+          "equation": "family-3color-x-2y-4z",
+          "n": 800,
+          "verdict": "COLORING",
+          "lesson": "valuation coloring matched the published infinity hypothesis and the finite scan found no monochromatic solution",
           "checker": "accepted"
         }
       ]
@@ -607,7 +638,7 @@
         "b": 2,
         "c": 5,
         "family": "x+2y=kz",
-        "limit_n": 220,
+        "limit_n": 800,
         "purpose": "family search"
       },
       "kind": "exact",
@@ -708,7 +739,7 @@
         "b": 2,
         "c": 6,
         "family": "x+2y=kz",
-        "limit_n": 220,
+        "limit_n": 800,
         "purpose": "family search"
       },
       "kind": "exact",
@@ -809,7 +840,7 @@
         "b": 2,
         "c": 7,
         "family": "x+2y=kz",
-        "limit_n": 220,
+        "limit_n": 800,
         "purpose": "family search"
       },
       "kind": "exact",
@@ -853,28 +884,35 @@
         },
         {
           "equation": "family-3color-x-2y-7z",
-          "n": 174,
+          "n": 192,
+          "verdict": "UNSAT",
+          "lesson": "checked proof shows the threshold is at most this bound",
+          "checker": "accepted"
+        },
+        {
+          "equation": "family-3color-x-2y-7z",
+          "n": 160,
           "verdict": "SAT",
           "lesson": "checked coloring exists; threshold is higher",
           "checker": "accepted"
         },
         {
           "equation": "family-3color-x-2y-7z",
-          "n": 197,
+          "n": 176,
+          "verdict": "SAT",
+          "lesson": "checked coloring exists; threshold is higher",
+          "checker": "accepted"
+        },
+        {
+          "equation": "family-3color-x-2y-7z",
+          "n": 184,
           "verdict": "UNSAT",
           "lesson": "checked proof shows the threshold is at most this bound",
           "checker": "accepted"
         },
         {
           "equation": "family-3color-x-2y-7z",
-          "n": 185,
-          "verdict": "UNSAT",
-          "lesson": "checked proof shows the threshold is at most this bound",
-          "checker": "accepted"
-        },
-        {
-          "equation": "family-3color-x-2y-7z",
-          "n": 179,
+          "n": 180,
           "verdict": "SAT",
           "lesson": "checked coloring exists; threshold is higher",
           "checker": "accepted"
@@ -917,12 +955,12 @@
         "b": 2,
         "c": 8,
         "family": "x+2y=kz",
-        "limit_n": 220,
+        "limit_n": 800,
         "purpose": "family search"
       },
-      "kind": "lower-bound",
-      "lower_bound": 221,
-      "sat_n": 220,
+      "kind": "exact",
+      "threshold": 786,
+      "sat_n": 785,
       "lessons": [
         {
           "equation": "family-3color-x-2y-8z",
@@ -961,9 +999,86 @@
         },
         {
           "equation": "family-3color-x-2y-8z",
-          "n": 220,
+          "n": 256,
           "verdict": "SAT",
-          "lesson": "checked coloring at the search limit; exact threshold remains open",
+          "lesson": "checked coloring exists; threshold is higher",
+          "checker": "accepted"
+        },
+        {
+          "equation": "family-3color-x-2y-8z",
+          "n": 512,
+          "verdict": "SAT",
+          "lesson": "checked coloring exists; threshold is higher",
+          "checker": "accepted"
+        },
+        {
+          "equation": "family-3color-x-2y-8z",
+          "n": 656,
+          "verdict": "SAT",
+          "lesson": "checked coloring exists; threshold is higher",
+          "checker": "accepted"
+        },
+        {
+          "equation": "family-3color-x-2y-8z",
+          "n": 728,
+          "verdict": "SAT",
+          "lesson": "checked coloring exists; threshold is higher",
+          "checker": "accepted"
+        },
+        {
+          "equation": "family-3color-x-2y-8z",
+          "n": 764,
+          "verdict": "SAT",
+          "lesson": "checked coloring exists; threshold is higher",
+          "checker": "accepted"
+        },
+        {
+          "equation": "family-3color-x-2y-8z",
+          "n": 782,
+          "verdict": "SAT",
+          "lesson": "checked coloring exists; threshold is higher",
+          "checker": "accepted"
+        },
+        {
+          "equation": "family-3color-x-2y-8z",
+          "n": 791,
+          "verdict": "UNSAT",
+          "lesson": "checked proof shows the threshold is at most this bound",
+          "checker": "accepted"
+        },
+        {
+          "equation": "family-3color-x-2y-8z",
+          "n": 786,
+          "verdict": "UNSAT",
+          "lesson": "checked proof shows the threshold is at most this bound",
+          "checker": "accepted"
+        },
+        {
+          "equation": "family-3color-x-2y-8z",
+          "n": 784,
+          "verdict": "SAT",
+          "lesson": "checked coloring exists; threshold is higher",
+          "checker": "accepted"
+        },
+        {
+          "equation": "family-3color-x-2y-8z",
+          "n": 785,
+          "verdict": "SAT",
+          "lesson": "checked coloring exists; threshold is higher",
+          "checker": "accepted"
+        },
+        {
+          "equation": "family-3color-x-2y-8z",
+          "n": 785,
+          "verdict": "SAT",
+          "lesson": "checked coloring fixes the lower side of the threshold",
+          "checker": "accepted"
+        },
+        {
+          "equation": "family-3color-x-2y-8z",
+          "n": 786,
+          "verdict": "UNSAT",
+          "lesson": "checked proof fixes the threshold",
           "checker": "accepted"
         }
       ]

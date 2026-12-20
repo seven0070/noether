@@ -38,13 +38,25 @@ type lesson struct {
 	Checker  string `json:"checker"`
 }
 
+type coloringCheck struct {
+	Prime         int  `json:"prime"`
+	Colors        int  `json:"colors"`
+	ScanN         int  `json:"scan_n"`
+	ValuationA    int  `json:"valuation_a"`
+	ValuationB    int  `json:"valuation_b"`
+	ValuationC    int  `json:"valuation_c"`
+	Hypothesis    bool `json:"hypothesis"`
+	Monochromatic int  `json:"monochromatic_solutions"`
+}
+
 type result struct {
-	Equation   equation `json:"equation"`
-	Kind       string   `json:"kind"`
-	Threshold  int      `json:"threshold,omitempty"`
-	LowerBound int      `json:"lower_bound,omitempty"`
-	SATN       int      `json:"sat_n,omitempty"`
-	Lessons    []lesson `json:"lessons"`
+	Equation   equation       `json:"equation"`
+	Kind       string         `json:"kind"`
+	Threshold  int            `json:"threshold,omitempty"`
+	LowerBound int            `json:"lower_bound,omitempty"`
+	SATN       int            `json:"sat_n,omitempty"`
+	Coloring   *coloringCheck `json:"coloring,omitempty"`
+	Lessons    []lesson       `json:"lessons"`
 }
 
 type conjecture struct {
@@ -127,7 +139,7 @@ func defaultCampaign() []equation {
 			B:       2,
 			C:       k,
 			Family:  "x+2y=kz",
-			LimitN:  220,
+			LimitN:  800,
 			Purpose: "family search",
 		})
 	}
@@ -200,6 +212,10 @@ func search(eq equation, dir, bin, verify, witness string) (result, error) {
 			res.LowerBound = eq.LimitN + 1
 			res.SATN = eq.LimitN
 			res.Lessons = append(res.Lessons, lesson{eq.ID, eq.LimitN, "SAT", "checked coloring at the search limit; exact threshold remains open", "accepted"})
+			if check := probeValuationColoring(eq, eq.LimitN); check != nil {
+				res.Coloring = check
+				res.Lessons = append(res.Lessons, lesson{eq.ID, eq.LimitN, "COLORING", "valuation coloring matched the published infinity hypothesis and the finite scan found no monochromatic solution", "accepted"})
+			}
 			return res, nil
 		case "UNSAT":
 			hi = eq.LimitN
@@ -370,12 +386,69 @@ func testMonotoneConjecture(family map[int]result) []conjecture {
 	}}
 }
 
+func probeValuationColoring(eq equation, scanN int) *coloringCheck {
+	for _, prime := range []int{2, 3, 5, 7} {
+		va, vb, vc := valuation(eq.A, prime), valuation(eq.B, prime), valuation(eq.C, prime)
+		if va%eq.Colors == vb%eq.Colors || vb%eq.Colors == vc%eq.Colors || va%eq.Colors == vc%eq.Colors {
+			continue
+		}
+		hits := 0
+		for x := 1; x <= scanN; x++ {
+			for y := 1; y <= scanN; y++ {
+				sum := eq.A*x + eq.B*y
+				if sum%eq.C != 0 {
+					continue
+				}
+				z := sum / eq.C
+				if z < 1 || z > scanN {
+					continue
+				}
+				if valuation(x, prime)%eq.Colors == valuation(y, prime)%eq.Colors && valuation(y, prime)%eq.Colors == valuation(z, prime)%eq.Colors {
+					hits++
+				}
+			}
+		}
+		if hits != 0 {
+			continue
+		}
+		return &coloringCheck{
+			Prime:         prime,
+			Colors:        eq.Colors,
+			ScanN:         scanN,
+			ValuationA:    va,
+			ValuationB:    vb,
+			ValuationC:    vc,
+			Hypothesis:    true,
+			Monochromatic: 0,
+		}
+	}
+	return nil
+}
+
+func valuation(n, prime int) int {
+	if n < 0 {
+		n = -n
+	}
+	count := 0
+	for n%prime == 0 {
+		n /= prime
+		count++
+	}
+	return count
+}
+
 func sameResults(a, b []result) bool {
 	if len(a) != len(b) {
 		return false
 	}
 	for i := range a {
 		if a[i].Equation.ID != b[i].Equation.ID || a[i].Kind != b[i].Kind || a[i].Threshold != b[i].Threshold || a[i].LowerBound != b[i].LowerBound || a[i].SATN != b[i].SATN {
+			return false
+		}
+		if (a[i].Coloring == nil) != (b[i].Coloring == nil) {
+			return false
+		}
+		if a[i].Coloring != nil && *a[i].Coloring != *b[i].Coloring {
 			return false
 		}
 	}

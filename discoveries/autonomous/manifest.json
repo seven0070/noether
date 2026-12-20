@@ -60,6 +60,16 @@
     "bytes": 131656
   },
   {
+    "path": "discoveries/autonomous/proofs/family-3color-x-2y-4z_n800.cnf",
+    "sha256": "8fa31e65a9b943bdeeb7c379aa545d3942039766672baddff2d08678404e3221",
+    "bytes": 8870172
+  },
+  {
+    "path": "discoveries/autonomous/proofs/family-3color-x-2y-4z_n800.model.json",
+    "sha256": "95b86fdac61e1eabfd6f48a34c17c90824497c1938a064c61928b95b2a63e270",
+    "bytes": 25620
+  },
+  {
     "path": "discoveries/autonomous/proofs/family-3color-x-2y-5z_n84.cnf",
     "sha256": "99692a6c5d106165e419605d8c0259c05d12a233b1684695ed701d4bba39ec71",
     "bytes": 65218
@@ -120,23 +130,23 @@
     "bytes": 2922430
   },
   {
-    "path": "discoveries/autonomous/proofs/family-3color-x-2y-4z_n220.cnf",
-    "sha256": "f1ae155e00598216d993c71f53d261aa24a36aa39f1730c84e3e9a9638e78fa6",
-    "bytes": 600635
+    "path": "discoveries/autonomous/proofs/family-3color-x-2y-8z_n785.cnf",
+    "sha256": "c3b74598235cb30ce245d8f75af4782bbf585c7aee4636fd8cbad42c5ee149b4",
+    "bytes": 4186854
   },
   {
-    "path": "discoveries/autonomous/proofs/family-3color-x-2y-4z_n220.model.json",
-    "sha256": "8d8fce254632e467b667ec7e85ae76270b396ceea995f122c83ed9107e01c06e",
-    "bytes": 7060
+    "path": "discoveries/autonomous/proofs/family-3color-x-2y-8z_n785.model.json",
+    "sha256": "dea75295e8642aad09759b23dba9b7989e79a4d6cd97897f102157c3af0b40e4",
+    "bytes": 25140
   },
   {
-    "path": "discoveries/autonomous/proofs/family-3color-x-2y-8z_n220.cnf",
-    "sha256": "e81e7b4bfcd978a2207fdcf79904680779d79e652db0f58420ed9abb8b8b1a34",
-    "bytes": 302510
+    "path": "discoveries/autonomous/proofs/family-3color-x-2y-8z_n786.cnf",
+    "sha256": "ea52eb1a2945fccc7286bb1d826c4012fd20b20fd5c59eb084881627c376ccab",
+    "bytes": 4203203
   },
   {
-    "path": "discoveries/autonomous/proofs/family-3color-x-2y-8z_n220.model.json",
-    "sha256": "5c6e359cd7962929b10190dd4319814d9e442795effee550e32f6601f7307c03",
-    "bytes": 7060
+    "path": "discoveries/autonomous/proofs/family-3color-x-2y-8z_n786.drat",
+    "sha256": "c994ebb135c8487aea2f7b84e2ceaa0d8b5713ccc212738b33bc85667ccaaa95",
+    "bytes": 1451022
   }
 ]

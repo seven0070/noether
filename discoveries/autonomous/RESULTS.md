@@ -24,22 +24,44 @@ Sources:
 
 ## Family search for `x + 2y = kz`
 
-The search was not given these thresholds.
+The search was not given these thresholds. The family search limit is 800.
 
 | k | Checked result | SAT witness | UNSAT proof |
 | ---: | --- | ---: | ---: |
 | 1 | exact 58 | 57 | 58 |
 | 2 | exact 24 | 23 | 24 |
 | 3 | exact 29 | 28 | 29 |
-| 4 | lower bound 221 | 220 | search stopped at the limit 220 |
+| 4 | infinite | 800 | published valuation coloring |
 | 5 | exact 85 | 84 | 85 |
 | 6 | exact 88 | 87 | 88 |
 | 7 | exact 183 | 182 | 183 |
-| 8 | lower bound 221 | 220 | search stopped at the limit 220 |
+| 8 | exact 786 | 785 | 786 |
 
-Values 24 and 29 for `k = 2` and `k = 3` were already in the earlier Noether grid. Value 58 was rechecked earlier. Values 85, 88, and 183 are additional certified computations from this campaign.
+Values 24 and 29 for `k = 2` and `k = 3` were already in the earlier Noether grid. Value 58 was rechecked earlier. Values 85, 88, 183, and 786 are additional certified computations from this campaign.
 
-On the stored proofs, `drat-trim` printed `s VERIFIED` for the UNSAT sides 24, 29, 58, 85, 88, and 183.
+On the stored proofs, `drat-trim` printed `s VERIFIED` for the UNSAT sides 24, 29, 58, 85, 88, 183, and 786.
+
+The finite search found a checked coloring of `{1..800}` for `k = 4`, so that search alone gives only the lower bound 801. The same run also checked the published 3-coloring `χ(n) = v_2(n) mod 3`: the coefficient valuations of `1`, `2`, and `4` are `0`, `1`, and `2`, and a scan through 800 found no monochromatic solution. Chang, De Loera, and Wesley, Example 3.3 and Lemma 3.4, prove that this coloring has no monochromatic solution of `x + 2y = 4z` on the positive integers. Their Table 6 records the ordinary value `R_3(x + 2y = 4z) = ∞`. A coloring that avoids every monochromatic solution also avoids every pairwise-distinct monochromatic solution, so the distinct-variable threshold is infinite as well. The finite scan is a consistency check. The infinite conclusion rests on the published lemma.
+
+## Ordinary lower bounds
+
+A distinct-variable threshold is at least the ordinary threshold for the same equation and the same number of colors, because every distinct solution is a solution. The checked distinct values satisfy that comparison:
+
+| k | Distinct checked value | Ordinary published value | Source |
+| ---: | ---: | --- | --- |
+| 1 | 58 | 43 | Chang, De Loera, Wesley, Table 3 |
+| 2 | 24 | 14 | Chang, De Loera, Wesley, Table 4 |
+| 3 | 29 | 1 | Chang, De Loera, Wesley, Table 5 |
+| 4 | infinite | infinite | Chang, De Loera, Wesley, Table 6 and Example 3.3 |
+| 5 | 85 | 45 | Chang, De Loera, Wesley, Table 7 |
+| 6 | 88 | 40 | Chang, De Loera, Wesley, Table 8 |
+| 7 | 183 | 171 | Sario, 2026, Table 1, listed as `2x + y = 7z` |
+| 8 | 786 | not in the checked tables | Chang tables stop at coefficient 6; Sario Table 1 does not list `2x + y = 8z` |
+
+Sources:
+
+- Yuan Chang, Jesús A. De Loera, and William J. Wesley, *Rado Numbers and SAT Computations*, ISSAC 2022, arXiv:[2210.03262](https://arxiv.org/abs/2210.03262). The tables give ordinary 3-color Rado numbers, with variables not required to be distinct.
+- Lou Jean Philippe Sario, *Three-colour Rado numbers for ax + by = cz with three distinct coefficients*, Version 3.1, November 2026, DOI [10.5281/zenodo.24497791](https://doi.org/10.5281/zenodo.24497791). Table 1 certifies ordinary values. The note states that swapping the coefficients of `x` and `y` leaves the equation unchanged.
 
 ## Withdrawn conjecture
 
@@ -47,9 +69,7 @@ After the exact family values were known, the program proposed that each later e
 
 ## Literature status
 
-A search on 2026-12-21 did not find published 3-color distinct-variable values for `x + 2y = kz`. That search was not exhaustive. Towell's 2026 note computes 2-color values of this family for odd `k ≥ 13`, and 3-color values for the different family `x + y = kz`. No priority claim is made for 58, 85, 88, or 183.
-
-The lower bounds for `k = 4` and `k = 8` show only that a valid coloring exists on `{1..220}`. They do not decide whether those thresholds are finite.
+A search on 2026-12-21 did not find published 3-color distinct-variable values for `x + 2y = kz` with `k = 1, 2, 3, 5, 6, 7, 8`. That search was not exhaustive. Towell's 2026 note computes 2-color values of this family for odd `k ≥ 13`, and 3-color values for the different family `x + y = kz`. The ordinary tables above give lower bounds only. No priority claim is made for 58, 85, 88, 183, or 786. The infinite distinct-variable conclusion for `k = 4` follows from the published ordinary result.
 
 ## How to repeat
 
@@ -57,6 +77,7 @@ The lower bounds for `k = 4` and `k = 8` show only that a valid coloring exists 
 make build
 ./scripts/autonomous_discover.sh
 ./scripts/check_autonomous_proofs.sh
+go run ./scripts/valuation_coloring --colors=3 --a=1 --b=2 --c=4 --prime=2 --n=4000
 # optional external UNSAT checker:
 # DRAT_TRIM=/path/to/drat-trim ./scripts/check_autonomous_proofs.sh
 ```

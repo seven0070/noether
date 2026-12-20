@@ -24,3 +24,5 @@ jobs:
         run: ./scripts/autonomous_discover.sh
       - name: Stored autonomous certificates
         run: ./scripts/check_autonomous_proofs.sh
+      - name: Published infinite coloring
+        run: go run ./scripts/valuation_coloring --colors=3 --a=1 --b=2 --c=4 --prime=2 --n=4000

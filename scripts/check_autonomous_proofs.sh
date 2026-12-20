@@ -58,7 +58,9 @@ check_sat family-3color-x-2y-6z 87 3 1 2 6
 check_unsat family-3color-x-2y-6z 88
 check_sat family-3color-x-2y-7z 182 3 1 2 7
 check_unsat family-3color-x-2y-7z 183
-check_sat family-3color-x-2y-4z 220 3 1 2 4
-check_sat family-3color-x-2y-8z 220 3 1 2 8
+check_sat family-3color-x-2y-4z 800 3 1 2 4
+check_sat family-3color-x-2y-8z 785 3 1 2 8
+check_unsat family-3color-x-2y-8z 786
+go run ./scripts/valuation_coloring --colors=3 --a=1 --b=2 --c=4 --prime=2 --n=4000 >/dev/null
 
 echo "PASS: stored autonomous certificates rechecked"
