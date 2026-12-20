@@ -20,7 +20,7 @@ This level does not require the result to be new. It requires the certificate to
 
 **Status: not achieved.**
 
-Level 3 needs a previously unsolved problem, a novelty check, and confirmation by independent mathematicians. The repeated campaign certified further 3-color distinct values for `x + 2y = kz`, including 58, 85, 88, 183, and 786. For `k = 4` the campaign rechecked the published valuation coloring, and the distinct-variable threshold is infinite because the ordinary 3-color threshold is published as infinite. A literature search did not find the finite distinct values, and the search was not exhaustive. No independent mathematician has confirmed novelty. Until that confirmation exists, Noether has not reached Level 3.
+Level 3 needs a previously unsolved problem, a novelty check, and confirmation by independent mathematicians. The repeated campaign certified further 3-color distinct values for `x + 2y = kz`, including 58, 85, 88, 183, and 786. For `k = 4` the campaign rechecked the published valuation coloring, and the distinct-variable threshold is infinite because the ordinary 3-color threshold is published as infinite. The same published lemma also makes the distinct-variable threshold infinite for `k = 12, 20, 28, 32, 36`, after the same local recheck. A literature search did not find the finite distinct values, and the search was not exhaustive. No independent mathematician has confirmed novelty. Until that confirmation exists, Noether has not reached Level 3.
 
 ## Level 4 — Autonomous scientific discovery
 

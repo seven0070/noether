@@ -9,9 +9,9 @@ make build
 ./scripts/check_autonomous_proofs.sh
 ```
 
-The script checks file digests, asks `bin/noether-verify` to accept each stored model or DRAT proof, and asks `scripts/rado_witness` to confirm that each stored coloring has no monochromatic pairwise-distinct solution. It also runs `scripts/valuation_coloring`, which checks the published valuation hypothesis for `x + 2y = 4z` and scans that coloring on a finite interval. If `drat-trim` is installed, the same script also requires that external checker to print `s VERIFIED`.
+The script checks file digests, asks `bin/noether-verify` to accept each stored model or DRAT proof, and asks `scripts/rado_witness` to confirm that each stored coloring has no monochromatic pairwise-distinct solution. It also runs `scripts/valuation_coloring`, which checks the published valuation hypothesis for `x + 2y = kz` when `v_2(k) ≡ 2 (mod 3)` and scans that coloring on a finite interval. If `drat-trim` is installed, the same script also requires that external checker to print `s VERIFIED`.
 
-The mathematical claims and the literature caveats are in [`discoveries/autonomous/RESULTS.md`](../discoveries/autonomous/RESULTS.md). The infinite case for `x + 2y = 4z` is the published ordinary result, rechecked here as a coloring hypothesis and a finite scan.
+The mathematical claims and the literature caveats are in [`discoveries/autonomous/RESULTS.md`](../discoveries/autonomous/RESULTS.md). The infinite cases for `x + 2y = kz` with `v_2(k) ≡ 2 (mod 3)` follow from the published valuation lemma, rechecked here as a coloring hypothesis and a finite scan.
 
 ## Repeat the search
 

@@ -43,6 +43,8 @@ On the stored proofs, `drat-trim` printed `s VERIFIED` for the UNSAT sides 24, 2
 
 The finite search found a checked coloring of `{1..800}` for `k = 4`, so that search alone gives only the lower bound 801. The same run also checked the published 3-coloring `χ(n) = v_2(n) mod 3`: the coefficient valuations of `1`, `2`, and `4` are `0`, `1`, and `2`, and a scan through 800 found no monochromatic solution. Chang, De Loera, and Wesley, Example 3.3 and Lemma 3.4, prove that this coloring has no monochromatic solution of `x + 2y = 4z` on the positive integers. Their Table 6 records the ordinary value `R_3(x + 2y = 4z) = ∞`. A coloring that avoids every monochromatic solution also avoids every pairwise-distinct monochromatic solution, so the distinct-variable threshold is infinite as well. The finite scan is a consistency check. The infinite conclusion rests on the published lemma.
 
+The same lemma applies whenever `v_2(k) ≡ 2 (mod 3)`, because the coefficient valuations of `1`, `2`, and `k` are then pairwise distinct modulo 3. The checker rechecked that hypothesis, and a scan through 4000, for `k = 4, 12, 20, 28, 32, 36`. For each of those equations the ordinary 3-color threshold is infinite by Lemma 3.4, and the distinct-variable threshold is infinite for the same reason. These infinite cases are applications of the published lemma. They are not new theorems.
+
 ## Ordinary lower bounds
 
 A distinct-variable threshold is at least the ordinary threshold for the same equation and the same number of colors, because every distinct solution is a solution. The checked distinct values satisfy that comparison:
@@ -77,7 +79,9 @@ A search on 2026-12-21 did not find published 3-color distinct-variable values f
 make build
 ./scripts/autonomous_discover.sh
 ./scripts/check_autonomous_proofs.sh
-go run ./scripts/valuation_coloring --colors=3 --a=1 --b=2 --c=4 --prime=2 --n=4000
+for k in 4 12 20 28 32 36; do
+  go run ./scripts/valuation_coloring --colors=3 --a=1 --b=2 --c="$k" --prime=2 --n=4000
+done
 # optional external UNSAT checker:
 # DRAT_TRIM=/path/to/drat-trim ./scripts/check_autonomous_proofs.sh
 ```
