@@ -152,6 +152,18 @@ func TestVerifyAISubcommand(t *testing.T) {
 	if code != 2 {
 		t.Fatalf("verify-ai --swarm --demo-loop: want exit 2, got %d (stderr=%s)", code, stderr)
 	}
+	code, stdout, stderr = runCLI(t, bin, "verify-ai", "--swarm", "--max-turns=6")
+	if code != 0 || !strings.Contains(stdout, "halt=complete") || !strings.Contains(stdout, "turns=6") {
+		t.Fatalf("verify-ai --swarm --max-turns=6: code=%d stderr=%s out=%s", code, stderr, stdout)
+	}
+	code, _, stderr = runCLI(t, bin, "verify-ai", "--swarm", "--max-turns=0")
+	if code != 2 {
+		t.Fatalf("verify-ai --swarm --max-turns=0: want exit 2, got %d (stderr=%s)", code, stderr)
+	}
+	code, _, stderr = runCLI(t, bin, "verify-ai", "--trace", trace)
+	if code != 2 {
+		t.Fatalf("verify-ai --trace without --swarm: want exit 2, got %d (stderr=%s)", code, stderr)
+	}
 	batchIn := reqOK + "\n" + `{"id":"bad","mode":"program","id":"dup"}` + "\n"
 	code, stdout, stderr = runCLIWithStdin(t, bin, batchIn, "verify-ai", "--batch", "--workers=2")
 	if code != 0 {

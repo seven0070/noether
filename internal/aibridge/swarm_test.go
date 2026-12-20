@@ -94,6 +94,22 @@ func TestRunSwarmOfflineEpisodes(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[0]), &first); err != nil || first.Kind != "plan" {
 		t.Fatalf("trace first event: %v %+v", err, first)
 	}
+	if strings.Contains(trace.String(), `"detail":"turn 7"`) {
+		t.Fatalf("finished session recorded a turn that never ran:\n%s", trace.String())
+	}
+}
+
+func TestRunSwarmExactBudgetCompletes(t *testing.T) {
+	session, err := RunSwarm(NewOfflineProposer(), SwarmOptions{MaxTurns: 6, Verify: VerifyOptions{Engine: "vm"}})
+	if err != nil {
+		t.Fatalf("exact budget should complete: %v", err)
+	}
+	if session.Halt != "complete" || !session.Honest || len(session.Turns) != 6 {
+		t.Fatalf("halt=%s honest=%t turns=%d", session.Halt, session.Honest, len(session.Turns))
+	}
+	if session.Meter.BudgetExhausted || session.Meter.TurnsLeft != 0 {
+		t.Fatalf("meter after exact budget: %+v", session.Meter)
+	}
 }
 
 func TestRunSwarmBudgetStopsBeforeCompletion(t *testing.T) {

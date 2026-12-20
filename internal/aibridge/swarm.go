@@ -201,6 +201,18 @@ func RunSwarm(p Proposer, opts SwarmOptions) (SwarmSession, error) {
 	var history []LoopStep
 	var steps int64
 	for iter := 1; ; iter++ {
+		// Ask the proposer before recording a turn. A finished proposer must
+		// halt as complete even when the turn budget is exactly used up.
+		req, ok, err := p.Next(history)
+		if err != nil {
+			session.Halt = "error"
+			session.Honest = false
+			rec.emit(SwarmEvent{Kind: "halt", Role: RoleProposer, Detail: err.Error()})
+			return session, err
+		}
+		if !ok {
+			break
+		}
 		if iter > maxTurns {
 			session.Halt = "budget"
 			session.Honest = false
@@ -227,16 +239,6 @@ func RunSwarm(p Proposer, opts SwarmOptions) (SwarmSession, error) {
 			HandoffTo: RoleProposer,
 			Detail:    fmt.Sprintf("turn %d", iter),
 		})
-		req, ok, err := p.Next(history)
-		if err != nil {
-			session.Halt = "error"
-			session.Honest = false
-			rec.emit(SwarmEvent{Kind: "halt", Role: RoleProposer, Detail: err.Error()})
-			return session, err
-		}
-		if !ok {
-			break
-		}
 		if req.ID == "" {
 			req.ID = fmt.Sprintf("step-%d", iter)
 		}
@@ -345,8 +347,8 @@ func repairDetail(resp Response) string {
 }
 
 // ReadNDJSONRequests reads strict NDJSON requests. A malformed line yields a
-// non-nil INVALID response in invalid at the same index, and a zero Request in
-// reqs is omitted from later verification by the caller using invalid.
+// non-nil INVALID response at that index. Valid requests are appended to reqs
+// in order, so the caller zips invalid with reqs when reassembling output.
 func ReadNDJSONRequests(in io.Reader) ([]Request, []*Response, error) {
 	if in == nil {
 		return nil, nil, fmt.Errorf("nil input")

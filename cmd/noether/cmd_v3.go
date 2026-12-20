@@ -53,6 +53,28 @@ func cmdVerifyAI(args []string) int {
 		fmt.Fprintln(os.Stderr, "error: use only one of --demo-loop, --swarm, or --batch")
 		return 2
 	}
+	if *swarm {
+		if *maxTurns < 1 || *maxTurns > aibridge.DefaultSwarmMaxTurns {
+			fmt.Fprintf(os.Stderr, "error: --max-turns must be between 1 and %d\n", aibridge.DefaultSwarmMaxTurns)
+			return 2
+		}
+		if *file != "" {
+			fmt.Fprintln(os.Stderr, "error: --swarm uses the offline proposer and does not read --file")
+			return 2
+		}
+	} else if *maxTurns != aibridge.DefaultSwarmMaxTurns || *tracePath != "" {
+		fmt.Fprintln(os.Stderr, "error: --max-turns and --trace apply only to --swarm")
+		return 2
+	}
+	if *batch {
+		if *workers < 1 || *workers > aibridge.MaxSwarmWorkers {
+			fmt.Fprintf(os.Stderr, "error: --workers must be between 1 and %d\n", aibridge.MaxSwarmWorkers)
+			return 2
+		}
+	} else if *workers != 1 {
+		fmt.Fprintln(os.Stderr, "error: --workers applies only to --batch")
+		return 2
+	}
 	if err := validateEngine(*engine, false); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 2
