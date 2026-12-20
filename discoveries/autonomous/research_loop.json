@@ -1,0 +1,296 @@
+{
+  "repeat_match": true,
+  "kept": [
+    {
+      "k": 1,
+      "kind": "exact",
+      "threshold": 58,
+      "source": "stored campaign certificate"
+    },
+    {
+      "k": 2,
+      "kind": "exact",
+      "threshold": 24,
+      "source": "stored campaign certificate"
+    },
+    {
+      "k": 3,
+      "kind": "exact",
+      "threshold": 29,
+      "source": "stored campaign certificate"
+    },
+    {
+      "k": 4,
+      "kind": "infinite-by-lemma",
+      "source": "stored campaign certificate and Lemma 3.4"
+    },
+    {
+      "k": 5,
+      "kind": "exact",
+      "threshold": 85,
+      "source": "stored campaign certificate"
+    },
+    {
+      "k": 6,
+      "kind": "exact",
+      "threshold": 88,
+      "source": "stored campaign certificate"
+    },
+    {
+      "k": 7,
+      "kind": "exact",
+      "threshold": 183,
+      "source": "stored campaign certificate"
+    },
+    {
+      "k": 8,
+      "kind": "exact",
+      "threshold": 786,
+      "source": "stored campaign certificate"
+    },
+    {
+      "k": 9,
+      "kind": "infinite-by-lemma",
+      "source": "Chang, De Loera, Wesley, Lemma 3.1(ii)"
+    },
+    {
+      "k": 10,
+      "kind": "infinite-by-lemma",
+      "source": "Chang, De Loera, Wesley, Lemma 3.1(ii)"
+    },
+    {
+      "k": 11,
+      "kind": "infinite-by-lemma",
+      "source": "Chang, De Loera, Wesley, Lemma 3.1(ii)"
+    },
+    {
+      "k": 12,
+      "kind": "infinite-by-lemma",
+      "source": "Chang, De Loera, Wesley, Lemma 3.1(ii)"
+    },
+    {
+      "k": 13,
+      "kind": "infinite-by-lemma",
+      "source": "Chang, De Loera, Wesley, Lemma 3.1(ii)"
+    },
+    {
+      "k": 14,
+      "kind": "infinite-by-lemma",
+      "source": "Chang, De Loera, Wesley, Lemma 3.1(ii)"
+    },
+    {
+      "k": 15,
+      "kind": "infinite-by-lemma",
+      "source": "Chang, De Loera, Wesley, Lemma 3.1(ii)"
+    },
+    {
+      "k": 16,
+      "kind": "infinite-by-lemma",
+      "source": "Chang, De Loera, Wesley, Lemma 3.1(ii)"
+    },
+    {
+      "k": 17,
+      "kind": "infinite-by-lemma",
+      "source": "Chang, De Loera, Wesley, Lemma 3.1(ii)"
+    },
+    {
+      "k": 18,
+      "kind": "infinite-by-lemma",
+      "source": "Chang, De Loera, Wesley, Lemma 3.1(ii)"
+    },
+    {
+      "k": 19,
+      "kind": "infinite-by-lemma",
+      "source": "Chang, De Loera, Wesley, Lemma 3.1(ii)"
+    },
+    {
+      "k": 20,
+      "kind": "infinite-by-lemma",
+      "source": "Chang, De Loera, Wesley, Lemma 3.1(ii)"
+    },
+    {
+      "k": 21,
+      "kind": "infinite-by-lemma",
+      "source": "Chang, De Loera, Wesley, Lemma 3.1(ii)"
+    },
+    {
+      "k": 22,
+      "kind": "infinite-by-lemma",
+      "source": "Chang, De Loera, Wesley, Lemma 3.1(ii)"
+    },
+    {
+      "k": 23,
+      "kind": "infinite-by-lemma",
+      "source": "Chang, De Loera, Wesley, Lemma 3.1(ii)"
+    },
+    {
+      "k": 24,
+      "kind": "infinite-by-lemma",
+      "source": "Chang, De Loera, Wesley, Lemma 3.1(ii)"
+    }
+  ],
+  "experiments": [
+    {
+      "proposal": "recheck stored k=1",
+      "decision": "keep",
+      "reason": "stored certificate accepted",
+      "checker": "accepted"
+    },
+    {
+      "proposal": "recheck stored k=2",
+      "decision": "keep",
+      "reason": "stored certificate accepted",
+      "checker": "accepted"
+    },
+    {
+      "proposal": "recheck stored k=3",
+      "decision": "keep",
+      "reason": "stored certificate accepted",
+      "checker": "accepted"
+    },
+    {
+      "proposal": "recheck stored k=4",
+      "decision": "keep",
+      "reason": "stored certificate accepted",
+      "checker": "accepted"
+    },
+    {
+      "proposal": "recheck stored k=5",
+      "decision": "keep",
+      "reason": "stored certificate accepted",
+      "checker": "accepted"
+    },
+    {
+      "proposal": "recheck stored k=6",
+      "decision": "keep",
+      "reason": "stored certificate accepted",
+      "checker": "accepted"
+    },
+    {
+      "proposal": "recheck stored k=7",
+      "decision": "keep",
+      "reason": "stored certificate accepted",
+      "checker": "accepted"
+    },
+    {
+      "proposal": "recheck stored k=8",
+      "decision": "keep",
+      "reason": "stored certificate accepted",
+      "checker": "accepted"
+    },
+    {
+      "proposal": "k=8 infinite by Lemma 3.1(ii)",
+      "decision": "discard",
+      "reason": "hypothesis 3 \u003c= sqrt(8) failed",
+      "checker": "rejected"
+    },
+    {
+      "proposal": "k=9 infinite by Lemma 3.1(ii)",
+      "decision": "keep",
+      "reason": "hypothesis held and scan through 4000 found no monochromatic solution",
+      "checker": "accepted"
+    },
+    {
+      "proposal": "k=10 infinite by Lemma 3.1(ii)",
+      "decision": "keep",
+      "reason": "hypothesis held and scan through 4000 found no monochromatic solution",
+      "checker": "accepted"
+    },
+    {
+      "proposal": "k=11 infinite by Lemma 3.1(ii)",
+      "decision": "keep",
+      "reason": "hypothesis held and scan through 4000 found no monochromatic solution",
+      "checker": "accepted"
+    },
+    {
+      "proposal": "k=12 infinite by Lemma 3.1(ii)",
+      "decision": "keep",
+      "reason": "hypothesis held and scan through 4000 found no monochromatic solution",
+      "checker": "accepted"
+    },
+    {
+      "proposal": "k=13 infinite by Lemma 3.1(ii)",
+      "decision": "keep",
+      "reason": "hypothesis held and scan through 4000 found no monochromatic solution",
+      "checker": "accepted"
+    },
+    {
+      "proposal": "k=14 infinite by Lemma 3.1(ii)",
+      "decision": "keep",
+      "reason": "hypothesis held and scan through 4000 found no monochromatic solution",
+      "checker": "accepted"
+    },
+    {
+      "proposal": "k=15 infinite by Lemma 3.1(ii)",
+      "decision": "keep",
+      "reason": "hypothesis held and scan through 4000 found no monochromatic solution",
+      "checker": "accepted"
+    },
+    {
+      "proposal": "k=16 infinite by Lemma 3.1(ii)",
+      "decision": "keep",
+      "reason": "hypothesis held and scan through 4000 found no monochromatic solution",
+      "checker": "accepted"
+    },
+    {
+      "proposal": "k=17 infinite by Lemma 3.1(ii)",
+      "decision": "keep",
+      "reason": "hypothesis held and scan through 4000 found no monochromatic solution",
+      "checker": "accepted"
+    },
+    {
+      "proposal": "k=18 infinite by Lemma 3.1(ii)",
+      "decision": "keep",
+      "reason": "hypothesis held and scan through 4000 found no monochromatic solution",
+      "checker": "accepted"
+    },
+    {
+      "proposal": "k=19 infinite by Lemma 3.1(ii)",
+      "decision": "keep",
+      "reason": "hypothesis held and scan through 4000 found no monochromatic solution",
+      "checker": "accepted"
+    },
+    {
+      "proposal": "k=20 infinite by Lemma 3.1(ii)",
+      "decision": "keep",
+      "reason": "hypothesis held and scan through 4000 found no monochromatic solution",
+      "checker": "accepted"
+    },
+    {
+      "proposal": "k=21 infinite by Lemma 3.1(ii)",
+      "decision": "keep",
+      "reason": "hypothesis held and scan through 4000 found no monochromatic solution",
+      "checker": "accepted"
+    },
+    {
+      "proposal": "k=22 infinite by Lemma 3.1(ii)",
+      "decision": "keep",
+      "reason": "hypothesis held and scan through 4000 found no monochromatic solution",
+      "checker": "accepted"
+    },
+    {
+      "proposal": "k=23 infinite by Lemma 3.1(ii)",
+      "decision": "keep",
+      "reason": "hypothesis held and scan through 4000 found no monochromatic solution",
+      "checker": "accepted"
+    },
+    {
+      "proposal": "k=24 infinite by Lemma 3.1(ii)",
+      "decision": "keep",
+      "reason": "hypothesis held and scan through 4000 found no monochromatic solution",
+      "checker": "accepted"
+    }
+  ],
+  "conjectures": [
+    {
+      "claim": "for 3-color distinct x+2y=kz, each later exact threshold is at least the previous exact threshold",
+      "status": "withdrawn",
+      "evidence": "checked threshold 24 at k=2 is smaller than checked threshold 58 at k=1"
+    },
+    {
+      "claim": "for 3-color distinct x+2y=kz, every proposed k from 9 through the loop limit is infinite",
+      "status": "survived-tested-values",
+      "evidence": "each proposed k satisfied Lemma 3.1(ii) and the finite scan found no monochromatic solution; the infinite conclusion rests on the published lemma"
+    }
+  ]
+}

@@ -29,3 +29,8 @@ jobs:
           for k in 4 12 20 28 32 36; do
             go run ./scripts/valuation_coloring --colors=3 --a=1 --b=2 --c="$k" --prime=2 --n=4000
           done
+          for k in $(seq 9 24) 100; do
+            go run ./scripts/lemma_coloring --k="$k" --n=4000
+          done
+      - name: Checker-gated research loop
+        run: ./scripts/research_loop.sh

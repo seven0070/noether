@@ -36,6 +36,7 @@ The search was not given these thresholds. The family search limit is 800.
 | 6 | exact 88 | 87 | 88 |
 | 7 | exact 183 | 182 | 183 |
 | 8 | exact 786 | 785 | 786 |
+| `k ≥ 9` | infinite | published Lemma 3.1 coloring | published lemma |
 
 Values 24 and 29 for `k = 2` and `k = 3` were already in the earlier Noether grid. Value 58 was rechecked earlier. Values 85, 88, 183, and 786 are additional certified computations from this campaign.
 
@@ -44,6 +45,14 @@ On the stored proofs, `drat-trim` printed `s VERIFIED` for the UNSAT sides 24, 2
 The finite search found a checked coloring of `{1..800}` for `k = 4`, so that search alone gives only the lower bound 801. The same run also checked the published 3-coloring `χ(n) = v_2(n) mod 3`: the coefficient valuations of `1`, `2`, and `4` are `0`, `1`, and `2`, and a scan through 800 found no monochromatic solution. Chang, De Loera, and Wesley, Example 3.3 and Lemma 3.4, prove that this coloring has no monochromatic solution of `x + 2y = 4z` on the positive integers. Their Table 6 records the ordinary value `R_3(x + 2y = 4z) = ∞`. A coloring that avoids every monochromatic solution also avoids every pairwise-distinct monochromatic solution, so the distinct-variable threshold is infinite as well. The finite scan is a consistency check. The infinite conclusion rests on the published lemma.
 
 The same lemma applies whenever `v_2(k) ≡ 2 (mod 3)`, because the coefficient valuations of `1`, `2`, and `k` are then pairwise distinct modulo 3. The checker rechecked that hypothesis, and a scan through 4000, for `k = 4, 12, 20, 28, 32, 36`. For each of those equations the ordinary 3-color threshold is infinite by Lemma 3.4, and the distinct-variable threshold is infinite for the same reason. These infinite cases are applications of the published lemma. They are not new theorems.
+
+A second published coloring covers every integer `k ≥ 9`. Chang, De Loera, and Wesley, Lemma 3.1 condition (ii), say that `a x + b y = c z` is not 3-regular when `a + b ≤ sqrt(a c)`. For `x + 2y = k z` that inequality is `3 ≤ sqrt(k)`, which holds for every integer `k ≥ 9`. The proof of their Theorem 1.7 records the same inequality. The lemma's coloring is `χ(n) = ceil(log_d n) mod 3` with `d = 1/sqrt(k)`. [`scripts/lemma_coloring`](../../scripts/lemma_coloring/main.go) checks the hypothesis with integer arithmetic and scans that coloring. Scans through 4000 found no monochromatic solution for `k = 9` through `24`, and for `k = 100`. The hypothesis fails at `k = 8`, where the campaign already certified the finite threshold 786. A coloring that avoids every monochromatic solution also avoids every pairwise-distinct monochromatic solution, so the distinct-variable threshold is infinite for every integer `k ≥ 9`. The finite scans are consistency checks. The infinite conclusion rests on the published lemma. These cases are applications of that lemma. They are not new theorems.
+
+## Checker-gated research loop
+
+[`scripts/research_loop.sh`](../../scripts/research_loop.sh) follows the keep-or-discard rule used by checker-driven search: a fixed evaluator decides, and an unchecked proposal is discarded. The loop rechecks the stored family certificates, discards the proposal that `k = 8` is infinite by Lemma 3.1, and proposes `k = 9` through `24`. It keeps a proposal only after `scripts/lemma_coloring` accepts the hypothesis and the finite scan. Two runs on 2026-12-21 kept the same 24 results. The machine record is [`research_loop.json`](research_loop.json).
+
+The loop again withdrew the monotonicity conjecture, because the checked value 24 at `k = 2` is smaller than the checked value 58 at `k = 1`. The proposal that every checked `k` from 9 through 24 is infinite survived those checks. The infinite conclusion still rests on the published lemma.
 
 ## Ordinary lower bounds
 
@@ -59,6 +68,7 @@ A distinct-variable threshold is at least the ordinary threshold for the same eq
 | 6 | 88 | 40 | Chang, De Loera, Wesley, Table 8 |
 | 7 | 183 | 171 | Sario, 2026, Table 1, listed as `2x + y = 7z` |
 | 8 | 786 | not in the checked tables | Chang tables stop at coefficient 6; Sario Table 1 does not list `2x + y = 8z` |
+| `k ≥ 9` | infinite | infinite | Chang, De Loera, Wesley, Lemma 3.1(ii), because `3 ≤ sqrt(k)` |
 
 Sources:
 
@@ -71,7 +81,7 @@ After the exact family values were known, the program proposed that each later e
 
 ## Literature status
 
-A search on 2026-12-21 did not find published 3-color distinct-variable values for `x + 2y = kz` with `k = 1, 2, 3, 5, 6, 7, 8`. That search was not exhaustive. Towell's 2026 note computes 2-color values of this family for odd `k ≥ 13`, and 3-color values for the different family `x + y = kz`. The ordinary tables above give lower bounds only. No priority claim is made for 58, 85, 88, 183, or 786. The infinite distinct-variable conclusion for `k = 4` follows from the published ordinary result.
+A search on 2026-12-21 did not find published 3-color distinct-variable values for `x + 2y = kz` with `k = 1, 2, 3, 5, 6, 7, 8`. That search was not exhaustive. Towell's 2026 note computes 2-color values of this family for odd `k ≥ 13`, and 3-color values for the different family `x + y = kz`. The ordinary tables above give lower bounds only. No priority claim is made for 58, 85, 88, 183, or 786. The infinite distinct-variable conclusions for `k = 4` and for every integer `k ≥ 9` follow from the published ordinary lemmas.
 
 ## How to repeat
 
@@ -79,8 +89,12 @@ A search on 2026-12-21 did not find published 3-color distinct-variable values f
 make build
 ./scripts/autonomous_discover.sh
 ./scripts/check_autonomous_proofs.sh
+./scripts/research_loop.sh
 for k in 4 12 20 28 32 36; do
   go run ./scripts/valuation_coloring --colors=3 --a=1 --b=2 --c="$k" --prime=2 --n=4000
+done
+for k in 9 10 16 24 100; do
+  go run ./scripts/lemma_coloring --k="$k" --n=4000
 done
 # optional external UNSAT checker:
 # DRAT_TRIM=/path/to/drat-trim ./scripts/check_autonomous_proofs.sh

@@ -217,7 +217,7 @@ All **14** `.noe` demos run cleanly and emit kernel-verified certificates (Demos
 - [`discoveries/RESULTS.md`](discoveries/RESULTS.md) — full 42-pair / 84-entry discovery catalog & empirical notes ([`results.json`](discoveries/results.json), [`verify_report.txt`](discoveries/verify_report.txt))
 - [`discoveries/VALIDATION.md`](discoveries/VALIDATION.md) — independent recheck of the distinct-variable pair `x + 2y = z` and the Track B literature correction
 - [`docs/MATURITY.md`](docs/MATURITY.md) — which research levels are demonstrated, and which still lack evidence
-- [`discoveries/autonomous/RESULTS.md`](discoveries/autonomous/RESULTS.md) — repeated checker-gated search for distinct-variable `x + 2y = kz`
+- [`discoveries/autonomous/RESULTS.md`](discoveries/autonomous/RESULTS.md) — repeated checker-gated search for distinct-variable `x + 2y = kz`, including the research loop that keeps a later case only after the published coloring check accepts it
 - [`docs/OUTSIDER.md`](docs/OUTSIDER.md) — how a researcher outside the project can recheck the certificates
 - [`benchmarks/README.md`](benchmarks/README.md) — SAT/CnC benchmark methodology, scaling analysis, and full tables ([`results.json`](benchmarks/results.json))
 - [`scripts/reproduce_paper.sh`](scripts/reproduce_paper.sh) — one-command 6-step artifact reproduction script

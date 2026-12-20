@@ -64,5 +64,12 @@ check_unsat family-3color-x-2y-8z 786
 for k in 4 12 20 28 32 36; do
   go run ./scripts/valuation_coloring --colors=3 --a=1 --b=2 --c="$k" --prime=2 --n=4000 >/dev/null
 done
+for k in $(seq 9 24); do
+  go run ./scripts/lemma_coloring --k="$k" --n=4000 >/dev/null
+done
+if go run ./scripts/lemma_coloring --k=8 --n=100 >/dev/null 2>&1; then
+  echo "lemma checker accepted k=8, but the hypothesis does not hold" >&2
+  exit 1
+fi
 
 echo "PASS: stored autonomous certificates rechecked"
