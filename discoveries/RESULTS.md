@@ -137,14 +137,13 @@ Note that different literature sources use either the maximum colorable integer 
 
 **Scope:** 15 exactness pairs (30 entries), all `proof_mode: "raw"`, `distinct=true`, 3 colors, sweeping shift $c \in \{-4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10\}$. In `discoveries/results.json` and the DIMACS comment headers, the shift $c$ of the equation $x + y + c = z$ is stored as parameter `d` in `a=1,b=1,c=1,d=<shift>,distinct=true` (confirmed directly in raw `.cnf` clauses: e.g., `d=1` forbids `(1, 2, 4)` since $1+2+1=4$, and `d=-4` forbids `(1, 5, 2)` since $1+5+(-4)=2$).
 
-> **Empirical Conjecture — NOT a Proved General Theorem**
+> **Literature match for positive shifts**
 >
-> **EMPIRICAL CONJECTURE (`WR_3(x+y+c=z)` linear regime):**
 > Within this certified dataset, for every tested positive shift $c \in \{1, 2, \dots, 10\}$ (all **10 / 10** pairs verified verbatim from `discoveries/results.json`):
 >
 > $$WR_3(x + y + c = z) = 13c + 22 \quad (\text{forcing threshold, UNSAT at } n = 13c + 22\text{; colorable witness, SAT at } n = 13c + 21).$$
 >
-> This exact linear formula does **not** extend to $c \le 0$ (see deviations below for $c \in \{-4, -3, -2, -1, 0\}$). **This is an empirical observation over 10 finite certified instances ($c = 1, \dots, 10$), NOT a proved general theorem for all $c \ge 1$.** (Cf. Schaal 1995 on related generalized Schur / shifted-equation problems.)
+> This matches the published theorem $WR_2(3,c)=13c+22$ for $c>0$ (Boza, Marín, Revuelta, and Sanz, Experimental Mathematics 28 (2019), DOI 10.1080/10586458.2017.1382403). The ten certified instances check that theorem; they do not reprove it for every $c>0$. The formula does **not** extend to $c \le 0$ (see deviations below for $c \in \{-4, -3, -2, -1, 0\}$). Stored `literature_ref` strings still say "empirical 13c+22"; [`VALIDATION.md`](VALIDATION.md) records the corrected reading.
 
 #### Verification of `13c + 22` Against `discoveries/results.json` ($c \in \{-4, \dots, 10\}$)
 

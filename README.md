@@ -43,7 +43,7 @@ Noether v3.0 builds on the v1.0/v2.0 exact language, bytecode VM, deterministic 
    - **100% raw symmetry-free proofs** (`proof_mode: "raw"`) — no symmetry-breaking axioms inside the proof trail.
    - **84/84 entries** (**168/168** `bin/noether-verify` checks across 252 proof/cert/CNF files, 0 orphans) verified in a single zero-skip pass ([`discoveries/verify_report.txt`](discoveries/verify_report.txt)).
    - Includes **28** literature-validated anchor entries and **56** newly-certified grid entries (`WR_3(ax+by=cz)` and `WR_3(x+y+c=z)`).
-   - **Empirical conjecture (explicitly unproved):** For `c ∈ {1, ..., 10}`, Track B observes `UNSAT` at `n = 13c + 22` (max 3-colorable `n = 13c + 21`) for weak 3-coloring of `x + y + c = z`. This formula is **not** a proved general theorem for arbitrary `c` (and fails for `c = 0`, where `WS(3) = 23` / `UNSAT` at `24`).
+   - **Track B literature match:** For `c ∈ {1, ..., 10}`, Track B certifies `UNSAT` at `n = 13c + 22` and a coloring at `n = 13c + 21` for the weak 3-coloring of `x + y + c = z`. These instances match the published theorem `WR_2(3,c) = 13c + 22` for `c > 0` (Boza, Marín, Revuelta, and Sanz, Experimental Mathematics 2019). Noether checks those ten instances; it does not reprove the general theorem. The formula fails for `c = 0`, where `WS(3) = 23` and the forcing integer is `24`. See [`discoveries/VALIDATION.md`](discoveries/VALIDATION.md).
 
 5. **Research Paper & One-Command Reproducible Artifact**
    - Full write-up in [`paper/noether_paper.md`](paper/noether_paper.md) and [`paper/noether_paper.tex`](paper/noether_paper.tex), supported by [`docs/TCB_AUDIT.md`](docs/TCB_AUDIT.md), [`benchmarks/README.md`](benchmarks/README.md), and [`discoveries/RESULTS.md`](discoveries/RESULTS.md).
@@ -173,7 +173,7 @@ All **42 pairs (84 entries)** use `proof_mode: "raw"` (zero symmetry-breaking) a
 | **Track C** | `R_3(x+ky=z)`, `R_3(x+y=3z)`, `W(2;3,6)`, `W(2;4,4)`, `WR_2(x+y+c=z)` | `12` (`24`) | `24` validated | `2,950` (`r3_x_4y_z_n173`, `0.08 s` solve) | `0.20 MB` | `24 / 24` PASS |
 | **Total** | **7 families** | **`42` (`84`: 42 SAT / 42 UNSAT)** | **`28` validated, `56` newly-certified** | **`775,926` total RUP clauses** | **`35.1 MiB`** (`36.8 MB`) | **`84 / 84` (`168/168` checks)** |
 
-> **Track B Empirical Observation (Unproved Conjecture):** On `c = 1..10`, `WR_3(x+y+c=z)` hits `SAT` at `n = 13c + 21` and `UNSAT` at `n = 13c + 22` in every measured instance (`c=1: 34/35`, …, `c=10: 151/152`). The general closed form remains an **unproved conjecture**; finite shifts `c = -4..0` have UNSAT thresholds `22, 21, 24, 25, 24` respectively.
+> **Track B literature match:** On `c = 1..10`, `WR_3(x+y+c=z)` hits `SAT` at `n = 13c + 21` and `UNSAT` at `n = 13c + 22` in every certified instance (`c=1: 34/35`, …, `c=10: 151/152`). These values match Boza, Marín, Revuelta, and Sanz, `WR_2(3,c) = 13c + 22` for `c > 0`. Finite shifts `c = -4..0` have UNSAT thresholds `22, 21, 24, 25, 24`. The independent recheck of the distinct-variable pair `x + 2y = z` is in [`discoveries/VALIDATION.md`](discoveries/VALIDATION.md).
 
 ### 3. Verified 14-Demo Frontier Suite (`examples/`)
 
@@ -215,6 +215,7 @@ All **14** `.noe` demos run cleanly and emit kernel-verified certificates (Demos
 - [`paper/noether_paper.md`](paper/noether_paper.md) & [`paper/noether_paper.tex`](paper/noether_paper.tex) — Noether v3.0 research paper (Markdown & LaTeX)
 - [`docs/TCB_AUDIT.md`](docs/TCB_AUDIT.md) — TCB import-graph audit, per-file LOC, and residual trust boundary analysis
 - [`discoveries/RESULTS.md`](discoveries/RESULTS.md) — full 42-pair / 84-entry discovery catalog & empirical notes ([`results.json`](discoveries/results.json), [`verify_report.txt`](discoveries/verify_report.txt))
+- [`discoveries/VALIDATION.md`](discoveries/VALIDATION.md) — independent recheck of the distinct-variable pair `x + 2y = z` and the Track B literature correction
 - [`benchmarks/README.md`](benchmarks/README.md) — SAT/CnC benchmark methodology, scaling analysis, and full tables ([`results.json`](benchmarks/results.json))
 - [`scripts/reproduce_paper.sh`](scripts/reproduce_paper.sh) — one-command 6-step artifact reproduction script
 - [`scripts/ai_conjecture_demo.sh`](scripts/ai_conjecture_demo.sh) — offline AI conjecture-and-verify & sandbox-escape demo
@@ -240,7 +241,7 @@ Noether explicitly records what it does **not** prove, optimize, or guarantee:
 - **Residual base trust:** `bin/noether-verify` isolates proof checking to 6 zero-dependency Go packages (`15,734` non-test LOC; `11,019` core), but the Go 1.24.3 compiler/runtime, Linux kernel, and host CPU/memory remain part of the implicit base TCB.
 - **No external checker cross-verification in this offline environment:** External solvers and checkers (`cadical`, `kissat`, `minisat`, `drat-trim`, `cake_lpr`, `z3`, `cvc5`) are absent from the build host. Standard DIMACS + DRAT files are emitted so third-party checkers (e.g., `drat-trim`, `cake_lpr`) can independently cross-check them externally.
 - **Encoding equivalence is outside `noether-verify`:** `bin/noether-verify --dimacs` proves that a given DIMACS CNF is SAT/UNSAT; verifying that [`internal/sat/encoders.go`](internal/sat/encoders.go) faithfully encodes a mathematical statement (e.g., `WR_3`, Ramsey, Van der Waerden) relies on encoder code inspection, tests, and the readable DIMACS files themselves.
-- **Empirical patterns are not theorems:** Track B's `WR_3(x+y+c=z)` UNSAT threshold `13c + 22` (`c = 1..10`) is **only** a finite certified observation and an unproved conjecture for general `c`.
+- **Finite checks are not a general proof:** Track B's certified instances `c = 1..10` match the published threshold `13c + 22`. Those ten certificates do not, by themselves, prove the formula for every `c > 0`.
 - **Finite-range & probabilistic boundaries:** `collatz_sieve`/`collatz_range` remain `BOUNDED`; primality via Baillie-PSW for `n >= 2^64` reports `"PROBABILISTIC_PRIME"` (`UNKNOWN`), never `"PROVED_PRIME"`; `float64` Kepler, Schrödinger, and Navier-Stokes monitors remain `CHECKED` (not `CERTIFIED`).
 - **CnC & VM scaling trade-offs:** Cube-and-Conquer yields substantial speedups on harder UNSAT instances (`5.20×` on `R(3,4)_K9`), while easy/small formulas incur cube-splitting overhead (`0.53×` vs. `v2` on `WR3(x+y+10=z)_n152`). Noether uses a bytecode VM + native Go kernels rather than JIT/LLVM codegen or distributed execution.
 - **Verification cost:** Raw symmetry-free DRAT verification can exceed solve time on large instances (e.g., `wr3_1_4_5_n55` solves in `3.56 s` and verifies in `414 s` single-threaded).
