@@ -1,0 +1,6 @@
+// Negative sandbox test: AI-proposed code attempting to import an arbitrary host file.
+// Expected under `noether verify-ai`: E_SANDBOX_DENIED, status INVALID.
+import "/etc/passwd"
+
+let x = 1
+println(x)

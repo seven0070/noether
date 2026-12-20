@@ -1,0 +1,4 @@
+// Negative soundness test: transcendental function applied to a dimensionful quantity.
+// Expected: static error E_DIM_NOT_DIMENSIONLESS, exit 1.
+let y = sin(3.0 [m])
+println(y)

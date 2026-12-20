@@ -1,0 +1,232 @@
+// Demo 12: Variational Brachistochrone via Reverse-Mode AD & Certified ODE Enclosure
+// Minimizes discrete travel time T(ys) over interior heights using exact reverse-mode
+// gradients (rev_grad), cross-checks against central finite differences and forward-mode
+// Dual numbers, exports the optimized curve as SVG, and certifies a harmonic oscillator
+// trajectory via Picard-Lindelof + interval Taylor ODE enclosure (CERTIFIED).
+
+let n_seg = 8
+let n_int = n_seg - 1
+let zero_f = to_float(0)
+let half_f = to_float(0.5)
+let one_f = to_float(1)
+let two_f = to_float(2)
+let l_len = to_float(1.0)
+let y0_off = to_float(0.01)
+let y_end = to_float(1.0)
+let dx = l_len / to_float(n_seg)
+let g_val = to_float(9.81)
+
+// Discrete brachistochrone travel-time functional over interior heights y_1..y_{N-1}:
+//   T(ys) = sum_{i=0}^{N-1} sqrt((dx^2 + (y_{i+1} - y_i)^2) / (2 * g * 0.5 * (y_i + y_{i+1})))
+// Uses positive y0_off so every segment denominator is strictly positive and smooth.
+fn brach_time(ys) {
+  let dy0 = ys[0] - y0_off
+  let ybar0 = half_f * (y0_off + ys[0])
+  let mut total = sqrt((dx * dx + dy0 * dy0) / (two_f * g_val * ybar0))
+
+  let mut i = 1
+  while i < len(ys) {
+    let prev = ys[i - 1]
+    let cur = ys[i]
+    let dy = cur - prev
+    let ybar = half_f * (prev + cur)
+    total = total + sqrt((dx * dx + dy * dy) / (two_f * g_val * ybar))
+    i = i + 1
+  }
+
+  let last = ys[len(ys) - 1]
+  let dy_end = y_end - last
+  let ybar_end = half_f * (last + y_end)
+  total = total + sqrt((dx * dx + dy_end * dy_end) / (two_f * g_val * ybar_end))
+  return total
+}
+
+// Forward-mode Dual arithmetic helpers built on Noether's Dual type.
+fn d_add(a, b) {
+  return dual(dual_val(a) + dual_val(b), dual_deriv(a) + dual_deriv(b))
+}
+
+fn d_sub(a, b) {
+  return dual(dual_val(a) - dual_val(b), dual_deriv(a) - dual_deriv(b))
+}
+
+fn d_mul(a, b) {
+  let va = dual_val(a)
+  let vb = dual_val(b)
+  return dual(va * vb, dual_deriv(a) * vb + va * dual_deriv(b))
+}
+
+fn d_div(a, b) {
+  let va = dual_val(a)
+  let vb = dual_val(b)
+  return dual(va / vb, (dual_deriv(a) * vb - va * dual_deriv(b)) / (vb * vb))
+}
+
+fn d_sqrt(a) {
+  let s = sqrt(dual_val(a))
+  return dual(s, dual_deriv(a) / (two_f * s))
+}
+
+fn d_const(v) {
+  return dual(v, zero_f)
+}
+
+fn brach_seg_dual(a, b, dx_d, two_g_d) {
+  let dy = d_sub(b, a)
+  let ybar = d_mul(d_const(half_f), d_add(a, b))
+  let num = d_add(d_mul(dx_d, dx_d), d_mul(dy, dy))
+  let den = d_mul(two_g_d, ybar)
+  return d_sqrt(d_div(num, den))
+}
+
+fn brach_time_dual(ys, seed_idx) {
+  let dx_d = d_const(dx)
+  let two_g_d = d_const(two_f * g_val)
+  let mut ds = []
+  let mut i = 0
+  while i < len(ys) {
+    let seed = if i == seed_idx {
+      one_f
+    } else {
+      zero_f
+    }
+    ds = push(ds, dual(ys[i], seed))
+    i = i + 1
+  }
+
+  let mut total = brach_seg_dual(d_const(y0_off), ds[0], dx_d, two_g_d)
+  let mut j = 1
+  while j < len(ds) {
+    total = d_add(total, brach_seg_dual(ds[j - 1], ds[j], dx_d, two_g_d))
+    j = j + 1
+  }
+  total = d_add(total, brach_seg_dual(ds[len(ds) - 1], d_const(y_end), dx_d, two_g_d))
+  return total
+}
+
+// Replace element idx in list xs without mutating input list.
+fn replace_at(xs, idx, val) {
+  let mut out = []
+  let mut i = 0
+  while i < len(xs) {
+    let elem = if i == idx {
+      val
+    } else {
+      xs[i]
+    }
+    out = push(out, elem)
+    i = i + 1
+  }
+  return out
+}
+
+// Build straight-line ramp initial guess from (0, y0_off) to (L, y_end).
+let mut ys_init = []
+let mut k = 1
+while k < n_seg {
+  let frac = to_float(k) / to_float(n_seg)
+  ys_init = push(ys_init, y0_off + (y_end - y0_off) * frac)
+  k = k + 1
+}
+
+// 1. Reverse-mode AD gradient via Wengert tape.
+let g_res = rev_grad(brach_time, ys_init)
+let g_rev = g_res.grad
+let t_init = g_res.value
+println("Brachistochrone discrete functional (N =", n_seg, "segments, y0 =", y0_off, ", L =", l_len, ", Y =", y_end, "):")
+println("  initial ramp time T0:", t_init, "| status:", g_res.status)
+assert_eq(g_res.status, CHECKED, "rev_grad must honestly report CHECKED")
+
+// 2. Gradient parity: reverse-mode AD vs central finite differences.
+let h_fd = to_float(1e-6)
+let tol_fd = to_float(1e-7)
+let tol_dual = to_float(1e-12)
+let mut max_fd_diff = zero_f
+let mut ci = 0
+while ci < n_int {
+  let yp = replace_at(ys_init, ci, ys_init[ci] + h_fd)
+  let ym = replace_at(ys_init, ci, ys_init[ci] - h_fd)
+  let fd = (brach_time(yp) - brach_time(ym)) / (two_f * h_fd)
+  let diff = abs(g_rev[ci] - fd)
+  if diff > max_fd_diff {
+    max_fd_diff = diff
+  }
+  ci = ci + 1
+}
+println("  max |rev_grad - central_FD|:", max_fd_diff)
+assert(max_fd_diff < tol_fd, "rev_grad must match central finite difference within 1e-7")
+
+// 3. Gradient parity: reverse-mode AD vs forward-mode Dual on a sample coordinate.
+let sample_idx = 2
+let d_res = brach_time_dual(ys_init, sample_idx)
+let d_diff = abs(g_rev[sample_idx] - dual_deriv(d_res))
+let val_diff = abs(t_init - dual_val(d_res))
+println("  Dual parity (coord", sample_idx, "): rev =", g_rev[sample_idx], "| dual =", dual_deriv(d_res), "| abs_diff =", d_diff)
+assert(d_diff < tol_dual, "rev_grad must match forward-mode Dual derivative within 1e-12")
+assert(val_diff < tol_dual, "primal value must match Dual value within 1e-12")
+
+// 4. Gradient descent minimizing travel time toward the discrete brachistochrone curve.
+let lr = to_float(0.12)
+let n_iters = 40
+let mut ys = ys_init
+let mut prev_t = t_init
+let mut it = 0
+while it < n_iters {
+  let step_res = rev_grad(brach_time, ys)
+  let gr = step_res.grad
+  let mut next_ys = []
+  let mut j = 0
+  while j < n_int {
+    next_ys = push(next_ys, ys[j] - lr * gr[j])
+    j = j + 1
+  }
+  let next_t = brach_time(next_ys)
+  assert(next_t < prev_t, "travel time must strictly decrease each gradient-descent step")
+  ys = next_ys
+  prev_t = next_t
+  it = it + 1
+}
+
+let improvement = t_init - prev_t
+println("Gradient descent (", n_iters, "iters, lr =", lr, "):")
+println("  initial time:", t_init)
+println("  final time:  ", prev_t)
+println("  improvement: ", improvement)
+println("  optimized interior y:", ys)
+assert(prev_t < t_init, "optimized curve must travel faster than straight-line ramp")
+
+// Export optimized descent profile as standalone SVG (depth plotted as y).
+let mut xs_plot = [zero_f]
+let mut ys_plot = [y0_off]
+let mut pi = 0
+while pi < n_int {
+  xs_plot = push(xs_plot, to_float(pi + 1) * dx)
+  ys_plot = push(ys_plot, ys[pi])
+  pi = pi + 1
+}
+xs_plot = push(xs_plot, l_len)
+ys_plot = push(ys_plot, y_end)
+
+let svg = plot_curve_svg(#{ title: "Discrete Brachistochrone Optimized Profile (RevAD)", x_label: "x (horizontal)", y_label: "y (drop depth)", xs: xs_plot, ys: ys_plot, width: 720, height: 440 })
+let out_path = plot_svg("/tmp/noether-certs/12_brachistochrone.svg", svg)
+println("  SVG exported:", out_path)
+
+// 5. Certified interval Taylor ODE enclosure for harmonic oscillator: x' = v, v' = -x.
+sym x, v
+let ode_res = ode_enclose(#{ rhs: [v, -x], vars: [x, v], t0: 0, y0: [1, 0], dt: rat(1, 16), steps: 16, order: 6 })
+println("Harmonic oscillator ode_enclose (x'=v, v'=-x, [0, 1], dt=1/16, order=6):")
+println("  status:", ode_res.status, "| verified:", ode_res.verified, "| steps:", ode_res.steps)
+println("  t_end:", ode_res.t_end)
+println("  y_end:", ode_res.y_end)
+println("  widths:", ode_res.widths)
+println("  cert valid:", verify_cert(ode_res.cert))
+assert_eq(ode_res.status, CERTIFIED, "ode_enclose must report CERTIFIED")
+assert(ode_res.verified, "ode_enclose must set verified == true")
+assert(verify_cert(ode_res.cert), "OdeEnclosure certificate must verify in kernel")
+
+// Cross-check analytical solution (cos(1), -sin(1)) lies inside the certified enclosure.
+let exact_x = cos(1.0)
+let exact_v = -sin(1.0)
+assert(lo(ode_res.y_end[0]) <= lo(exact_x) && hi(exact_x) <= hi(ode_res.y_end[0]), "cos(1) enclosure must lie inside x(1) enclosure")
+assert(lo(ode_res.y_end[1]) <= lo(exact_v) && hi(exact_v) <= hi(ode_res.y_end[1]), "-sin(1) enclosure must lie inside v(1) enclosure")
+println("  analytical check: cos(1) in x_end, -sin(1) in v_end [OK]")

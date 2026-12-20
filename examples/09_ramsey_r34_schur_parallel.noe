@@ -1,0 +1,69 @@
+// Demo 09: Deterministic Parallel Ramsey R(3,4) = 9 & Schur S(3) = 13 Proofs
+// Concurrently solves four raw CNF theorems (zero symmetry-breaking trust gap) via par_map:
+//   0. R(3,4) on K_8  -> SAT   (PROVED / SatModel)
+//   1. R(3,4) on K_9  -> UNSAT (REFUTED / SatUnsatRup verified by isolated RUP checker)
+//   2. Schur S(3), n=13 -> SAT   (PROVED / SatModel)
+//   3. Schur S(3), n=14 -> UNSAT (REFUTED / SatUnsatRup verified by isolated RUP checker)
+// Also demonstrates deterministic par_range and par_reduce over Collatz trajectories.
+
+fn solve_combinatorial_task(id: Int) {
+  if id == 0 {
+    let cnf = ramsey_cnf(8, 3, 4)
+    return solve_cnf(cnf.num_vars, cnf.clauses)
+  } else if id == 1 {
+    let cnf = ramsey_cnf(9, 3, 4)
+    return solve_cnf(cnf.num_vars, cnf.clauses)
+  } else if id == 2 {
+    let cnf = schur_cnf(13, 3)
+    return solve_cnf(cnf.num_vars, cnf.clauses)
+  } else {
+    let cnf = schur_cnf(14, 3)
+    return solve_cnf(cnf.num_vars, cnf.clauses)
+  }
+}
+
+// 1. Solve all four combinatorial theorems concurrently with 2 deterministic workers (4 >= 2*2).
+let tasks = [0, 1, 2, 3]
+let labels = ["R(3,4) on K_8 (SAT lower bound)", "R(3,4) on K_9 (UNSAT upper bound)", "Schur S(3) on n=13 (SAT lower bound)", "Schur S(3) on n=14 (UNSAT upper bound)"]
+let results = par_map(tasks, |id| solve_combinatorial_task(id), 2)
+assert_eq(len(results), 4, "par_map must return 4 results in deterministic order")
+
+let mut i = 0
+while i < 4 {
+  let r = results[i]
+  let valid = verify_cert(r.cert)
+  println(labels[i])
+  println("  sat:", r.sat, "status:", r.status, "decisions:", r.decisions, "conflicts:", r.conflicts, "rup_clauses:", r.rup_clauses, "cert valid:", valid)
+  assert(valid, "kernel certificate verification failed")
+  i = i + 1
+}
+
+// Assert exact expected satisfiability and epistemic status for each theorem.
+let r34_k8 = results[0]
+assert(r34_k8.sat, "K_8 must admit a valid (3,4)-Ramsey 2-coloring")
+assert_eq(r34_k8.status, PROVED, "verified K_8 SAT model must be PROVED")
+
+let r34_k9 = results[1]
+assert(!r34_k9.sat, "K_9 cannot be 2-colored without a red K_3 or blue K_4")
+assert_eq(r34_k9.status, REFUTED, "verified K_9 UNSAT RUP trace must be REFUTED")
+assert(r34_k9.rup_clauses > 0, "K_9 UNSAT proof must emit RUP clauses")
+
+let schur_13 = results[2]
+assert(schur_13.sat, "{1..13} must admit a sum-free 3-coloring")
+assert_eq(schur_13.status, PROVED, "verified Schur n=13 SAT model must be PROVED")
+
+let schur_14 = results[3]
+assert(!schur_14.sat, "{1..14} cannot be 3-colored without a monochromatic x + y = z")
+assert_eq(schur_14.status, REFUTED, "verified Schur n=14 UNSAT RUP trace must be REFUTED")
+assert(schur_14.rup_clauses > 0, "Schur n=14 UNSAT proof must emit RUP clauses")
+
+// 2. Deterministic par_range + par_reduce check over Collatz stopping times on [1, 201).
+let step_counts = par_range(1, 201, |n| collatz_steps(n).steps, 4)
+assert_eq(len(step_counts), 200, "par_range(1, 201) must return 200 elements")
+assert_eq(step_counts[26], 111, "collatz_steps(27) via par_range must be 111")
+
+let par_total = par_reduce(step_counts, 0, |a, b| a + b, 4)
+let seq_total = fold(step_counts, 0, |a, b| a + b)
+println("Parallel Collatz step sum on [1, 200]:", par_total, "(matches sequential fold:", par_total == seq_total, ")")
+assert_eq(par_total, seq_total, "par_reduce must match deterministic sequential fold exactly")
+assert(par_total > 0, "total Collatz steps must be positive")

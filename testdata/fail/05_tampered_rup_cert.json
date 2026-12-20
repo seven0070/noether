@@ -1,0 +1,27 @@
+{
+  "schema": "cert/v1",
+  "lang": "noether",
+  "source_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "generated_at": "2026-12-20T11:39:00Z",
+  "overall_status": "REFUTED",
+  "obligations": [
+    {
+      "id": "sat_unsat_rup_tampered_1",
+      "span": {
+        "file": "05_tampered_rup_cert.json",
+        "line": 1,
+        "col": 1,
+        "end_col": 1
+      },
+      "status": "REFUTED",
+      "rule": "SatUnsatRup",
+      "goal": "UNSAT: (x0 | x1) & (~x0 | x1) & (x0 | ~x1) & (~x0 | ~x1)",
+      "evidence": {
+        "num_vars": 2,
+        "clauses": [[0, 2], [1, 2], [0, 3], [1, 3]],
+        "trace": [[]]
+      }
+    }
+  ],
+  "kernel_digest_sha256": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+}

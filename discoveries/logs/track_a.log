@@ -1,0 +1,94 @@
+OK wr3_1_1_1              n=23  SAT   mode=raw             solve_ms=  12.05 verify_ms= 28.41 rup=0      drat_bytes=0        nv=true
+OK wr3_1_1_1              n=24  UNSAT mode=raw             solve_ms=  33.16 verify_ms=929.33 rup=6069   drat_bytes=180802   nv=true
+OK wr3_1_1_2              n=26  SAT   mode=raw             solve_ms=   3.27 verify_ms= 25.95 rup=0      drat_bytes=0        nv=true
+OK wr3_1_1_2              n=27  UNSAT mode=raw             solve_ms=  42.42 verify_ms=1180.80 rup=6520   drat_bytes=230526   nv=true
+OK wr3_1_1_3              n=98  SAT   mode=raw             solve_ms= 138.77 verify_ms=176.52 rup=0      drat_bytes=0        nv=true
+OK wr3_1_1_3              n=99  UNSAT mode=raw             solve_ms= 395.47 verify_ms=11884.42 rup=36653  drat_bytes=1725764  nv=true
+OK wr3_1_2_1              n=57  SAT   mode=raw             solve_ms=   2.22 verify_ms= 96.47 rup=0      drat_bytes=0        nv=true
+OK wr3_1_2_1              n=58  UNSAT mode=raw             solve_ms=  37.26 verify_ms=885.19 rup=4972   drat_bytes=163853   nv=true
+OK wr3_1_2_2              n=23  SAT   mode=raw             solve_ms=   1.23 verify_ms= 26.65 rup=0      drat_bytes=0        nv=true
+OK wr3_1_2_2              n=24  UNSAT mode=raw             solve_ms=   7.26 verify_ms=202.63 rup=1421   drat_bytes=41876    nv=true
+OK wr3_1_2_3              n=28  SAT   mode=raw             solve_ms=   6.52 verify_ms= 32.83 rup=0      drat_bytes=0        nv=true
+OK wr3_1_2_3              n=29  UNSAT mode=raw             solve_ms=  35.79 verify_ms=919.77 rup=4991   drat_bytes=175412   nv=true
+OK wr3_1_3_1              n=117 SAT   mode=raw             solve_ms=  13.27 verify_ms=265.64 rup=0      drat_bytes=0        nv=true
+OK wr3_1_3_1              n=118 UNSAT mode=raw             solve_ms=  91.05 verify_ms=2171.57 rup=9340   drat_bytes=345868   nv=true
+OK wr3_1_3_2              n=80  SAT   mode=raw             solve_ms=  30.23 verify_ms=182.87 rup=0      drat_bytes=0        nv=true
+OK wr3_1_3_2              n=81  UNSAT mode=raw             solve_ms= 191.74 verify_ms=3344.70 rup=13703  drat_bytes=579660   nv=true
+OK wr3_1_3_3              n=29  SAT   mode=raw             solve_ms=   5.62 verify_ms= 30.61 rup=0      drat_bytes=0        nv=true
+OK wr3_1_3_3              n=30  UNSAT mode=raw             solve_ms=  31.86 verify_ms=368.62 rup=2328   drat_bytes=73393    nv=true
+OK wr3_1_3_4              n=53  SAT   mode=raw             solve_ms=   6.49 verify_ms= 78.04 rup=0      drat_bytes=0        nv=true
+OK wr3_1_3_4              n=54  UNSAT mode=raw             solve_ms= 189.99 verify_ms=4167.66 rup=16871  drat_bytes=717085   nv=true
+OK wr3_2_2_3              n=89  SAT   mode=raw             solve_ms= 172.51 verify_ms=130.99 rup=0      drat_bytes=0        nv=true
+OK wr3_2_2_3              n=90  UNSAT mode=raw             solve_ms=1297.00 verify_ms=75610.81 rup=91203  drat_bytes=5177837  nv=true
+OK wr3_2_3_2              n=72  SAT   mode=raw             solve_ms=   1.79 verify_ms=112.08 rup=0      drat_bytes=0        nv=true
+OK wr3_2_3_2              n=73  UNSAT mode=raw             solve_ms=  68.77 verify_ms=1516.24 rup=8509   drat_bytes=327092   nv=true
+OK wr3_2_3_3              n=39  SAT   mode=raw             solve_ms=   3.06 verify_ms= 45.08 rup=0      drat_bytes=0        nv=true
+OK wr3_2_3_3              n=40  UNSAT mode=raw             solve_ms=  38.35 verify_ms=1052.20 rup=6237   drat_bytes=215266   nv=true
+OK wr3_1_4_5              n=54  SAT   mode=raw             solve_ms=  41.92 verify_ms= 64.70 rup=0      drat_bytes=0        nv=true
+OK wr3_1_4_5              n=55  UNSAT mode=raw             solve_ms=3558.32 verify_ms=414110.98 rup=198636 drat_bytes=10253653 nv=true
+OK wr3_2_3_5              n=47  SAT   mode=raw             solve_ms=  84.95 verify_ms= 50.33 rup=0      drat_bytes=0        nv=true
+OK wr3_2_3_5              n=48  UNSAT mode=raw             solve_ms=2152.81 verify_ms=244066.57 rup=144723 drat_bytes=7305049  nv=true (reconstructed from results.json after outer tee pipe closed)
+wrote 30 discovery entries -> discoveries/logs/track_a_results.json
+
+=== INDEPENDENT BATCH VERIFICATION ===
+PASS [cert] wr3_1_1_1_n23.cert.json (status=PROVED 8.05ms)
+PASS [model] wr3_1_1_1_n23.model.json (status=SAT 0.61ms)
+PASS [cert] wr3_1_1_1_n24.cert.json (status=REFUTED 347.90ms)
+PASS [drat] wr3_1_1_1_n24.drat (status=UNSAT 100.49ms)
+PASS [cert] wr3_1_1_2_n26.cert.json (status=PROVED 9.63ms)
+PASS [model] wr3_1_1_2_n26.model.json (status=SAT 0.40ms)
+PASS [cert] wr3_1_1_2_n27.cert.json (status=REFUTED 428.91ms)
+PASS [drat] wr3_1_1_2_n27.drat (status=UNSAT 138.57ms)
+PASS [cert] wr3_1_1_3_n98.cert.json (status=PROVED 79.42ms)
+PASS [model] wr3_1_1_3_n98.model.json (status=SAT 3.47ms)
+PASS [cert] wr3_1_1_3_n99.cert.json (status=REFUTED 3513.66ms)
+PASS [drat] wr3_1_1_3_n99.drat (status=UNSAT 2152.52ms)
+PASS [cert] wr3_1_2_1_n57.cert.json (status=PROVED 39.90ms)
+PASS [model] wr3_1_2_1_n57.model.json (status=SAT 1.89ms)
+PASS [cert] wr3_1_2_1_n58.cert.json (status=REFUTED 321.72ms)
+PASS [drat] wr3_1_2_1_n58.drat (status=UNSAT 83.74ms)
+PASS [cert] wr3_1_2_2_n23.cert.json (status=PROVED 9.80ms)
+PASS [model] wr3_1_2_2_n23.model.json (status=SAT 0.43ms)
+PASS [cert] wr3_1_2_2_n24.cert.json (status=REFUTED 75.91ms)
+PASS [drat] wr3_1_2_2_n24.drat (status=UNSAT 16.91ms)
+PASS [cert] wr3_1_2_3_n28.cert.json (status=PROVED 11.67ms)
+PASS [model] wr3_1_2_3_n28.model.json (status=SAT 1.18ms)
+PASS [cert] wr3_1_2_3_n29.cert.json (status=REFUTED 333.81ms)
+PASS [drat] wr3_1_2_3_n29.drat (status=UNSAT 97.41ms)
+PASS [cert] wr3_1_3_1_n117.cert.json (status=PROVED 127.46ms)
+PASS [model] wr3_1_3_1_n117.model.json (status=SAT 4.70ms)
+PASS [cert] wr3_1_3_1_n118.cert.json (status=REFUTED 778.88ms)
+PASS [drat] wr3_1_3_1_n118.drat (status=UNSAT 225.62ms)
+PASS [cert] wr3_1_3_2_n80.cert.json (status=PROVED 75.95ms)
+PASS [model] wr3_1_3_2_n80.model.json (status=SAT 3.13ms)
+PASS [cert] wr3_1_3_2_n81.cert.json (status=REFUTED 1107.20ms)
+PASS [drat] wr3_1_3_2_n81.drat (status=UNSAT 464.49ms)
+PASS [cert] wr3_1_3_3_n29.cert.json (status=PROVED 11.99ms)
+PASS [model] wr3_1_3_3_n29.model.json (status=SAT 0.49ms)
+PASS [cert] wr3_1_3_3_n30.cert.json (status=REFUTED 129.96ms)
+PASS [drat] wr3_1_3_3_n30.drat (status=UNSAT 29.75ms)
+PASS [cert] wr3_1_3_4_n53.cert.json (status=PROVED 31.94ms)
+PASS [model] wr3_1_3_4_n53.model.json (status=SAT 1.17ms)
+PASS [cert] wr3_1_3_4_n54.cert.json (status=REFUTED 1408.57ms)
+PASS [drat] wr3_1_3_4_n54.drat (status=UNSAT 653.09ms)
+PASS [cert] wr3_1_4_5_n54.cert.json (status=PROVED 29.21ms)
+PASS [model] wr3_1_4_5_n54.model.json (status=SAT 1.00ms)
+PASS [cert] wr3_1_4_5_n55.cert.json (status=REFUTED 84006.10ms)
+PASS [drat] wr3_1_4_5_n55.drat (status=UNSAT 109482.16ms)
+PASS [cert] wr3_2_2_3_n89.cert.json (status=PROVED 60.50ms)
+PASS [model] wr3_2_2_3_n89.model.json (status=SAT 2.67ms)
+PASS [cert] wr3_2_2_3_n90.cert.json (status=REFUTED 17955.94ms)
+PASS [drat] wr3_2_2_3_n90.drat (status=UNSAT 19627.85ms)
+PASS [cert] wr3_2_3_2_n72.cert.json (status=PROVED 42.56ms)
+PASS [model] wr3_2_3_2_n72.model.json (status=SAT 1.96ms)
+PASS [cert] wr3_2_3_2_n73.cert.json (status=REFUTED 608.07ms)
+PASS [drat] wr3_2_3_2_n73.drat (status=UNSAT 169.55ms)
+PASS [cert] wr3_2_3_3_n39.cert.json (status=PROVED 18.28ms)
+PASS [model] wr3_2_3_3_n39.model.json (status=SAT 0.69ms)
+PASS [cert] wr3_2_3_3_n40.cert.json (status=REFUTED 409.55ms)
+PASS [drat] wr3_2_3_3_n40.drat (status=UNSAT 120.98ms)
+PASS [cert] wr3_2_3_5_n47.cert.json (status=PROVED 22.28ms)
+PASS [model] wr3_2_3_5_n47.model.json (status=SAT 2.29ms)
+PASS [cert] wr3_2_3_5_n48.cert.json (status=REFUTED 51281.64ms)
+PASS [drat] wr3_2_3_5_n48.drat (status=UNSAT 63136.85ms)
+VALID batch /home/antigravity/noether/discoveries/proofs/track_a: total=60 passed=60 failed=0 (359813.31ms)

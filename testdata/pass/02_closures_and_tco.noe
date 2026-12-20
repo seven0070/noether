@@ -1,0 +1,28 @@
+// Positive smoke test: lexical closures, higher-order map/filter/fold, tail-call trampoline, theorem by poly.
+fn make_adder(k: Int) -> fn(Int) -> Int {
+  |x: Int| x + k
+}
+
+let add10 = make_adder(10)
+assert_eq(add10(5), 15)
+
+let xs = [1, 2, 3, 4, 5, 6]
+let evens = filter(xs, |x: Int| x % 2 == 0)
+let doubled = map(evens, |x: Int| x * 2)
+let total = fold(doubled, 0, |acc: Int, x: Int| acc + x)
+assert_eq(total, 24)
+
+fn sum_tail(n: Int, acc: Int) -> Int {
+  if n <= 0 {
+    return acc
+  }
+  return sum_tail(n - 1, acc + n)
+}
+
+// Exceeds maxCallDepth (1024) to confirm tail-call trampoline execution.
+let big_sum = sum_tail(2000, 0)
+assert_eq(big_sum, 2001000)
+
+theorem diff_of_squares(a: Int, b: Int) { (a - b) * (a + b) == a^2 - b^2 } by poly
+
+println("ok: 02_closures_and_tco")

@@ -1,0 +1,78 @@
+{
+  "schema": "cert/v2",
+  "lang": "noether",
+  "source_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "generated_at": "2026-12-20T13:00:00Z",
+  "overall_status": "PROVED",
+  "obligations": [
+    {
+      "id": "smt_farkas_forged_1",
+      "span": {
+        "file": "08_forged_smt_farkas_cert.json",
+        "line": 1,
+        "col": 1,
+        "end_col": 1
+      },
+      "status": "PROVED",
+      "rule": "SmtUnsat",
+      "goal": "UNSAT: (x <= 0) & (x >= 2)",
+      "evidence": {
+        "num_vars": 2,
+        "clauses": [
+          [
+            0
+          ],
+          [
+            2
+          ]
+        ],
+        "atoms": [
+          {
+            "var": 0,
+            "kind": "lra",
+            "expr": "x <= 0"
+          },
+          {
+            "var": 1,
+            "kind": "lra",
+            "expr": "x >= 2"
+          }
+        ],
+        "lemmas": [
+          {
+            "theory": "farkas",
+            "clause": [
+              1,
+              3
+            ],
+            "vars": [
+              "x"
+            ],
+            "farkas": {
+              "a": [
+                [
+                  "1"
+                ],
+                [
+                  "-1"
+                ]
+              ],
+              "b": [
+                "0",
+                "-2"
+              ],
+              "farkas_y": [
+                "2",
+                "1"
+              ]
+            }
+          }
+        ],
+        "trace": [
+          []
+        ]
+      }
+    }
+  ],
+  "kernel_digest_sha256": "36b709ae316fcb5d98a2855833f8bd60798f45bbcb715821144daf3c6a5e1dbd"
+}

@@ -1,0 +1,59 @@
+========================================================================
+NOETHER v3.0 — REPRODUCTION & VERIFICATION REPORT
+========================================================================
+Timestamp (UTC):        2026-12-20T21:32:24Z
+Repository:             /home/antigravity/noether
+Git Revision:           unavailable
+OS / Kernel:            Linux 6.18.65 x86_64
+CPU:                    Intel(R) Xeon(R) CPU @ 2.00GHz (4 vCPU)
+Memory:                 15.64 GiB
+Go Version:             go version go1.24.3 linux/amd64
+Build Mode:             CGO_ENABLED=0 (zero external Go dependencies)
+bin/noether SHA-256:    d8b45386e3b40acdb4d0766f089e79837fb2ec34e862b17a298794cd83e11a7e
+bin/noether-verify SHA: 756b27caa0d8efe2984baa007dbf1ebaf70e0986933b067a233e509835b712b3
+Benchmark Mode:         skip-bench (validated existing results.json)
+External Tools Present: none
+External Tools Absent:  cadical kissat minisat drat-trim cake_lpr z3 cvc5 pdflatex
+
+------------------------------------------------------------------------
+STEP RESULTS
+------------------------------------------------------------------------
+STEP   CHECK                  STATUS TIME     DETAIL
+------ ---------------------- ------ -------- ----------------------------------
+[1/6]  deps+static-build      PASS   0.90s    zero external deps; noether-verify sha256=756b27caa0d8efe2...
+[2/6]  tcb-purity+fuzz        PASS   11.08s   all 6 TCB purity & fuzz tests passed
+[3/6]  sat-cnc-benchmarks     PASS   0.58s    existing results.json valid (138 records, skipped rerun)
+[4/6]  ai-conjecture-demo     PASS   1.45s    ai_conjecture_demo.sh + Demo 14 run/verify passed
+[5/6]  discovery-verify       PASS   155.13s  84/84 entries (168/168 TCB checks, 0 orphans)
+[6/6]  write-verify-report    PASS   -        writing discoveries/verify_report.txt
+
+------------------------------------------------------------------------
+DISCOVERY CAMPAIGN SUMMARY
+------------------------------------------------------------------------
+Total Entries Verified: 84 / 84 (failed=0, missing=0)
+Exactness Pairs:        42 (SAT=42, UNSAT=42)
+Families Covered:       7
+Proof Mode Breakdown:
+  - raw: 84
+Literature Status Breakdown:
+  - literature-validated: 28
+  - newly-certified-grid-entry: 56
+TCB Verification:       single-pass noether-verify (168/168 checks, 252 files, 0 orphans) (total=168, passed=168, failed=0)
+
+------------------------------------------------------------------------
+ARTIFACT SIZES
+------------------------------------------------------------------------
+  bin/noether                      14M
+  bin/noether-verify               4.6M
+  benchmarks/                      1.5M
+  benchmarks/results.json          92K
+  discoveries/                     222M
+  discoveries/results.json         64K
+  discoveries/proofs/              222M
+    discoveries/proofs/track_a/    154M
+    discoveries/proofs/track_b/    63M
+    discoveries/proofs/track_c/    5.0M
+
+========================================================================
+OVERALL RESULT: PASS (6 passed, 0 failed, exit 0)
+========================================================================

@@ -1,0 +1,12 @@
+// Negative soundness test: 1D FTCS heat equation with unstable time step.
+// With L = 1.0, N = 5 -> dx = 0.25, alpha = 1.0, dt = 1.0 -> cfl = alpha*dt/dx^2 = 16.0 > 0.5.
+// Expected: E_CFL_VIOLATION (exit 1).
+let res = pde_heat_1d(#{
+    u0: [0.0f, 1.0f, 0.0f, -1.0f, 0.0f],
+    length: 1.0f,
+    alpha: 1.0f,
+    dt: 1.0f,
+    steps: 5,
+    scheme: "ftcs"
+})
+println(res.status)

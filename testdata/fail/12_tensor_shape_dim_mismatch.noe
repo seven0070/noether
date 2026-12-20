@@ -1,0 +1,6 @@
+// Negative soundness test: incompatible tensor matrix multiplication shapes [2, 3] @ [4, 5].
+// Expected: E_SHAPE_MISMATCH (exit 1).
+let a = zeros([2, 3])
+let b = zeros([4, 5])
+let c = matmul(a, b)
+println(c)

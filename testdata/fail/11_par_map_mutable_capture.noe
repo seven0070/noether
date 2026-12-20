@@ -1,0 +1,8 @@
+// Negative soundness test: closure passed to par_map captures and mutates outer `let mut`.
+// Expected: static error E_PAR_MUTABLE_CAPTURE (exit 1).
+let mut acc = 0
+let out = par_map([1, 2, 3, 4], |x: Int| {
+    acc = acc + x
+    x
+})
+println(out)

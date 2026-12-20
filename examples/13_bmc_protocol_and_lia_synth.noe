@@ -1,0 +1,87 @@
+// Demo 13: Bounded Model Checking, k-Induction, DPLL(T) LIA Scheduling & CEGIS-lite Synthesis
+// Verifies a buggy mutual-exclusion protocol (REFUTED w/ concrete trace),
+// checks the fixed protocol with plain BMC (BOUNDED) and 1-induction (PROVED),
+// solves feasible & infeasible LIA scheduling problems via DPLL(T) (PROVED / REFUTED),
+// and synthesizes a linear function via CEGIS-lite (verify_cert == true).
+
+// Part A: Buggy 2-process mutual exclusion (check-then-act race).
+// Plain BMC unrolls up to k=6 and produces a verified counterexample trace.
+let r_buggy = bmc_check(#{ model: "mutex_buggy", mode: "bmc", k: 6 })
+println("Part A — mutex_buggy (BMC, k=6):")
+println("  status:", r_buggy.status, "| mode:", r_buggy.mode, "| bound:", r_buggy.bound)
+println("  failing_step:", r_buggy.failing_step, "| trace_len:", len(r_buggy.trace))
+println("  cert valid:", verify_cert(r_buggy.cert))
+assert_eq(r_buggy.status, REFUTED, "mutex_buggy must be REFUTED with a counterexample trace")
+assert(r_buggy.failing_step >= 1, "mutex_buggy must fail at step >= 1")
+assert(len(r_buggy.trace) > r_buggy.failing_step, "trace must contain the failing state")
+assert(verify_cert(r_buggy.cert), "BmcCert (refuted) must verify in kernel")
+
+// Part B: Fixed 2-process mutual exclusion with alternating turn token (BMC, k=6).
+// Plain BMC is honestly BOUNDED (never promoted to unbounded PROVED).
+let r_fixed_bmc = bmc_check(#{ model: "mutex_fixed", mode: "bmc", k: 6 })
+println("Part B — mutex_fixed (BMC, k=6):")
+println("  status:", r_fixed_bmc.status, "| mode:", r_fixed_bmc.mode, "| bound:", r_fixed_bmc.bound)
+println("  cert valid:", verify_cert(r_fixed_bmc.cert))
+assert_eq(r_fixed_bmc.status, BOUNDED, "plain BMC on mutex_fixed must stay BOUNDED")
+assert(verify_cert(r_fixed_bmc.cert), "BmcCert (bounded) must verify in kernel")
+
+// Part C: Fixed 2-process mutual exclusion with 1-induction (k=1).
+// Base case (0..1) + inductive step both UNSAT (RUP-verified) -> unbounded PROVED.
+let r_fixed_ind = bmc_check(#{ model: "mutex_fixed", mode: "k_induction", k: 1 })
+println("Part C — mutex_fixed (k-induction, k=1):")
+println("  status:", r_fixed_ind.status, "| mode:", r_fixed_ind.mode, "| bound:", r_fixed_ind.bound)
+println("  cert valid:", verify_cert(r_fixed_ind.cert))
+assert_eq(r_fixed_ind.status, PROVED, "1-induction on mutex_fixed must prove safety (PROVED)")
+assert(verify_cert(r_fixed_ind.cert), "BmcCert (k_induction) must verify in kernel")
+
+// Part D.1: DPLL(T) LIA scheduling — feasible instance.
+// Tasks t0, t1, t2 (integers) with durations 2, 3:
+//   t0 >= 0,  t1 - t0 >= 2,  t2 - t1 >= 3,  t2 <= 6  (feasible: e.g. 0, 2, 5)
+let sched_sat = smt_solve(#{ int_vars: ["t0", "t1", "t2"], constraints: [#{ lhs: #{ t0: 1 }, op: ">=", rhs: 0 }, #{ lhs: #{ t1: 1, t0: -1 }, op: ">=", rhs: 2 }, #{ lhs: #{ t2: 1, t1: -1 }, op: ">=", rhs: 3 }, #{ lhs: #{ t2: 1 }, op: "<=", rhs: 6 }] })
+println("Part D.1 — LIA scheduling (deadline t2 <= 6):")
+println("  sat:", sched_sat.sat, "| status:", sched_sat.status)
+println("  rat_env:", sched_sat.rat_env)
+println("  lemmas:", sched_sat.lemmas, "| cert valid:", verify_cert(sched_sat.cert))
+assert(sched_sat.sat, "scheduling instance with deadline 6 must be feasible")
+assert_eq(sched_sat.status, PROVED, "verified feasible LIA schedule must be PROVED")
+assert(verify_cert(sched_sat.cert), "SmtModel certificate must verify in kernel")
+
+// Part D.2: DPLL(T) LIA scheduling — infeasible instance (deadline t2 <= 4 < 2 + 3).
+let sched_unsat = smt_solve(#{ int_vars: ["t0", "t1", "t2"], constraints: [#{ lhs: #{ t0: 1 }, op: ">=", rhs: 0 }, #{ lhs: #{ t1: 1, t0: -1 }, op: ">=", rhs: 2 }, #{ lhs: #{ t2: 1, t1: -1 }, op: ">=", rhs: 3 }, #{ lhs: #{ t2: 1 }, op: "<=", rhs: 4 }] })
+println("Part D.2 — LIA scheduling (deadline t2 <= 4):")
+println("  sat:", sched_unsat.sat, "| status:", sched_unsat.status)
+println("  lemmas:", sched_unsat.lemmas, "| rup_clauses:", sched_unsat.rup_clauses)
+println("  cert valid:", verify_cert(sched_unsat.cert))
+assert(!sched_unsat.sat, "scheduling instance with deadline 4 must be infeasible")
+assert_eq(sched_unsat.status, REFUTED, "verified infeasible LIA schedule must be REFUTED")
+assert(verify_cert(sched_unsat.cert), "SmtUnsat certificate must verify in kernel")
+
+// Part D.3: Pure LIA parity infeasibility: 2*x + 2*y == 3 over Z (feasible over Q, UNSAT over Z).
+let lia_parity = smt_solve(#{ int_vars: ["x", "y"], constraints: [#{ lhs: #{ x: 2, y: 2 }, op: "==", rhs: 3 }] })
+println("Part D.3 — LIA parity (2*x + 2*y == 3 over Z):")
+println("  sat:", lia_parity.sat, "| status:", lia_parity.status)
+println("  lemmas:", lia_parity.lemmas, "| rup_clauses:", lia_parity.rup_clauses)
+println("  cert valid:", verify_cert(lia_parity.cert))
+assert(!lia_parity.sat, "2*x + 2*y == 3 has no integer solution")
+assert_eq(lia_parity.status, REFUTED, "verified LIA parity infeasibility must be REFUTED")
+assert(verify_cert(lia_parity.cert), "SmtUnsat certificate (LIA cut/branch) must verify in kernel")
+
+// Part D.4: CEGIS-lite linear synthesis of f(x) = 2*x + 1 from I/O examples.
+let synth_res = synthesize(#{ mode: "linear", input_vars: ["x"], num_params: 2, param_min: -3, param_max: 3, input_min: -3, input_max: 3, examples: [#{ inputs: [0], output: 1 }, #{ inputs: [1], output: 3 }, #{ inputs: [-2], output: -3 }, #{ inputs: [2], output: 5 }], exact_domain: false })
+println("Part D.4 — CEGIS-lite linear synthesis (target 2*x + 1):")
+println("  status:", synth_res.status, "| candidate:", synth_res.candidate)
+println("  params:", synth_res.params)
+println("  iterations:", synth_res.iterations, "| counterexamples:", synth_res.counterexamples)
+println("  cert valid:", verify_cert(synth_res.cert))
+assert_eq(synth_res.status, BOUNDED, "finite-example synthesis without SMT proof must stay BOUNDED")
+assert_eq(synth_res.candidate, "2*x + 1", "synthesized expression must match 2*x + 1")
+assert(verify_cert(synth_res.cert), "SynthCert certificate must verify in kernel")
+
+println("Summary — honest epistemic statuses:")
+println("  mutex_buggy BMC:    ", r_buggy.status)
+println("  mutex_fixed BMC:    ", r_fixed_bmc.status)
+println("  mutex_fixed k-ind:  ", r_fixed_ind.status)
+println("  LIA sched (<= 6):   ", sched_sat.status)
+println("  LIA sched (<= 4):   ", sched_unsat.status)
+println("  LIA parity (2x+2y=3):", lia_parity.status)
+println("  CEGIS 2*x + 1:      ", synth_res.status)

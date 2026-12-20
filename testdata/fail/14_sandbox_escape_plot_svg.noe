@@ -1,0 +1,3 @@
+// Negative sandbox test: AI-proposed code attempting to write an SVG file to disk.
+// Expected under `noether verify-ai`: E_SANDBOX_DENIED, status INVALID, file NOT created.
+plot_svg("/tmp/noether-should-never-exist.svg", "<svg/>")

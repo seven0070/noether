@@ -1,0 +1,73 @@
+// Demo 04: Kepler 2D Orbit — Compile-Time SI Units & Symplectic Integrator Comparison
+// Compares Euler, RK4, Velocity Verlet, and Yoshida-4 over 100 orbits
+// (e = 0.6, a = 1, dt = 0.01, steps = 62832). Float64 runs are honestly CHECKED.
+
+// 1. Compile-time rational-exponent SI dimension check.
+dimension Energy = M * L^2 / T^2
+unit Erg = 1 / 10000000 * J
+let body_mass: Qty[M] = 2.0 [kg]
+let body_speed: Qty[L/T] = 3.0 [m/s]
+let ke: Qty[Energy] = 0.5 * body_mass * body_speed^2
+let ke_j = ke to [J]
+let ke_erg = ke to [Erg]
+println("SI unit check: KE =", ke_j, "=", ke_erg)
+
+// 2. 2D Kepler Hamiltonian in canonical coordinates (x, y, px, py).
+//    e = 0.6, a = 1, mu = 1, m = 1 -> perihelion: x = 0.4, y = 0, px = 0, py = 2.0
+//    Exact invariants: H0 = -0.5, L0 = 0.8, period T = 2*pi ~= 6.283185 (100 orbits ~= 62832 steps)
+sym x, y, px, py, mu, m
+let H = (px^2 + py^2) / (2 * m) - mu * m / sqrt(x^2 + y^2)
+
+let init_state = #{ x: 0.4, y: 0.0, px: 0.0, py: 2.0 }
+let params = #{ mu: 1, m: 1 }
+
+fn report(res) {
+  println("method:", res.method, "| max_dh:", res.max_dh, "| end_dh:", res.end_dh, "| rel_drift:", res.rel_drift, "| drift_slope:", res.drift_slope, "| max_dl:", res.max_dl, "| liouville_err:", res.liouville_err, "| status:", res.status)
+}
+
+let r_euler = simulate H {
+  method: "euler",
+  state: init_state,
+  params: params,
+  dt: 0.01,
+  steps: 62832,
+  invariants: ["H", "L"],
+  tol: 1e-3,
+}
+let r_rk4 = simulate H {
+  method: "rk4",
+  state: init_state,
+  params: params,
+  dt: 0.01,
+  steps: 62832,
+  invariants: ["H", "L"],
+  tol: 1e-3,
+}
+let r_verlet = simulate H {
+  method: "verlet",
+  state: init_state,
+  params: params,
+  dt: 0.01,
+  steps: 62832,
+  invariants: ["H", "L"],
+  tol: 1e-2,
+}
+let r_yoshida = simulate H {
+  method: "yoshida4",
+  state: init_state,
+  params: params,
+  dt: 0.01,
+  steps: 62832,
+  invariants: ["H", "L"],
+  tol: 1e-3,
+}
+
+println("Kepler 2D comparison (e = 0.6, a = 1, dt = 0.01, 100 orbits / 62832 steps):")
+report(r_euler)
+report(r_rk4)
+report(r_verlet)
+report(r_yoshida)
+
+assert_eq(r_yoshida.status, CHECKED, "Yoshida-4 must pass drift tolerance as CHECKED")
+assert(r_verlet.max_dh < r_euler.max_dh, "Velocity Verlet must stay far more bounded than Euler")
+assert(r_yoshida.end_dh < r_rk4.end_dh, "Yoshida-4 must beat RK4 energy drift after 100 orbits")

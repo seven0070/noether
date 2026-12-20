@@ -1,0 +1,48 @@
+// Demo 05: Noether Conservation Theorem & Buckingham Pi Dimensional Analysis
+// Derives Hamilton's equations from a central-force Lagrangian via exact Bareiss
+// Legendre transform, proves {H, p_phi} == 0 (PROVED), refutes {H, p_r} == 0
+// (REFUTED), and computes the pendulum dimensionless group over Q.
+
+// 1. Central-force Lagrangian in polar coordinates (r, phi).
+sym r, phi, rd, phid, p_r, p_phi, m, k
+let L = rat(1, 2) * m * (rd^2 + r^2 * phid^2) + k / r
+
+let el = euler_lagrange(L, [r, phi], [rd, phid])
+println("Euler-Lagrange equations:")
+println("  d/dt(dL/drd) - dL/dr     =", el[0])
+println("  d/dt(dL/dphid) - dL/dphi =", el[1])
+
+// Exact Legendre transform L -> H and Hamilton's equations.
+let H = legendre(L, [r, phi], [rd, phid], [p_r, p_phi])
+println("Hamiltonian H =", H)
+
+let heq = hamilton_eqs(H, [r, phi], [p_r, p_phi])
+println("Hamilton equations:")
+println("  r_dot     =", heq.qd[0])
+println("  phi_dot   =", heq.qd[1])
+println("  p_r_dot   =", heq.pd[0])
+println("  p_phi_dot =", heq.pd[1])
+
+// 2. Poisson bracket conservation checks (Noether's theorem for rotational symmetry).
+let pb_pphi = poisson(H, p_phi, [r, phi], [p_r, p_phi])
+let chk_pphi = poly_eq(pb_pphi, 0)
+println("{H, p_phi} =", pb_pphi, "-> status:", chk_pphi.status)
+println("  cert valid:", verify_cert(chk_pphi.cert))
+assert_eq(chk_pphi.status, PROVED, "angular momentum p_phi must be conserved")
+assert(verify_cert(chk_pphi.cert), "conservation proof cert must verify in kernel")
+
+let pb_pr = poisson(H, p_r, [r, phi], [p_r, p_phi])
+let chk_pr = poly_eq(pb_pr, 0)
+println("{H, p_r} =", pb_pr, "-> status:", chk_pr.status, "witness:", chk_pr.witness)
+assert_eq(chk_pr.status, REFUTED, "radial momentum p_r is not conserved")
+
+// 3. Buckingham Pi analysis for the simple pendulum (T, g, l).
+let pi_res = buckingham_pi(#{ T: 1.0 [s], g: 9.81 [m/s^2], l: 1.0 [m] })
+println("Buckingham Pi (pendulum T, g, l):")
+println("  rank:", pi_res.rank, "num_groups:", pi_res.num_groups)
+println("  groups:", pi_res.formatted)
+println("  status:", pi_res.status)
+println("  cert valid:", verify_cert(pi_res.cert))
+assert_eq(pi_res.num_groups, 1, "pendulum yields exactly 1 dimensionless group")
+assert_eq(pi_res.status, PROVED, "exact Q nullspace verification must be PROVED")
+assert(verify_cert(pi_res.cert), "buckingham_pi cert must verify in kernel")

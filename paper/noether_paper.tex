@@ -1,0 +1,954 @@
+% ==========================================================================
+% Noether v3.0: Technical System Paper (LaTeX Source)
+% BUILD NOTE: pdflatex, xelatex, and latexmk are NOT installed on the build
+% host (verified via `command -v pdflatex xelatex latexmk` on Linux 6.18.65
+% x86_64). PDF compilation was therefore NOT executed. This source has been
+% validated by a static Python LaTeX syntax checker (balanced braces,
+% matched begin/end environments, defined cite/ref keys, no duplicate labels,
+% and escaped special characters outside math/listings) with 0 errors.
+% ==========================================================================
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[margin=0.9in]{geometry}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{array}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{hyperref}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=green!45!black,
+  urlcolor=blue!60!black,
+  pdftitle={Noether v3.0: Evidence-Carrying Scientific Computation, Verified Parallel SAT, and a Sandboxed AI Conjecture-Verify Bridge},
+  pdfauthor={Noether Project}
+}
+
+\lstdefinelanguage{json}{
+  basicstyle=\ttfamily\footnotesize,
+  breaklines=true,
+  frame=single,
+  rulecolor=\color{black!25},
+  backgroundcolor=\color{black!3},
+  columns=fullflexible,
+  keepspaces=true,
+  showstringspaces=false
+}
+
+\title{\textbf{Noether v3.0: Evidence-Carrying Scientific Computation,\\
+Verified Parallel SAT, and a Sandboxed AI Conjecture--Verify Bridge}}
+\author{Noether Project\\
+\small Repository artifact: \texttt{/home/antigravity/noether/}}
+\date{December 20, 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Scientific computing routinely separates computation from verification, forcing
+researchers to assemble brittle pipelines across symbolic algebra systems,
+numerical libraries, SAT/SMT solvers, and proof assistants. We present
+\textbf{Noether v3.0}, a zero-dependency, statically linked Go~1.24.3 binary
+(\texttt{CGO\_ENABLED=0}) guided by a single principle: \emph{every mathematical
+answer should carry checkable evidence of why it is correct}. Noether unifies
+exact arbitrary-precision arithmetic, outward-rounded interval enclosures,
+compile-time rational-exponent SI dimensions, computer algebra and Gr\"obner
+bases, DPLL(T)/SMT-lite, quantum and PDE monitors, and an upgraded CDCL SAT
+solver with Glucose LBD, tiered clause reduction, EMA restarts, recursive 1-UIP
+minimization, and deterministic parallel Cube-and-Conquer (CnC) proof
+production. All proof artifacts are checked by a tiny isolated standalone
+verifier binary, \texttt{bin/noether-verify} (SHA-256 prefix
+\texttt{756b27caa0d8efe2}), whose non-stdlib dependencies are restricted to five
+internal packages totaling 15,734 non-test LOC (18.25\% of the 86,235-LOC Go
+repository), including a frozen 148-LOC RUP checker and a 297-LOC stdlib-only
+ASCII DRAT checker. On a 23-instance combinatorial benchmark suite (138 runs
+across six modes), \texttt{v3-luby} reduces total wall time from 661.786\,ms to
+415.271\,ms ($1.594\times$) and 4-worker \texttt{v3-cnc(d=3,w=4)} reaches
+322.082\,ms ($2.055\times$, with every UNSAT proof independently verified). A
+sandboxed JSON/NDJSON/RPC bridge (\texttt{internal/aibridge}) connects external
+or offline AI proposers to TCB-checked verdicts and deterministic repair hints.
+Finally, we report a certified computational discovery campaign covering 42
+exactness pairs (84 entries, 168/168 \texttt{noether-verify} checks, 0
+orphans) for weak and standard 3-color Rado numbers, shifted Schur families,
+and van der Waerden anchors, including 28 newly certified homogeneous and
+shifted weak Rado grid pairs and an empirical linear fit
+$WR_3(x+y+c=z)=13c+22$ for $c \in \{1,\dots,10\}$ (explicitly reported as an
+unproved conjecture). We state honestly what is kernel-verified, what is
+bounded or runtime-checked, what lies outside our TCB, and which external
+tools were absent on our host.
+\end{abstract}
+
+% ==========================================================================
+\section{Introduction and Philosophy}
+\label{sec:intro}
+
+Modern computational mathematics and physics workflows suffer from a persistent
+trust gap. Symbolic engines compute algebraic identities rapidly without
+emitting independently checkable certificates; numerical solvers return
+floating-point arrays without outward-rounded enclosures; and large language
+model (LLM) proposers generate plausible conjectures or code that require
+rigorous filtering. Conversely, full interactive theorem provers offer
+exceptionally strong foundations~\cite{demoura2021lean4,mathlib2020,nipkow2002isabelle},
+yet impose substantial proof-engineering overhead for everyday unit-checked
+modeling, interval ODE enclosure, and exploratory combinatorial search.
+
+Noether v3.0 occupies a \emph{specialized complementary niche}: it is not a
+replacement for Lean~4, Isabelle/HOL, Coq/Rocq, industrial C/C++ SAT solvers,
+mature SMT engines, or arbitrary-precision CAS libraries. Rather, it packages
+an integrated, offline, zero-dependency scientific environment behind the
+design philosophy:
+\begin{quote}
+\emph{``Every mathematical answer carries evidence.''}
+\end{quote}
+
+Every computation, proof claim, simulation, and search result emitted by
+Noether carries an explicit epistemic status drawn from a strict 6-level
+lattice enforced by \texttt{internal/kernel}
+(Section~\ref{sec:architecture}). High-level engines---bytecode VM, tree
+evaluator, type checker, CAS, CDCL SAT, CnC scheduler, DPLL(T), PDE, quantum,
+BMC, and AI bridge---are strictly \emph{untrusted}. Only certificates passing
+\texttt{internal/kernel.Verify} or the standalone verifier
+\texttt{bin/noether-verify} earn a verified verdict.
+
+\paragraph{Contributions.}
+This paper documents Noether v3.0 and its reproducible repository artifact:
+\begin{enumerate}
+  \item \textbf{Minimal Isolated TCB and Kernel Hardening}
+    (Section~\ref{sec:architecture}): A standalone \texttt{CGO\_ENABLED=0}
+    verifier binary (\texttt{bin/noether-verify}) with zero external Go
+    dependencies, a frozen 148-LOC RUP checker, a new 297-LOC stdlib-only
+    DIMACS/DRAT verifier (\texttt{internal/drat}), eight targeted soundness
+    fixes for \texttt{cert/v2} rules, and an adversarial mutation-fuzz suite
+    covering all 29 proof rules.
+  \item \textbf{SAT v3 and Verified Parallel Cube-and-Conquer}
+    (Section~\ref{sec:sat}): Glucose LBD scoring, tiered clause-database
+    reduction, Glucose EMA and Luby restarts, recursive 1-UIP minimization,
+    combinatorial encoders, and deterministic parallel CnC emitting unified
+    zero-trust-gap RUP/DRAT proofs, evaluated across 23 instances and 6 modes
+    (138 verified runs).
+  \item \textbf{Sandboxed AI Conjecture--Verify Bridge}
+    (Section~\ref{sec:aibridge}): A strict JSON/NDJSON/RPC protocol
+    (\texttt{internal/aibridge}, \texttt{noether verify-ai}) enforcing
+    in-process and OS-level subprocess limits, mandatory TCB re-verification
+    of emitted certificates, and deterministic \texttt{repair\_hints}.
+  \item \textbf{Certified Rado/Schur/VdW Discovery Campaign}
+    (Section~\ref{sec:discoveries}): 42 exactness pairs (84 entries: 42 SAT
+    models and 42 UNSAT DRAT proofs, 168/168 \texttt{noether-verify} checks,
+    all in \texttt{raw} proof mode) spanning homogeneous $WR_3(ax+by=cz)$,
+    shifted weak Schur $WR_3(x+y+c=z)$, and literature validation anchors.
+\end{enumerate}
+
+% ==========================================================================
+\section{Architecture, Minimal TCB, and Honest Soundness Scope}
+\label{sec:architecture}
+
+Noether is implemented in pure Go~1.24.3 with zero third-party module
+dependencies (\texttt{go.mod} declares only \texttt{module noether} and
+\texttt{go 1.24.3}). Both \texttt{bin/noether} (14\,M) and
+\texttt{bin/noether-verify} (4.5\,M) are built statically with
+\texttt{CGO\_ENABLED=0}. The entire Go codebase comprises 86,235 non-test LOC
+across 129 files and 33,725 test LOC across 66 files.
+
+\subsection{Epistemic Status Lattice and Dual Certificate Schemas}
+
+To prevent silent promotion of bounded checks or floating-point simulations to
+deductive proofs, \texttt{internal/kernel/status.go} assigns a strict numeric
+rank to every \texttt{Status} literal (Table~\ref{tab:status-lattice}). When
+aggregating obligations into a certificate's \texttt{overall\_status}, the
+kernel takes the \emph{minimum} rank: \texttt{UNKNOWN} always dominates,
+\texttt{REFUTED} cannot be hidden behind \texttt{PROVED}, and neither
+\texttt{BOUNDED} nor \texttt{CHECKED} can be promoted to \texttt{CERTIFIED}
+or \texttt{PROVED}.
+
+\begin{table}[htbp]
+\centering
+\caption{Honest epistemic status lattice enforced by
+\texttt{internal/kernel/status.go}.}
+\label{tab:status-lattice}
+\small
+\begin{tabular}{@{}lrl@{}}
+\toprule
+Status & Rank & Exact Meaning \\
+\midrule
+\texttt{PROVED}    & 5 & Deductive proof checked by \texttt{internal/kernel} (or model-checked SAT/SMT witness) \\
+\texttt{CERTIFIED} & 4 & Outward-rounded interval, Krawczyk, \texttt{ComplexIV}, or \texttt{OdeEnclosure} bound \\
+\texttt{BOUNDED}   & 3 & Exhaustive finite-range check, residue sieve, or $k$-step BMC unrolling \\
+\texttt{CHECKED}   & 2 & Runtime assertion, AD parity check, or \texttt{float64} sim/PDE/quantum monitor \\
+\texttt{REFUTED}   & 1 & Verified concrete counterexample, UNSAT RUP trace, or replayed BMC failure \\
+\texttt{UNKNOWN}   & 0 & Incomplete, budget exhausted, drift violation, probabilistic-only, or unproved \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+As defined in \texttt{internal/kernel/contract.go}, the kernel recognizes 29
+proof rules partitioned across two backward-compatible schemas:
+\begin{itemize}
+  \item \textbf{\texttt{cert/v1} (18 rules):}
+    \texttt{Refl}, \texttt{Sym}, \texttt{Trans}, \texttt{Cong},
+    \texttt{PolyEq}, \texttt{LinArith}, \texttt{IntervalBound},
+    \texttt{SatUnsatRup}, \texttt{SatModel}, \texttt{BoundedForall},
+    \texttt{Induction1D}, \texttt{PrimeCert}, \texttt{SOS},
+    \texttt{BuckinghamPi}, \texttt{CheckedSim}, \texttt{RuntimeCheck},
+    \texttt{CollatzSieve}, and \texttt{CollatzRange}.
+  \item \textbf{\texttt{cert/v2} (11 additional rules, 29 total):}
+    \texttt{GrobnerIdeal}, \texttt{Nullstellensatz}, \texttt{SmtUnsat},
+    \texttt{SmtModel}, \texttt{MatCert}, \texttt{OdeEnclosure},
+    \texttt{QuantumCert}, \texttt{PdeMonitor}, \texttt{BmcCert},
+    \texttt{SynthCert}, and \texttt{LoopInvariant}.
+\end{itemize}
+Certificates declaring schema \texttt{cert/v1} strictly reject all 11 v2
+rules both at top level and inside nested \texttt{sub\_proofs}.
+
+\subsection{Standalone Verifier (\texttt{bin/noether-verify}) and Exact TCB LOC}
+
+Noether v3.0 separates proof checking into an independent binary built from
+\texttt{cmd/noether-verify}. Its CLI supports five modes:
+\begin{itemize}
+  \item \texttt{--cert <file.json> [--json]} (verifies \texttt{cert/v1} or \texttt{cert/v2});
+  \item \texttt{--dimacs <file.cnf> --drat <file.drat> [--allow-dangling-delete] [--json]};
+  \item \texttt{--dimacs <file.cnf> --model <model.json> [--json]};
+  \item \texttt{--batch <dir-or-list> [--allow-dangling-delete] [--json]};
+  \item \texttt{--tcb-info [--json]} (prints TCB package list, binary SHA-256, and Go build info).
+\end{itemize}
+Exit codes are \texttt{0} (valid), \texttt{1} (invalid/tampered), and
+\texttt{2} (usage error). Running \texttt{./bin/noether-verify --tcb-info}
+reports zero external dependencies and SHA-256 digest:
+\begin{center}
+\texttt{756b27caa0d8efe2984baa007dbf1ebaf70e0986933b067a233e509835b712b3}
+\end{center}
+(while \texttt{bin/noether} has SHA-256
+\texttt{d8b45386e3b40acdb4d0766f089e79837fb2ec34e862b17a298794cd83e11a7e}).
+
+Running \texttt{go list -deps ./cmd/noether-verify} confirms that the ONLY
+non-stdlib packages transitively linked into \texttt{bin/noether-verify} are:
+\begin{center}
+\texttt{noether/internal/diag}, \quad
+\texttt{noether/internal/drat}, \quad
+\texttt{noether/internal/kernel}, \quad
+\texttt{noether/internal/num}, \quad
+\texttt{noether/internal/sat/rup}.
+\end{center}
+No parser, lexer, AST, type checker, evaluator, bytecode VM, CDCL/CnC solver,
+SMT solver, CAS, PDE, quantum, BMC, or AI bridge package is reachable. This
+invariant is enforced by \texttt{TestNoetherVerifyImportPurity} in
+\texttt{tests/v3\_gates\_test.go}. Table~\ref{tab:tcb-loc} reports the exact
+line counts measured directly via \texttt{wc -l} on the live repository.
+
+\begin{table}[htbp]
+\centering
+\caption{Exact trusted computing base (TCB) package line counts (measured via
+\texttt{wc -l} on live Go sources). Repository total: 86,235 non-test LOC (129
+files) and 33,725 test LOC (66 files).}
+\label{tab:tcb-loc}
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Package & Non-test LOC & Files & Test LOC & Direct Non-stdlib Imports \\
+\midrule
+\texttt{internal/sat/rup}   &   148 & 1 &   128 & none (\texttt{fmt}, \texttt{slices} only) \\
+\texttt{internal/drat}      &   297 & 2 &   479 & none (stdlib only) \\
+\texttt{internal/diag}      &   176 & 1 &   105 & none (stdlib only) \\
+\texttt{internal/num}       & 4,539 & 8 & 1,498 & none (stdlib only) \\
+\texttt{internal/kernel}    & 9,550 & 8 & 2,356 & \texttt{diag}, \texttt{num}, \texttt{sat/rup} \\
+\midrule
+Subtotal (library TCB)      & 14,271 & 20 & 4,400 & --- \\
+\texttt{cmd/noether-verify} & 1,024 & 2 &   523 & \texttt{diag}, \texttt{drat}, \texttt{kernel}, \texttt{num}, \texttt{sat/rup} \\
+\midrule
+\textbf{Total verifier binary} & \textbf{15,734} & \textbf{22} & \textbf{5,089} & \textbf{0 external deps} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The total standalone verifier binary represents 18.25\% of the repository's
+non-test Go code; \texttt{internal/kernel} alone is 9,550 LOC (10.64\%,
+comprising \texttt{contract.go}: 78, \texttt{status.go}: 130,
+\texttt{evidence.go}: 195, \texttt{evidence\_v2.go}: 252, \texttt{json.go}:
+324, \texttt{verify.go}: 1,822, \texttt{verify\_math.go}: 2,283, and
+\texttt{verify\_v2.go}: 4,025); and the clausal proof checkers together
+(\texttt{sat/rup} + \texttt{drat}) total 447 LOC (0.52\%).
+
+\subsection{DIMACS/DRAT Verifier, Kernel Soundness Fixes, and Fuzzing}
+
+\texttt{internal/drat} (297 non-test LOC: \texttt{contract.go} 29,
+\texttt{drat.go} 270; stdlib-only verified by
+\texttt{TestDRATTCBBoundAndStdlibOnly}) implements strict DIMACS CNF parsing
+and ASCII DRAT proof checking (addition and deletion steps, canonical-keyed
+multiset clause accounting, occurrence lists, dangling-delete rejection by
+default, RUP checks, RAT checks on pivot $p = C[0]$, and explicit terminal
+empty clause). Meanwhile, \texttt{internal/sat/rup/rup.go} remains frozen at
+148 LOC.
+
+Eight concrete soundness defects identified in the v2 kernel audit were fixed
+in v3.0 (with zero new imports added to \texttt{internal/kernel}) and pinned
+by regression tests in \texttt{internal/kernel/v3\_audit\_test.go}:
+\begin{enumerate}
+  \item \textbf{Quantum tolerance bound} (\texttt{TestV3Audit\_QuantumTolBound}):
+    enforces $0 \le \mathrm{tol} \le 0.1$ (\texttt{maxQuantumTol = 0.1}),
+    rejecting \texttt{NaN}, \texttt{Inf}, negative values, and inflated
+    tolerances such as \texttt{1e300}.
+  \item \textbf{Ideal goal binding} (\texttt{TestV3Audit\_IdealGoalBinding}):
+    \texttt{checkGoalBindsIdeal} rejects empty \texttt{Obligation.Goal} and
+    binds the target and all generators for \texttt{GrobnerIdeal} and
+    \texttt{Nullstellensatz}.
+  \item \textbf{Sub-proof semantic binding}
+    (\texttt{TestV3Audit\_SubProofSemanticBinding}):
+    \texttt{checkSmtSubProofBindsVars} prevents unrelated sub-proofs (e.g.,
+    \texttt{PolyEq("x==x")}) from impersonating \texttt{BmcCert},
+    \texttt{SynthCert}, or \texttt{LoopInvariant} obligations.
+  \item \textbf{Interval \texttt{REFUTED} domain check}
+    (\texttt{TestV3Audit\_IntervalRefutedDomainCheck}): verifies that a
+    refuting witness lies inside the stated goal domain box.
+  \item \textbf{ODE step-count cap} (\texttt{TestV3Audit\_OdeStepCap}): bounds
+    \texttt{maxOdeSteps = 100\_000}.
+  \item \textbf{\texttt{SmtModel} duplicate variable and bit-vector check}
+    (\texttt{TestV3Audit\_SmtModelDupVarAndBV}): rejects duplicate atom
+    variable bindings and \texttt{"bv"} atoms routed through rational
+    evaluation.
+  \item \textbf{Degenerate interval cover check}
+    (\texttt{TestV3Audit\_VerifyGapFreeCoverDegenerate}): rejects empty or
+    zero-dimensional covers in \texttt{verifyGapFreeCover}.
+  \item \textbf{Unique obligation ID and source digest format}
+    (\texttt{TestV3Audit\_UniqueIDAndSourceSHA256}): enforces unique
+    \texttt{Obligation.ID} values and valid 64-hex \texttt{SourceSHA256}
+    strings when present.
+\end{enumerate}
+
+In addition, \texttt{TestCertMutationFuzz}
+(\texttt{tests/cert\_mutation\_fuzz\_test.go}, 1,236 LOC) exercises JSON/envelope
+tampering, schema downgrades, digest-recomputed semantic forgeries across all
+29 rules, and numeric boundary/overflow cases under \texttt{defer recover()}.
+In the verification run recorded in \texttt{discoveries/verify\_report.txt},
+all 6 TCB purity and fuzz tests passed in 11.09\,s.
+
+\subsection{Honest Soundness Disclaimers}
+\label{sec:disclaimers}
+
+To avoid overclaiming, we explicitly distinguish three trust tiers:
+\begin{itemize}
+  \item \textbf{Kernel-verified (within our TCB):} clausal RUP/DRAT
+    refutations, SAT/SMT models, polynomial/Gr\"obner/Nullstellensatz
+    identities, rational linear algebra certificates, outward-rounded interval
+    and ODE enclosures, finite induction/coverage witnesses, and structural
+    certificate integrity (digest, uniqueness, schema separation).
+  \item \textbf{Bounded or runtime-checked only:} \texttt{BoundedForall},
+    \texttt{CollatzSieve}, \texttt{CollatzRange}, and finite $k$-step
+    \texttt{BmcCert} unrollings yield \texttt{BOUNDED}, never unbounded
+    \texttt{PROVED}. Simulation, PDE, and tolerance-based floating-point
+    monitors (\texttt{CheckedSim}, \texttt{PdeMonitor}, \texttt{RuntimeCheck})
+    yield \texttt{CHECKED} and rely on self-reported \texttt{float64} metrics.
+  \item \textbf{Explicitly unproved / trusted outside the kernel:} the Go
+    compiler, Go runtime, and \texttt{math/big} implementation; the semantic
+    fidelity of front-end source-to-\texttt{Obligation.Goal} translation;
+    probabilistic primality (BPSW beyond $2^{64}$); full-language operational
+    soundness of the Noether compiler, VM, and evaluator; and the absence of
+    formal machine-checked proofs (e.g., CakeML/Lean~4) of
+    \texttt{bin/noether-verify} itself.
+\end{itemize}
+
+% ==========================================================================
+\section{SAT Solver Upgrade and Verified Parallel CnC+DRAT}
+\label{sec:sat}
+
+Noether v3.0 upgrades \texttt{internal/sat/cdcl.go} (1,399 LOC) while
+retaining the original v2 mode selectable via \texttt{SolveOptions.Mode} for
+controlled apples-to-apples benchmarking. Key v3 additions include:
+\begin{itemize}
+  \item \textbf{Glucose LBD} computed with a zero-allocation timestamp array
+    counting distinct decision levels per learned clause.
+  \item \textbf{Tiered clause-database reduction}, retaining original clauses,
+    binaries, core glue ($\mathrm{LBD}\le 2$), recently used Tier-2 clauses
+    ($3\le\mathrm{LBD}\le 6$), and locked reasons. In RUP mode, deletion is
+    append-only (monotonicity); in DRAT mode, explicit \texttt{d} steps are
+    emitted only for unlocked non-original clauses with length $>2$ and
+    $\mathrm{LBD}>2$.
+  \item \textbf{Restarts}: Glucose EMA restarts (fast $\alpha=1/32$, slow
+    $\alpha=1/16384$, restarting when $\mathrm{fastAvg} \cdot 0.8 >
+    \mathrm{slowAvg}$ after $\ge 100$ conflicts, blocked on long trails) and
+    selectable Luby restarts.
+  \item \textbf{Recursive 1-UIP minimization}, blocking-literal watched lists,
+    EVSIDS decay ramp, and phase saving with periodic rephasing.
+  \item \textbf{Deterministic parallel Cube-and-Conquer}
+    (\texttt{internal/sat/cnc.go}, 644 LOC): expands a complete binary
+    decision tree of depth $d$ into disjoint cubes solved concurrently by
+    isolated \texttt{cdclSolver} workers. For UNSAT in \texttt{raw} mode, each
+    leaf prefixes its learned clauses with $\neg c_i$, leaves are concatenated
+    in deterministic DFS order, and internal binary resolvents are emitted in
+    post-order down to the empty clause~\texttt{[]}. Every resulting proof is
+    directly verifiable by untouched \texttt{sat/rup}, \texttt{internal/drat},
+    and \texttt{bin/noether-verify}.
+  \item \textbf{Combinatorial encoders} (\texttt{internal/sat/encoders.go},
+    349 LOC): pigeonhole principle (\texttt{PHP}), Schur / weak Schur,
+    generalized Rado $ax+by+d=cz$ (distinct or non-distinct variables),
+    symmetric/asymmetric van der Waerden, graph coloring, and DIMACS export.
+\end{itemize}
+
+\subsection{Benchmark Results}
+
+Table~\ref{tab:bench-modes} summarizes the live benchmark run recorded in
+\texttt{benchmarks/results.json} (schema \texttt{noether-bench/v3.0},
+timestamp \texttt{2026-12-20T20:40:53Z}, timeout 20\,s per instance). Host
+hardware: Linux 6.18.65 \texttt{x86\_64}, 4-vCPU
+\texttt{Intel(R) Xeon(R) CPU @ 2.00GHz} (\texttt{GOMAXPROCS=4}), Go~1.24.3,
+\texttt{CGO\_ENABLED=0}. External solvers and checkers (\texttt{cadical},
+\texttt{kissat}, \texttt{minisat}, \texttt{drat-trim}, \texttt{cake\_lpr},
+\texttt{z3}, \texttt{cvc5}) were all \textbf{absent} on this host; accordingly,
+no external timing comparison is claimed.
+
+\begin{table}[htbp]
+\centering
+\caption{Aggregate benchmark results across 23 instances (138 total runs;
+100\% solved and independently verified) from \texttt{benchmarks/results.json}.}
+\label{tab:bench-modes}
+\small
+\begin{tabular}{@{}lrrrrrrrr@{}}
+\toprule
+Mode & Solved & Verif. & Wall (ms) & Speedup & Geomean & Conflicts & Restarts & Deleted \\
+\midrule
+\texttt{v2}               & 23/23 & 23 & 661.786 & 1.000$\times$ & 1.000$\times$ & 28,626 & 137 &      0 \\
+\texttt{v3-glucose}       & 23/23 & 23 & 490.555 & 1.349$\times$ & 0.900$\times$ & 30,726 & 107 & 11,020 \\
+\texttt{v3-luby}          & 23/23 & 23 & 415.271 & 1.594$\times$ & 0.976$\times$ & 26,797 & 128 &  7,937 \\
+\texttt{v3-cnc(d=3,w=1)}  & 23/23 & 23 & 613.997 & 1.078$\times$ & 0.623$\times$ & 49,546 & 152 &  6,604 \\
+\texttt{v3-cnc(d=3,w=2)}  & 23/23 & 23 & 428.464 & 1.545$\times$ & 0.538$\times$ & 49,601 & 152 &  6,604 \\
+\texttt{v3-cnc(d=3,w=4)}  & 23/23 & 23 & 322.082 & 2.055$\times$ & 0.471$\times$ & 49,668 & 152 &  6,604 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The contrast between aggregate speedup and geometric mean speedup is
+informative and worth reporting candidly:
+\begin{itemize}
+  \item Aggregate wall time is dominated by the hardest instance,
+    \texttt{R(3,4)\_K9} (UNSAT), where \texttt{v2} takes 476.571\,ms,
+    \texttt{v3-glucose} takes 275.954\,ms, \texttt{v3-luby} takes 227.438\,ms,
+    and \texttt{v3-cnc(d=3,w=4)} drops to 91.706\,ms ($5.20\times$ vs.\
+    \texttt{v2}).
+  \item On sub-millisecond instances, CnC's cube-expansion and goroutine
+    synchronization overhead dominates, pulling its geometric mean ratio below
+    $1.0\times$ (0.471$\times$ at $w=4$).
+  \item Scaling within CnC itself is clean on the hard core: total wall time
+    falls from 613.997\,ms ($w=1$) to 428.464\,ms ($w=2$) and 322.082\,ms
+    ($w=4$), while total restarts remain identical (152) and deleted clauses
+    remain identical (6,604), reflecting deterministic cube decomposition.
+\end{itemize}
+
+Table~\ref{tab:bench-full} lists every single instance from
+\texttt{benchmarks/results.json}.
+
+\begin{table}[htbp]
+\centering
+\caption{Per-instance wall-clock solving times (ms) for all 23 benchmark
+instances in \texttt{benchmarks/results.json}. Every run across all 6 modes
+passed verification.}
+\label{tab:bench-full}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llccrrrrrr@{}}
+\toprule
+Family & Instance & Exp. & $V / C$ & \texttt{v2} & \texttt{v3-gluc} & \texttt{v3-luby} & \texttt{cnc w=1} & \texttt{cnc w=2} & \texttt{cnc w=4} \\
+\midrule
+PHP    & \texttt{PHP(4,3)}          & UNSAT & 12 / 22     &   0.131 &   0.189 &   0.127 &   0.299 &   0.823 &   0.607 \\
+PHP    & \texttt{PHP(5,4)}          & UNSAT & 20 / 45     &   0.356 &   0.402 &   0.302 &   0.836 &   1.324 &   1.462 \\
+PHP    & \texttt{PHP(6,5)}          & UNSAT & 30 / 81     &   0.892 &   0.733 &   0.767 &   1.050 &   1.814 &   1.894 \\
+PHP    & \texttt{PHP(7,6)}          & UNSAT & 42 / 133    &   8.727 &   8.650 &  10.669 &   5.328 &   4.695 &   8.030 \\
+Ramsey & \texttt{R(3,3)\_K5}        & SAT   & 10 / 20     &   0.072 &   0.054 &   0.071 &   0.273 &   0.847 &   3.483 \\
+Ramsey & \texttt{R(3,3)\_K6}        & UNSAT & 15 / 40     &   0.152 &   0.181 &   0.127 &   0.545 &   1.184 &   1.195 \\
+Ramsey & \texttt{R(3,4)\_K8}        & SAT   & 28 / 126    &   0.158 &   0.131 &   0.139 &   0.364 &   0.471 &   0.532 \\
+Ramsey & \texttt{R(3,4)\_K9}        & UNSAT & 36 / 210    & 476.571 & 275.954 & 227.438 & 187.792 & 145.080 &  91.706 \\
+Schur  & \texttt{Schur\_S2\_n4}     & SAT   & 8 / 16      &   0.046 &   0.111 &   0.340 &   0.011 &   0.008 &   0.008 \\
+Schur  & \texttt{Schur\_S2\_n5}     & UNSAT & 10 / 22     &   0.096 &   0.103 &   0.066 &   0.086 &   0.136 &   0.164 \\
+Schur  & \texttt{Schur\_S3\_n13}    & SAT   & 39 / 178    &   0.620 &   0.562 &   0.528 &   0.293 &   0.364 &   1.108 \\
+Schur  & \texttt{Schur\_S3\_n14}    & UNSAT & 42 / 203    &   1.156 &   1.117 &   1.315 &   1.502 &   1.855 &   2.480 \\
+VdW    & \texttt{W(2,3)\_n8}        & SAT   & 16 / 40     &   0.058 &   0.101 &   0.066 &   0.434 &   0.521 &   0.366 \\
+VdW    & \texttt{W(2,3)\_n9}        & UNSAT & 18 / 50     &   0.185 &   0.099 &   0.325 &   1.128 &   0.655 &   0.756 \\
+VdW    & \texttt{W(2;3,6)\_n31}     & SAT   & 62 / 368    &   0.620 &   1.152 &   1.184 &   1.432 &   1.713 &   2.194 \\
+VdW    & \texttt{W(2;3,6)\_n32}     & UNSAT & 64 / 391    &   2.579 &   3.136 &   2.512 &   3.467 &   3.017 &   6.334 \\
+VdW    & \texttt{W(2;4,4)\_n34}     & SAT   & 68 / 420    &   0.782 &   1.390 &   1.163 &   1.929 &   1.609 &   1.094 \\
+VdW    & \texttt{W(2;4,4)\_n35}     & UNSAT & 70 / 444    &   2.971 &   4.985 &   3.324 &   4.307 &   4.454 &   5.370 \\
+VdW    & \texttt{w(2;3,4)\_n17}     & SAT   & 34 / 138    &   0.708 &   0.364 &   0.160 &   1.131 &   1.381 &   1.508 \\
+VdW    & \texttt{w(2;3,4)\_n18}     & UNSAT & 36 / 153    &   0.303 &   0.637 &   0.276 &   0.852 &   1.329 &   1.360 \\
+WR3    & \texttt{WR3(x+2y=3z)\_n29} & UNSAT & 87 / 872    &  44.674 &  35.923 &  45.008 &  42.370 &  32.282 &  28.143 \\
+WR3    & \texttt{WR3(x+y+10=z)\_n152} & UNSAT & 456 / 15518 & 74.917 & 101.614 & 80.626 & 315.909 & 195.773 & 140.443 \\
+WR3    & \texttt{WR3(x+y=z)\_n24}   & UNSAT & 72 / 492    &  45.012 &  52.967 &  38.738 &  42.659 &  27.129 &  21.845 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ==========================================================================
+\section{Sandboxed AI Conjecture--Verify Bridge}
+\label{sec:aibridge}
+
+To support neuro-symbolic and LLM-modulo discovery workflows without granting
+untrusted proposers filesystem access, unbounded compute, or self-certified
+verdicts, Noether v3.0 introduces \texttt{internal/aibridge} (1,826 non-test
+LOC across 5 files; 474 test LOC) and the CLI command:
+\begin{center}
+\texttt{noether verify-ai [--mode=auto|json|ndjson|rpc] [--file=<p>] [--worker] [--allow-import=<dirs>] [--engine=vm|tree] [--demo-loop]}
+\end{center}
+Crucially, \texttt{internal/aibridge} sits outside the TCB and is never
+imported by \texttt{internal/kernel}, \texttt{internal/eval}, or
+\texttt{internal/vm}.
+
+\subsection{Protocol Schema and Strict Framing}
+
+The Go contract in \texttt{internal/aibridge/contract.go} defines structured
+requests and responses serialized with a strict JSON decoder enforcing
+\texttt{MaxRequestBytes = 1\,MiB} ($2^{20}$ bytes),
+\texttt{MaxJSONDepth = 128}, duplicate-key rejection, and trailing-token
+rejection. Listing~\ref{lst:aibridge-schema} mirrors the exact field names of
+\texttt{Request}, \texttt{Limits}, \texttt{Metrics}, and \texttt{Response}.
+
+\begin{lstlisting}[language=json,caption={Exact JSON protocol contract from \texttt{internal/aibridge/contract.go}.},label={lst:aibridge-schema}]
+// Request
+{
+  "id": "req-1",
+  "mode": "program | conjecture | witness",
+  "source": "<Noether .noe source>",
+  "cert_json": "<optional cert/v1 or cert/v2 JSON>",
+  "strategy": "<optional hint>",
+  "limits": { "max_steps": 2000000, "max_depth": 256, "max_mem_mb": 256, "timeout_ms": 5000 },
+  "strict": true
+}
+
+// Response
+{
+  "id": "req-1",
+  "status": "PROVED | REFUTED | CERTIFIED | BOUNDED | CHECKED | UNKNOWN | INVALID",
+  "cert_valid": true,
+  "cert_digest": "<sha256 hex>",
+  "tcb_verified": true,
+  "counterexample": { "x": "..." },
+  "witness": "...",
+  "stdout_excerpt": "...",
+  "diagnostics": [ { "code": "...", "severity": "...", "message": "..." } ],
+  "repair_hints": [ "..." ],
+  "metrics": { "wall_ms": 1.23, "steps": 42, "engine": "vm" }
+}
+\end{lstlisting}
+
+\subsection{Defense-in-Depth Sandbox and Mandatory TCB Re-Verification}
+
+In-process defaults declared in \texttt{internal/aibridge/verify.go} are
+\texttt{DefaultMaxSteps = 2\_000\_000}, \texttt{DefaultMaxDepth = 256},
+\texttt{DefaultMaxMemMB = 256} (MiB), \texttt{DefaultTimeoutMS = 5000} (ms),
+and \texttt{DefaultMaxStdoutBytes = 1\,MiB} ($2^{20}$ bytes). Filesystem
+\texttt{import} is disabled unless explicit directories are supplied via
+\texttt{--allow-import}, and plotting builtins are denied under sandbox mode
+(\texttt{E\_SANDBOX\_DENIED}).
+
+For hard OS-level isolation, \texttt{RunWorkerSubprocess}
+(\texttt{internal/aibridge/sandbox.go}) self-executes
+\texttt{noether verify-ai --worker} in a fresh child process under:
+\begin{itemize}
+  \item a wall-clock \texttt{context.WithTimeout} deadline (with a 1,500\,ms
+    grace buffer above \texttt{TimeoutMS} so internal cancellation can emit a
+    structured \texttt{E\_TIMEOUT} response before \texttt{SIGKILL});
+  \item \texttt{debug.SetMemoryLimit} set to \texttt{MaxMemMB} MiB;
+  \item \texttt{syscall.Setrlimit(syscall.RLIMIT\_CPU, ...)} set to
+    $\lceil\mathrm{TimeoutMS}/1000\rceil + 2$ seconds;
+  \item capped stdout (4\,MiB) and stderr (64\,KiB) capture buffers, mapping
+    \texttt{SIGKILL} to \texttt{E\_OOM} and \texttt{SIGXCPU} to
+    \texttt{E\_TIMEOUT}.
+\end{itemize}
+
+Every emitted certificate is serialized, re-parsed through
+\texttt{kernel.UnmarshalCert}, and checked strictly by
+\texttt{kernel.Verify}. Both \texttt{cert\_valid} and \texttt{tcb\_verified}
+are populated exclusively from that TCB check; any mismatch downgrades the
+status to \texttt{INVALID}. Diagnostic codes are mapped deterministically to
+actionable \texttt{repair\_hints}.
+
+\subsection{Proposers}
+
+The package includes a deterministic offline proposer
+(\texttt{internal/aibridge/proposer.go}) exercised by
+\texttt{--demo-loop}, \texttt{examples/14\_ai\_conjecture\_verify\_loop.noe},
+and \texttt{scripts/ai\_conjecture\_demo.sh} (PASS in 1.50\,s in
+\texttt{verify\_report.txt}). An optional HTTP client
+(\texttt{internal/aibridge/proposer\_http.go}, strictly outside the sandbox)
+targets OpenAI-compatible endpoints configured via
+\texttt{NOETHER\_AI\_ENDPOINT}, \texttt{NOETHER\_AI\_API\_KEY}, and
+\texttt{NOETHER\_AI\_MODEL}. Sandbox escape resistance is tested by
+\texttt{TestAISandboxEscape} in \texttt{tests/v3\_gates\_test.go}.
+
+% ==========================================================================
+\section{Certified Computational Discovery Campaign}
+\label{sec:discoveries}
+
+Using Noether's combinatorial encoders and SAT v3 solver, we executed a
+3-track computational campaign recorded in \texttt{discoveries/results.json}
+and audited in \texttt{discoveries/verify\_report.txt}. For every exact
+extremal value $M$, the campaign emits and certifies an \emph{exactness pair}:
+\begin{itemize}
+  \item \textbf{Lower bound ($n = M - 1$):} a \texttt{SAT} coloring model
+    (\texttt{.model.json}) wrapped in a \texttt{cert/v2} certificate;
+  \item \textbf{Upper bound ($n = M$):} an \texttt{UNSAT} DIMACS formula
+    (\texttt{.cnf}), ASCII DRAT proof (\texttt{.drat}), and \texttt{cert/v2}
+    certificate (\texttt{.cert.json}).
+\end{itemize}
+All 84 entries (42 SAT + 42 UNSAT = 42 exactness pairs across 7 families) use
+\texttt{proof\_mode = "raw"} (zero symmetry-breaking assumptions, zero trust
+gap between the original problem encoding and the DRAT proof). In total, the
+campaign produces 775,926 RUP proof clauses and 36,803,113 bytes (35.10\,MiB /
+36.80\,MB) of ASCII DRAT proofs. Solving took 10.875\,s cumulative
+(10,875.197\,ms); full per-entry verification during generation totaled
+815.508\,s (815,508.470\,ms). A separate single-pass batch audit via
+\texttt{bin/noether-verify} completed in 111.66\,s, verifying
+\textbf{84/84 entries (168/168 TCB checks, 252 files, 0 orphans)}.
+
+\paragraph{Honesty legend.}
+Entries labeled \texttt{lit-val} (\texttt{literature-validated}, 28 entries /
+14 pairs) reproduce established values from the combinatorics literature as
+end-to-end validation checks. Entries labeled \texttt{new-grid}
+(\texttt{newly-certified-grid-entry}, 56 entries / 28 pairs) provide
+machine-checkable SAT+DRAT exactness pairs produced in our grid. In keeping
+with strict scientific honesty, \emph{we do not claim unverified absolute
+literature priority} for any grid entry without an exhaustive archival survey.
+
+\subsection{Track A: Homogeneous Weak 3-Color Rado Numbers $WR_3(ax+by=cz)$}
+
+Track A certifies 15 exactness pairs (30 entries; 2 literature-validated and
+28 newly certified grid entries) for distinct positive integers
+$x,y,z \in \{1,\dots,n\}$ with 3-coloring constraints $ax+by=cz$. Total solve
+time: 8,695.133\,ms; total verify time: 763,758.632\,ms; 552,176 RUP clauses;
+27,513,136 DRAT bytes. Table~\ref{tab:track-a} presents every pair.
+
+\begin{table}[htbp]
+\centering
+\caption{Track A: 15 certified exactness pairs (30 entries, all \texttt{raw},
+all verified by \texttt{bin/noether-verify}) for homogeneous
+$WR_3(ax+by=cz)$ with distinct $x,y,z$.}
+\label{tab:track-a}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lcrrrrrrrrl@{}}
+\toprule
+$(a,b,c)$ & $M$ & $n_{\text{SAT}}$ & Solve & Verif. & $n_{\text{UNSAT}}$ & Solve & Verif. & RUP cl. & DRAT (B) & Status \\
+ & & & (ms) & (ms) & & (ms) & (ms) & & & \\
+\midrule
+$(1,1,1)$ &  24 &  23 &  12.048 &  28.410 &  24 &   33.156 &    929.325 &   6,069 &    180,802 & lit-val\textsuperscript{a} \\
+$(1,1,2)$ &  27 &  26 &   3.275 &  25.952 &  27 &   42.417 &  1,180.795 &   6,520 &    230,526 & new-grid \\
+$(1,1,3)$ &  99 &  98 & 138.771 & 176.516 &  99 &  395.468 & 11,884.420 &  36,653 &  1,725,764 & new-grid \\
+$(1,2,1)$ &  58 &  57 &   2.218 &  96.465 &  58 &   37.256 &    885.190 &   4,972 &    163,853 & new-grid \\
+$(1,2,2)$ &  24 &  23 &   1.227 &  26.647 &  24 &    7.260 &    202.627 &   1,421 &     41,876 & new-grid \\
+$(1,2,3)$ &  29 &  28 &   6.523 &  32.827 &  29 &   35.788 &    919.768 &   4,991 &    175,412 & new-grid \\
+$(1,3,1)$ & 118 & 117 &  13.273 & 265.637 & 118 &   91.054 &  2,171.573 &   9,340 &    345,868 & new-grid \\
+$(1,3,2)$ &  81 &  80 &  30.230 & 182.867 &  81 &  191.740 &  3,344.697 &  13,703 &    579,660 & new-grid \\
+$(1,3,3)$ &  30 &  29 &   5.621 &  30.610 &  30 &   31.863 &    368.622 &   2,328 &     73,393 & new-grid \\
+$(1,3,4)$ &  54 &  53 &   6.488 &  78.044 &  54 &  189.991 &  4,167.659 &  16,871 &    717,085 & new-grid \\
+$(2,2,3)$ &  90 &  89 & 172.509 & 130.991 &  90 & 1,296.998 & 75,610.810 &  91,203 &  5,177,837 & new-grid \\
+$(2,3,2)$ &  73 &  72 &   1.791 & 112.081 &  73 &   68.770 &  1,516.240 &   8,509 &    327,092 & new-grid \\
+$(2,3,3)$ &  40 &  39 &   3.060 &  45.083 &  40 &   38.347 &  1,052.201 &   6,237 &    215,266 & new-grid \\
+$(1,4,5)$ &  55 &  54 &  41.916 &  64.701 &  55 & 3,558.315 & 414,110.978 & 198,636 & 10,253,653 & new-grid\textsuperscript{b} \\
+$(2,3,5)$ &  48 &  47 &  84.952 &  50.329 &  48 & 2,152.808 & 244,066.567 & 144,723 &  7,305,049 & new-grid\textsuperscript{b} \\
+\bottomrule
+\multicolumn{11}{@{}l}{\scriptsize \textsuperscript{a}Attribution in \texttt{results.json}: weak Schur number $WS(3)=23$ (Beeler \& O'Neil 1979). \textsuperscript{b}$a+b=c$ boundary instances.}
+\end{tabular}
+\end{table}
+
+\subsection{Track B: Shifted Weak Schur Numbers $WR_3(x+y+c=z)$}
+
+Track B certifies 15 exactness pairs (30 entries; 2 literature-validated at
+$c=0$ and 28 newly certified grid entries) for $c \in \{-4,\dots,10\}$. Total
+solve time: 1,963.873\,ms; total verify time: 48,967.625\,ms; 216,928 RUP
+clauses; 9,078,633 DRAT bytes. Table~\ref{tab:track-b} reports all 15 pairs.
+
+\begin{table}[htbp]
+\centering
+\caption{Track B: 15 certified exactness pairs (30 entries, all \texttt{raw},
+all verified by \texttt{bin/noether-verify}) for shifted weak Schur numbers
+$WR_3(x+y+c=z)$, $c \in \{-4,\dots,10\}$.}
+\label{tab:track-b}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}rcrrrrrrrrl@{}}
+\toprule
+$c$ & $M$ & $n_{\text{SAT}}$ & Solve & Verif. & $n_{\text{UNSAT}}$ & Solve & Verif. & RUP cl. & DRAT (B) & Status / Fit \\
+ & & & (ms) & (ms) & & (ms) & (ms) & & & \\
+\midrule
+$-4$ &  22 &  21 &  2.128 &  29.301 &  22 &  25.295 &   559.586 &  3,563 &   109,424 & new-grid \\
+$-3$ &  21 &  20 &  0.847 &  17.551 &  21 &  18.271 &   490.464 &  3,460 &   104,268 & new-grid \\
+$-2$ &  24 &  23 &  2.604 &  28.424 &  24 &  35.479 &   798.062 &  5,296 &   157,384 & new-grid \\
+$-1$ &  25 &  24 & 17.489 &  21.417 &  25 &  28.257 &   849.423 &  5,532 &   171,821 & new-grid \\
+ $0$ &  24 &  23 & 11.191 &  23.706 &  24 &  32.010 &   955.110 &  6,069 &   180,802 & lit-val\textsuperscript{a} \\
+ $1$ &  35 &  34 &  1.436 &  35.774 &  35 &  66.994 & 2,414.195 & 12,756 &   427,994 & new-grid ($13c{+}22$) \\
+ $2$ &  48 &  47 &  2.145 &  62.200 &  48 & 115.237 & 3,273.251 & 16,231 &   605,870 & new-grid ($13c{+}22$) \\
+ $3$ &  61 &  60 &  3.949 &  97.172 &  61 & 138.021 & 3,710.431 & 18,197 &   713,015 & new-grid ($13c{+}22$) \\
+ $4$ &  74 &  73 &  9.323 & 142.883 &  74 & 179.858 & 4,700.754 & 21,124 &   873,710 & new-grid ($13c{+}22$) \\
+ $5$ &  87 &  86 &  5.189 & 199.460 &  87 & 239.414 & 5,105.668 & 23,020 & 1,008,279 & new-grid ($13c{+}22$) \\
+ $6$ & 100 &  99 & 13.052 & 263.653 & 100 & 193.689 & 4,332.112 & 19,653 &   870,591 & new-grid ($13c{+}22$) \\
+ $7$ & 113 & 112 &  9.742 & 295.994 & 113 & 207.619 & 5,655.993 & 23,982 & 1,123,569 & new-grid ($13c{+}22$) \\
+ $8$ & 126 & 125 & 11.982 & 359.593 & 126 & 199.843 & 4,844.390 & 21,185 &   989,151 & new-grid ($13c{+}22$) \\
+ $9$ & 139 & 138 & 21.882 & 440.519 & 139 & 157.278 & 3,969.846 & 17,104 &   816,560 & new-grid ($13c{+}22$) \\
+$10$ & 152 & 151 & 20.272 & 567.469 & 152 & 193.377 & 4,723.224 & 19,756 &   926,195 & new-grid ($13c{+}22$) \\
+\bottomrule
+\multicolumn{11}{@{}l}{\scriptsize \textsuperscript{a}Weak Schur number $WS(3)=23$ (Beeler \& O'Neil 1979). Entries $c \in \{1,\dots,10\}$ match $13c+22$ exactly.}
+\end{tabular}
+\end{table}
+
+\paragraph{Empirical conjecture (not a proved theorem).}
+Every certified entry for $c \in \{1,\dots,10\}$ satisfies
+\begin{equation}
+WR_3(x + y + c = z) = 13c + 22
+\label{eq:wr3-conjecture}
+\end{equation}
+exactly (cf.\ the standard non-weak shifted Schur formula $R_3 = 13c + 14$
+noted in \texttt{discoveries/results.json} referencing Schaal 1995). We
+emphasize explicitly that~\eqref{eq:wr3-conjecture} is an \textbf{empirical
+conjecture} verified only on the finite range $c \in \{1,\dots,10\}$; Noether
+does \emph{not} prove it for arbitrary $c \ge 11$.
+
+\subsection{Track C: Literature Validation Anchors and $WR_2$ Shift Check}
+
+Track C certifies 12 exactness pairs (24 entries; all 24 labeled
+\texttt{literature-validated}). Total solve time: 216.191\,ms; total verify
+time: 2,782.213\,ms; 6,822 RUP clauses; 211,344 DRAT bytes.
+Table~\ref{tab:track-c} lists every pair.
+
+\begin{table}[htbp]
+\centering
+\caption{Track C: 12 certified literature-validation pairs (24 entries, all
+\texttt{raw}, all \texttt{literature-validated}, all verified by
+\texttt{bin/noether-verify}).}
+\label{tab:track-c}
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lcrrrrrrrr@{}}
+\toprule
+Problem & $M$ & $n_{\text{SAT}}$ & Solve (ms) & Verif. (ms) & $n_{\text{UNSAT}}$ & Solve (ms) & Verif. (ms) & RUP cl. & DRAT (B) \\
+\midrule
+$R_3(x+y=z)$        &  14 &  13 &  1.482 &  15.099 &  14 &  4.353 &    30.824 &   200 &   3,736 \\
+$R_3(x+2y=z)$       &  43 &  42 &  2.968 &  53.678 &  43 & 21.675 &   141.757 &   743 &  19,020 \\
+$R_3(x+3y=z)$       &  94 &  93 &  5.160 & 155.496 &  94 & 33.543 &   406.068 & 1,732 &  53,454 \\
+$R_3(x+4y=z)$       & 173 & 172 & 17.299 & 408.853 & 173 & 82.334 & 1,063.820 & 2,950 & 104,301 \\
+$R_3(x+y=3z)$       &  54 &  53 &  3.031 &  69.801 &  54 &  9.710 &    95.155 &   154 &   3,628 \\
+$W(2;3,6)$          &  32 &  31 &  7.171 &  27.605 &  32 &  7.649 &    79.050 &   432 &  11,790 \\
+$W(2;4,4)$          &  35 &  34 &  2.111 &  32.174 &  35 &  4.921 &    88.892 &   538 &  14,851 \\
+$WR_2(x+y=z)$       &   9 &   8 &  1.262 &   9.449 &   9 &  0.858 &     7.700 &    13 &     100 \\
+$WR_2(x+y+1=z)$     &  12 &  11 &  0.531 &   7.403 &  12 &  1.961 &     8.684 &    15 &     119 \\
+$WR_2(x+y+2=z)$     &  16 &  15 &  2.495 &  11.196 &  16 &  1.366 &    11.154 &    15 &     115 \\
+$WR_2(x+y+3=z)$     &  20 &  19 &  0.457 &  14.555 &  20 &  1.768 &    12.670 &    15 &     115 \\
+$WR_2(x+y+4=z)$     &  24 &  23 &  0.545 &  13.652 &  24 &  1.541 &    17.478 &    15 &     115 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ==========================================================================
+\section{Related Work and Threats to Validity}
+\label{sec:related}
+
+Table~\ref{tab:related-matrix} positions Noether v3.0 honestly against five
+established tool families. Each family decisively outperforms Noether in its
+core specialty; Noether's contribution is solely their offline,
+zero-dependency integration under a minimal independent certificate verifier.
+
+\begin{table}[htbp]
+\centering
+\caption{Honest complementary positioning matrix (zero strawmen).}
+\label{tab:related-matrix}
+\footnotesize
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.22\textwidth}>{\raggedright\arraybackslash}p{0.35\textwidth}>{\raggedright\arraybackslash}p{0.35\textwidth}@{}}
+\toprule
+Family (Systems) & Decisively Beats Noether & Complementary Gap Noether Bridges \\
+\midrule
+\textbf{Proof Assistants} (Lean~4~\cite{demoura2021lean4}+Mathlib4~\cite{mathlib2020}, Coq/Rocq, Isabelle/HOL~\cite{nipkow2002isabelle}) &
+Full dependent/HOL foundations, massive curated libraries, machine-checked metatheory, and tactic ecosystems. &
+Zero-setup single static binary uniting SI units, exact/interval numerics, CAS, SAT/SMT, PDE/quantum, and executable evidence checks without proof-engineering overhead. \\[4pt]
+\textbf{SAT / DRAT} (CaDiCaL \& Kissat~\cite{biere2024cadical}, DRAT-trim~\cite{wetzler2014drattrim}, \texttt{cake\_lpr}~\cite{tan2021cakelpr}) &
+Industrial C/C++ speed, inprocessing/PR rules, and CakeML binary-verified proof checking (\texttt{cake\_lpr}). &
+Native high-level encoders producing unified CnC+RUP/DRAT proofs exportable to \texttt{drat-trim}/\texttt{cake\_lpr} alongside zero-dep Go \texttt{bin/noether-verify}. \\[4pt]
+\textbf{SMT \& Verifiers} (Z3~\cite{demoura2008z3}, cvc5~\cite{barbosa2022cvc5}, Dafny~\cite{leino2010dafny}, F*~\cite{swamy2016fstar}, LiquidHaskell~\cite{vazou2014liquidhaskell}) &
+Mature multi-theory SMT completeness, quantifier/array/BV engines, and full program/refinement verification. &
+Embedded DPLL(T) coupled directly to CAS, Gr\"obner, interval, and SI checks under one minimal certificate verifier (explicitly \emph{not} full-language verification). \\[4pt]
+\textbf{CAS \& Certified Numerics} (SageMath, SymPy~\cite{meurer2017sympy}, FLINT/Arb~\cite{johansson2017arb}, MPFI~\cite{revol2005mpfi}) &
+Broad symbolic and number-theory depth, optimized arbitrary-precision MPFR/ball arithmetic with strict outward rounding. &
+Integrated evidence-producing workflow linking exact/interval checks, symbolic ideals, and clausal proofs in one offline binary. \\[4pt]
+\textbf{AI-for-Math Loops} (AlphaProof~\cite{hubert2025alphaproof}, FunSearch~\cite{romeraparedes2024funsearch}, AlphaEvolve~\cite{novikov2025alphaevolve}, DSP~\cite{jiang2023dsp}, LLM-Modulo~\cite{kambhampati2024llmmodulo}) &
+Frontier RL/LLM search scale and full formalization (AlphaProof $\to$ Lean~4; DSP $\to$ Isabelle). &
+Lightweight sandboxed JSON conjecture--verify bridge (\texttt{internal/aibridge}) returning TCB-checked \texttt{cert\_valid}, counterexamples, and repair hints to any proposer. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Threats to validity.}
+\begin{enumerate}
+  \item \textbf{Absent external cross-checkers and LaTeX toolchain:} On the
+    build host, \texttt{cadical}, \texttt{kissat}, \texttt{minisat},
+    \texttt{drat-trim}, \texttt{cake\_lpr}, \texttt{z3}, \texttt{cvc5}, and
+    \texttt{pdflatex}/\texttt{xelatex}/\texttt{latexmk} were all absent.
+    External proof cross-checking of our exported \texttt{.cnf}/\texttt{.drat}
+    files and baseline solver comparisons remain for reproduction hosts with
+    those tools installed.
+  \item \textbf{Verification overhead on unpruned \texttt{raw} proofs:}
+    Because \texttt{raw} DRAT proofs for the hardest Track A boundary cases
+    reach 198,636 RUP clauses (10.25\,MB), checking \texttt{wr3\_1\_4\_5\_n55}
+    in pure Go takes 414.111\,s versus 3.558\,s to solve. Proof trimming or
+    verified external checking (e.g., \texttt{drat-trim} / \texttt{cake\_lpr})
+    would substantially accelerate audit time.
+  \item \textbf{Single-host timing sensitivity:} Benchmark wall times come
+    from a single 4-vCPU virtualized host; sub-millisecond entries exhibit
+    scheduling noise, which is why aggregate and geometric-mean speedups are
+    reported together.
+  \item \textbf{Finite empirical range:} Equation~\eqref{eq:wr3-conjecture}
+    is verified solely for $c \in \{1,\dots,10\}$ and must not be cited as a
+    theorem for general $c$.
+\end{enumerate}
+
+% ==========================================================================
+\section{Artifact Availability and Reproduction}
+\label{sec:artifact}
+
+All binaries, benchmarks, proof artifacts, and verification logs live inside
+\texttt{/home/antigravity/noether/}. The single-command reproduction harness
+\texttt{scripts/reproduce\_paper.sh} executed six checks and wrote
+\texttt{discoveries/verify\_report.txt} (timestamp
+\texttt{2026-12-20T21:02:37Z}, overall result \textbf{PASS}, 6 passed, 0
+failed, exit 0):
+\begin{enumerate}
+  \item \texttt{deps+static-build} (0.90\,s): zero external deps;
+    \texttt{CGO\_ENABLED=0} build;
+    \texttt{bin/noether-verify} SHA-256 prefix \texttt{756b27caa0d8efe2}.
+  \item \texttt{tcb-purity+fuzz} (11.09\,s): all 6 TCB purity and fuzz tests
+    passed.
+  \item \texttt{sat-cnc-benchmarks} (0.55\,s): validated existing
+    \texttt{benchmarks/results.json} (138 records; rerun skipped via
+    \texttt{skip-bench}).
+  \item \texttt{ai-conjecture-demo} (1.50\,s):
+    \texttt{scripts/ai\_conjecture\_demo.sh} and Demo~14 run/verify passed.
+  \item \texttt{discovery-verify} (111.66\,s): single-pass
+    \texttt{bin/noether-verify} checked 84/84 entries (168/168 TCB checks,
+    252 files, 0 orphans).
+  \item \texttt{write-verify-report}: wrote
+    \texttt{discoveries/verify\_report.txt}.
+\end{enumerate}
+
+Artifact sizes reported by \texttt{verify\_report.txt}:
+\texttt{bin/noether} (14\,M), \texttt{bin/noether-verify} (4.5\,M),
+\texttt{benchmarks/} (1.5\,M; \texttt{results.json} 92\,K), and
+\texttt{discoveries/} (222\,M; \texttt{results.json} 64\,K;
+\texttt{proofs/track\_a/} 154\,M, \texttt{proofs/track\_b/} 63\,M,
+\texttt{proofs/track\_c/} 5.0\,M).
+
+On a machine where external SAT/DRAT verifiers are installed, every exported
+UNSAT proof pair can be independently cross-checked without trusting any Go
+code:
+\begin{lstlisting}[language=json]
+cadical <inst.cnf> <proof.drat>              # optional baseline timing
+drat-trim <inst.cnf> <proof.drat> -f         # forward/backward UNSAT check
+drat-trim <inst.cnf> <proof.drat> -L out.lpr # convert to LPR for CakeML
+cake_lpr <inst.cnf> out.lpr                  # binary-verified proof audit
+\end{lstlisting}
+
+% ==========================================================================
+\begin{thebibliography}{99}
+
+\bibitem{demoura2021lean4}
+L.~de~Moura and S.~Ullrich.
+\newblock The {Lean~4} theorem prover and programming language.
+\newblock In \emph{Proc.\ CADE-28}, 2021.
+
+\bibitem{mathlib2020}
+The mathlib Community.
+\newblock The {Lean} mathematical library.
+\newblock In \emph{Proc.\ CPP}, 2020.
+
+\bibitem{nipkow2002isabelle}
+T.~Nipkow, L.~C. Paulson, and M.~Wenzel.
+\newblock \emph{{Isabelle/HOL}: A Proof Assistant for Higher-Order Logic}.
+\newblock LNCS 2283, Springer, 2002.
+
+\bibitem{wetzler2014drattrim}
+N.~Wetzler, M.~J.~H. Heule, and W.~A. Hunt~Jr.
+\newblock {DRAT-trim}: Efficient checking and trimming using expressive clausal
+  proofs.
+\newblock In \emph{Proc.\ SAT}, 2014.
+
+\bibitem{tan2021cakelpr}
+Y.~K. Tan, M.~J.~H. Heule, and M.~O. Myreen.
+\newblock \texttt{cake\_lpr}: Verified propagation redundancy checking in
+  {CakeML}.
+\newblock In \emph{Proc.\ TACAS}, 2021 (ext.\ \emph{STTT}, 2023).
+
+\bibitem{biere2024cadical}
+A.~Biere et~al.
+\newblock {CaDiCaL}, {Gimsatul}, {IsaSAT} and {Kissat} entering the {SAT}
+  {Competition} 2024.
+\newblock In \emph{Proc.\ SAT Competition}, 2024.
+
+\bibitem{demoura2008z3}
+L.~de~Moura and N.~Bj{\o}rner.
+\newblock {Z3}: An efficient {SMT} solver.
+\newblock In \emph{Proc.\ TACAS}, 2008.
+
+\bibitem{barbosa2022cvc5}
+H.~Barbosa et~al.
+\newblock {cvc5}: A versatile and industrial-strength {SMT} solver.
+\newblock In \emph{Proc.\ TACAS}, 2022.
+
+\bibitem{leino2010dafny}
+K.~R.~M. Leino.
+\newblock Dafny: An automatic program verifier for functional correctness.
+\newblock In \emph{Proc.\ LPAR-16}, 2010.
+
+\bibitem{swamy2016fstar}
+N.~Swamy et~al.
+\newblock Dependent types and multi-monadic effects in {F*}.
+\newblock In \emph{Proc.\ POPL}, 2016.
+
+\bibitem{vazou2014liquidhaskell}
+N.~Vazou, E.~L. Seidel, and R.~Jhala.
+\newblock {LiquidHaskell}: Experience with refinement types in the real world.
+\newblock In \emph{Proc.\ Haskell Symposium}, 2014.
+
+\bibitem{meurer2017sympy}
+A.~Meurer et~al.
+\newblock {SymPy}: Symbolic computing in {Python}.
+\newblock \emph{PeerJ Computer Science}, 3:e103, 2017.
+
+\bibitem{johansson2017arb}
+F.~Johansson.
+\newblock Arb: Efficient arbitrary-precision midpoint-radius interval arithmetic.
+\newblock \emph{IEEE Trans.\ Comput.}, 66(8), 2017.
+
+\bibitem{revol2005mpfi}
+N.~Revol and F.~Rouillier.
+\newblock Motivations for an arbitrary precision interval arithmetic and the
+  {MPFI} library.
+\newblock \emph{Reliable Computing}, 11(4), 2005.
+
+\bibitem{romeraparedes2024funsearch}
+B.~Romera-Paredes et~al.
+\newblock Mathematical discoveries from program search with large language
+  models.
+\newblock \emph{Nature}, 625, 2024.
+
+\bibitem{hubert2025alphaproof}
+T.~Hubert et~al.
+\newblock Olympiad-level formal mathematical reasoning with reinforcement
+  learning.
+\newblock \emph{Nature}, 651, 2025.
+
+\bibitem{novikov2025alphaevolve}
+A.~Novikov et~al.
+\newblock {AlphaEvolve}: A coding agent for scientific and algorithmic
+  discovery.
+\newblock \emph{arXiv:2506.13131}, 2025.
+
+\bibitem{jiang2023dsp}
+A.~Q. Jiang et~al.
+\newblock Draft, Sketch, and Prove: Guiding formal theorem provers with
+  informal proofs.
+\newblock In \emph{Proc.\ ICLR}, 2023.
+
+\bibitem{kambhampati2024llmmodulo}
+S.~Kambhampati et~al.
+\newblock Position: {LLMs} can't plan, but can help planning in {LLM-Modulo}
+  frameworks.
+\newblock In \emph{Proc.\ ICML}, 2024.
+
+\end{thebibliography}
+
+\end{document}

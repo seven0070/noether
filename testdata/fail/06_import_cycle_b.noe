@@ -1,0 +1,5 @@
+// Negative soundness test: mutual import cycle (b -> a -> b).
+// Expected: E_IMPORT_CYCLE, exit 1.
+import "./06_import_cycle_a.noe" as a
+
+pub let b: Int = 2

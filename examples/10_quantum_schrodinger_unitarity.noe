@@ -1,0 +1,218 @@
+// Demo 10: Quantum Operator Algebra, Heisenberg-Robertson Uncertainty & 1D Schrödinger Unitarity
+// Part A: Exact ComplexRat Pauli algebra, commutator, Kronecker product, expectation & Heisenberg (PROVED).
+// Part B: Certified outward-rounded ComplexIV Heisenberg check (CERTIFIED) + explicit ComplexFloat (CHECKED).
+// Part C: 1D TDSE evolution via Strang Split-Step Fourier (periodic) and Crank-Nicolson (Dirichlet barrier),
+//         monitoring norm, unitarity, and energy drift, with SVG export of |psi(x, T)|^2.
+
+// ---------------------------------------------------------------------------
+// Part A: Exact ComplexRat Pauli Matrices & Heisenberg-Robertson (PROVED)
+// ---------------------------------------------------------------------------
+let sx = pauli_x()
+let sy = pauli_y()
+let sz = pauli_z()
+
+let hx = is_hermitian(sx)
+let hy = is_hermitian(sy)
+let hz = is_hermitian(sz)
+let ux = is_unitary(sx)
+let uy = is_unitary(sy)
+let uz = is_unitary(sz)
+
+println("Part A — Exact ComplexRat Pauli checks:")
+println("  is_hermitian(X/Y/Z):", hx.status, hy.status, hz.status)
+println("  is_unitary(X/Y/Z):  ", ux.status, uy.status, uz.status)
+
+assert(hx.ok && hx.status == PROVED && verify_cert(hx.cert), "pauli_x must be PROVED Hermitian")
+assert(hy.ok && hy.status == PROVED && verify_cert(hy.cert), "pauli_y must be PROVED Hermitian")
+assert(hz.ok && hz.status == PROVED && verify_cert(hz.cert), "pauli_z must be PROVED Hermitian")
+assert(ux.ok && ux.status == PROVED && verify_cert(ux.cert), "pauli_x must be PROVED unitary")
+assert(uy.ok && uy.status == PROVED && verify_cert(uy.cert), "pauli_y must be PROVED unitary")
+assert(uz.ok && uz.status == PROVED && verify_cert(uz.cert), "pauli_z must be PROVED unitary")
+
+// Verify exact canonical commutator [sx, sy] = 2i * sz = [[2i, 0], [0, -2i]].
+let c_xy = commutator(sx, sy)
+assert_eq(c_re(c_xy[0][0]), rat(0, 1), "[sx, sy][0][0] real part must be 0")
+assert_eq(c_im(c_xy[0][0]), rat(2, 1), "[sx, sy][0][0] imag part must be 2")
+assert_eq(c_re(c_xy[0][1]), rat(0, 1), "[sx, sy][0][1] real part must be 0")
+assert_eq(c_im(c_xy[0][1]), rat(0, 1), "[sx, sy][0][1] imag part must be 0")
+assert_eq(c_re(c_xy[1][0]), rat(0, 1), "[sx, sy][1][0] real part must be 0")
+assert_eq(c_im(c_xy[1][0]), rat(0, 1), "[sx, sy][1][0] imag part must be 0")
+assert_eq(c_re(c_xy[1][1]), rat(0, 1), "[sx, sy][1][1] real part must be 0")
+assert_eq(c_im(c_xy[1][1]), rat(-2, 1), "[sx, sy][1][1] imag part must be -2")
+println("  [sx, sy] == 2i * sz verified exactly over Q[i]")
+
+// Two-qubit Kronecker product X ⊗ Z (4x4, Hermitian and Unitary).
+let xz = kron(sx, sz)
+assert_eq(len(xz), 4, "kron(sx, sz) must have 4 rows")
+assert_eq(len(xz[0]), 4, "kron(sx, sz) must have 4 cols")
+let hxz = is_hermitian(xz)
+let uxz = is_unitary(xz)
+assert(hxz.ok && hxz.status == PROVED && verify_cert(hxz.cert), "kron(sx, sz) must be PROVED Hermitian")
+assert(uxz.ok && uxz.status == PROVED && verify_cert(uxz.cert), "kron(sx, sz) must be PROVED unitary")
+println("  kron(sx, sz): 4x4 Hermitian =", hxz.status, "| Unitary =", uxz.status)
+
+// Spin-up state |0> = [1, 0].
+let ket0 = [complex(1, 0), complex(0, 0)]
+let exp_z = expect(ket0, sz)
+let exp_x = expect(ket0, sx)
+assert_eq(c_re(exp_z), rat(1, 1), "<0|sz|0> real part must be 1")
+assert_eq(c_im(exp_z), rat(0, 1), "<0|sz|0> imag part must be 0")
+assert_eq(c_re(exp_x), rat(0, 1), "<0|sx|0> real part must be 0")
+assert_eq(c_im(exp_x), rat(0, 1), "<0|sx|0> imag part must be 0")
+println("  <0|sz|0> =", exp_z, "| <0|sx|0> =", exp_x)
+
+// Exact tight Heisenberg-Robertson bound on |0>: Var(X)*Var(Y) = 1 == (1/4)|<[X,Y]>|^2.
+let h_rat = heisenberg_check(ket0, sx, sy)
+println("  Heisenberg (ComplexRat): ok =", h_rat.ok, "| tight =", h_rat.tight, "| status =", h_rat.status, "| cert valid =", verify_cert(h_rat.cert))
+assert(h_rat.ok, "ComplexRat Heisenberg check must pass")
+assert(h_rat.tight, "Heisenberg bound on |0> for (X, Y) must be tight")
+assert_eq(h_rat.status, PROVED, "ComplexRat Heisenberg check must be PROVED")
+assert(verify_cert(h_rat.cert), "ComplexRat Heisenberg cert must verify in kernel")
+
+// ---------------------------------------------------------------------------
+// Part B: Certified ComplexIV (CERTIFIED) & Explicit ComplexFloat (CHECKED)
+// ---------------------------------------------------------------------------
+println("Part B — Interval-certified and Float64 Heisenberg checks:")
+let iv0 = interval(0, 0, 256)
+let iv1 = interval(1, 1, 256)
+let ivm1 = interval(-1, -1, 256)
+
+let sx_iv = [[complex_iv(iv0, iv0), complex_iv(iv1, iv0)], [complex_iv(iv1, iv0), complex_iv(iv0, iv0)]]
+let sy_iv = [[complex_iv(iv0, iv0), complex_iv(iv0, ivm1)], [complex_iv(iv0, iv1), complex_iv(iv0, iv0)]]
+let ket0_iv = [complex_iv(iv1, iv0), complex_iv(iv0, iv0)]
+
+let h_iv = heisenberg_check(ket0_iv, sx_iv, sy_iv)
+println("  Heisenberg (ComplexIV):  ok =", h_iv.ok, "| tight =", h_iv.tight, "| status =", h_iv.status, "| cert valid =", verify_cert(h_iv.cert))
+assert(h_iv.ok, "ComplexIV Heisenberg check must pass")
+assert(h_iv.tight, "ComplexIV Heisenberg bound on |0> must be tight")
+assert_eq(h_iv.status, CERTIFIED, "ComplexIV Heisenberg check must be CERTIFIED")
+assert(verify_cert(h_iv.cert), "ComplexIV Heisenberg cert must verify in kernel")
+
+let sx_f64 = [[complex_f64(0.0f, 0.0f), complex_f64(1.0f, 0.0f)], [complex_f64(1.0f, 0.0f), complex_f64(0.0f, 0.0f)]]
+let sy_f64 = [[complex_f64(0.0f, 0.0f), complex_f64(0.0f, -1.0f)], [complex_f64(0.0f, 1.0f), complex_f64(0.0f, 0.0f)]]
+let ket0_f64 = [complex_f64(1.0f, 0.0f), complex_f64(0.0f, 0.0f)]
+
+let h_f64 = heisenberg_check(ket0_f64, sx_f64, sy_f64)
+println("  Heisenberg (ComplexF64): ok =", h_f64.ok, "| tight =", h_f64.tight, "| status =", h_f64.status, "| cert valid =", verify_cert(h_f64.cert))
+assert(h_f64.ok, "ComplexFloat Heisenberg check must pass")
+assert_eq(h_f64.status, CHECKED, "ComplexFloat Heisenberg check must stay CHECKED (never PROVED/CERTIFIED)")
+assert(verify_cert(h_f64.cert), "ComplexFloat Heisenberg cert must verify in kernel")
+
+// ---------------------------------------------------------------------------
+// Part C: 1D Schrödinger Wavepacket Evolution (Split-Step Fourier & CN)
+// ---------------------------------------------------------------------------
+fn periodic_dist(x: Float, x0: Float, domain_l: Float) -> Float {
+  let mut d = x - x0
+  if d > 0.5f * domain_l {
+    d = d - domain_l
+  } else {
+    if d < -0.5f * domain_l {
+      d = d + domain_l
+    }
+  }
+  return d
+}
+
+// C1: Periodic free Gaussian wavepacket via Strang Split-Step Fourier (n=256, steps=200).
+let ss_n = 256
+let ss_l = 40.0f
+let ss_dx = ss_l / to_float(ss_n)
+let ss_x0 = 12.0f
+let ss_sigma = 1.5f
+let ss_k0 = 2.0f
+
+let mut ss_norm_sq = 0.0f
+let mut i = 0
+while i < ss_n {
+  let x = to_float(i) * ss_dx
+  let d = periodic_dist(x, ss_x0, ss_l)
+  let env = exp(-d * d / (2.0f * ss_sigma * ss_sigma))
+  ss_norm_sq = ss_norm_sq + env * env
+  i = i + 1
+}
+let ss_scale = 1.0f / sqrt(ss_dx * ss_norm_sq)
+
+let ss_v = map(range(0, ss_n), |j: Int| 0.0f)
+let ss_psi0 = map(range(0, ss_n), |j: Int| {
+  let x = to_float(j) * ss_dx
+  let d = periodic_dist(x, ss_x0, ss_l)
+  let env = exp(-d * d / (2.0f * ss_sigma * ss_sigma)) * ss_scale
+  let ph = ss_k0 * x
+  complex_f64(env * cos(ph), env * sin(ph))
+})
+
+let ss = schrodinger_split_step(#{ n: ss_n, l: ss_l, mass: 1.0f, hbar: 1.0f, dt: 0.02f, steps: 200, v: ss_v, psi0: ss_psi0, tol: 1e-10f })
+
+println("Part C1 — Split-Step Fourier (free Gaussian, n=256, steps=200):")
+println("  status:", ss.status, "| steps:", ss.steps)
+println("  max_norm_err:", ss.max_norm_err, "| unitarity_err:", ss.unitarity_err)
+println("  energy0:", ss.energy0, "| max_energy_drift:", ss.max_energy_drift)
+println("  mean_x:", ss.mean_x, "| cert valid:", verify_cert(ss.cert))
+
+assert_eq(ss.status, CHECKED, "Split-Step float64 solver must report CHECKED")
+assert_eq(ss.steps, 200, "Split-Step must run 200 steps")
+assert(ss.max_norm_err < 1e-10f, "Split-Step max_norm_err must stay < 1e-10")
+assert(ss.unitarity_err < 1e-10f, "Split-Step unitarity_err must stay < 1e-10")
+assert(ss.max_energy_drift < 1e-9f, "Split-Step max_energy_drift must stay < 1e-9")
+assert(ss.mean_x > 18.0f && ss.mean_x < 22.0f, "Free wavepacket <x>(T) should move near 20.0")
+assert(verify_cert(ss.cert), "Split-Step monitor cert must verify in kernel")
+
+// C2: Dirichlet barrier scattering via Crank-Nicolson (n=401, steps=200).
+let cn_n = 401
+let cn_l = 40.0f
+let cn_dx = cn_l / to_float(cn_n - 1)
+let cn_x0 = 12.0f
+let cn_sigma = 1.2f
+let cn_k0 = 3.0f
+
+let mut cn_norm_sq = 0.0f
+let mut k = 1
+while k < cn_n - 1 {
+  let x = to_float(k) * cn_dx
+  let d = x - cn_x0
+  let env = exp(-d * d / (2.0f * cn_sigma * cn_sigma))
+  cn_norm_sq = cn_norm_sq + env * env
+  k = k + 1
+}
+let cn_scale = 1.0f / sqrt(cn_dx * cn_norm_sq)
+
+let cn_v = map(range(0, cn_n), |j: Int| {
+  let x = to_float(j) * cn_dx
+  if x >= 19.5f && x <= 20.5f {
+    6.0f
+  } else {
+    0.0f
+  }
+})
+let cn_psi0 = map(range(0, cn_n), |j: Int| {
+  if j == 0 || j == cn_n - 1 {
+    complex_f64(0.0f, 0.0f)
+  } else {
+    let x = to_float(j) * cn_dx
+    let d = x - cn_x0
+    let env = exp(-d * d / (2.0f * cn_sigma * cn_sigma)) * cn_scale
+    let ph = cn_k0 * x
+    complex_f64(env * cos(ph), env * sin(ph))
+  }
+})
+
+let cn = schrodinger_cn(#{ n: cn_n, l: cn_l, mass: 1.0f, hbar: 1.0f, dt: 0.01f, steps: 200, v: cn_v, psi0: cn_psi0, tol: 1e-10f })
+
+println("Part C2 — Crank-Nicolson (barrier scattering, n=401, steps=200):")
+println("  status:", cn.status, "| steps:", cn.steps)
+println("  max_norm_err:", cn.max_norm_err, "| unitarity_err:", cn.unitarity_err)
+println("  energy0:", cn.energy0, "| max_energy_drift:", cn.max_energy_drift)
+println("  mean_x:", cn.mean_x, "| cert valid:", verify_cert(cn.cert))
+
+assert_eq(cn.status, CHECKED, "Crank-Nicolson float64 solver must report CHECKED")
+assert_eq(cn.steps, 200, "Crank-Nicolson must run 200 steps")
+assert(cn.max_norm_err < 1e-10f, "Crank-Nicolson max_norm_err must stay < 1e-10")
+assert(cn.unitarity_err < 1e-10f, "Crank-Nicolson unitarity_err must stay < 1e-10")
+assert(cn.max_energy_drift < 1e-9f, "Crank-Nicolson max_energy_drift must stay < 1e-9")
+assert(verify_cert(cn.cert), "Crank-Nicolson monitor cert must verify in kernel")
+
+// Export probability density |psi(x, T)|^2 curve as standalone SVG.
+let svg = plot_curve_svg(#{ title: "1D Schrodinger Barrier Scattering |psi(x, T)|^2 (Crank-Nicolson)", x_label: "x", y_label: "|psi(x, T)|^2", xs: cn.x, ys: cn.prob, width: 800, height: 500 })
+let out_svg = plot_svg("/tmp/noether-certs/10_schrodinger.svg", svg)
+println("Exported probability density SVG:", out_svg)
+assert_eq(out_svg, "/tmp/noether-certs/10_schrodinger.svg", "SVG output path must match")

@@ -1,0 +1,8 @@
+# Compiled binaries (rebuild with `make build` or `go build`)
+/bin/
+
+# Temporary files & test artifacts
+*.tmp
+*.log.tmp
+.DS_Store
+*~

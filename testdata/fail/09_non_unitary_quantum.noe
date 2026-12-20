@@ -1,0 +1,10 @@
+// Negative soundness test: non-unitary 2x2 ComplexRat matrix [[2, 0], [0, 1]].
+// U^dagger * U = [[4, 0], [0, 1]] != I, so is_unitary returns ok = false (REFUTED).
+// Expected: `noether run` exits 1 (assertion failure mentioning E_UNITARY_VIOLATION).
+let m = [
+    [complex(2, 0), complex(0, 0)],
+    [complex(0, 0), complex(1, 0)]
+]
+let res = is_unitary(m)
+assert(res.ok, "E_UNITARY_VIOLATION: matrix is not unitary")
+println("unreachable: non-unitary matrix accepted")

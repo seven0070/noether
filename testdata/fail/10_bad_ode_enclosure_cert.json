@@ -1,0 +1,61 @@
+{
+  "schema": "cert/v2",
+  "lang": "noether",
+  "source_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "generated_at": "2026-12-20T13:00:00Z",
+  "overall_status": "CERTIFIED",
+  "obligations": [
+    {
+      "id": "ode_enclosure_bad_1",
+      "span": {
+        "file": "10_bad_ode_enclosure_cert.json",
+        "line": 1,
+        "col": 1,
+        "end_col": 1
+      },
+      "status": "CERTIFIED",
+      "rule": "OdeEnclosure",
+      "goal": "y' = y, y(0) = 1 on [0, 1/4]",
+      "evidence": {
+        "vars": [
+          "y"
+        ],
+        "rhs": [
+          "y"
+        ],
+        "steps": [
+          {
+            "t0": [
+              "0",
+              "0"
+            ],
+            "t1": [
+              "1/4",
+              "1/4"
+            ],
+            "y_in": [
+              [
+                "1",
+                "1"
+              ]
+            ],
+            "y_hull": [
+              [
+                "1",
+                "3/2"
+              ]
+            ],
+            "y_out": [
+              [
+                "12840254/10000000",
+                "12840255/10000000"
+              ]
+            ],
+            "order": 4
+          }
+        ]
+      }
+    }
+  ],
+  "kernel_digest_sha256": "4318fd900905e6d10186e5800f8e4bb5728360ae111fd8998cf082b0e03b4b6d"
+}

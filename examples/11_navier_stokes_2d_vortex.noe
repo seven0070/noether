@@ -1,0 +1,81 @@
+// Demo 11: 2D Incompressible Navier-Stokes (Vorticity-Streamfunction on [0, 2pi)^2)
+// Combines compile-time SI dimension checks for (omega, psi, nu), a Taylor-Green
+// exact-decay benchmark, a double-shear vortex-merging simulation with RdBu SVG
+// vorticity export, and a 1D heat-equation FTCS stability check. All float64
+// PDE runs are honestly badged CHECKED (never promoted to CERTIFIED/PROVED).
+
+// 1. Compile-time SI dimension checks: [omega] = T^-1, [psi] = [nu] = L^2/T.
+dimension Vorticity = T^(-1)
+dimension Diffusivity = L^2 / T
+let omega_ref: Qty[Vorticity] = 2.0 [1/s]
+let psi_ref: Qty[Diffusivity] = 1.0 [m^2/s]
+let nu_ref: Qty[Diffusivity] = 0.05 [m^2/s]
+let domain_ref: Qty[L] = 1.0 [m]
+let vel_ref: Qty[L/T] = psi_ref / domain_ref
+let omega_from_vel: Qty[Vorticity] = vel_ref / domain_ref
+println("SI dimension checks: omega =", omega_ref, "| psi =", psi_ref, "| nu =", nu_ref, "| u/L =", omega_from_vel)
+
+// 2. Taylor-Green vortex exact decay benchmark (N=32, nu=0.05, dt=0.01, steps=100, RK4).
+//    Exact vorticity: omega(x, y, t) = 2*cos(x)*cos(y)*exp(-2*nu*t).
+let tg = navier_stokes_2d(#{ n: 32, nu: 0.05f, dt: 0.01f, steps: 100, init: "taylor_green", scheme: "rk4" })
+
+println("Navier-Stokes 2D — Taylor-Green (scheme =", tg.scheme, ", n =", tg.n, "):")
+println("  status:", tg.status, "| adv_cfl:", tg.adv_cfl, "| diff_cfl:", tg.diff_cfl)
+println("  max_div:", tg.max_div, "| exact_err:", tg.exact_err, "| dissipation_err:", tg.dissipation_err)
+println("  energy0:", tg.energy0, "| energy_end:", tg.energy_end, "| energy_ratio:", tg.energy_ratio)
+println("  enstrophy0:", tg.enstrophy0, "| enstrophy_end:", tg.enstrophy_end)
+println("  cert valid:", verify_cert(tg.cert))
+
+assert_eq(tg.status, CHECKED, "Taylor-Green NS2D run must report CHECKED")
+assert_eq(tg.n, 32, "Taylor-Green grid size must be 32")
+assert(tg.adv_cfl < 0.5f, "Taylor-Green advective CFL must be < 0.5")
+assert(tg.diff_cfl < 0.25f, "Taylor-Green diffusive CFL must be < 0.25")
+assert(tg.max_div < 1e-12f, "Spectral velocity field must be divergence-free")
+assert(tg.energy_end < tg.energy0, "Viscous Taylor-Green energy must decay")
+assert(tg.energy_ratio > 0.0f && tg.energy_ratio < 1.0f, "Taylor-Green energy ratio must lie in (0, 1)")
+assert(tg.enstrophy_end < tg.enstrophy0, "Taylor-Green enstrophy must decay")
+assert(tg.dissipation_err < 1e-2f, "Energy dissipation identity |dE/dt + 2*nu*Omega| must stay small")
+assert(tg.exact_err < 1e-6f, "Taylor-Green spectral RK4 exact error must be < 1e-6")
+assert(verify_cert(tg.cert), "Taylor-Green PDE monitor cert must verify in kernel")
+
+// 3. Double-shear vortex roll-up & merging (N=64, nu=0.01, dt=0.01, steps=150, RK4).
+let ds = navier_stokes_2d(#{ n: 64, nu: 0.01f, dt: 0.01f, steps: 150, init: "double_shear", scheme: "rk4" })
+
+println("Navier-Stokes 2D — Double-Shear Vortex Merging (scheme =", ds.scheme, ", n =", ds.n, "):")
+println("  status:", ds.status, "| adv_cfl:", ds.adv_cfl, "| diff_cfl:", ds.diff_cfl)
+println("  max_div:", ds.max_div, "| dissipation_err:", ds.dissipation_err)
+println("  energy0:", ds.energy0, "| energy_end:", ds.energy_end, "| energy_ratio:", ds.energy_ratio)
+println("  enstrophy0:", ds.enstrophy0, "| enstrophy_end:", ds.enstrophy_end)
+println("  cert valid:", verify_cert(ds.cert))
+
+assert_eq(ds.status, CHECKED, "Double-shear NS2D run must report CHECKED")
+assert_eq(ds.n, 64, "Double-shear grid size must be 64")
+assert_eq(len(ds.omega), 64 * 64, "Double-shear vorticity field must have N*N entries")
+assert(ds.adv_cfl < 0.5f, "Double-shear advective CFL must be < 0.5")
+assert(ds.diff_cfl < 0.25f, "Double-shear diffusive CFL must be < 0.25")
+assert(ds.max_div < 1e-12f, "Double-shear velocity field must be divergence-free")
+assert(ds.energy_end < ds.energy0, "Double-shear energy must decay under viscosity")
+assert(ds.dissipation_err < 1e-2f, "Double-shear dissipation identity error must stay small")
+assert(verify_cert(ds.cert), "Double-shear PDE monitor cert must verify in kernel")
+
+// Export 2D vorticity field heatmap using diverging RdBu palette.
+let vortex_svg = plot_heatmap_svg(#{ title: "2D Navier-Stokes Double-Shear Vorticity omega(x, y, T)", rows: ds.n, cols: ds.n, data: ds.omega, palette: "rdbu", width: 640, height: 560 })
+let out_svg = plot_svg("/tmp/noether-certs/11_vortex.svg", vortex_svg)
+println("Exported vorticity heatmap SVG:", out_svg)
+assert_eq(out_svg, "/tmp/noether-certs/11_vortex.svg", "SVG output path must match")
+
+// 4. Quick 1D Heat Equation FTCS stability & monitor check.
+let pi_f = midpoint(iv_pi())
+let heat_n = 65
+let heat_dx = pi_f / to_float(heat_n - 1)
+let heat_u0 = map(range(0, heat_n), |i: Int| sin(to_float(i) * heat_dx))
+
+let heat = pde_heat_1d(#{ u0: heat_u0, l: pi_f, alpha: 0.2f, dt: 0.005f, steps: 200, scheme: "ftcs", bc_left: 0.0f, bc_right: 0.0f, periodic: false })
+
+println("Heat 1D — FTCS (n=65, alpha=0.2, dt=0.005, steps=200):")
+println("  status:", heat.status, "| scheme:", heat.scheme, "| cfl:", heat.cfl, "/", heat.cfl_limit)
+println("  cert valid:", verify_cert(heat.cert))
+
+assert_eq(heat.status, CHECKED, "1D heat FTCS run must report CHECKED")
+assert(heat.cfl <= heat.cfl_limit, "1D heat FTCS CFL must remain within limit")
+assert(verify_cert(heat.cert), "1D heat PDE monitor cert must verify in kernel")

@@ -1,0 +1,35 @@
+{
+  "schema": "cert/v2",
+  "lang": "noether",
+  "source_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "generated_at": "2026-12-20T13:00:00Z",
+  "overall_status": "PROVED",
+  "obligations": [
+    {
+      "id": "grobner_ideal_tampered_1",
+      "span": {
+        "file": "07_tampered_grobner_cert.json",
+        "line": 1,
+        "col": 1,
+        "end_col": 1
+      },
+      "status": "PROVED",
+      "rule": "GrobnerIdeal",
+      "goal": "x^2 - y^2 in <x - y>",
+      "evidence": {
+        "target": "x^2 - y^2",
+        "gens": [
+          "x - y"
+        ],
+        "cofactors": [
+          "x - y"
+        ],
+        "vars": [
+          "x",
+          "y"
+        ]
+      }
+    }
+  ],
+  "kernel_digest_sha256": "8974f79adfddd7cfdc8e8fe5f09935e937538f5af0ec29ed4eed24328989b03a"
+}

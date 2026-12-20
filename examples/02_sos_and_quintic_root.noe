@@ -1,0 +1,43 @@
+// Demo 02: Exact Q-SOS Positivity Proof & Certified Quintic Root Isolation
+// Combines kernel-verified rational Sum-of-Squares certificates (PROVED) with
+// outward-rounded Interval Newton / bisection root enclosures (CERTIFIED).
+
+// 1. Algebraic identity theorem discharged by exact multivariate polynomial equality.
+theorem sq_diff(a: Rat, b: Rat) { (a + b) * (a - b) == a^2 - b^2 } by poly
+
+// 2. Exact Q-SOS proof:
+//    x^4 - x^3 + x^2 - x + 1 = (x^2 - x/2)^2 + (3/4)*(x - 2/3)^2 + 2/3 >= 2/3
+sym x
+let p = x^4 - x^3 + x^2 - x + 1
+let q1 = x^2 - rat(1, 2) * x
+let q2 = x - rat(2, 3)
+let terms = [(rat(1, 1), q1), (rat(3, 4), q2)]
+let lower = rat(2, 3)
+
+let expanded = rat(1, 1) * q1^2 + rat(3, 4) * q2^2 + lower
+let eq_chk = poly_eq(p, expanded)
+println("SOS expansion identity status:", eq_chk.status)
+assert_eq(eq_chk.status, PROVED, "SOS algebraic expansion must equal p")
+assert(verify_cert(eq_chk.cert), "poly_eq certificate must verify")
+
+let sos = verify_sos(p, terms, lower)
+println("SOS positivity proof (p >= 2/3):")
+println("  status:", sos.status)
+println("  cert valid:", verify_cert(sos.cert))
+assert_eq(sos.status, PROVED, "exact Q-SOS certificate must be PROVED")
+assert(verify_cert(sos.cert), "verify_sos certificate must verify in kernel")
+
+// 3. Certified outward-rounded root isolation for the bring-radical quintic x^5 - x - 1 = 0.
+let f = x^5 - x - 1
+let tol = rat(1, 1000000000000)
+let root_res = bisect_root(f, x, 1, 2, tol)
+println("Quintic root (x^5 - x - 1 = 0 on [1, 2]):")
+println("  status:", root_res.status)
+println("  lo:", lo(root_res.root))
+println("  hi:", hi(root_res.root))
+println("  width:", root_res.width)
+println("  iters:", root_res.iters)
+println("  cert valid:", verify_cert(root_res.cert))
+assert_eq(root_res.status, CERTIFIED, "outward-rounded root enclosure must be CERTIFIED")
+assert(verify_cert(root_res.cert), "bisect_root certificate must verify in kernel")
+assert(root_res.width < 1e-12f, "root enclosure width must be < 1e-12")

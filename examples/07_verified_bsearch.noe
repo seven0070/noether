@@ -1,0 +1,52 @@
+// Demo 07: Verified Half-Open Binary Search [lo, hi) with Step Metering
+// Uses requires/invariant/decreases clauses, overflow-free midpoint calculation,
+// and runtime step metering to confirm iters <= ilog2(len(a)) + 1.
+
+type SearchResult = { index: Int, iters: Int, work_steps: Int }
+
+fn bsearch(a: List[Int], target: Int) -> SearchResult
+  requires sorted(a)
+{
+  let s0 = steps()
+  let mut lo = 0
+  let mut hi = len(a)
+  let mut iters = 0
+
+  while lo < hi
+    invariant lo >= 0 && hi <= len(a) && lo <= hi
+    decreases hi - lo
+  {
+    let mid = lo + idiv(hi - lo, 2)
+    iters = iters + 1
+    let v = a[mid]
+    if v == target {
+      let s1 = steps()
+      return SearchResult { index: mid, iters: iters, work_steps: s1 - s0 }
+    } else if v < target {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+
+  let s1 = steps()
+  return SearchResult { index: -1, iters: iters, work_steps: s1 - s0 }
+}
+
+let data = [2, 5, 8, 12, 16, 23, 38, 56, 72, 91, 104, 129, 144, 169, 196, 225]
+let bound = ilog2(len(data)) + 1
+println("Sorted list length:", len(data), "max iteration bound (ilog2(n)+1):", bound)
+
+let targets = [2, 23, 129, 225, 1, 50, 300]
+let expected = [0, 5, 11, 15, -1, -1, -1]
+
+let mut i = 0
+while i < len(targets) {
+  let t = targets[i]
+  let exp_idx = expected[i]
+  let r = bsearch(data, t)
+  println("  target:", t, "-> index:", r.index, "| iters:", r.iters, "| steps:", r.work_steps)
+  assert_eq(r.index, exp_idx, "binary search returned wrong index")
+  assert(r.iters <= bound, "binary search exceeded ilog2(n) + 1 iterations")
+  i = i + 1
+}

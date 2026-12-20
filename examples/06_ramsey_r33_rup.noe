@@ -1,0 +1,38 @@
+// Demo 06: Ramsey Number R(3, 3) = 6 via CDCL SAT & Independent RUP Verification
+// Proves K_5 has a valid 2-coloring without monochromatic K_3 (PROVED / SatModel)
+// and refutes any such 2-coloring of K_6 (REFUTED / SatUnsatRup verified by TCB).
+
+// 1. Lower bound: R(3, 3) > 5 (SAT witness, C_5 coloring).
+let r5 = ramsey_cnf(5, 3, 3)
+let s5 = solve_cnf(r5.num_vars, r5.clauses)
+println("R(3,3) on K_5 (vars:", r5.num_vars, "clauses:", r5.num_clauses, ")")
+println("  sat:", s5.sat, "status:", s5.status)
+println("  decisions:", s5.decisions, "conflicts:", s5.conflicts)
+println("  cert valid:", verify_cert(s5.cert))
+assert(s5.sat, "K_5 must admit a triangle-free 2-coloring")
+assert_eq(s5.status, PROVED, "verified SAT model must have status PROVED")
+assert(verify_cert(s5.cert), "SatModel certificate must verify in kernel")
+
+// 2. Upper bound: R(3, 3) <= 6 (UNSAT + independent RUP proof trace).
+let r6 = ramsey_cnf(6, 3, 3)
+let s6 = solve_cnf(r6.num_vars, r6.clauses)
+println("R(3,3) on K_6 (vars:", r6.num_vars, "clauses:", r6.num_clauses, ")")
+println("  sat:", s6.sat, "status:", s6.status)
+println("  decisions:", s6.decisions, "conflicts:", s6.conflicts, "rup_clauses:", s6.rup_clauses)
+println("  cert valid:", verify_cert(s6.cert))
+assert(!s6.sat, "K_6 cannot be 2-colored without a monochromatic triangle")
+assert_eq(s6.status, REFUTED, "verified UNSAT RUP trace must have status REFUTED")
+assert(s6.rup_clauses > 0, "UNSAT proof must emit at least one RUP clause")
+assert(verify_cert(s6.cert), "SatUnsatRup certificate must verify in kernel")
+
+// 3. Native solve sat { ... } block example.
+let toy = solve sat {
+  vars a, b;
+  (a || b) && (!a || b) && (a || !b)
+}
+println("Native solve sat:")
+println("  sat:", toy.sat, "status:", toy.status, "model:", toy.model)
+println("  cert valid:", verify_cert(toy.cert))
+assert(toy.sat, "toy formula is satisfiable by a=true, b=true")
+assert_eq(toy.status, PROVED, "verified native SAT witness must be PROVED")
+assert(verify_cert(toy.cert), "toy SAT certificate must verify in kernel")

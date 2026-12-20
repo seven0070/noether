@@ -1,0 +1,6 @@
+// Negative soundness test: silent Float -> Rat assignment and uncertified Interval + Float operation.
+// Expected: static error E_TYPE_MISMATCH / E_PROMO_UNCERTIFIED, exit 1.
+let r: Rat = 3.14f
+let iv: Interval = interval(1, 2)
+let bad = iv + 3.14f
+println(r, bad)

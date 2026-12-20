@@ -1,0 +1,90 @@
+// Demo 14: Deterministic AI Conjecture-and-Verify Discovery Loop
+// Demonstrates how an untrusted proposer cycles through algebraic, dimensional,
+// SOS, combinatorial, and bounded frontier checks strictly gated by the TCB kernel:
+//   Step 1: False algebraic conjecture   -> REFUTED with concrete witness
+//   Step 2: Repaired algebraic identity  -> PROVED + verify_cert
+//   Step 3: Dimensional & exact Q-SOS    -> PROVED + verify_cert
+//   Step 4: Ramsey R(3,3) bounds         -> K_5 PROVED (SAT), K_6 REFUTED (UNSAT/RUP)
+//   Step 5: Collatz finite exhaustion    -> BOUNDED (never promoted to PROVED)
+
+// Step 1: Candidate false algebraic conjecture (missing cross term 2*x).
+sym x
+let false_lhs = (x + 1)^2
+let false_rhs = x^2 + 1
+let c1 = poly_eq(false_lhs, false_rhs)
+println("Step 1 — false conjecture (x + 1)^2 == x^2 + 1:")
+println("  status:", c1.status, "| residual:", c1.residual, "| witness:", c1.witness)
+println("  cert valid:", verify_cert(c1.cert))
+assert_eq(c1.status, REFUTED, "false algebraic conjecture must be REFUTED")
+assert(len(c1.witness) > 0, "REFUTED poly_eq must provide a concrete witness")
+assert(verify_cert(c1.cert), "Step 1 refutation certificate must verify in kernel")
+
+// Step 2: Repaired algebraic conjecture incorporating the missing 2*x term.
+let fixed_rhs = x^2 + 2 * x + 1
+let c2 = poly_eq(false_lhs, fixed_rhs)
+println("Step 2 — repaired conjecture (x + 1)^2 == x^2 + 2*x + 1:")
+println("  status:", c2.status, "| residual:", c2.residual)
+println("  cert valid:", verify_cert(c2.cert))
+assert_eq(c2.status, PROVED, "repaired algebraic identity must be PROVED")
+assert(verify_cert(c2.cert), "Step 2 proof certificate must verify in kernel")
+
+// Step 3a: Dimensional conjecture check (pendulum T, g, l over exact Q nullspace).
+let dim_chk = buckingham_pi(#{ T: 1.0 [s], g: 9.81 [m/s^2], l: 1.0 [m] })
+println("Step 3a — dimensional check (pendulum T, g, l):")
+println("  rank:", dim_chk.rank, "| num_groups:", dim_chk.num_groups, "| groups:", dim_chk.formatted)
+println("  status:", dim_chk.status, "| cert valid:", verify_cert(dim_chk.cert))
+assert_eq(dim_chk.num_groups, 1, "pendulum yields exactly 1 dimensionless group")
+assert_eq(dim_chk.status, PROVED, "exact Q dimensional nullspace check must be PROVED")
+assert(verify_cert(dim_chk.cert), "Step 3a buckingham_pi certificate must verify in kernel")
+
+// Step 3b: Exact Q-SOS certification:
+//   x^4 - x^3 + x^2 - x + 1 = (x^2 - x/2)^2 + (3/4)*(x - 2/3)^2 + 2/3 >= 2/3
+let p = x^4 - x^3 + x^2 - x + 1
+let q1 = x^2 - rat(1, 2) * x
+let q2 = x - rat(2, 3)
+let sos_terms = [(rat(1, 1), q1), (rat(3, 4), q2)]
+let lower = rat(2, 3)
+let sos = verify_sos(p, sos_terms, lower)
+println("Step 3b — exact Q-SOS proof (x^4 - x^3 + x^2 - x + 1 >= 2/3):")
+println("  status:", sos.status, "| cert valid:", verify_cert(sos.cert))
+assert_eq(sos.status, PROVED, "exact Q-SOS certificate must be PROVED")
+assert(verify_cert(sos.cert), "Step 3b verify_sos certificate must verify in kernel")
+
+// Step 4: Combinatorial conjecture R(3, 3) = 6.
+// Lower bound: R(3, 3) > 5 (triangle-free 2-coloring of K_5 exists -> PROVED SAT).
+let r5 = ramsey_cnf(5, 3, 3)
+let s5 = solve_cnf(r5.num_vars, r5.clauses)
+println("Step 4a — conjecture R(3, 3) > 5 (K_5):")
+println("  sat:", s5.sat, "| status:", s5.status, "| cert valid:", verify_cert(s5.cert))
+assert(s5.sat, "K_5 must admit a triangle-free 2-coloring")
+assert_eq(s5.status, PROVED, "verified K_5 SAT model must be PROVED")
+assert(verify_cert(s5.cert), "Step 4a SatModel certificate must verify in kernel")
+
+// Upper bound: R(3, 3) <= 6 (no triangle-free 2-coloring of K_6 -> REFUTED UNSAT w/ RUP).
+let r6 = ramsey_cnf(6, 3, 3)
+let s6 = solve_cnf(r6.num_vars, r6.clauses)
+println("Step 4b — conjecture R(3, 3) <= 6 (K_6):")
+println("  sat:", s6.sat, "| status:", s6.status, "| rup_clauses:", s6.rup_clauses)
+println("  cert valid:", verify_cert(s6.cert))
+assert(!s6.sat, "K_6 cannot be 2-colored without a monochromatic triangle")
+assert_eq(s6.status, REFUTED, "verified K_6 UNSAT RUP trace must be REFUTED")
+assert(s6.rup_clauses > 0, "K_6 UNSAT proof must emit RUP clauses")
+assert(verify_cert(s6.cert), "Step 4b SatUnsatRup certificate must verify in kernel")
+
+// Step 5: Honest frontier-boundary check — finite exhaustion stays strictly BOUNDED.
+let col = collatz_range(1, 1000)
+println("Step 5 — frontier check collatz_range(1, 1000):")
+println("  max_steps:", col.max_steps, "at n =", col.max_steps_n)
+println("  max_peak:", col.max_peak, "at n =", col.max_peak_n)
+println("  status:", col.status, "| cert valid:", verify_cert(col.cert))
+assert_eq(col.status, BOUNDED, "finite Collatz exhaustion must stay BOUNDED, never PROVED")
+assert(verify_cert(col.cert), "Step 5 collatz_range certificate must verify in kernel")
+
+println("Summary — AI conjecture-and-verify statuses:")
+println("  false (x+1)^2 == x^2+1:      ", c1.status)
+println("  repaired (x+1)^2 == x^2+2x+1:", c2.status)
+println("  pendulum Buckingham Pi:      ", dim_chk.status)
+println("  Q-SOS p >= 2/3:              ", sos.status)
+println("  R(3,3) > 5 (K_5 SAT):        ", s5.status)
+println("  R(3,3) <= 6 (K_6 UNSAT RUP): ", s6.status)
+println("  Collatz [1, 1000]:           ", col.status)

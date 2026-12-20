@@ -1,0 +1,74 @@
+OK r3_x_1y_z              n=13  SAT   mode=raw             solve_ms=   1.48 verify_ms= 15.10 rup=0      drat_bytes=0        nv=true
+OK r3_x_1y_z              n=14  UNSAT mode=raw             solve_ms=   4.35 verify_ms= 30.82 rup=200    drat_bytes=3736     nv=true
+OK r3_x_2y_z              n=42  SAT   mode=raw             solve_ms=   2.97 verify_ms= 53.68 rup=0      drat_bytes=0        nv=true
+OK r3_x_2y_z              n=43  UNSAT mode=raw             solve_ms=  21.68 verify_ms=141.76 rup=743    drat_bytes=19020    nv=true
+OK r3_x_3y_z              n=93  SAT   mode=raw             solve_ms=   5.16 verify_ms=155.50 rup=0      drat_bytes=0        nv=true
+OK r3_x_3y_z              n=94  UNSAT mode=raw             solve_ms=  33.54 verify_ms=406.07 rup=1732   drat_bytes=53454    nv=true
+OK r3_x_4y_z              n=172 SAT   mode=raw             solve_ms=  17.30 verify_ms=408.85 rup=0      drat_bytes=0        nv=true
+OK r3_x_4y_z              n=173 UNSAT mode=raw             solve_ms=  82.33 verify_ms=1063.82 rup=2950   drat_bytes=104301   nv=true
+OK r3_x_y_3z              n=53  SAT   mode=raw             solve_ms=   3.03 verify_ms= 69.80 rup=0      drat_bytes=0        nv=true
+OK r3_x_y_3z              n=54  UNSAT mode=raw             solve_ms=   9.71 verify_ms= 95.16 rup=154    drat_bytes=3628     nv=true
+OK vdw_2_3_6              n=31  SAT   mode=raw             solve_ms=   7.17 verify_ms= 27.61 rup=0      drat_bytes=0        nv=true
+OK vdw_2_3_6              n=32  UNSAT mode=raw             solve_ms=   7.65 verify_ms= 79.05 rup=432    drat_bytes=11790    nv=true
+OK vdw_2_4_4              n=34  SAT   mode=raw             solve_ms=   2.11 verify_ms= 32.17 rup=0      drat_bytes=0        nv=true
+OK vdw_2_4_4              n=35  UNSAT mode=raw             solve_ms=   4.92 verify_ms= 88.89 rup=538    drat_bytes=14851    nv=true
+OK wr2_shift_0            n=8   SAT   mode=raw             solve_ms=   1.26 verify_ms=  9.45 rup=0      drat_bytes=0        nv=true
+OK wr2_shift_0            n=9   UNSAT mode=raw             solve_ms=   0.86 verify_ms=  7.70 rup=13     drat_bytes=100      nv=true
+OK wr2_shift_1            n=11  SAT   mode=raw             solve_ms=   0.53 verify_ms=  7.40 rup=0      drat_bytes=0        nv=true
+OK wr2_shift_1            n=12  UNSAT mode=raw             solve_ms=   1.96 verify_ms=  8.68 rup=15     drat_bytes=119      nv=true
+OK wr2_shift_2            n=15  SAT   mode=raw             solve_ms=   2.50 verify_ms= 11.20 rup=0      drat_bytes=0        nv=true
+OK wr2_shift_2            n=16  UNSAT mode=raw             solve_ms=   1.37 verify_ms= 11.15 rup=15     drat_bytes=115      nv=true
+OK wr2_shift_3            n=19  SAT   mode=raw             solve_ms=   0.46 verify_ms= 14.55 rup=0      drat_bytes=0        nv=true
+OK wr2_shift_3            n=20  UNSAT mode=raw             solve_ms=   1.77 verify_ms= 12.67 rup=15     drat_bytes=115      nv=true
+OK wr2_shift_4            n=23  SAT   mode=raw             solve_ms=   0.55 verify_ms= 13.65 rup=0      drat_bytes=0        nv=true
+OK wr2_shift_4            n=24  UNSAT mode=raw             solve_ms=   1.54 verify_ms= 17.48 rup=15     drat_bytes=115      nv=true
+wrote 24 discovery entries -> /tmp/noether_disc_c/results.json
+PASS [cert] r3_x_1y_z_n13.cert.json (status=PROVED 3.23ms)
+PASS [model] r3_x_1y_z_n13.model.json (status=SAT 0.33ms)
+PASS [cert] r3_x_1y_z_n14.cert.json (status=REFUTED 9.75ms)
+PASS [drat] r3_x_1y_z_n14.drat (status=UNSAT 1.81ms)
+PASS [cert] r3_x_2y_z_n42.cert.json (status=PROVED 31.06ms)
+PASS [model] r3_x_2y_z_n42.model.json (status=SAT 0.96ms)
+PASS [cert] r3_x_2y_z_n43.cert.json (status=REFUTED 60.89ms)
+PASS [drat] r3_x_2y_z_n43.drat (status=UNSAT 9.73ms)
+PASS [cert] r3_x_3y_z_n93.cert.json (status=PROVED 83.33ms)
+PASS [model] r3_x_3y_z_n93.model.json (status=SAT 2.27ms)
+PASS [cert] r3_x_3y_z_n94.cert.json (status=REFUTED 191.22ms)
+PASS [drat] r3_x_3y_z_n94.drat (status=UNSAT 37.63ms)
+PASS [cert] r3_x_4y_z_n172.cert.json (status=PROVED 240.16ms)
+PASS [model] r3_x_4y_z_n172.model.json (status=SAT 10.27ms)
+PASS [cert] r3_x_4y_z_n173.cert.json (status=REFUTED 420.32ms)
+PASS [drat] r3_x_4y_z_n173.drat (status=UNSAT 107.47ms)
+PASS [cert] r3_x_y_3z_n53.cert.json (status=PROVED 31.31ms)
+PASS [model] r3_x_y_3z_n53.model.json (status=SAT 1.01ms)
+PASS [cert] r3_x_y_3z_n54.cert.json (status=REFUTED 43.79ms)
+PASS [drat] r3_x_y_3z_n54.drat (status=UNSAT 13.69ms)
+PASS [cert] vdw_2_3_6_n31.cert.json (status=PROVED 6.50ms)
+PASS [model] vdw_2_3_6_n31.model.json (status=SAT 0.51ms)
+PASS [cert] vdw_2_3_6_n32.cert.json (status=REFUTED 41.43ms)
+PASS [drat] vdw_2_3_6_n32.drat (status=UNSAT 6.41ms)
+PASS [cert] vdw_2_4_4_n34.cert.json (status=PROVED 16.03ms)
+PASS [model] vdw_2_4_4_n34.model.json (status=SAT 0.76ms)
+PASS [cert] vdw_2_4_4_n35.cert.json (status=REFUTED 51.91ms)
+PASS [drat] vdw_2_4_4_n35.drat (status=UNSAT 7.57ms)
+PASS [cert] wr2_shift_0_n8.cert.json (status=PROVED 1.91ms)
+PASS [model] wr2_shift_0_n8.model.json (status=SAT 0.14ms)
+PASS [cert] wr2_shift_0_n9.cert.json (status=REFUTED 1.28ms)
+PASS [drat] wr2_shift_0_n9.drat (status=UNSAT 0.25ms)
+PASS [cert] wr2_shift_1_n11.cert.json (status=PROVED 10.72ms)
+PASS [model] wr2_shift_1_n11.model.json (status=SAT 0.15ms)
+PASS [cert] wr2_shift_1_n12.cert.json (status=REFUTED 1.30ms)
+PASS [drat] wr2_shift_1_n12.drat (status=UNSAT 0.26ms)
+PASS [cert] wr2_shift_2_n15.cert.json (status=PROVED 1.63ms)
+PASS [model] wr2_shift_2_n15.model.json (status=SAT 0.14ms)
+PASS [cert] wr2_shift_2_n16.cert.json (status=REFUTED 1.82ms)
+PASS [drat] wr2_shift_2_n16.drat (status=UNSAT 0.34ms)
+PASS [cert] wr2_shift_3_n19.cert.json (status=PROVED 2.34ms)
+PASS [model] wr2_shift_3_n19.model.json (status=SAT 0.17ms)
+PASS [cert] wr2_shift_3_n20.cert.json (status=REFUTED 3.00ms)
+PASS [drat] wr2_shift_3_n20.drat (status=UNSAT 0.59ms)
+PASS [cert] wr2_shift_4_n23.cert.json (status=PROVED 4.22ms)
+PASS [model] wr2_shift_4_n23.model.json (status=SAT 0.28ms)
+PASS [cert] wr2_shift_4_n24.cert.json (status=REFUTED 5.53ms)
+PASS [drat] wr2_shift_4_n24.drat (status=UNSAT 0.72ms)
+VALID batch /home/antigravity/noether/discoveries/proofs/track_c: total=48 passed=48 failed=0 (1468.67ms)

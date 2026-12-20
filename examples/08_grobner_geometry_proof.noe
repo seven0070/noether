@@ -1,0 +1,110 @@
+// Demo 08: Grobner Basis Geometry Proof, Nullstellensatz & Exact/Certified Linear Algebra
+// Proves the Euler Line Collinearity theorem for any non-degenerate triangle A=(0,0), B=(1,0), C=(u,v)
+// via Buchberger grevlex Grobner basis cofactors (PROVED), demonstrates a Hilbert Nullstellensatz
+// inconsistency proof (PROVED), and certifies the ill-conditioned 3x3 Hilbert matrix over Q
+// (mat_det, mat_inv, mat_charpoly -> PROVED) and outward-rounded intervals (krawczyk_solve -> CERTIFIED).
+
+// 1. Euler Line Collinearity: O (circumcenter), G (centroid), and H (orthocenter) are collinear.
+// Non-degeneracy v != 0 is encoded by the Rabinowitsch trick: 1 - t * v = 0.
+sym gx, gy, ox, oy, hx, hy, u, v, t
+
+let f1 = 3 * gx - (1 + u) // centroid x: 3*gx = 1 + u
+let f2 = 3 * gy - v // centroid y: 3*gy = v
+let f3 = 2 * ox - 1 // circumcenter x: |OA|^2 = |OB|^2
+let f4 = 2 * u * ox + 2 * v * oy - (u^2 + v^2) // circumcenter y: |OA|^2 = |OC|^2
+let f5 = hx - u // orthocenter x: CH perpendicular to AB
+let f6 = (u - 1) * hx + v * hy // orthocenter y: AH perpendicular to BC, (H-A).(C-B) = 0
+let f7 = 1 - t * v // non-degeneracy: v != 0
+
+let euler_gens = [f1, f2, f3, f4, f5, f6, f7]
+let euler_vars = [gx, gy, ox, oy, hx, hy, u, v, t]
+let euler_goal = (gx - ox) * (hy - oy) - (gy - oy) * (hx - ox)
+
+let gb = grobner(euler_gens, euler_vars, "grevlex")
+println("Euler Line Grobner basis (order:", gb.order, "count:", gb.count, ")")
+assert(gb.count > 0, "Grobner basis must be non-empty")
+
+let euler_mem = ideal_mem(euler_gens, euler_vars, euler_goal, "grevlex")
+println("Euler Line collinearity ideal_mem:")
+println("  member:", euler_mem.member, "status:", euler_mem.status)
+println("  cofactors:", len(euler_mem.cofactors), "remainder:", euler_mem.remainder)
+println("  cert valid:", verify_cert(euler_mem.cert))
+assert(euler_mem.member, "Euler line collinearity polynomial must lie in the hypothesis ideal")
+assert_eq(euler_mem.status, PROVED, "ideal membership proof must have status PROVED")
+assert_eq(len(euler_mem.cofactors), len(euler_gens), "expected one cofactor per generator")
+assert(verify_cert(euler_mem.cert), "GrobnerIdeal certificate must verify in kernel")
+
+let rem_check = poly_eq(euler_mem.remainder, 0)
+assert_eq(rem_check.status, PROVED, "ideal membership remainder must be identically 0")
+
+// 2. Hilbert Nullstellensatz inconsistency proof: { x*y - 1, x } has no common zero.
+sym x, y
+let ns_gens = [x * y - 1, x]
+let ns_res = nullstellensatz(ns_gens, [x, y], "grevlex")
+println("Nullstellensatz inconsistency on [x*y - 1, x]:")
+println("  inconsistent:", ns_res.inconsistent, "status:", ns_res.status)
+println("  cofactors:", len(ns_res.cofactors))
+println("  cert valid:", verify_cert(ns_res.cert))
+assert(ns_res.inconsistent, "[x*y - 1, x] must be proved inconsistent")
+assert_eq(ns_res.status, PROVED, "Nullstellensatz proof must have status PROVED")
+assert_eq(len(ns_res.cofactors), len(ns_gens), "expected one cofactor per generator")
+assert(verify_cert(ns_res.cert), "Nullstellensatz certificate must verify in kernel")
+
+// 3. Exact Q proof for the 3x3 Hilbert matrix H_ij = 1 / (i + j + 1).
+let H = [[rat(1, 1), rat(1, 2), rat(1, 3)], [rat(1, 2), rat(1, 3), rat(1, 4)], [rat(1, 3), rat(1, 4), rat(1, 5)]]
+
+let det_res = mat_det(H)
+println("Hilbert 3x3 mat_det:")
+println("  det:", det_res.det, "status:", det_res.status, "cert valid:", verify_cert(det_res.cert))
+assert_eq(det_res.det, rat(1, 2160), "det(H_3) must be 1/2160")
+assert_eq(det_res.status, PROVED, "mat_det proof must have status PROVED")
+assert(verify_cert(det_res.cert), "mat_det certificate must verify in kernel")
+
+let inv_res = mat_inv(H)
+println("Hilbert 3x3 mat_inv:")
+println("  status:", inv_res.status, "cert valid:", verify_cert(inv_res.cert))
+assert_eq(inv_res.status, PROVED, "mat_inv proof must have status PROVED")
+assert(verify_cert(inv_res.cert), "mat_inv certificate must verify in kernel")
+
+let want_inv = [[rat(9, 1), rat(-36, 1), rat(30, 1)], [rat(-36, 1), rat(192, 1), rat(-180, 1)], [rat(30, 1), rat(-180, 1), rat(180, 1)]]
+let mut r = 0
+while r < 3 {
+  let mut c = 0
+  while c < 3 {
+    assert_eq(inv_res.inv[r][c], want_inv[r][c], "H_3 inverse entry mismatch")
+    c = c + 1
+  }
+  r = r + 1
+}
+
+let cp_res = mat_charpoly(H)
+println("Hilbert 3x3 mat_charpoly:")
+println("  coeffs:", cp_res.coeffs, "status:", cp_res.status, "cert valid:", verify_cert(cp_res.cert))
+assert_eq(cp_res.status, PROVED, "mat_charpoly proof must have status PROVED")
+assert(verify_cert(cp_res.cert), "mat_charpoly certificate must verify in kernel")
+
+let want_cp = [rat(-1, 2160), rat(127, 720), rat(-23, 15), rat(1, 1)]
+assert_eq(len(cp_res.coeffs), 4, "3x3 charpoly must have 4 coefficients [c0..c3]")
+let mut k = 0
+while k < 4 {
+  assert_eq(cp_res.coeffs[k], want_cp[k], "H_3 charpoly coefficient mismatch")
+  k = k + 1
+}
+
+// 4. Certified outward-rounded Krawczyk enclosure for H_3 * x = [1, 1, 1] (exact x = [3, -24, 30]).
+let H_iv = [[interval(rat(1, 1), rat(1, 1), 256), interval(rat(1, 2), rat(1, 2), 256), interval(rat(1, 3), rat(1, 3), 256)], [interval(rat(1, 2), rat(1, 2), 256), interval(rat(1, 3), rat(1, 3), 256), interval(rat(1, 4), rat(1, 4), 256)], [interval(rat(1, 3), rat(1, 3), 256), interval(rat(1, 4), rat(1, 4), 256), interval(rat(1, 5), rat(1, 5), 256)]]
+let b_iv = [interval(rat(1, 1), rat(1, 1), 256), interval(rat(1, 1), rat(1, 1), 256), interval(rat(1, 1), rat(1, 1), 256)]
+
+let kr = krawczyk_solve(H_iv, b_iv, 256)
+println("Hilbert 3x3 krawczyk_solve (H_3 * x = [1, 1, 1]):")
+println("  unique:", kr.unique, "status:", kr.status, "iters:", kr.iters)
+println("  x[0] in [", lo(kr.box[0]), ",", hi(kr.box[0]), "]")
+println("  x[1] in [", lo(kr.box[1]), ",", hi(kr.box[1]), "]")
+println("  x[2] in [", lo(kr.box[2]), ",", hi(kr.box[2]), "]")
+println("  cert valid:", verify_cert(kr.cert))
+assert(kr.unique, "Krawczyk operator must prove a unique nonsingular solution")
+assert_eq(kr.status, CERTIFIED, "Krawczyk enclosure must have status CERTIFIED")
+assert(verify_cert(kr.cert), "Krawczyk MatCert must verify in kernel")
+assert(lo(kr.box[0]) <= 3.0f && 3.0f <= hi(kr.box[0]), "x[0] enclosure must contain exact 3")
+assert(lo(kr.box[1]) <= -24.0f && -24.0f <= hi(kr.box[1]), "x[1] enclosure must contain exact -24")
+assert(lo(kr.box[2]) <= 30.0f && 30.0f <= hi(kr.box[2]), "x[2] enclosure must contain exact 30")

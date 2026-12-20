@@ -1,0 +1,59 @@
+// Demo 03: Arbitrary-Precision Modular Arithmetic, Primality Certificates & Prime Gaps
+// Demonstrates honest epistemic separation between kernel-verified PROVED_PRIME
+// (< 2^64 deterministic MR / Pratt certificates) and BPSW PROBABILISTIC_PRIME (>= 2^64).
+
+// 1. Exact modular arithmetic (gcd, xgcd, mod_inv, pow_mod).
+let a = 12345678901234567891
+let m = 1000000007
+let g = gcd(a, m)
+let inv = mod_inv(a, m)
+println("Modular arithmetic:")
+match xgcd(a, m) {
+  (gx, u, v) => {
+    println("  gcd:", g, "xgcd check:", a * u + m * v == gx)
+    assert_eq(gx, g, "xgcd must match gcd")
+    assert_eq(a * u + m * v, gx, "Bezout identity must hold exactly")
+  },
+}
+println("  (a * mod_inv(a, m)) % m =", a * inv % m)
+assert_eq(g, 1, "gcd(a, m) must be 1")
+assert_eq(a % m * inv % m, 1, "modular inverse must satisfy a*inv == 1 mod m")
+
+let pm = pow_mod(3, m - 1, m)
+println("  pow_mod(3, m-1, m) =", pm)
+assert_eq(pm, 1, "Fermat little theorem check for prime m = 10^9 + 7")
+
+// 2. Deterministic < 2^64 primality + kernel-verified certificate.
+let p_det = 1000000000039
+let ip_det = is_prime(p_det)
+let cert_det = prime_cert(p_det)
+println("Deterministic prime check (p =", p_det, "):")
+println("  is_prime:", ip_det.status)
+println("  prime_cert status:", cert_det.status, "prime_status:", cert_det.prime_status)
+println("  cert valid:", verify_cert(cert_det.cert))
+assert_eq(ip_det.status, "PROVED_PRIME", "< 2^64 prime must be PROVED_PRIME")
+assert_eq(cert_det.status, PROVED, "deterministic prime certificate must be PROVED")
+assert_eq(cert_det.prime_status, "PROVED_PRIME", "prime_cert prime_status must be PROVED_PRIME")
+assert(verify_cert(cert_det.cert), "prime certificate must verify in kernel")
+
+// Composite sanity check.
+let comp = 1000000000039 * 1000000000061
+let ip_comp = is_prime(comp)
+println("Composite check (p*q):", ip_comp.status)
+assert_eq(ip_comp.status, "COMPOSITE", "semiprime must be COMPOSITE")
+
+// 3. >= 2^64 Mersenne prime M_89 = 2^89 - 1: BPSW is honestly tagged PROBABILISTIC_PRIME.
+let m89 = 2^89 - 1
+assert_eq(m89, 618970019642690137449562111, "exact decimal value of 2^89 - 1")
+let ip_m89 = is_prime(m89)
+println("Mersenne prime M_89 = 2^89 - 1 =", m89)
+println("  is_prime status:", ip_m89.status)
+assert_eq(ip_m89.status, "PROBABILISTIC_PRIME", "BPSW >= 2^64 must never be called PROVED_PRIME")
+
+// 4. Prime gap scan over [2, 100000].
+let gaps = prime_gaps(2, 100000)
+println("Prime gaps on [2, 100000]:")
+println("  count:", gaps.count)
+println("  max_gap:", gaps.max_gap, "from", gaps.gap_start, "to", gaps.gap_end)
+assert(gaps.count > 0, "must find primes in [2, 100000]")
+assert_eq(gaps.gap_end - gaps.gap_start, gaps.max_gap, "gap_end - gap_start must equal max_gap")

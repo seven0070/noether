@@ -1,0 +1,246 @@
+# Noether v3.0
+
+> *"Every mathematical answer should come with evidence of why it is correct."*
+
+**Noether** (`.noe`) is a statically typed, zero-dependency language for Mathematics, Physics, Certified Combinatorial Search, and Trustworthy AI Verification. Implemented in pure **Go 1.24.3** (`CGO_ENABLED=0`, zero external modules in [`go.mod`](go.mod)), it compiles into two static `linux/amd64` binaries: the full language/solver runtime **`bin/noether`** (`14M` / `13,849,713 B`) and the isolated minimal verifier **`bin/noether-verify`** (`4.6M` / `4,771,031 B`).
+
+Every proof, numerical enclosure, simulation, combinatorial search result, and AI-proposed conjecture carries an honest epistemic status from a strict lattice enforced by the trusted kernel ([`internal/kernel/status.go`](internal/kernel/status.go)):
+
+| Status | Rank | Exact Meaning |
+|---|---:|---|
+| `PROVED` | 5 | Deductive proof verified by `internal/kernel` (or a model-checked `SAT`/`SMT` witness via `sat/rup.VerifyModel` / `internal/drat.VerifyModel` and exact `ℚ` atom replay). |
+| `CERTIFIED` | 4 | Outward-rounded interval enclosure (`lo <= exact <= hi`), Krawczyk box, `ComplexIV` bound, or `OdeEnclosure` using explicit precision. |
+| `BOUNDED` | 3 | Exhaustive finite-range check, finite residue sieve, or `k`-step BMC unrolling — **never** promoted to unbounded `PROVED`. |
+| `CHECKED` | 2 | Runtime assertion, AD parity check, or `float64` simulation/PDE/quantum monitor within tolerance — **never** promoted to `PROVED` or `CERTIFIED`. |
+| `REFUTED` | 1 | Verified concrete counterexample witness, `UNSAT` RUP/DRAT proof, or replayed BMC failing trace. |
+| `UNKNOWN` | 0 | Incomplete, budget exhausted, drift violation, probabilistic-only result (e.g., BPSW `>= 2^64`), or unproved obligation. |
+
+When aggregating obligations into a `cert/v1` or `cert/v2` certificate's `overall_status`, the kernel selects the **weakest** rank (`UNKNOWN` always dominates; `REFUTED` is never hidden behind `PROVED`).
+
+---
+
+## What's New in v3.0
+
+Noether v3.0 builds on the v1.0/v2.0 exact language, bytecode VM, deterministic parallelism, DPLL(T)/SMT, Gröbner bases, linear algebra, RevAD, certified ODEs, quantum, PDE, and BMC stack with five major additions:
+
+1. **Standalone Minimal TCB Verifier & DRAT Proof Stack**
+   - **`bin/noether-verify`** (`cmd/noether-verify`, **1,024** non-test LOC) independently checks `cert/v1` & `cert/v2` JSON certificates, DIMACS + DRAT UNSAT proofs, DIMACS + JSON SAT models, and directory batches — with zero imports from the VM, evaluator, parser, type-checker, CDCL solver, SMT, or scientific engines.
+   - **`internal/drat`** (**297** non-test LOC, stdlib-only) provides `ParseDIMACS`, `ParseDRAT`, `FormatDIMACS`, `FormatDRAT`, `VerifyModel`, and `Verify`.
+   - **Adversarial mutation fuzzing** ([`tests/cert_mutation_fuzz_test.go`](tests/cert_mutation_fuzz_test.go)) mutates certificate envelopes, all 18 `cert/v1` rules, all 11 `cert/v2` rules, boundary/overflow literals, and seeded fuzz payloads, alongside TCB purity & DRAT/CnC gate tests ([`tests/v3_gates_test.go`](tests/v3_gates_test.go)).
+
+2. **Research-Grade CDCL & Verified Parallel Cube-and-Conquer**
+   - **`internal/sat/cdcl.go`** upgrades the native solver with Glucose LBD scoring, tiered learned-clause garbage collection with DRAT deletion steps, Glucose EMA & Luby restart policies, phase saving with periodic rephasing, recursive 1-UIP clause minimization, and blocking-literal/binary BCP.
+   - **`SolveParallelCnC`** ([`internal/sat/cnc.go`](internal/sat/cnc.go)) splits formulas into disjoint cubes, solves leaves deterministically in parallel, and **assembles a single unified RUP/DRAT UNSAT proof** verified end-to-end by `internal/sat/rup`, `internal/drat`, and `bin/noether-verify`.
+   - On `R(3,4)_K9` (UNSAT, 36 vars, 210 clauses), `v3-cnc` (`w=4`, `d=3`) solves in **`91.706 ms`** vs. **`476.571 ms`** for `v2` (**`5.20×` speedup**; `2.05×` vs. `w=1`), with `v3-glucose` reaching `275.954 ms` (**`1.73×` vs. `v2`**) — all **138/138** benchmark runs proof-verified.
+
+3. **Trustworthy AI Conjecture-and-Verify Bridge**
+   - **`internal/aibridge`** and **`noether verify-ai`** (`auto|json|ndjson|rpc`, `--worker`, `--allow-import`, `--demo-loop`) let an untrusted proposer (deterministic offline loop or optional OpenAI-compatible HTTP endpoint via stdlib `net/http`) submit programs, conjectures, or witnesses and receive machine-readable TCB-verified verdicts (`PROVED`, `REFUTED`, `CERTIFIED`, `BOUNDED`, `CHECKED`, `UNKNOWN`, `INVALID`) with counterexamples, repair hints, and `tcb_verified` flags.
+   - Subprocess sandboxing blocks arbitrary host imports and filesystem writes (`E_SANDBOX_DENIED`), verified by [`testdata/fail/14_sandbox_escape_plot_svg.noe`](testdata/fail/14_sandbox_escape_plot_svg.noe), [`testdata/fail/14b_sandbox_escape_import.noe`](testdata/fail/14b_sandbox_escape_import.noe), and [`scripts/ai_conjecture_demo.sh`](scripts/ai_conjecture_demo.sh).
+   - [`examples/14_ai_conjecture_verify_loop.noe`](examples/14_ai_conjecture_verify_loop.noe) demonstrates a full cycle: false conjecture (`REFUTED`) → repaired identity (`PROVED`) → dimensional & `ℚ`-SOS (`PROVED`) → Ramsey `R(3,3)` (`PROVED` / `REFUTED`) → Collatz `[1, 1000]` (`BOUNDED`).
+
+4. **Certified Computational Discovery Campaign (`discoveries/`)**
+   - **42 exactness pairs (84 entries)** across **7** combinatorial families (Tracks A, B, and C): **42** `PROVED` SAT models + **42** `REFUTED` UNSAT proofs (**775,926** RUP clauses, **35.1 MiB** / `36,803,113 B` DRAT, `222M` total disk footprint).
+   - **100% raw symmetry-free proofs** (`proof_mode: "raw"`) — no symmetry-breaking axioms inside the proof trail.
+   - **84/84 entries** (**168/168** `bin/noether-verify` checks across 252 proof/cert/CNF files, 0 orphans) verified in a single zero-skip pass ([`discoveries/verify_report.txt`](discoveries/verify_report.txt)).
+   - Includes **28** literature-validated anchor entries and **56** newly-certified grid entries (`WR_3(ax+by=cz)` and `WR_3(x+y+c=z)`).
+   - **Empirical conjecture (explicitly unproved):** For `c ∈ {1, ..., 10}`, Track B observes `UNSAT` at `n = 13c + 22` (max 3-colorable `n = 13c + 21`) for weak 3-coloring of `x + y + c = z`. This formula is **not** a proved general theorem for arbitrary `c` (and fails for `c = 0`, where `WS(3) = 23` / `UNSAT` at `24`).
+
+5. **Research Paper & One-Command Reproducible Artifact**
+   - Full write-up in [`paper/noether_paper.md`](paper/noether_paper.md) and [`paper/noether_paper.tex`](paper/noether_paper.tex), supported by [`docs/TCB_AUDIT.md`](docs/TCB_AUDIT.md), [`benchmarks/README.md`](benchmarks/README.md), and [`discoveries/RESULTS.md`](discoveries/RESULTS.md).
+   - [`scripts/reproduce_paper.sh`](scripts/reproduce_paper.sh) runs the full 6-step pipeline (dependency guard + static builds, TCB purity & fuzz suite, benchmarks or `--skip-bench` validation, AI conjecture demo, single-pass 168/168 discovery verification, and report generation).
+
+---
+
+## Core Invariants & Minimal TCB
+
+- **No silent precision loss:** `Int / Int` yields exact `Rat`; decimals (`0.1`) are exact `Rat`; IEEE-754 `float64` requires explicit `f` literals (`3.14f`); mixing `Interval` and `Float` is rejected statically; overlapping `Interval` comparisons return `TriBool`.
+- **No silent integer overflow:** Integer/Collatz paths use arbitrary-precision `*big.Int` with checked fast-path fallback.
+- **No unverified solver trust:** `internal/sat` (CDCL/CnC), `internal/smt`, `internal/bmc`, `internal/sim`, `internal/pde`, `internal/quantum`, `internal/aibridge`, `internal/types`, `internal/vm`, and `internal/eval` are all **untrusted**. Proof artifacts must pass `internal/kernel.Verify` / `internal/drat.Verify` via `bin/noether-verify`.
+- **Dual certificate schemas:** **29** rules total — **18** `cert/v1` rules (`Refl`, `Sym`, `Trans`, `Cong`, `PolyEq`, `LinArith`, `IntervalBound`, `SatUnsatRup`, `SatModel`, `BoundedForall`, `Induction1D`, `PrimeCert`, `SOS`, `BuckinghamPi`, `CheckedSim`, `RuntimeCheck`, `CollatzSieve`, `CollatzRange`) and **11** `cert/v2` rules (`GrobnerIdeal`, `Nullstellensatz`, `SmtUnsat`, `SmtModel`, `MatCert`, `OdeEnclosure`, `QuantumCert`, `PdeMonitor`, `BmcCert`, `SynthCert`, `LoopInvariant`). `cert/v1` strictly rejects v2 rules.
+
+### Trusted Computing Base Breakdown (`bin/noether-verify --tcb-info --json`)
+
+| Package / File | Non-Test LOC | Test LOC | Imports | Role |
+|---|---:|---:|---|---|
+| [`internal/sat/rup/rup.go`](internal/sat/rup/rup.go) | **148** | 128 | stdlib only (`fmt`, `slices`) | RUP proof & SAT model checker |
+| [`internal/drat/`](internal/drat/) (`contract.go`, `drat.go`) | **297** | 479 | stdlib only (`fmt`, `io`, `slices`, `strconv`, `strings`, `time`) | DIMACS & DRAT parser/formatter/checker |
+| [`internal/kernel/`](internal/kernel/) (8 files) | **9,550** | 2,356 | `internal/{diag,num,sat/rup}` + stdlib | `cert/v1` (18) & `cert/v2` (11) rule verifier |
+| [`cmd/noether-verify/`](cmd/noether-verify/) (`main.go`, `batch.go`) | **1,024** | 523 | `internal/{drat,kernel}` + stdlib | Standalone verifier CLI & batch runner |
+| **Core Verifier Subtotal** | **11,019** | **3,486** | **Zero external deps** | **4 core verifier packages** |
+| [`internal/diag/`](internal/diag/) (`contract.go`) | 176 | 105 | stdlib only | Diagnostic span/code structs |
+| [`internal/num/`](internal/num/) (8 files) | 4,539 | 1,498 | `internal/diag` + stdlib | Exact `Int`/`Rat`, `Interval`, `Complex`, primes |
+| **Full Transitive `noether-verify` TCB** | **15,734** | **5,089** | **6 packages, 0 external deps** | **`sha256: 756b27caa0d8efe2...`** |
+
+*(Entire repo: **86,235** non-test Go LOC across 129 files + **33,725** test Go LOC across 66 files = **119,960** Go LOC across **35** strictly acyclic packages; `go list -m all` → `noether`.)*
+
+Verified static binary checksums (`go1.24.3 linux/amd64`, `CGO_ENABLED=0`):
+
+| Binary | Size (`ls -lh` / bytes) | SHA-256 |
+|---|---|---|
+| `bin/noether` | `14M` (`13,849,713 B`) | `d8b45386e3b40acdb4d0766f089e79837fb2ec34e862b17a298794cd83e11a7e` |
+| `bin/noether-verify` | `4.6M` (`4,771,031 B`) | `756b27caa0d8efe2984baa007dbf1ebaf70e0986933b067a233e509835b712b3` |
+
+---
+
+## Quickstart & Reproduction
+
+Requires **Go 1.24+** (tested on `go1.24.3 linux/amd64`; Python 3 is used only by helper shell scripts). No network, CGO, or external dependencies required.
+
+```bash
+# 1. Build both static binaries (CGO_ENABLED=0, zero external deps)
+CGO_ENABLED=0 go build -o bin/noether ./cmd/noether
+CGO_ENABLED=0 go build -o bin/noether-verify ./cmd/noether-verify
+
+# 2. Verify TCB metadata & run Demo 14 with standalone verification
+./bin/noether-verify --tcb-info
+./bin/noether run --cert /tmp/14_ai.cert.json examples/14_ai_conjecture_verify_loop.noe
+./bin/noether-verify --cert /tmp/14_ai.cert.json
+# -> VALID cert /tmp/14_ai.cert.json (schema=cert/v1 status=REFUTED obligations=7 digest=1b3acedaceb69bd9...)
+
+# 3. Run the AI conjecture-and-verify loop + sandbox escape demo
+./scripts/ai_conjecture_demo.sh
+
+# 4. Run the full repository verification gate (10 stages: deps, builds, vet, unit/fuzz, 14 demos, neg fixtures, fmt, batch)
+./scripts/verify.sh
+
+# 5. One-command paper & discovery artifact reproduction (add --skip-bench to validate existing benchmarks/results.json)
+./scripts/reproduce_paper.sh --skip-bench
+# -> OVERALL RESULT: PASS (6 passed, 0 failed, exit 0) — writes discoveries/verify_report.txt
+```
+
+`Makefile` shortcuts: `make build`, `make verify-bin`, `make test`, `make race`, `make demos`, `make negtests`, `make bench`, `make verify`, `make repro`.
+
+---
+
+## Complete CLI Reference
+
+### `noether` ([`cmd/noether/main.go`](cmd/noether/main.go)) — 14 Subcommands
+
+| Subcommand | Key Flags | Purpose |
+|---|---|---|
+| `run <file.noe>` | `--engine=vm\|tree`, `--cert=path`, `--max-steps`, `--max-depth`, `--runtime-contracts`, `--strict`, `--json` | Type/dimension-check, execute (default: bytecode VM), and optionally emit `cert/v1` or `cert/v2`. |
+| `check <file.noe>` | `--strict`, `--runtime-contracts`, `--json` | Static type, dimension, shape, mutable-capture, import-cycle, and VC check without execution. |
+| `prove <file.noe>` | `--engine=vm\|tree`, `--cert=path`, `--timeout=30`, `--max-steps`, `--max-depth`, `--strict`, `--json` | Strict checking + verification + certificate emission (`1` if `REFUTED`, `2` if static/strict `UNKNOWN`). |
+| `verify-cert <cert.json>` | `--strict`, `--json` | Verify a certificate using `internal/kernel` (for maximum isolation, prefer `bin/noether-verify`). |
+| `test [path...]` | `--engine=vm\|tree`, `-v`, `--max-steps`, `--max-depth`, `--runtime-contracts`, `--json` | Execute `test "..." { ... }` blocks across `.noe` files. |
+| `repl` | `--engine=vm\|tree`, `--runtime-contracts`, `--max-steps=N`, `--max-depth=N` | Interactive REPL (`:t`, `:dim`, `:ast`, `:fmt`, `:engine`, `:cert`, `:help`, `:quit`). |
+| `ast <file.noe>` | `--json`, `--raw` | Print parsed AST. |
+| `fmt <paths...>` | `--check`, `--write` | Canonical idempotent AST formatter (`--check` prints unified diff and exits `1` on diff). |
+| `doc <file\|dir\|builtin>` | `--json` | Inspect AST declarations or builtin docs (`builtins` lists all **165** builtins). |
+| `bench <file.noe>` | `--engine=vm\|tree\|all`, `--workers=1,4`, `--runs=N`, `--max-steps`, `--max-depth`, `--json` | Compare `tree` vs. `vm` timings and optional worker-count scaling sweep. |
+| `verify-ai` | `--mode=auto\|json\|ndjson\|rpc`, `--file=<p>`, `--worker`, `--allow-import=<dirs>`, `--engine=vm\|tree`, `--demo-loop` | Sandboxed AI conjecture/program/witness verification bridge with structured JSON verdicts. |
+| `export-cnf` | `--kind=<php\|schur\|rado\|vdw\|vdw_asym\|ramsey>`, params, `--out=<path.cnf>` | Export raw symmetry-free combinatorial CNF instances in standard DIMACS format. |
+| `solve-dimacs <file.cnf>` | `--mode=v2\|v3\|cnc`, `--workers=N`, `--depth=D`, `--restart=glucose\|luby`, `--drat=<p>`, `--model=<p>`, `--json`, `--max-conflicts=N`, `--timeout=S` | Solve any DIMACS CNF and emit verifiable DRAT UNSAT proofs or JSON SAT models. |
+| `discover` | `--track=<a\|b\|c\|all>`, `--out-dir=<dir>`, `--mode=v3\|cnc`, `--workers=N`, `--wlog-first-zero`, `--raw` | Run certified combinatorial discovery sweeps generating CNF, model/DRAT, and cert artifacts. |
+
+Exit codes: `0` ok / valid / proved (or `UNKNOWN` without `--strict`) · `1` error / `REFUTED` / invalid cert / failed test / `fmt --check` diff · `2` usage / syntax error / `UNKNOWN` under `--strict`.
+
+### `noether-verify` ([`cmd/noether-verify/main.go`](cmd/noether-verify/main.go)) — 5 Modes
+
+```text
+noether-verify --cert <file.json> [--json]
+noether-verify --dimacs <file.cnf> --drat <file.drat> [--allow-dangling-delete] [--json]
+noether-verify --dimacs <file.cnf> --model <model.json> [--json]
+noether-verify --batch <dir-or-list> [--allow-dangling-delete] [--json]
+noether-verify --tcb-info [--json]
+```
+
+---
+
+## Compact Highlights
+
+### 1. Solver Benchmarks (`benchmarks/results.json`)
+
+Measured on `linux/amd64`, `Intel(R) Xeon(R) CPU @ 2.00GHz` (4 vCPU), `go1.24.3`, `CGO_ENABLED=0`, zero external solvers present. All **138/138** runs (23 distinct instances × `{v2, v3-glucose, v3-luby, v3-cnc w=1/2/4}`) passed independent proof/model verification. Full tables and methodology: [`benchmarks/README.md`](benchmarks/README.md).
+
+| Instance | Status (`vars`/`clauses`) | `v2` (ms) | `v3-glucose` (ms) | `v3-luby` (ms) | `v3-cnc w=1` (ms) | `v3-cnc w=4` (ms) | `v3-cnc w=4` vs. `v2` | `w=4` vs. `w=1` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **`R(3,4)_K9`** | UNSAT (`36`/`210`) | `476.571` | `275.954` | `227.438` | `187.792` | **`91.706`** | **`5.20×`** | **`2.05×`** |
+| **`WR3(x+y=z)_n24`** | UNSAT (`72`/`492`) | `45.012` | `52.967` | `38.738` | `42.659` | **`21.845`** | **`2.06×`** | **`1.95×`** |
+| **`WR3(x+2y=3z)_n29`** | UNSAT (`87`/`872`) | `44.674` | `35.923` | `45.008` | `42.370` | **`28.143`** | **`1.59×`** | **`1.51×`** |
+| **`PHP(7,6)`** | UNSAT (`42`/`133`) | `8.727` | `8.650` | `10.669` | `5.328` | `8.030` | `1.09×` *(w=2: `4.695 ms`)* | `0.66×` |
+| `Schur_S3_n14` | UNSAT (`42`/`203`) | `1.156` | `1.117` | `1.315` | `1.502` | `2.480` | `0.47×` *(overhead)* | `0.61×` |
+| `WR3(x+y+10=z)_n152` | UNSAT (`456`/`15,518`) | `74.917` | `101.614` | `80.626` | `315.909` | `140.443` | `0.53×` *(overhead)* | **`2.25×`** |
+
+### 2. Certified Discovery Campaign (`discoveries/`)
+
+All **42 pairs (84 entries)** use `proof_mode: "raw"` (zero symmetry-breaking) and passed single-pass `bin/noether-verify` verification (**168/168 checks**, 252 files, 0 orphans; `discoveries/proofs/` = `222M`). Full catalog: [`discoveries/RESULTS.md`](discoveries/RESULTS.md) & [`discoveries/verify_report.txt`](discoveries/verify_report.txt).
+
+| Track | Families | Pairs (Entries) | Literature Status | Max RUP Clauses (Instance) | DRAT Size | `noether-verify` |
+|---|---|---:|---|---|---:|---|
+| **Track A** | `WR_3(ax+by=cz)` | `15` (`30`) | `2` validated, `28` newly-certified | `198,636` (`wr3_1_4_5_n55`, `3.56 s` solve) | `27.51 MB` | `30 / 30` PASS |
+| **Track B** | `WR_3(x+y+c=z)`, `c = -4..10` | `15` (`30`) | `2` validated, `28` newly-certified | `23,982` (`wr3_shift_7_n113`, `0.21 s` solve) | `9.08 MB` | `30 / 30` PASS |
+| **Track C** | `R_3(x+ky=z)`, `R_3(x+y=3z)`, `W(2;3,6)`, `W(2;4,4)`, `WR_2(x+y+c=z)` | `12` (`24`) | `24` validated | `2,950` (`r3_x_4y_z_n173`, `0.08 s` solve) | `0.20 MB` | `24 / 24` PASS |
+| **Total** | **7 families** | **`42` (`84`: 42 SAT / 42 UNSAT)** | **`28` validated, `56` newly-certified** | **`775,926` total RUP clauses** | **`35.1 MiB`** (`36.8 MB`) | **`84 / 84` (`168/168` checks)** |
+
+> **Track B Empirical Observation (Unproved Conjecture):** On `c = 1..10`, `WR_3(x+y+c=z)` hits `SAT` at `n = 13c + 21` and `UNSAT` at `n = 13c + 22` in every measured instance (`c=1: 34/35`, …, `c=10: 151/152`). The general closed form remains an **unproved conjecture**; finite shifts `c = -4..0` have UNSAT thresholds `22, 21, 24, 25, 24` respectively.
+
+### 3. Verified 14-Demo Frontier Suite (`examples/`)
+
+All **14** `.noe` demos run cleanly and emit kernel-verified certificates (Demos `01`–`13` verified in [`examples/README.md`](examples/README.md); Demo `14` verified live with `bin/noether-verify --cert`).
+
+| Demo | Domain | Key Capability | Schema & Honest Status (Obligations / Digest) |
+|---|---|---|---|
+| [`01_collatz_sieve.noe`](examples/01_collatz_sieve.noe) | Number Theory | `collatz_steps(27)`, mod-2⁸ affine sieve, `[1, 100000]` | `cert/v1` `CHECKED` (3 · `606475e8eb50990c`) |
+| [`02_sos_and_quintic_root.noe`](examples/02_sos_and_quintic_root.noe) | Real Algebra | `by poly`, exact `ℚ`-SOS `>= 2/3`, `x^5-x-1=0` enclosure | `cert/v1` `CERTIFIED` (5 · `1fad31f85c965aaf`) |
+| [`03_prime_cert_gaps.noe`](examples/03_prime_cert_gaps.noe) | Comp. NT | `< 2^64` det. primality, BPSW `2^89-1`, gaps `[2, 100000]` | `cert/v1` `UNKNOWN` (7 · `9f434fed5895a6ba`) |
+| [`04_kepler_symplectic.noe`](examples/04_kepler_symplectic.noe) | Physics / Sim | `Qty[Energy]`, 2D Kepler (`euler`/`rk4`/`verlet`/`yoshida4`) | `cert/v1` `UNKNOWN` (4 · `7db6bde18c5e993e`) |
+| [`05_noether_buckingham.noe`](examples/05_noether_buckingham.noe) | Mechanics / Dims | `euler_lagrange` → `legendre` → `hamilton_eqs`, `buckingham_pi` | `cert/v1` `REFUTED` (9 · `f5857679f35b6e70`) |
+| [`06_ramsey_r33_rup.noe`](examples/06_ramsey_r33_rup.noe) | Combinatorics | `R(3,3)=6` (`K_5` SAT witness, `K_6` UNSAT+RUP) | `cert/v1` `REFUTED` (3 · `0fb205144f267119`) |
+| [`07_verified_bsearch.noe`](examples/07_verified_bsearch.noe) | Verified CS | Half-open binary search, `invariant`, `decreases`, `steps()` | `cert/v1` `CHECKED` (12 · `7986bf8ce5787c30`) |
+| [`08_grobner_geometry_proof.noe`](examples/08_grobner_geometry_proof.noe) | Alg. Geom / LA | Euler Line (`grevlex`), `nullstellensatz`, Hilbert `H_3`, Krawczyk | `cert/v2` `CHECKED` (25 · `f658f1b935ad4b63`) |
+| [`09_ramsey_r34_schur_parallel.noe`](examples/09_ramsey_r34_schur_parallel.noe) | Parallel SAT | `par_map` raw `R(3,4)` (`K_8`/`K_9`) & Schur `S(3)` (`13`/`14`) | `cert/v1` `REFUTED` (11 · `7087bd40f80e0839`) |
+| [`10_quantum_schrodinger_unitarity.noe`](examples/10_quantum_schrodinger_unitarity.noe) | Quantum | Pauli/Heisenberg (`ComplexRat`/`IV`/`F64`), Split-Step & CN + SVG | `cert/v2` `CHECKED` (30 · `87c6d9ec77c055f8`) |
+| [`11_navier_stokes_2d_vortex.noe`](examples/11_navier_stokes_2d_vortex.noe) | CFD / PDE | SI dims, 2D NS (`ω-ψ`), Heat FTCS + CFL guards + SVG | `cert/v2` `CHECKED` (5 · `3fd3916309538770`) |
+| [`12_variational_revad_brachistochrone.noe`](examples/12_variational_revad_brachistochrone.noe) | RevAD / ODE | Brachistochrone `rev_grad`, GD, `ode_enclose` + SVG | `cert/v2` `CHECKED` (17 · `155e6f28c5891180`) |
+| [`13_bmc_protocol_and_lia_synth.noe`](examples/13_bmc_protocol_and_lia_synth.noe) | BMC / SMT | `mutex_buggy`/`mutex_fixed`, LIA CG-cut, CEGIS `synthesize` | `cert/v2` `REFUTED` (7 · `6d5ade0767b4675e`) |
+| [`14_ai_conjecture_verify_loop.noe`](examples/14_ai_conjecture_verify_loop.noe) | Trustworthy AI | Offline AI loop: false → repaired → dims/`ℚ`-SOS → `R(3,3)` → Collatz | `cert/v1` `REFUTED` (7 · `1b3acedaceb69bd9`) |
+
+---
+
+## Soundness & Negative Tests
+
+[`tests/soundness_test.go`](tests/soundness_test.go), [`tests/v2_diff_test.go`](tests/v2_diff_test.go), [`tests/v3_gates_test.go`](tests/v3_gates_test.go), and [`tests/cert_mutation_fuzz_test.go`](tests/cert_mutation_fuzz_test.go) enforce zero external deps, TCB import purity, `rup.go` size bounds (`148 LOC`), differential VM-vs-tree parity, parallel determinism, DRAT/CnC proof soundness, mutation fuzz rejection, and **16 negative checks across 17 files** under [`testdata/fail/`](testdata/fail/):
+
+- **v1.0 (7 checks, 8 files):** `01_unit_mismatch_kepler.noe`, `02_transcendental_unit.noe`, `03_silent_float_to_rat.noe`, `03b_interval_bool_coerce.noe`, `04_refinement_unsound.noe`, `05_tampered_rup_cert.json`, `06_import_cycle_{a,b}.noe`.
+- **v2.0 (7 checks, 7 files):** `07_tampered_grobner_cert.json`, `08_forged_smt_farkas_cert.json`, `09_non_unitary_quantum.noe`, `10_bad_ode_enclosure_cert.json` *(all 3 JSON fixtures carry valid canonical SHA-256 digests so `internal/kernel` must catch the math forgery)*, `11_par_map_mutable_capture.noe`, `12_tensor_shape_dim_mismatch.noe`, `13_pde_cfl_violation.noe`.
+- **v3.0 (2 checks, 2 files):** `14_sandbox_escape_plot_svg.noe`, `14b_sandbox_escape_import.noe` (both rejected with `E_SANDBOX_DENIED` under `noether verify-ai`).
+- **Positive smoke fixtures (`testdata/pass/`, 2 files):** `01_exact_and_units.noe`, `02_closures_and_tco.noe`.
+
+---
+
+## Documentation & Research Artifact Map
+
+### Research Paper & v3.0 Audits
+- [`paper/noether_paper.md`](paper/noether_paper.md) & [`paper/noether_paper.tex`](paper/noether_paper.tex) — Noether v3.0 research paper (Markdown & LaTeX)
+- [`docs/TCB_AUDIT.md`](docs/TCB_AUDIT.md) — TCB import-graph audit, per-file LOC, and residual trust boundary analysis
+- [`discoveries/RESULTS.md`](discoveries/RESULTS.md) — full 42-pair / 84-entry discovery catalog & empirical notes ([`results.json`](discoveries/results.json), [`verify_report.txt`](discoveries/verify_report.txt))
+- [`benchmarks/README.md`](benchmarks/README.md) — SAT/CnC benchmark methodology, scaling analysis, and full tables ([`results.json`](benchmarks/results.json))
+- [`scripts/reproduce_paper.sh`](scripts/reproduce_paper.sh) — one-command 6-step artifact reproduction script
+- [`scripts/ai_conjecture_demo.sh`](scripts/ai_conjecture_demo.sh) — offline AI conjecture-and-verify & sandbox-escape demo
+- [`scripts/verify.sh`](scripts/verify.sh) — full 10-stage repository verification gate
+
+### Language, Architecture & Reference Docs
+- [`docs/QUICKSTART.md`](docs/QUICKSTART.md) — installation, CLI walkthrough, and first `.noe` programs
+- [`docs/LANGUAGE_SPEC.md`](docs/LANGUAGE_SPEC.md) — lexical rules, EBNF grammar, types, units, and semantics
+- [`docs/FRONTIER_COOKBOOK.md`](docs/FRONTIER_COOKBOOK.md) — derivations, verified outputs, and tamper-testing guide
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — v1.0 design record & `cert/v1` schema
+- [`docs/ARCHITECTURE_V2.md`](docs/ARCHITECTURE_V2.md) — v2.0 design record (VM, `par`, SMT, sci engines, `cert/v2`)
+- [`docs/ARCHITECTURE_V3.md`](docs/ARCHITECTURE_V3.md) — v3.0 design record (`noether-verify`, `drat`, CDCL/CnC, `aibridge`, discovery)
+- [`docs/BUILTINS.md`](docs/BUILTINS.md) & [`docs/BUILTINS_V2.md`](docs/BUILTINS_V2.md) — builtin signatures, return records, and diagnostic codes (**165** builtins total)
+- [`examples/README.md`](examples/README.md) — frontier demo index and SVG plot outputs
+- [`testdata/MANIFEST.md`](testdata/MANIFEST.md) — negative & positive soundness fixture manifest
+
+---
+
+## Honest Limitations & Residual Trust Boundary
+
+Noether explicitly records what it does **not** prove, optimize, or guarantee:
+
+- **Residual base trust:** `bin/noether-verify` isolates proof checking to 6 zero-dependency Go packages (`15,734` non-test LOC; `11,019` core), but the Go 1.24.3 compiler/runtime, Linux kernel, and host CPU/memory remain part of the implicit base TCB.
+- **No external checker cross-verification in this offline environment:** External solvers and checkers (`cadical`, `kissat`, `minisat`, `drat-trim`, `cake_lpr`, `z3`, `cvc5`) are absent from the build host. Standard DIMACS + DRAT files are emitted so third-party checkers (e.g., `drat-trim`, `cake_lpr`) can independently cross-check them externally.
+- **Encoding equivalence is outside `noether-verify`:** `bin/noether-verify --dimacs` proves that a given DIMACS CNF is SAT/UNSAT; verifying that [`internal/sat/encoders.go`](internal/sat/encoders.go) faithfully encodes a mathematical statement (e.g., `WR_3`, Ramsey, Van der Waerden) relies on encoder code inspection, tests, and the readable DIMACS files themselves.
+- **Empirical patterns are not theorems:** Track B's `WR_3(x+y+c=z)` UNSAT threshold `13c + 22` (`c = 1..10`) is **only** a finite certified observation and an unproved conjecture for general `c`.
+- **Finite-range & probabilistic boundaries:** `collatz_sieve`/`collatz_range` remain `BOUNDED`; primality via Baillie-PSW for `n >= 2^64` reports `"PROBABILISTIC_PRIME"` (`UNKNOWN`), never `"PROVED_PRIME"`; `float64` Kepler, Schrödinger, and Navier-Stokes monitors remain `CHECKED` (not `CERTIFIED`).
+- **CnC & VM scaling trade-offs:** Cube-and-Conquer yields substantial speedups on harder UNSAT instances (`5.20×` on `R(3,4)_K9`), while easy/small formulas incur cube-splitting overhead (`0.53×` vs. `v2` on `WR3(x+y+10=z)_n152`). Noether uses a bytecode VM + native Go kernels rather than JIT/LLVM codegen or distributed execution.
+- **Verification cost:** Raw symmetry-free DRAT verification can exceed solve time on large instances (e.g., `wr3_1_4_5_n55` solves in `3.56 s` and verifies in `414 s` single-threaded).

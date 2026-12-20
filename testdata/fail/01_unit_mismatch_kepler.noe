@@ -1,0 +1,10 @@
+// Negative soundness test: Kepler mechanical energy drops mass factor m from potential term.
+// Expected: static error E_DIM_MISMATCH with dim_diff {"M": "+1"} (or "-1" depending on operand order), exit 1.
+let m: Qty[M] = 1.0 [kg]
+let v: Qty[L/T] = 10.0 [m/s]
+let G: Qty[L^3/(M*T^2)] = 6.674e-11 [m^3/(kg*s^2)]
+let M: Qty[M] = 5.972e24 [kg]
+let r: Qty[L] = 6.371e6 [m]
+
+let E = 0.5 * m * v^2 - G * M / r
+println(E)

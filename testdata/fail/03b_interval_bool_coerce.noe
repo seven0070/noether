@@ -1,0 +1,5 @@
+// Negative soundness test: overlapping Interval comparison yields TriBool, never silently coerced to Bool.
+// Expected: static error E_INTERVAL_COERCE or E_TYPE_MISMATCH, exit 1.
+if interval(0, 2) == interval(1, 3) {
+    println("unsound: overlapping interval comparison coerced to Bool")
+}

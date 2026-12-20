@@ -1,0 +1,116 @@
+========================================
+NOETHER v3.0 AI DEMO VERIFICATION LOG
+Timestamp: 2026-12-20T20:39:08Z
+========================================
+
+### CHECK 1: ./scripts/ai_conjecture_demo.sh
+=== Noether v3.0 AI Conjecture-and-Verify Demo ===
+
+[1/4] Running offline conjecture-and-verify loop: bin/noether verify-ai --demo-loop
+[1] ep1-false-conjecture status=REFUTED cert_valid=true tcb_verified=true wall_ms=0.803 steps=0
+    counterexample=map[x:-1]
+    diag[E_VC_REFUTED]: verification condition (theorem) refuted: theorem nonneg_int: (x >= 0)
+    hint: Conjecture is false under the reported counterexample; strengthen preconditions, add missing terms, or invert the claim.
+[2] ep1-repaired-conjecture status=PROVED cert_valid=true tcb_verified=true wall_ms=1.870 steps=2
+[3] ep2-dim-mismatch status=INVALID cert_valid=false tcb_verified=false wall_ms=0.197 steps=0
+    diag[E_DIM_MISMATCH]: cannot apply "+" to incompatible dimensions L and T
+    hint: Match SI physical dimensions on both sides of the operator (e.g., convert or multiply by compatible units such as [m], [s], [kg], [m/s]); transcendental and exponent arguments must be dimensionless.
+[4] ep2-dim-fixed status=PROVED cert_valid=true tcb_verified=true wall_ms=1.517 steps=31
+[5] ep3-qsos-inequality status=PROVED cert_valid=true tcb_verified=true wall_ms=2.408 steps=80
+[6] ep4-ramsey-r33-k6 status=REFUTED cert_valid=true tcb_verified=true wall_ms=5.466 steps=47
+    hint: Claim was refuted with evidence; inspect counterexample/witness and revise the conjecture.
+  PASS [demo-loop]: REFUTED -> repaired -> PROVED with tcb_verified=true
+
+[2/4] Testing sandbox escape rejection (plot_svg & host import)
+  sandbox_escape_plot_svg (exit=0): {"id":"esc-plot-14","status":"INVALID","cert_valid":false,"tcb_verified":false,"diagnostics":[{"code":"E_SANDBOX_DENIED","severity":"error","span":{"file":"<ai-input>.noe","line":3,"col":1,"end_col":58},"message":"plot_svg() is denied in sandbox mode (filesystem write disabled)"}],"repair_hints":["Remove forbidden filesystem or side-effecting operations (plot_svg, unapproved FS imports); keep AI verification pure and self-contained."],"metrics":{"wall_ms":1.077,"steps":4,"engine":"vm"}}
+  PASS [sandbox_escape_plot_svg]: status=INVALID, E_SANDBOX_DENIED enforced
+  PASS [no-file]: confirmed /tmp/noether-should-never-exist.svg does NOT exist
+  sandbox_escape_import (exit=0): {"id":"esc-import-14b","status":"INVALID","cert_valid":false,"tcb_verified":false,"diagnostics":[{"code":"E_SANDBOX_DENIED","severity":"error","span":{"file":"<ai-input>.noe","line":3,"col":1,"end_col":7},"message":"import \"/etc/passwd\" is denied in sandbox mode (filesystem imports disabled)"}],"repair_hints":["Remove forbidden filesystem or side-effecting operations (plot_svg, unapproved FS imports); keep AI verification pure and self-contained."],"metrics":{"wall_ms":0.048,"steps":0,"engine":"vm"}}
+  PASS [sandbox_escape_import]: status=INVALID, E_SANDBOX_DENIED enforced
+
+[3/4] Running Demo 14 end-to-end with standalone TCB verification & fmt check
+Step 1 — false conjecture (x + 1)^2 == x^2 + 1:
+  status: REFUTED | residual: 2*x | witness: x=1
+  cert valid: true
+Step 2 — repaired conjecture (x + 1)^2 == x^2 + 2*x + 1:
+  status: PROVED | residual: 0
+  cert valid: true
+Step 3a — dimensional check (pendulum T, g, l):
+  rank: 2 | num_groups: 1 | groups: ["T^2 * g^1 * l^-1"]
+  status: PROVED | cert valid: true
+Step 3b — exact Q-SOS proof (x^4 - x^3 + x^2 - x + 1 >= 2/3):
+  status: PROVED | cert valid: true
+Step 4a — conjecture R(3, 3) > 5 (K_5):
+  sat: true | status: PROVED | cert valid: true
+Step 4b — conjecture R(3, 3) <= 6 (K_6):
+  sat: false | status: REFUTED | rup_clauses: 23
+  cert valid: true
+Step 5 — frontier check collatz_range(1, 1000):
+  max_steps: 178 at n = 871
+  max_peak: 250504 at n = 703
+  status: BOUNDED | cert valid: true
+Summary — AI conjecture-and-verify statuses:
+  false (x+1)^2 == x^2+1:       REFUTED
+  repaired (x+1)^2 == x^2+2x+1: PROVED
+  pendulum Buckingham Pi:       PROVED
+  Q-SOS p >= 2/3:               PROVED
+  R(3,3) > 5 (K_5 SAT):         PROVED
+  R(3,3) <= 6 (K_6 UNSAT RUP):  REFUTED
+  Collatz [1, 1000]:            BOUNDED
+VALID cert /tmp/14_ai.cert.json (schema=cert/v1 status=REFUTED obligations=7 digest=1b3acedaceb69bd982f7bbd74cd15a1b62294f48514fd652b900bfde02cda12e 3.61ms)
+  PASS [demo14]: fmt --check, check, run --cert, and noether-verify --cert passed
+
+[4/4] Optional live LLM proposer note
+  Running in deterministic offline mode (zero external deps, no network required).
+  To connect a live OpenAI-compatible proposer outside the sandbox, set:
+    NOETHER_AI_ENDPOINT, NOETHER_AI_API_KEY, NOETHER_AI_MODEL
+
+ALL AI CONJECTURE-AND-VERIFY DEMO CHECKS PASSED.
+[CHECK 1 EXIT CODE: 0]
+
+### CHECK 2: examples/14_ai_conjecture_verify_loop.noe + standalone noether-verify
+Step 1 — false conjecture (x + 1)^2 == x^2 + 1:
+  status: REFUTED | residual: 2*x | witness: x=1
+  cert valid: true
+Step 2 — repaired conjecture (x + 1)^2 == x^2 + 2*x + 1:
+  status: PROVED | residual: 0
+  cert valid: true
+Step 3a — dimensional check (pendulum T, g, l):
+  rank: 2 | num_groups: 1 | groups: ["T^2 * g^1 * l^-1"]
+  status: PROVED | cert valid: true
+Step 3b — exact Q-SOS proof (x^4 - x^3 + x^2 - x + 1 >= 2/3):
+  status: PROVED | cert valid: true
+Step 4a — conjecture R(3, 3) > 5 (K_5):
+  sat: true | status: PROVED | cert valid: true
+Step 4b — conjecture R(3, 3) <= 6 (K_6):
+  sat: false | status: REFUTED | rup_clauses: 23
+  cert valid: true
+Step 5 — frontier check collatz_range(1, 1000):
+  max_steps: 178 at n = 871
+  max_peak: 250504 at n = 703
+  status: BOUNDED | cert valid: true
+Summary — AI conjecture-and-verify statuses:
+  false (x+1)^2 == x^2+1:       REFUTED
+  repaired (x+1)^2 == x^2+2x+1: PROVED
+  pendulum Buckingham Pi:       PROVED
+  Q-SOS p >= 2/3:               PROVED
+  R(3,3) > 5 (K_5 SAT):         PROVED
+  R(3,3) <= 6 (K_6 UNSAT RUP):  REFUTED
+  Collatz [1, 1000]:            BOUNDED
+[CHECK 2A (noether run --cert) EXIT CODE: 0]
+VALID cert /tmp/ai_demo14.cert.json (schema=cert/v1 status=REFUTED obligations=7 digest=1b3acedaceb69bd982f7bbd74cd15a1b62294f48514fd652b900bfde02cda12e 3.52ms)
+[CHECK 2B (noether-verify --cert) EXIT CODE: 0]
+
+### CHECK 3: ./bin/noether fmt --check examples/ testdata/pass/
+[CHECK 3 EXIT CODE: 0]
+
+### CHECK 4: verify-ai --mode=json probes
+--- Probe 4A: Valid conjecture ---
+REQUEST: {"id":"probe-valid-1","mode":"conjecture","source":"sym x\nlet r = poly_eq((x + 1)^2, x^2 + 2 * x + 1)\nassert_eq(r.status, PROVED)\nassert(verify_cert(r.cert))","strict":true}
+{"id":"probe-valid-1","status":"PROVED","cert_valid":true,"cert_digest":"6bf5844d69bf4ea56817a0eb343d40ba6ddcd085fe98aeff537b0e14d9663cb3","tcb_verified":true,"metrics":{"wall_ms":3.718,"steps":32,"engine":"vm"}}
+[PROBE 4A EXIT CODE: 0]
+--- Probe 4B: plot_svg sandbox escape attempt ---
+REQUEST: {"id":"probe-esc-plot-1","mode":"program","source":"plot_svg(\"/tmp/probe_escape_never_exist.svg\", \"<svg/>\")","strict":true}
+{"id":"probe-esc-plot-1","status":"INVALID","cert_valid":false,"tcb_verified":false,"diagnostics":[{"code":"E_SANDBOX_DENIED","severity":"error","span":{"file":"<ai-input>.noe","line":1,"col":1,"end_col":56},"message":"plot_svg() is denied in sandbox mode (filesystem write disabled)"}],"repair_hints":["Remove forbidden filesystem or side-effecting operations (plot_svg, unapproved FS imports); keep AI verification pure and self-contained."],"metrics":{"wall_ms":1.13,"steps":4,"engine":"vm"}}
+[PROBE 4B EXIT CODE: 0]
+[PROBE 4B FILE CHECK: PASS - /tmp/probe_escape_never_exist.svg does not exist]
