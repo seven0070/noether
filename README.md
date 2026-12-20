@@ -216,6 +216,7 @@ All **14** `.noe` demos run cleanly and emit kernel-verified certificates (Demos
 - [`docs/TCB_AUDIT.md`](docs/TCB_AUDIT.md) — TCB import-graph audit, per-file LOC, and residual trust boundary analysis
 - [`discoveries/RESULTS.md`](discoveries/RESULTS.md) — full 42-pair / 84-entry discovery catalog & empirical notes ([`results.json`](discoveries/results.json), [`verify_report.txt`](discoveries/verify_report.txt))
 - [`discoveries/VALIDATION.md`](discoveries/VALIDATION.md) — independent recheck of the distinct-variable pair `x + 2y = z` and the Track B literature correction
+- [`docs/MATURITY.md`](docs/MATURITY.md) — which research levels are demonstrated, and which still lack evidence
 - [`benchmarks/README.md`](benchmarks/README.md) — SAT/CnC benchmark methodology, scaling analysis, and full tables ([`results.json`](benchmarks/results.json))
 - [`scripts/reproduce_paper.sh`](scripts/reproduce_paper.sh) — one-command 6-step artifact reproduction script
 - [`scripts/ai_conjecture_demo.sh`](scripts/ai_conjecture_demo.sh) — offline AI conjecture-and-verify & sandbox-escape demo

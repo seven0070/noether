@@ -18,3 +18,5 @@ jobs:
         run: go test -count=1 ./internal/... ./cmd/...
       - name: Discovery pair check
         run: ./scripts/validate_discovery_pair.sh
+      - name: Repeated certified search
+        run: ./scripts/discovery_cycle.sh
