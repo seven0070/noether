@@ -445,6 +445,45 @@ var BuiltinSigs = map[string]builtinSig{
 		fld("cert", TyCert),
 	)},
 
+	// Mathematical models that can represent qubits and bioelectric voltages.
+	// These are models, not physical hardware or living cells.
+	"qubit_model": {MinArity: 2, MaxArity: 2, Ret: rec(
+		fld("kind", TyString),
+		fld("actual_hardware", TyBool),
+		fld("claim", TyString),
+		fld("ket", &ListType{Elem: TyComplex}),
+		fld("p0", TyRat),
+		fld("p1", TyRat),
+		fld("norm2", TyRat),
+		fld("normalized", TyBool),
+		fld("status", TyProofStatus),
+		fld("cert", TyCert),
+	)},
+	"qubit_apply": {MinArity: 2, MaxArity: 2, Ret: rec(
+		fld("kind", TyString),
+		fld("actual_hardware", TyBool),
+		fld("claim", TyString),
+		fld("ket", &ListType{Elem: TyComplex}),
+		fld("p0", TyRat),
+		fld("p1", TyRat),
+		fld("norm2", TyRat),
+		fld("normalized", TyBool),
+		fld("status", TyProofStatus),
+		fld("cert", TyCert),
+	)},
+	"bioelectric_model": {MinArity: 1, MaxArity: 1, Ret: rec(
+		fld("kind", TyString),
+		fld("actual_cell", TyBool),
+		fld("claim", TyString),
+		fld("model", TyString),
+		fld("status", TyProofStatus),
+		fld("verified", TyBool),
+		fld("steps", TyInt),
+		fld("t_end", TyInterval),
+		fld("v_end", &ListType{Elem: TyInterval}),
+		fld("cert", TyCert),
+	)},
+
 	// §9 Scientific plot export (internal/plot)
 	"plot_svg":         {MinArity: 2, MaxArity: 2, Ret: TyString},
 	"plot_curve_svg":   {MinArity: 1, MaxArity: 1, Ret: TyString},

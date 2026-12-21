@@ -1,0 +1,66 @@
+// Demo 15: Mathematical qubit and bioelectric models.
+// These programs can represent qubit states and membrane voltages.
+// They are models. They are not physical qubits, hardware measurements, or living cells.
+
+println("Qubit model (mathematical, not hardware)")
+let q = qubit_model(complex(rat(3, 5), 0), complex(rat(4, 5), 0))
+println("  claim:", q.claim)
+println("  actual_hardware:", q.actual_hardware, "| status:", q.status, "| p0:", q.p0, "| p1:", q.p1)
+assert(q.actual_hardware == false, "qubit_model must not claim physical hardware")
+assert(q.kind == "mathematical-qubit", "qubit_model kind must stay mathematical")
+assert_eq(q.status, PROVED, "exact normalized qubit model must be PROVED")
+assert(q.normalized, "exact (3/5, 4/5) state must be normalized")
+assert_eq(q.p0, rat(9, 25), "Born probability of |0> must be 9/25")
+assert_eq(q.p1, rat(16, 25), "Born probability of |1> must be 16/25")
+assert(verify_cert(q.cert), "exact qubit normalization certificate must verify")
+
+let flipped = qubit_apply(q, pauli_x())
+println("  after Pauli X: p0:", flipped.p0, "| p1:", flipped.p1, "| status:", flipped.status)
+assert(flipped.actual_hardware == false, "qubit_apply must keep the model label")
+assert_eq(flipped.status, PROVED, "Pauli X on an exact model state must stay PROVED")
+assert_eq(flipped.p0, rat(16, 25), "Pauli X must swap the model probabilities")
+assert_eq(flipped.p1, rat(9, 25), "Pauli X must swap the model probabilities")
+assert(verify_cert(flipped.cert), "applied qubit certificate must verify")
+
+let bad = qubit_model(complex(1, 0), complex(1, 0))
+println("  unnormalized model status:", bad.status)
+assert_eq(bad.status, REFUTED, "an unnormalized model state must be REFUTED")
+assert(bad.actual_hardware == false, "a refuted model is still not hardware")
+
+let iv0 = interval(0, 0, 256)
+let iv_a = interval(rat(3, 5), rat(3, 5), 256)
+let iv_b = interval(rat(4, 5), rat(4, 5), 256)
+let q_iv = qubit_model(complex_iv(iv_a, iv0), complex_iv(iv_b, iv0))
+println("  ComplexIV model status:", q_iv.status, "| actual_hardware:", q_iv.actual_hardware)
+assert(q_iv.actual_hardware == false, "interval qubit model must not claim hardware")
+assert_eq(q_iv.status, CERTIFIED, "point-interval normalized model must be CERTIFIED")
+assert(verify_cert(q_iv.cert), "interval qubit certificate must verify")
+
+let q_f = qubit_model(complex_f64(0.6, 0.0), complex_f64(0.8, 0.0))
+println("  ComplexFloat model status:", q_f.status, "| actual_hardware:", q_f.actual_hardware)
+assert(q_f.actual_hardware == false, "float qubit model must not claim hardware")
+assert_eq(q_f.status, CHECKED, "float qubit model must stay CHECKED")
+assert(verify_cert(q_f.cert), "float qubit certificate must verify")
+
+println("Bioelectric model (mathematical, not a living cell)")
+let cell = bioelectric_model(#{ model: "leak", v0: 0, e_rest: 1, tau: 1, dt: rat(1, 16), steps: 16 })
+println("  claim:", cell.claim)
+println("  actual_cell:", cell.actual_cell, "| status:", cell.status, "| v_end:", cell.v_end)
+assert(cell.actual_cell == false, "bioelectric_model must not claim a living cell")
+assert(cell.kind == "mathematical-bioelectric", "bioelectric kind must stay mathematical")
+assert_eq(cell.status, CERTIFIED, "leaky membrane enclosure must be CERTIFIED")
+assert(cell.verified, "leaky membrane enclosure must set verified")
+assert(verify_cert(cell.cert), "bioelectric enclosure certificate must verify")
+
+let exact_v = to_float(1) - exp(to_float(-1))
+assert(lo(cell.v_end[0]) <= exact_v && exact_v <= hi(cell.v_end[0]), "1 - exp(-1) must lie inside the certified voltage enclosure")
+println("  analytical check: 1 - exp(-1) lies inside v(1) [OK]")
+
+let pair = bioelectric_model(#{ model: "gap", v1: 0, v2: 1, e_rest: 0, tau: 1, g_gap: rat(1, 2), dt: rat(1, 16), steps: 16 })
+println("  gap model status:", pair.status, "| actual_cell:", pair.actual_cell, "| v_end:", pair.v_end)
+assert(pair.actual_cell == false, "gap-junction model must not claim living cells")
+assert_eq(pair.status, CERTIFIED, "two-cell gap model enclosure must be CERTIFIED")
+assert(verify_cert(pair.cert), "gap model certificate must verify")
+assert(lo(pair.v_end[0]) < hi(pair.v_end[1]), "coupled model voltages must remain ordered by the enclosure")
+
+println("Demo 15 complete: models can represent qubits and bioelectric voltages; they are not actual hardware or cells.")

@@ -134,9 +134,9 @@ else
   record_fail "tests-suite" "$(last_line "$itest_out")"
 fi
 
-# 6. Frontier demos (all 13)
+# 6. Frontier demos (01-13 and 15; demo 14 is checked separately)
 echo ""
-echo "==> [6/10] Running 13 frontier demos"
+echo "==> [6/10] Running frontier demos"
 DEMOS=(
   "examples/01_collatz_sieve.noe"
   "examples/02_sos_and_quintic_root.noe"
@@ -151,6 +151,7 @@ DEMOS=(
   "examples/11_navier_stokes_2d_vortex.noe"
   "examples/12_variational_revad_brachistochrone.noe"
   "examples/13_bmc_protocol_and_lia_synth.noe"
+  "examples/15_bioelectric_qubit_models.noe"
 )
 
 for demo in "${DEMOS[@]}"; do

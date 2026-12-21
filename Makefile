@@ -17,7 +17,8 @@ DEMO_FILES := \
 	examples/10_quantum_schrodinger_unitarity.noe \
 	examples/11_navier_stokes_2d_vortex.noe \
 	examples/12_variational_revad_brachistochrone.noe \
-	examples/13_bmc_protocol_and_lia_synth.noe
+	examples/13_bmc_protocol_and_lia_synth.noe \
+	examples/15_bioelectric_qubit_models.noe
 
 BENCH_DEMOS := \
 	examples/01_collatz_sieve.noe \
@@ -141,7 +142,7 @@ demos: build
 			./$(BIN) verify-cert "$$pcert"; \
 		fi; \
 	done
-	@echo "PASS: all 13 demos completed."
+	@echo "PASS: all demos completed."
 
 negtests: build
 	@set -e; \

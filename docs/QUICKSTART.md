@@ -16,7 +16,7 @@ make build
 # (equivalent to: CGO_ENABLED=0 go build -o bin/noether ./cmd/noether)
 
 # Run full 8-stage verification suite (dep guard, build, go vet, unit tests,
-# integration/soundness/VM-parity tests, 13 frontier demos + certs,
+# integration/soundness/VM-parity tests, frontier demos + certs,
 # 14 negative soundness fixtures, canonical fmt check)
 ./scripts/verify.sh
 # (equivalent to: make verify)

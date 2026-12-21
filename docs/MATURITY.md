@@ -6,7 +6,7 @@ This note records where Noether stands against a five-level research goal. A lev
 
 **Status: demonstrated.**
 
-Noether executes mathematical and physical programs and attaches a status from the kernel lattice: `PROVED`, `CERTIFIED`, `BOUNDED`, `CHECKED`, `REFUTED`, or `UNKNOWN`. The language, bytecode VM, and examples are in this repository. See [`README.md`](../README.md) and [`examples/`](../examples/).
+Noether executes mathematical and physical programs and attaches a status from the kernel lattice: `PROVED`, `CERTIFIED`, `BOUNDED`, `CHECKED`, `REFUTED`, or `UNKNOWN`. The language, bytecode VM, and examples are in this repository. See [`README.md`](../README.md) and [`examples/`](../examples/). [`examples/15_bioelectric_qubit_models.noe`](../examples/15_bioelectric_qubit_models.noe) adds mathematical models that can represent qubit states and bioelectric membrane voltages. Those models are not physical qubits and not living cells. This does not change Levels 3, 4, or 5.
 
 ## Level 2 — Proof-producing discovery system
 

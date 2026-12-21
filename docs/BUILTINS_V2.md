@@ -105,6 +105,16 @@ All exact matrices are `List[List[Int|Rat]]`.
 | `pde_burgers_1d(spec)` | `fn(Map)` | Same shape (Rusanov/upwind) |
 | `navier_stokes_2d(spec)` | `fn(Map)` | `#{ status: ProofStatus, scheme: String, n: Int, adv_cfl: Float, diff_cfl: Float, max_div: Float, energy0: Float, energy_end: Float, energy_ratio: Float, enstrophy0: Float, enstrophy_end: Float, dissipation_err: Float, exact_err: Float, omega: List[Float], cert: Cert }` (`spec.init`: `"taylor_green"`\|`"double_shear"`, `spec.scheme`: `"rk4"`\|`"ab2_cn"`) |
 
+## 8.1 Mathematical qubit and bioelectric models
+
+These builtins are models. A qubit model can represent a qubit state. A bioelectric model can represent a membrane voltage. Neither result is a physical qubit, a hardware measurement, or a living cell. Every returned record says so: `actual_hardware` is `false` for qubits, and `actual_cell` is `false` for the membrane model.
+
+| Builtin | Signature | Return |
+|---|---|---|
+| `qubit_model(alpha, beta)` | `fn(Complex, Complex)` | `#{ kind: "mathematical-qubit", actual_hardware: false, claim: String, ket: List[Complex], p0, p1, norm2, normalized: Bool, status: ProofStatus, cert: Cert }`. Exact `ComplexRat` normalization is `PROVED` or `REFUTED` by `PolyEq`. `ComplexIV` is `CERTIFIED` only when the kernel checks that the norm enclosure stays within `1e-12` of 1. `ComplexFloat` is at most `CHECKED`. |
+| `qubit_apply(model, gate)` | `fn(Record, MatComplex)` | Applies a 2x2 model gate and returns a fresh `qubit_model` record with the same honesty fields. |
+| `bioelectric_model(spec)` | `fn(Map)` | `#{ kind: "mathematical-bioelectric", actual_cell: false, claim: String, model: String, status: ProofStatus, verified: Bool, steps: Int, t_end: Interval, v_end: List[Interval], cert: Cert }`. `spec.model` is `"leak"` or `"gap"`. The leak equation is `V' = -(V - e_rest)/tau + drive`. The gap equation couples two model voltages with conductance `g_gap`. Both use `ode_enclose` and report `CERTIFIED` only after the `OdeEnclosure` certificate verifies. Required exact fields: `e_rest`, `tau > 0`, `dt > 0`, `steps`, plus `v0` for leak or `v1`, `v2`, and `g_gap >= 0` for gap. Optional `drive` defaults to 0. |
+
 ## 9. Scientific Plot Export (`internal/plot`)
 | Builtin | Signature | Return |
 |---|---|---|

@@ -126,7 +126,7 @@ CGO_ENABLED=0 go build -o bin/noether-verify ./cmd/noether-verify
 | `repl` | `--engine=vm\|tree`, `--runtime-contracts`, `--max-steps=N`, `--max-depth=N` | Interactive REPL (`:t`, `:dim`, `:ast`, `:fmt`, `:engine`, `:cert`, `:help`, `:quit`). |
 | `ast <file.noe>` | `--json`, `--raw` | Print parsed AST. |
 | `fmt <paths...>` | `--check`, `--write` | Canonical idempotent AST formatter (`--check` prints unified diff and exits `1` on diff). |
-| `doc <file\|dir\|builtin>` | `--json` | Inspect AST declarations or builtin docs (`builtins` lists all **165** builtins). |
+| `doc <file\|dir\|builtin>` | `--json` | Inspect AST declarations or builtin docs (`builtins` lists all **168** builtins). |
 | `bench <file.noe>` | `--engine=vm\|tree\|all`, `--workers=1,4`, `--runs=N`, `--max-steps`, `--max-depth`, `--json` | Compare `tree` vs. `vm` timings and optional worker-count scaling sweep. |
 | `verify-ai` | `--mode=auto\|json\|ndjson\|rpc`, `--file=<p>`, `--worker`, `--allow-import=<dirs>`, `--engine=vm\|tree`, `--demo-loop` | Sandboxed AI conjecture/program/witness verification bridge with structured JSON verdicts. |
 | `export-cnf` | `--kind=<php\|schur\|rado\|vdw\|vdw_asym\|ramsey>`, params, `--out=<path.cnf>` | Export raw symmetry-free combinatorial CNF instances in standard DIMACS format. |
@@ -177,7 +177,7 @@ All **42 pairs (84 entries)** use `proof_mode: "raw"` (zero symmetry-breaking) a
 
 ### 3. Verified 14-Demo Frontier Suite (`examples/`)
 
-All **14** `.noe` demos run cleanly and emit kernel-verified certificates (Demos `01`–`13` verified in [`examples/README.md`](examples/README.md); Demo `14` verified live with `bin/noether-verify --cert`).
+All **15** `.noe` demos run cleanly and emit kernel-verified certificates (Demos `01`–`13` and `15` verified in [`examples/README.md`](examples/README.md); Demo `14` verified live with `bin/noether-verify --cert`). Demo `15` overall certificate status is `REFUTED` because the demo includes an intentional unnormalized qubit model; the normalized exact model remains `PROVED`.
 
 | Demo | Domain | Key Capability | Schema & Honest Status (Obligations / Digest) |
 |---|---|---|---|
@@ -195,6 +195,7 @@ All **14** `.noe` demos run cleanly and emit kernel-verified certificates (Demos
 | [`12_variational_revad_brachistochrone.noe`](examples/12_variational_revad_brachistochrone.noe) | RevAD / ODE | Brachistochrone `rev_grad`, GD, `ode_enclose` + SVG | `cert/v2` `CHECKED` (17 · `155e6f28c5891180`) |
 | [`13_bmc_protocol_and_lia_synth.noe`](examples/13_bmc_protocol_and_lia_synth.noe) | BMC / SMT | `mutex_buggy`/`mutex_fixed`, LIA CG-cut, CEGIS `synthesize` | `cert/v2` `REFUTED` (7 · `6d5ade0767b4675e`) |
 | [`14_ai_conjecture_verify_loop.noe`](examples/14_ai_conjecture_verify_loop.noe) | Trustworthy AI | Offline AI loop: false → repaired → dims/`ℚ`-SOS → `R(3,3)` → Collatz | `cert/v1` `REFUTED` (7 · `1b3acedaceb69bd9`) |
+| [`15_bioelectric_qubit_models.noe`](examples/15_bioelectric_qubit_models.noe) | Models | Mathematical qubit and bioelectric models; labeled as models, not hardware or cells | `cert/v2`; exact qubit `PROVED`, interval `CERTIFIED`, float `CHECKED`, membrane `CERTIFIED` |
 
 ---
 
@@ -232,7 +233,7 @@ All **14** `.noe` demos run cleanly and emit kernel-verified certificates (Demos
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — v1.0 design record & `cert/v1` schema
 - [`docs/ARCHITECTURE_V2.md`](docs/ARCHITECTURE_V2.md) — v2.0 design record (VM, `par`, SMT, sci engines, `cert/v2`)
 - [`docs/ARCHITECTURE_V3.md`](docs/ARCHITECTURE_V3.md) — v3.0 design record (`noether-verify`, `drat`, CDCL/CnC, `aibridge`, discovery)
-- [`docs/BUILTINS.md`](docs/BUILTINS.md) & [`docs/BUILTINS_V2.md`](docs/BUILTINS_V2.md) — builtin signatures, return records, and diagnostic codes (**165** builtins total)
+- [`docs/BUILTINS.md`](docs/BUILTINS.md) & [`docs/BUILTINS_V2.md`](docs/BUILTINS_V2.md) — builtin signatures, return records, and diagnostic codes (**168** builtins total)
 - [`examples/README.md`](examples/README.md) — frontier demo index and SVG plot outputs
 - [`testdata/MANIFEST.md`](testdata/MANIFEST.md) — negative & positive soundness fixture manifest
 

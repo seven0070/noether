@@ -36,6 +36,7 @@ func TestV2BuiltinsAllRegistered(t *testing.T) {
 		"is_hermitian", "is_unitary", "commutator", "expect", "heisenberg_check",
 		"schrodinger_split_step", "schrodinger_cn",
 		"pde_heat_1d", "pde_wave_1d", "pde_burgers_1d", "navier_stokes_2d",
+		"qubit_model", "qubit_apply", "bioelectric_model",
 		// §9 Plot
 		"plot_svg", "plot_curve_svg", "plot_heatmap_svg",
 	}

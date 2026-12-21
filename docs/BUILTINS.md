@@ -164,6 +164,7 @@ Returns a record:
 | Gröbner Basis & Exact/Certified Linear Algebra | `internal/sym`, `internal/linalg` | `grobner`, `ideal_mem`, `nullstellensatz`, `mat_det`, `mat_rref`, `mat_inv`, `mat_nullspace`, `mat_solve`, `mat_charpoly`, `krawczyk_solve` |
 | Combinatorics, SMT, ODE Enclosure & BMC | `internal/smt`, `internal/ode`, `internal/bmc` | `schur_cnf`, `smt_solve`, `ode_enclose`, `bmc_check`, `synthesize` |
 | Quantum & Continuum PDE | `internal/quantum`, `internal/pde` | `pauli_x`, `pauli_y`, `pauli_z`, `kron`, `is_hermitian`, `is_unitary`, `commutator`, `expect`, `heisenberg_check`, `schrodinger_split_step`, `schrodinger_cn`, `pde_heat_1d`, `pde_wave_1d`, `pde_burgers_1d`, `navier_stokes_2d` |
+| Mathematical qubit and bioelectric models | `internal/eval` | `qubit_model`, `qubit_apply`, `bioelectric_model` (models that can represent those phenomena; not hardware or living cells) |
 | Scientific Plot Export | `internal/plot` | `plot_svg`, `plot_curve_svg`, `plot_heatmap_svg` |
 
 See [BUILTINS_V2.md](BUILTINS_V2.md) for exact parameter types, optional arguments, spec map fields, and return record schemas.

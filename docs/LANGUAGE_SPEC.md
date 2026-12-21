@@ -732,13 +732,14 @@ Implemented in [internal/loader/loader.go](file:///home/antigravity/noether/inte
 
 ### 11.1 Builtin Count Summary (v2.0)
 
-- [internal/types/builtins.go](file:///home/antigravity/noether/internal/types/builtins.go) declares **165** builtin signatures.
-- [internal/eval/](file:///home/antigravity/noether/internal/eval/builtins.go) registers all **165** builtins at runtime (**0** diff vs `types`):
+- [internal/types/builtins.go](file:///home/antigravity/noether/internal/types/builtins.go) declares **168** builtin signatures.
+- [internal/eval/](file:///home/antigravity/noether/internal/eval/builtins.go) registers all **168** builtins at runtime (**0** diff vs `types`):
   - [builtins.go](file:///home/antigravity/noether/internal/eval/builtins.go): `81` explicit `reg(...)` calls + `14` transcendentals in a loop (`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh`, `exp`, `ln`, `log`, `log2`, `log10`) = **95** v1 builtins.
   - [builtins_v2.go](file:///home/antigravity/noether/internal/eval/builtins_v2.go): **36** v2 builtins (complex, tensor/FFT, RevAD, etc.).
   - [builtins_v2_phys.go](file:///home/antigravity/noether/internal/eval/builtins_v2_phys.go): **15** v2 physics/quantum/PDE/plot builtins.
   - [builtins_v2_proof.go](file:///home/antigravity/noether/internal/eval/builtins_v2_proof.go): **15** v2 proof/algebra/linalg/SMT/ODE/BMC builtins.
   - [par_v2.go](file:///home/antigravity/noether/internal/eval/par_v2.go): **4** parallel builtins (`par_map`, `par_filter`, `par_reduce`, `par_range`).
+  - [builtins_v2_models.go](file:///home/antigravity/noether/internal/eval/builtins_v2_models.go): **3** model builtins (`qubit_model`, `qubit_apply`, `bioelectric_model`). These can represent qubit states and bioelectric voltages. They are not physical hardware or living cells.
 - [internal/vm/builtins.go](file:///home/antigravity/noether/internal/vm/builtins.go) executes core arithmetic/comparison/logic operators directly and delegates named domain builtins via `Options.DomainCall` so `vm` stays decoupled from `internal/eval`.
 - For full per-builtin argument docs, see [docs/BUILTINS.md](file:///home/antigravity/noether/docs/BUILTINS.md) and [docs/BUILTINS_V2.md](file:///home/antigravity/noether/docs/BUILTINS_V2.md) (or `noether doc <builtin>`).
 
