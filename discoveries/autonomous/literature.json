@@ -1,0 +1,178 @@
+{
+  "search_date": "2026-12-21",
+  "exhaustive": false,
+  "priority_claim": false,
+  "independent_mathematician_confirmation": false,
+  "level_3_closed": false,
+  "level_4_closed": false,
+  "level_5_closed": false,
+  "equation_family": "x + 2y = kz",
+  "colors": 3,
+  "distinct_variables": true,
+  "sources_checked": [
+    {
+      "id": "chang-2022",
+      "citation": "Yuan Chang, Jesus A. De Loera, and William J. Wesley, Rado Numbers and SAT Computations, ISSAC 2022, arXiv:2210.03262",
+      "url": "https://arxiv.org/abs/2210.03262",
+      "covers": "ordinary 3-color Rado numbers, variables not required to be distinct, coefficients up to 6; Lemma 3.1 and Lemma 3.4"
+    },
+    {
+      "id": "sario-2026",
+      "citation": "Lou Jean Philippe Sario, Three-colour Rado numbers for ax+by=cz with three distinct coefficients, Version 3.1, November 2026, DOI 10.5281/zenodo.24497791",
+      "url": "https://doi.org/10.5281/zenodo.24497791",
+      "covers": "ordinary 3-color values; variables need not be distinct"
+    },
+    {
+      "id": "towell-families-2026",
+      "citation": "Alexander Towell, Distinct-Variable Rado Numbers Across Multiple Equation Families, Version 2, June 2026, DOI 10.5281/zenodo.20636179",
+      "url": "https://doi.org/10.5281/zenodo.20636179",
+      "covers": "2-color distinct-variable values of x+2y=kz for odd k=13 through 49; 3-color distinct-variable values only for x+y=kz"
+    },
+    {
+      "id": "towell-xykz-2026",
+      "citation": "Alexander Towell, Rado numbers for x+y=kz: computation, closed-form formula, and complete proof, April 2026, DOI 10.5281/zenodo.19372727",
+      "url": "https://metafunctor.com/latex/rado-numbers/paper.pdf",
+      "covers": "2-color distinct-variable values, including 2x+y=z = 15 and 2x+y=3z = 13; 3-color distinct values only for x+y=z and x+y=3z"
+    },
+    {
+      "id": "towell-x2y-packet-2026",
+      "citation": "Alexander Richard Towell, Verified partial results and reproducible certificates for distinct Rado numbers of x+2y=kz, 21 October 2026, DOI 10.5281/zenodo.23497759",
+      "url": "https://doi.org/10.5281/zenodo.23497759",
+      "covers": "2-color distinct-variable partial results for the conjecture R(x+2y=kz, 2; distinct) = floor(k(k+1)/3)+1 for odd k >= 11"
+    },
+    {
+      "id": "oeis-a394445",
+      "citation": "OEIS A394445, distinct-variable 2-color Rado numbers for x+y=n*z",
+      "url": "https://oeis.org/A394445",
+      "covers": "2-color distinct-variable x+y=nz only"
+    },
+    {
+      "id": "arxiv-2611.01714",
+      "citation": "A 33-polynomial proof of a three-color Rado number formula, arXiv:2611.01714",
+      "url": "https://arxiv.org/abs/2611.01714",
+      "covers": "ordinary 3-color value 43 for x+2y=z; variables need not be distinct"
+    },
+    {
+      "id": "mathworld-rado",
+      "citation": "Eric W. Weisstein, Rado Number, MathWorld",
+      "url": "https://mathworld.wolfram.com/RadoNumber.html",
+      "covers": "ordinary Rado definition; repeated values allowed"
+    }
+  ],
+  "search_limits": [
+    "The search was not exhaustive.",
+    "GitHub code search of queelius/open-problems was not available to this run.",
+    "No independent mathematician has confirmed novelty.",
+    "Absence of a located match is not a priority claim."
+  ],
+  "candidates": [
+    {
+      "k": 1,
+      "equation": "x + 2y = z",
+      "checked_result": 58,
+      "kind": "exact",
+      "ordinary_published": 43,
+      "ordinary_source": "chang-2022 Table 3; also arXiv:2611.01714",
+      "two_color_distinct_published": 15,
+      "two_color_distinct_source": "towell-xykz-2026 Table 3, listed as 2x+y=z",
+      "three_color_distinct_literature": "not-found-in-checked-sources",
+      "literature_status": "certified-candidate-unconfirmed"
+    },
+    {
+      "k": 2,
+      "equation": "x + 2y = 2z",
+      "checked_result": 24,
+      "kind": "exact",
+      "ordinary_published": 14,
+      "ordinary_source": "chang-2022 Table 4",
+      "two_color_distinct_published": null,
+      "two_color_distinct_source": null,
+      "three_color_distinct_literature": "not-found-in-checked-sources",
+      "literature_status": "certified-candidate-unconfirmed"
+    },
+    {
+      "k": 3,
+      "equation": "x + 2y = 3z",
+      "checked_result": 29,
+      "kind": "exact",
+      "ordinary_published": 1,
+      "ordinary_source": "chang-2022 Table 5",
+      "two_color_distinct_published": 13,
+      "two_color_distinct_source": "towell-xykz-2026 Table 3, listed as 2x+y=3z",
+      "three_color_distinct_literature": "not-found-in-checked-sources",
+      "literature_status": "certified-candidate-unconfirmed"
+    },
+    {
+      "k": 4,
+      "equation": "x + 2y = 4z",
+      "checked_result": null,
+      "kind": "infinite",
+      "ordinary_published": "infinite",
+      "ordinary_source": "chang-2022 Table 6 and Example 3.3",
+      "two_color_distinct_published": null,
+      "two_color_distinct_source": null,
+      "three_color_distinct_literature": "follows-from-published-ordinary-lemma",
+      "literature_status": "published-lemma-application"
+    },
+    {
+      "k": 5,
+      "equation": "x + 2y = 5z",
+      "checked_result": 85,
+      "kind": "exact",
+      "ordinary_published": 45,
+      "ordinary_source": "chang-2022 Table 7",
+      "two_color_distinct_published": null,
+      "two_color_distinct_source": null,
+      "three_color_distinct_literature": "not-found-in-checked-sources",
+      "literature_status": "certified-candidate-unconfirmed"
+    },
+    {
+      "k": 6,
+      "equation": "x + 2y = 6z",
+      "checked_result": 88,
+      "kind": "exact",
+      "ordinary_published": 40,
+      "ordinary_source": "chang-2022 Table 8",
+      "two_color_distinct_published": null,
+      "two_color_distinct_source": null,
+      "three_color_distinct_literature": "not-found-in-checked-sources",
+      "literature_status": "certified-candidate-unconfirmed"
+    },
+    {
+      "k": 7,
+      "equation": "x + 2y = 7z",
+      "checked_result": 183,
+      "kind": "exact",
+      "ordinary_published": 171,
+      "ordinary_source": "sario-2026 Table 1, listed as 2x+y=7z",
+      "two_color_distinct_published": null,
+      "two_color_distinct_source": null,
+      "three_color_distinct_literature": "not-found-in-checked-sources",
+      "literature_status": "certified-candidate-unconfirmed"
+    },
+    {
+      "k": 8,
+      "equation": "x + 2y = 8z",
+      "checked_result": 786,
+      "kind": "exact",
+      "ordinary_published": null,
+      "ordinary_source": "Chang tables stop at coefficient 6; Sario Table 1 does not list 2x+y=8z",
+      "two_color_distinct_published": null,
+      "two_color_distinct_source": null,
+      "three_color_distinct_literature": "not-found-in-checked-sources",
+      "literature_status": "certified-candidate-unconfirmed"
+    },
+    {
+      "k": 9,
+      "equation": "x + 2y = kz for every integer k >= 9",
+      "checked_result": null,
+      "kind": "infinite",
+      "ordinary_published": "infinite",
+      "ordinary_source": "chang-2022 Lemma 3.1(ii), because 3 <= sqrt(k)",
+      "two_color_distinct_published": null,
+      "two_color_distinct_source": null,
+      "three_color_distinct_literature": "follows-from-published-ordinary-lemma",
+      "literature_status": "published-lemma-application"
+    }
+  ]
+}

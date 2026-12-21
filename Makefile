@@ -1,4 +1,4 @@
-.PHONY: all build verify-bin repro unit test diff-test race fmt-check check-deps demos negtests bench verify clean
+.PHONY: all build verify-bin repro unit test diff-test race fmt-check check-deps demos negtests bench verify outsider-recheck clean
 
 BIN        := bin/noether
 VERIFY_BIN := bin/noether-verify
@@ -238,6 +238,9 @@ bench: build
 
 verify:
 	./scripts/verify.sh
+
+outsider-recheck:
+	./scripts/outsider_recheck.sh
 
 clean:
 	rm -rf bin $(CERT_DIR)

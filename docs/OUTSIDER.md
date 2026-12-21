@@ -5,13 +5,12 @@ This page is for a researcher who did not build Noether. It explains how to rech
 ## Recheck the stored certificates
 
 ```bash
-make build
-./scripts/check_autonomous_proofs.sh
+./scripts/outsider_recheck.sh
 ```
 
-The script checks file digests, asks `bin/noether-verify` to accept each stored model or DRAT proof, and asks `scripts/rado_witness` to confirm that each stored coloring has no monochromatic pairwise-distinct solution. It also runs `scripts/valuation_coloring`, which checks the published valuation hypothesis for `x + 2y = kz` when `v_2(k) ≡ 2 (mod 3)` and scans that coloring on a finite interval. It then runs `scripts/lemma_coloring` for `k = 9` through `24`, which checks the hypothesis of Chang, De Loera, and Wesley, Lemma 3.1, and scans that coloring. If `drat-trim` is installed, the same script also requires that external checker to print `s VERIFIED`.
+That one command builds `bin/noether-verify` if it is missing, checks that [`discoveries/autonomous/literature.json`](../discoveries/autonomous/literature.json) agrees with the stored campaign thresholds, and then runs [`scripts/check_autonomous_proofs.sh`](../scripts/check_autonomous_proofs.sh). The certificate script checks file digests, asks `bin/noether-verify` to accept each stored model or DRAT proof, and asks `scripts/rado_witness` to confirm that each stored coloring has no monochromatic pairwise-distinct solution. It also runs `scripts/valuation_coloring`, which checks the published valuation hypothesis for `x + 2y = kz` when `v_2(k) ≡ 2 (mod 3)` and scans that coloring on a finite interval. It then runs `scripts/lemma_coloring` for `k = 9` through `24`, which checks the hypothesis of Chang, De Loera, and Wesley, Lemma 3.1, and scans that coloring. If `drat-trim` is installed, the same script also requires that external checker to print `s VERIFIED`.
 
-The mathematical claims and the literature caveats are in [`discoveries/autonomous/RESULTS.md`](../discoveries/autonomous/RESULTS.md). The infinite cases for `x + 2y = kz` with `v_2(k) ≡ 2 (mod 3)` follow from the published valuation lemma, rechecked here as a coloring hypothesis and a finite scan. The infinite cases for every integer `k ≥ 9` follow from Lemma 3.1 of the same paper, rechecked here for `k = 9` through `24`.
+The mathematical claims are in [`discoveries/autonomous/RESULTS.md`](../discoveries/autonomous/RESULTS.md). The literature dossier is in [`discoveries/autonomous/LITERATURE.md`](../discoveries/autonomous/LITERATURE.md). The infinite cases for `x + 2y = kz` with `v_2(k) ≡ 2 (mod 3)` follow from the published valuation lemma, rechecked here as a coloring hypothesis and a finite scan. The infinite cases for every integer `k ≥ 9` follow from Lemma 3.1 of the same paper, rechecked here for `k = 9` through `24`. Rechecking the certificates does not close Levels 3, 4, or 5.
 
 ## Repeat the search
 

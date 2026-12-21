@@ -20,7 +20,7 @@ Conclusion of the recheck: the least `N` such that every 3-coloring of `{1..N}` 
 This is a certified computational result. It is not claimed as a confirmed first discovery.
 
 - The ordinary 3-color Rado number for `x + 2y = z`, where variables need not be distinct, is the published value **43**. That is a different definition.
-- A search on 2026-12-21 did not find a published distinct-variable value **58** for this equation and three colors. That search was not exhaustive.
+- A search on 2026-12-21 did not find a published distinct-variable value **58** for this equation and three colors. That search was not exhaustive. The later family dossier is [`autonomous/LITERATURE.md`](autonomous/LITERATURE.md).
 - `results.json` therefore keeps `literature_status: "newly-certified-grid-entry"` for this pair.
 
 ## Literature correction for Track B

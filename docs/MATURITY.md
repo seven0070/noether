@@ -20,7 +20,7 @@ This level does not require the result to be new. It requires the certificate to
 
 **Status: not achieved.**
 
-Level 3 needs a previously unsolved problem, a novelty check, and confirmation by independent mathematicians. The repeated campaign certified further 3-color distinct values for `x + 2y = kz`, including 58, 85, 88, 183, and 786. For `k = 4` the campaign rechecked the published valuation coloring, and the distinct-variable threshold is infinite because the ordinary 3-color threshold is published as infinite. The same published lemma also makes the distinct-variable threshold infinite for `k = 12, 20, 28, 32, 36`, after the same local recheck. Lemma 3.1 of the same paper makes the ordinary 3-color threshold infinite for every integer `k ≥ 9`, and the distinct-variable threshold is infinite for the same reason. The research loop rechecked that coloring for `k = 9` through `24`. A literature search did not find the finite distinct values, and the search was not exhaustive. No independent mathematician has confirmed novelty. Until that confirmation exists, Noether has not reached Level 3.
+Level 3 needs a previously unsolved problem, a novelty check, and confirmation by independent mathematicians. The repeated campaign certified further 3-color distinct values for `x + 2y = kz`, including 58, 85, 88, 183, and 786. For `k = 4` the campaign rechecked the published valuation coloring, and the distinct-variable threshold is infinite because the ordinary 3-color threshold is published as infinite. The same published lemma also makes the distinct-variable threshold infinite for `k = 12, 20, 28, 32, 36`, after the same local recheck. Lemma 3.1 of the same paper makes the ordinary 3-color threshold infinite for every integer `k ≥ 9`, and the distinct-variable threshold is infinite for the same reason. The research loop rechecked that coloring for `k = 9` through `24`. [`discoveries/autonomous/LITERATURE.md`](../discoveries/autonomous/LITERATURE.md) records a per-candidate literature check dated 2026-12-21. The checked sources give ordinary lower bounds and published infinite cases. They do not give the finite 3-color distinct-variable values. That search was not exhaustive. No independent mathematician has confirmed novelty. Until that confirmation exists, Noether has not reached Level 3.
 
 ## Level 4 — Autonomous scientific discovery
 
@@ -36,16 +36,16 @@ Harness² ([google-research/harness2](https://github.com/google-research/harness
 
 **Status: not achieved.**
 
-Level 5 needs researchers who did not build Noether to use it for discoveries of their own. [`docs/OUTSIDER.md`](OUTSIDER.md) explains how such a researcher can recheck the certificates and run another equation. No outside discovery is recorded here.
+Level 5 needs researchers who did not build Noether to use it for discoveries of their own. [`docs/OUTSIDER.md`](OUTSIDER.md) explains how such a researcher can recheck the certificates with [`scripts/outsider_recheck.sh`](../scripts/outsider_recheck.sh) and run another equation. No outside discovery is recorded here.
 
 ## Finish line
 
-The finish line used here is the one in the project discussion: a repeatable, independently checked discovery of a previously unknown mathematical result, later used by researchers outside the project. Levels 1 and 2 are the current evidence. The later campaign adds certified candidate values, a withdrawn conjecture, and a recheck path. Levels 3, 4, and 5 remain open.
+The finish line used here is the one in the project discussion: a repeatable, independently checked discovery of a previously unknown mathematical result, later used by researchers outside the project. Levels 1 and 2 are the current evidence. The later campaign adds certified candidate values, a withdrawn conjecture, a literature dossier, and a one-command recheck path. Levels 3, 4, and 5 remain open.
 
 ## What would count as the next evidence
 
-1. A candidate result whose literature status stays unconfirmed until an independent check is recorded.
-2. Certificates that a checker outside the original solve accepts.
+1. A candidate result whose literature status stays unconfirmed until an independent check is recorded. The current dossier is [`discoveries/autonomous/LITERATURE.md`](../discoveries/autonomous/LITERATURE.md).
+2. Certificates that a checker outside the original solve accepts. The stored certificates can be rechecked with [`scripts/outsider_recheck.sh`](../scripts/outsider_recheck.sh).
 3. A second run that reaches the same checked conclusion.
 4. Confirmation by mathematicians who did not produce the certificates.
 5. A later discovery made with Noether by someone outside this project.
