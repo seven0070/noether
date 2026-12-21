@@ -1,0 +1,35 @@
+{
+  "equation": "x + 2y = 8z",
+  "colors": 3,
+  "distinct_variables": true,
+  "candidate_threshold": 786,
+  "priority_claim": false,
+  "novelty_confirmed": false,
+  "independent_mathematician_confirmation": false,
+  "level_3_closed": false,
+  "level_4_closed": false,
+  "level_5_closed": false,
+  "stored_witness": {
+    "n": 785,
+    "runs": 113,
+    "distinct_solutions": 76590,
+    "monochromatic_distinct_solutions": 0
+  },
+  "interval_coloring": {
+    "n": 785,
+    "color_0": ["1", "[3,5]", "[41,109]", "785"],
+    "color_1": ["2", "[6,14]", "[110,293]"],
+    "color_2": ["[15,40]", "[294,784]"],
+    "ordinary_monochromatic_solutions": [[2, 7, 2], [12, 2, 2], [40, 40, 15], [784, 784, 294]],
+    "monochromatic_distinct_solutions": 0,
+    "best_permutation_mismatch_against_stored_witness": 52
+  },
+  "free_set": {
+    "description": "odd integers from 417 through 783, each colorable 0 or 2",
+    "size": 184,
+    "labeled_avoiding_colorings_at_least": "2^184",
+    "reviewer_free_set": "odd integers from 437 through 783",
+    "reviewer_free_set_size": 174,
+    "boundary_failure": {"integer": 415, "recolor": 0, "solution": [42, 415, 109]}
+  }
+}

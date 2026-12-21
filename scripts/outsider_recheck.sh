@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # One-command outsider recheck of the stored autonomous certificates.
 # Builds the verifier if needed, checks the literature dossier against the
-# stored campaign thresholds, and rechecks the certificates. Does not rerun
-# the search, and does not claim that Levels 3, 4, or 5 are closed.
+# stored campaign thresholds, rechecks the certificates, and rebuilds the
+# stored formulas from the equation. Does not rerun the search, and does
+# not claim that Levels 3, 4, or 5 are closed.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -64,6 +65,7 @@ print(f"literature dossier ok: {len(literature['candidates'])} records; Levels 3
 PY
 
 ./scripts/check_autonomous_proofs.sh
+./scripts/check_distinct_rado.sh
 
 echo "PASS: outsider recheck of stored certificates and literature dossier"
 echo "Levels 3, 4, and 5 remain open: novelty is unconfirmed and no outside discovery is recorded."

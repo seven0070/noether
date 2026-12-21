@@ -57,4 +57,4 @@ Level 3 needs a previously unsolved problem, a novelty check, and confirmation b
 ./scripts/outsider_recheck.sh
 ```
 
-The script builds the verifier if needed, checks that this dossier agrees with the stored campaign thresholds, and rechecks the stored certificates. It does not rerun the search.
+The script builds the verifier if needed, checks that this dossier agrees with the stored campaign thresholds, and rechecks the stored certificates. It then runs [`scripts/check_distinct_rado.sh`](../../scripts/check_distinct_rado.sh), which rebuilds the formulas from the equation. It does not rerun the search. The manuscript draft is [`paper/distinct_rado_x2y.md`](../../paper/distinct_rado_x2y.md).
