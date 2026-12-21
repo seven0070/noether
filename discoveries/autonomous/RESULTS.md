@@ -40,7 +40,7 @@ The search was not given these thresholds. The family search limit is 800.
 
 Values 24 and 29 for `k = 2` and `k = 3` were already in the earlier Noether grid. Value 58 was rechecked earlier. Values 85, 88, 183, and 786 are additional certified computations from this campaign.
 
-On the stored proofs, `drat-trim` printed `s VERIFIED` for the UNSAT sides 24, 29, 58, 85, 88, 183, and 786.
+On the stored proofs, `drat-trim` printed `s VERIFIED` for the UNSAT sides 24, 29, 58, 85, 88, 183, and 786. A later recheck with `drat-trim` at commit `2e3b2dc` and `cake_lpr` at tag `cake_lpr/v1.0.0` accepted the same seven proofs: `drat-trim` printed `s VERIFIED`, and `cake_lpr` printed `s VERIFIED UNSAT` after `drat-trim -L` wrote the LRAT file. [`scripts/recheck_external_proofs.sh`](../../scripts/recheck_external_proofs.sh) repeats that check. Those checkers did not produce the proofs. The pass is not a novelty claim.
 
 The finite search found a checked coloring of `{1..800}` for `k = 4`, so that search alone gives only the lower bound 801. The same run also checked the published 3-coloring `χ(n) = v_2(n) mod 3`: the coefficient valuations of `1`, `2`, and `4` are `0`, `1`, and `2`, and a scan through 800 found no monochromatic solution. Chang, De Loera, and Wesley, Example 3.3 and Lemma 3.4, prove that this coloring has no monochromatic solution of `x + 2y = 4z` on the positive integers. Their Table 6 records the ordinary value `R_3(x + 2y = 4z) = ∞`. A coloring that avoids every monochromatic solution also avoids every pairwise-distinct monochromatic solution, so the distinct-variable threshold is infinite as well. The finite scan is a consistency check. The infinite conclusion rests on the published lemma.
 
@@ -81,7 +81,7 @@ After the exact family values were known, the program proposed that each later e
 
 ## Literature status
 
-A search on 2026-12-21 did not find published 3-color distinct-variable values for `x + 2y = kz` with `k = 1, 2, 3, 5, 6, 7, 8`. That search was not exhaustive. Towell's 2026 note computes 2-color values of this family for odd `k ≥ 13`, and 3-color values for the different family `x + y = kz`. The ordinary tables above give lower bounds only. No priority claim is made for 58, 85, 88, 183, or 786. The infinite distinct-variable conclusions for `k = 4` and for every integer `k ≥ 9` follow from the published ordinary lemmas.
+A search on 2026-12-21 did not find published 3-color distinct-variable values for `x + 2y = kz` with `k = 1, 2, 3, 5, 6, 7, 8`. That search was not exhaustive. Towell's 2026 note computes 2-color values of this family for odd `k ≥ 13`, and 3-color values for the different family `x + y = kz`. His October 2026 packet, DOI [10.5281/zenodo.23497759](https://doi.org/10.5281/zenodo.23497759), studies the 2-color distinct conjecture for this family and says exact novelty remains unresolved. OEIS [A083074](https://oeis.org/A083074) records the ordinary 3-color values, with variables not required to be distinct: the entry says `x`, `y`, and `z` need not be distinct, and the term for `x + 2y = z` is 43. Khamseh and Safareh, arXiv:[2611.01714](https://arxiv.org/abs/2611.01714), prove that ordinary formula and say it was already known. The ordinary tables above give lower bounds only. No priority claim is made for 58, 85, 88, 183, or 786. The infinite distinct-variable conclusions for `k = 4` and for every integer `k ≥ 9` follow from the published ordinary lemmas.
 
 ## How to repeat
 
@@ -98,4 +98,5 @@ for k in 9 10 16 24 100; do
 done
 # optional external UNSAT checker:
 # DRAT_TRIM=/path/to/drat-trim ./scripts/check_autonomous_proofs.sh
+# DRAT_TRIM=/path/to/drat-trim CAKE_LPR=/path/to/cake_lpr ./scripts/recheck_external_proofs.sh
 ```

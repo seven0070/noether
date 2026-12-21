@@ -17,6 +17,7 @@ You recheck Noether certificates. The checker decides. Model text is not a verdi
 - `./scripts/check_autonomous_proofs.sh` for stored autonomous certificates, valuation colorings, and Lemma 3.1 colorings.
 - `./scripts/research_loop.sh` for a repeated checker-gated campaign.
 - `bin/noether-verify` and `drat-trim` for stored UNSAT proofs. A pass is `s VERIFIED`.
+- `./scripts/recheck_external_proofs.sh` when `drat-trim` and `cake_lpr` are available. `drat-trim` must print `s VERIFIED` and exit 0. `cake_lpr` must print `s VERIFIED UNSAT`. A `cake_lpr` exit status of 0 is not enough, because a failed check can still exit 0. A pass is not a novelty claim.
 - `scripts/lemma_coloring` for the Lemma 3.1 coloring. The hypothesis requires `k >= 9`. `k = 8` must be rejected.
 
 ## Rules

@@ -13,6 +13,20 @@ The script checks file digests, asks `bin/noether-verify` to accept each stored 
 
 The mathematical claims and the literature caveats are in [`discoveries/autonomous/RESULTS.md`](../discoveries/autonomous/RESULTS.md). The infinite cases for `x + 2y = kz` with `v_2(k) ≡ 2 (mod 3)` follow from the published valuation lemma, rechecked here as a coloring hypothesis and a finite scan. The infinite cases for every integer `k ≥ 9` follow from Lemma 3.1 of the same paper, rechecked here for `k = 9` through `24`.
 
+## Recheck the UNSAT proofs with outside checkers
+
+`drat-trim` and `cake_lpr` are separate programs. They read the stored DIMACS formula and the stored proof. They do not run the Noether solver. `cake_lpr` checks LRAT, so `drat-trim` first writes that file with `-L`.
+
+```bash
+# drat-trim, commit 2e3b2dc0ecf938addbd779d42877b6ed69d9a985
+# cake_lpr, tag cake_lpr/v1.0.0, commit 033aad53d1733bd4b8ca41cf6f1b5fb5d84f8de2
+DRAT_TRIM=/path/to/drat-trim CAKE_LPR=/path/to/cake_lpr ./scripts/recheck_external_proofs.sh
+```
+
+The script checks the seven stored UNSAT sides: 58, 24, 29, 85, 88, 183, and 786. `drat-trim` must print a line `s VERIFIED` and exit 0. `cake_lpr` must print a line `s VERIFIED UNSAT`. This `cake_lpr` build can exit 0 after a failed check and write `Checking failed` to standard error, so the script treats that line as a rejection even when the exit status is 0. The SAT sides stay with `noether-verify` and `scripts/rado_witness`, because these two checkers decide unsatisfiability.
+
+A pass means those checkers accepted the stored proofs. It does not say the threshold was previously unknown, and it does not replace confirmation by a mathematician who did not produce the certificates.
+
 ## Repeat the search
 
 ```bash
