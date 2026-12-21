@@ -177,7 +177,7 @@ This proposition describes one family of avoiding colorings. It does not classif
 
 ## 8. Reproducibility
 
-The stored certificates are pinned at commit `6d81be9b744e8c7479e30e3786e4afe9b68086d9`. That commit contains the models, formulas, and DRAT proofs used above. Later commits may add checkers and this manuscript. A reviewer should cite a commit hash.
+The stored certificates are pinned at commit `6d81be9b744e8c7479e30e3786e4afe9b68086d9`. That commit contains the models, formulas, and DRAT proofs used above. The independent encoding check was added in commit `2aaa84d5c9af0269e917798a860db51109389093`. A reviewer should cite the commit hash of the manuscript revision under review.
 
 From the repository root:
 

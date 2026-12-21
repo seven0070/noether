@@ -17,7 +17,7 @@ git checkout 6d81be9b744e8c7479e30e3786e4afe9b68086d9
 ./scripts/outsider_recheck.sh
 ```
 
-The independent encoding check and the interval-coloring check were added after that commit. Use the manuscript commit for those commands:
+The independent encoding check and the interval-coloring check were added in commit `2aaa84d5c9af0269e917798a860db51109389093`. Use that commit, or a later commit that contains the same checker, for those commands:
 
 ```bash
 ./scripts/check_distinct_rado.sh
