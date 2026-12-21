@@ -26,6 +26,7 @@ func (e *Evaluator) installBuiltinsV2(reg func(string, value.BuiltinFunc)) {
 	e.installGrobnerLinAlgBuiltins(reg)
 	e.installSmtOdeBmcBuiltins(reg)
 	e.installQuantumPdeBuiltins(reg)
+	e.installModelBuiltins(reg)
 	e.installPlotBuiltins(reg)
 }
 
