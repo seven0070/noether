@@ -36,3 +36,5 @@ jobs:
           done
       - name: Checker-gated research loop
         run: ./scripts/research_loop.sh
+      - name: Qwen baseline fixture gate
+        run: ./scripts/qwen_baseline.sh

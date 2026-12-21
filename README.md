@@ -223,6 +223,7 @@ All **14** `.noe` demos run cleanly and emit kernel-verified certificates (Demos
 - [`discoveries/autonomous/STRUCTURE.md`](discoveries/autonomous/STRUCTURE.md) — interval coloring and free-set check for the candidate threshold 786
 - [`research/LEVEL4.md`](research/LEVEL4.md) — registered open problems; the autonomy experiment has not started
 - [`research/CHALLENGES.md`](research/CHALLENGES.md) — invitation for outside reproduction, extension, and original research
+- [`agents/qwen/README.md`](agents/qwen/README.md) — unfine-tuned Qwen3.5-0.8B coding baseline; the checker accepts or rejects each proposed program
 - [`docs/OUTSIDER.md`](docs/OUTSIDER.md) — how a researcher outside the project can recheck the certificates with [`scripts/outsider_recheck.sh`](scripts/outsider_recheck.sh)
 - [`benchmarks/README.md`](benchmarks/README.md) — SAT/CnC benchmark methodology, scaling analysis, and full tables ([`results.json`](benchmarks/results.json))
 - [`scripts/reproduce_paper.sh`](scripts/reproduce_paper.sh) — one-command 6-step artifact reproduction script
