@@ -67,6 +67,16 @@ func main() {
 		os.Exit(cmdDiscover(args))
 	case "ledger":
 		os.Exit(cmdLedger(args))
+	case "cells":
+		os.Exit(cmdCells(args))
+	case "build-go":
+		os.Exit(cmdBuildGo(args))
+	case "pack":
+		os.Exit(cmdPack(args))
+	case "verify-pkg":
+		os.Exit(cmdVerifyPkg(args))
+	case "repair":
+		os.Exit(cmdRepair(args))
 	case "help", "-h", "--help":
 		usage()
 		os.Exit(0)
