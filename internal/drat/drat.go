@@ -63,13 +63,13 @@ func parseStream(r io.Reader, dr bool, nv int, o Options) (int, [][]int32, []Ste
 	}
 	return nv, cs, st, nil
 }
-func ParseDIMACS(r io.Reader, opts Options) (int, [][]int32, error) {
-	nv, cs, _, err := parseStream(r, false, 0, opts)
-	return nv, cs, err
+func ParseDIMACS(r io.Reader, opts Options) (nv int, cs [][]int32, err error) {
+	nv, cs, _, err = parseStream(r, false, 0, opts)
+	return
 }
-func ParseDRAT(r io.Reader, numVars int, opts Options) ([]Step, error) {
-	_, _, st, err := parseStream(r, true, numVars, opts)
-	return st, err
+func ParseDRAT(r io.Reader, numVars int, opts Options) (st []Step, err error) {
+	_, _, st, err = parseStream(r, true, numVars, opts)
+	return
 }
 func FormatDIMACS(numVars int, clauses [][]int32) string {
 	var b strings.Builder
@@ -92,13 +92,10 @@ func FormatDRAT(steps []Step) string {
 	return b.String()
 }
 func VerifyModel(numVars int, orig [][]int32, model []bool) error {
-	if numVars < 0 || numVars > defV || len(model) != numVars {
-		return fmt.Errorf("drat: bad model len %d", len(model))
-	}
-	for i, c := range orig {
-		if slices.ContainsFunc(c, func(l int32) bool { return l < 0 || int(l>>1) >= numVars }) || !slices.ContainsFunc(c, func(l int32) bool { return model[l>>1] != (l&1 == 1) }) {
-			return fmt.Errorf("drat: clause %d unsatisfied", i)
-		}
+	if numVars < 0 || numVars > defV || len(model) != numVars || slices.ContainsFunc(orig, func(c []int32) bool {
+		return slices.ContainsFunc(c, func(l int32) bool { return l < 0 || int(l>>1) >= numVars }) || !slices.ContainsFunc(c, func(l int32) bool { return model[l>>1] != (l&1 == 1) })
+	}) {
+		return fmt.Errorf("drat: invalid model")
 	}
 	return nil
 }
@@ -107,7 +104,7 @@ func Verify(numVars int, orig [][]int32, steps []Step, opts Options) (res Verify
 		return res, fmt.Errorf("drat: bounds exceeded")
 	}
 	db, units, watches, occ := [][]int32{}, []int32{}, make([][]int32, 2*numVars), make([][]int32, 2*numVars)
-	assign, trail, qhead, counts, idByKey, emptyNet, dead, dirty := make([]int8, numVars), make([]int32, 0, numVars), 0, map[string]int{}, map[string]int32{}, 0, false, false
+	assign, trail, qhead, counts, idByKey, emptyNet, dead, dirty, sk, kb := make([]int8, numVars), make([]int32, 0, numVars), 0, map[string]int{}, map[string]int32{}, 0, false, false, make([]int32, 0, 32), make([]byte, 0, 128)
 	lv := func(l int32) int8 { return assign[l>>1] * (1 - 2*int8(l&1)) }
 	enq := func(l int32) bool {
 		if v := lv(l); v != 0 {
@@ -177,7 +174,12 @@ func Verify(numVars int, orig [][]int32, steps []Step, opts Options) (res Verify
 		if taut {
 			continue
 		}
-		key := fmt.Sprint(slices.Sorted(slices.Values(norm)))
+		sk, kb = append(sk[:0], norm...), kb[:0]
+		slices.Sort(sk)
+		for _, l := range sk {
+			kb = append(kb, byte(l), byte(l>>8), byte(l>>16), byte(l>>24))
+		}
+		key := string(kb)
 		if s.Delete {
 			if cnt := counts[key]; cnt == 0 && !opts.AllowDanglingDelete {
 				return res, fmt.Errorf("drat: dangling delete at %d", i)
@@ -199,7 +201,7 @@ func Verify(numVars int, orig [][]int32, steps []Step, opts Options) (res Verify
 			if dirty {
 				rew(0, 0)
 				j := 0
-				dead, dirty = counts["[]"] > 0, false
+				dead, dirty = counts[""] > 0, false
 				for _, id := range units {
 					if db[id] != nil {
 						units[j], j, dead = id, j+1, dead || !enq(db[id][0])
@@ -253,16 +255,16 @@ func Verify(numVars int, orig [][]int32, steps []Step, opts Options) (res Verify
 		}
 		if len(norm) == 1 {
 			units, dirty = append(units, id), true
-			continue
-		} else if len(trail) > 0 {
-			slices.SortFunc(norm, func(a, b int32) int { return int(lv(b) - lv(a)) })
-			dirty = dirty || (lv(norm[0]) <= 0 && lv(norm[1]) < 0)
+		} else {
+			if len(trail) > 0 {
+				slices.SortFunc(norm, func(a, b int32) int { return int(lv(b) - lv(a)) })
+				dirty = dirty || (lv(norm[0]) <= 0 && lv(norm[1]) < 0)
+			}
+			watches[norm[0]], watches[norm[1]] = append(watches[norm[0]], id), append(watches[norm[1]], id)
 		}
-		watches[norm[0]], watches[norm[1]] = append(watches[norm[0]], id), append(watches[norm[1]], id)
 	}
-	if emptyNet == 0 {
-		return res, fmt.Errorf("drat: missing terminal empty clause")
+	if res.Valid = emptyNet > 0; !res.Valid {
+		err = fmt.Errorf("drat: missing terminal empty clause")
 	}
-	res.Valid = true
 	return
 }

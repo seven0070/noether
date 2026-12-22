@@ -65,6 +65,8 @@ func main() {
 		os.Exit(cmdSolveDIMACS(args))
 	case "discover":
 		os.Exit(cmdDiscover(args))
+	case "ledger":
+		os.Exit(cmdLedger(args))
 	case "help", "-h", "--help":
 		usage()
 		os.Exit(0)
@@ -76,7 +78,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: noether <run|check|prove|verify-cert|test|repl|ast|fmt|doc|bench|verify-ai|export-cnf|solve-dimacs|discover> [flags] [path]")
+	fmt.Fprintln(os.Stderr, "usage: noether <run|check|prove|verify-cert|test|repl|ast|fmt|doc|bench|verify-ai|export-cnf|solve-dimacs|discover|ledger> [flags] [path]")
 	fmt.Fprintln(os.Stderr, "commands:")
 	fmt.Fprintln(os.Stderr, "  run          [--engine=vm|tree] [--cert=path] [--strict] [--runtime-contracts] [--json] <file.noe>")
 	fmt.Fprintln(os.Stderr, "  check        [--strict] [--runtime-contracts] [--json] <file.noe>")
@@ -92,6 +94,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  export-cnf   --kind=<php|schur|rado|vdw|vdw_asym|ramsey> [params...] --out=<path.cnf>")
 	fmt.Fprintln(os.Stderr, "  solve-dimacs [--mode=v2|v3|cnc] [--workers=N] [--depth=D] [--restart=glucose|luby] [--drat=<p>] [--model=<p>] [--json] [--max-conflicts=N] [--timeout=S] <file.cnf>")
 	fmt.Fprintln(os.Stderr, "  discover     --track=<a|b|c|all> --out-dir=<dir> [--mode=v3|cnc] [--workers=N] [--wlog-first-zero] [--raw]")
+	fmt.Fprintln(os.Stderr, "  ledger       [summary|recent|recall <file.noe>] [--json] [--limit=N] [--path=file]")
 }
 
 func cmdRun(args []string) int {
@@ -118,9 +121,12 @@ func cmdRun(args []string) int {
 		return 2
 	}
 
+	moveStart := time.Now()
 	g, lbag := loader.Load(file)
 	if lbag != nil && lbag.HasErrors() {
 		emitDiags(lbag, g.Sources, *asJSON)
+		code, hint := firstDiagInfo(lbag)
+		recordMove("run", file, "", *engine, kernel.StatusRefuted, 1, moveStart, 0, "", code, hint)
 		return 1
 	}
 	prog, tbag := types.CheckProgram(g, types.Options{
@@ -129,10 +135,15 @@ func cmdRun(args []string) int {
 	})
 	if tbag != nil && tbag.HasErrors() {
 		emitDiags(tbag, g.Sources, *asJSON)
+		code, hint := firstDiagInfo(tbag)
+		ec := 1
+		st := kernel.StatusRefuted
 		if *strict && hasOnlyUnknown(tbag) {
-			return 2
+			ec = 2
+			st = kernel.StatusUnknown
 		}
-		return 1
+		recordMove("run", file, sourceSHA256(g), *engine, st, ec, moveStart, 0, "", code, hint)
+		return ec
 	}
 	if tbag != nil && len(tbag.Items) > 0 && !*asJSON {
 		fmt.Fprintln(os.Stderr, tbag.Render(g.Sources))
@@ -158,8 +169,11 @@ func cmdRun(args []string) int {
 
 	if rerr != nil {
 		emitErr(rerr, g.Sources, *asJSON)
+		code, hint := errCodeAndHint(rerr)
+		recordMove("run", file, sourceSHA256(g), *engine, kernel.StatusRefuted, 1, moveStart, 0, "", code, hint)
 		return 1
 	}
+	recordMove("run", file, sourceSHA256(g), *engine, weakestStatus(res.Obligations), 0, moveStart, len(res.Obligations), "", "", "")
 
 	if *asJSON {
 		out := map[string]any{
@@ -259,9 +273,12 @@ func cmdProve(args []string) int {
 		return 2
 	}
 
+	proveStart := time.Now()
 	g, lbag := loader.Load(file)
 	if lbag != nil && lbag.HasErrors() {
 		emitDiags(lbag, g.Sources, *asJSON)
+		code, hint := firstDiagInfo(lbag)
+		recordMove("prove", file, "", *engine, kernel.StatusRefuted, 1, proveStart, 0, "", code, hint)
 		return 1
 	}
 	prog, tbag := types.CheckProgram(g, types.Options{Strict: true})
@@ -310,6 +327,13 @@ func cmdProve(args []string) int {
 	}
 
 	cert := eval.FinalizeAutoCert(sourceSHA256(g), res.Obligations)
+	proveExit := 0
+	if cert.OverallStatus == kernel.StatusRefuted {
+		proveExit = 1
+	} else if cert.OverallStatus == kernel.StatusUnknown && *strict {
+		proveExit = 2
+	}
+	recordMove("prove", file, sourceSHA256(g), *engine, cert.OverallStatus, proveExit, proveStart, len(cert.Obligations), cert.KernelDigestSHA256, "", "")
 	if *certPath != "" {
 		if werr := kernel.WriteJSON(*certPath, cert); werr != nil {
 			fmt.Fprintf(os.Stderr, "error writing cert %q: %v\n", *certPath, werr)
@@ -347,6 +371,7 @@ func cmdVerifyCert(args []string) int {
 		return 2
 	}
 
+	vcStart := time.Now()
 	cert, rerr := kernel.ReadJSON(certPath)
 	if rerr != nil {
 		if *asJSON {
@@ -367,6 +392,11 @@ func cmdVerifyCert(args []string) int {
 		return 1
 	}
 
+	vcExit := 0
+	if *strict && cert.OverallStatus == kernel.StatusUnknown {
+		vcExit = 2
+	}
+	recordMove("verify-cert", certPath, cert.SourceSHA256, "kernel", cert.OverallStatus, vcExit, vcStart, len(cert.Obligations), cert.KernelDigestSHA256, "", "")
 	if *asJSON {
 		writeJSON(map[string]any{
 			"valid":          true,

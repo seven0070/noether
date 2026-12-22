@@ -7,8 +7,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -83,50 +85,75 @@ func runBatch(source string, allowDanglingDelete bool) batchReport {
 		return rep
 	}
 
-	for _, t := range tasks {
-		var entry batchEntry
-		if t.errMsg != "" {
-			entry = batchEntry{
-				ID:     t.id,
-				Mode:   t.mode,
-				Valid:  false,
-				Path:   t.certPath,
-				DIMACS: t.dimacsPath,
-				DRAT:   t.dratPath,
-				Model:  t.modelPath,
-				Error:  t.errMsg,
+	entries := make([]batchEntry, len(tasks))
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > len(tasks) {
+		workers = len(tasks)
+	}
+	jobs := make(chan int, len(tasks))
+	for i := range tasks {
+		jobs <- i
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				t := tasks[idx]
+				if t.errMsg != "" {
+					entries[idx] = batchEntry{
+						ID:     t.id,
+						Mode:   t.mode,
+						Valid:  false,
+						Path:   t.certPath,
+						DIMACS: t.dimacsPath,
+						DRAT:   t.dratPath,
+						Model:  t.modelPath,
+						Error:  t.errMsg,
+					}
+					continue
+				}
+				var vr verifyReport
+				switch t.mode {
+				case "cert":
+					vr = verifyCertFile(t.certPath)
+				case "drat":
+					vr = verifyDIMACSDRAT(t.dimacsPath, t.dratPath, allowDanglingDelete)
+				case "model":
+					vr = verifyDIMACSModel(t.dimacsPath, t.modelPath)
+				default:
+					vr = verifyReport{Mode: t.mode, Error: fmt.Sprintf("unknown batch task mode %q", t.mode)}
+				}
+				entries[idx] = batchEntry{
+					ID:        t.id,
+					Mode:      vr.Mode,
+					Valid:     vr.Valid,
+					Status:    vr.Status,
+					Path:      vr.Path,
+					DIMACS:    vr.DIMACS,
+					DRAT:      vr.DRAT,
+					Model:     vr.Model,
+					Digest:    vr.Digest,
+					RUPSteps:  vr.RUPSteps,
+					RATSteps:  vr.RATSteps,
+					DelSteps:  vr.DelSteps,
+					ElapsedMs: vr.ElapsedMs,
+					Error:     vr.Error,
+				}
 			}
-		} else {
-			var vr verifyReport
-			switch t.mode {
-			case "cert":
-				vr = verifyCertFile(t.certPath)
-			case "drat":
-				vr = verifyDIMACSDRAT(t.dimacsPath, t.dratPath, allowDanglingDelete)
-			case "model":
-				vr = verifyDIMACSModel(t.dimacsPath, t.modelPath)
-			default:
-				vr = verifyReport{Mode: t.mode, Error: fmt.Sprintf("unknown batch task mode %q", t.mode)}
-			}
-			entry = batchEntry{
-				ID:        t.id,
-				Mode:      vr.Mode,
-				Valid:     vr.Valid,
-				Status:    vr.Status,
-				Path:      vr.Path,
-				DIMACS:    vr.DIMACS,
-				DRAT:      vr.DRAT,
-				Model:     vr.Model,
-				Digest:    vr.Digest,
-				RUPSteps:  vr.RUPSteps,
-				RATSteps:  vr.RATSteps,
-				DelSteps:  vr.DelSteps,
-				ElapsedMs: vr.ElapsedMs,
-				Error:     vr.Error,
-			}
-		}
-		rep.Entries = append(rep.Entries, entry)
-		rep.Total++
+		}()
+	}
+	wg.Wait()
+
+	rep.Entries = entries
+	rep.Total = len(entries)
+	for _, entry := range entries {
 		if entry.Valid {
 			rep.Passed++
 		} else {
