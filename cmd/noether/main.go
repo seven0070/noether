@@ -77,6 +77,8 @@ func main() {
 		os.Exit(cmdVerifyPkg(args))
 	case "repair":
 		os.Exit(cmdRepair(args))
+	case "verify-envelope":
+		os.Exit(cmdVerifyEnvelope(args))
 	case "help", "-h", "--help":
 		usage()
 		os.Exit(0)

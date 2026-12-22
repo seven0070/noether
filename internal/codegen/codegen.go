@@ -171,6 +171,15 @@ func emitBlock(b *ast.Block, returnTail bool) (string, bool, error) {
 			needsFmt = needsFmt || nf1 || nf2
 			fmt.Fprintf(&out, "\tfor %s {\n%s\t}\n", cond, body)
 		case *ast.ExprStmt:
+			if ie, ok := s.Expr.(*ast.IfExpr); ok {
+				code, nf, err := emitIfStmt(ie, false)
+				if err != nil {
+					return "", false, err
+				}
+				needsFmt = needsFmt || nf
+				out.WriteString(code)
+				continue
+			}
 			ex, nf, err := emitExpr(s.Expr)
 			if err != nil {
 				return "", false, err
@@ -182,6 +191,15 @@ func emitBlock(b *ast.Block, returnTail bool) (string, bool, error) {
 		}
 	}
 	if b.Tail != nil {
+		if ie, ok := b.Tail.(*ast.IfExpr); ok {
+			code, nf, err := emitIfStmt(ie, returnTail)
+			if err != nil {
+				return "", false, err
+			}
+			needsFmt = needsFmt || nf
+			out.WriteString(code)
+			return out.String(), needsFmt, nil
+		}
 		ex, nf, err := emitExpr(b.Tail)
 		if err != nil {
 			return "", false, err
@@ -258,4 +276,38 @@ func emitExpr(e ast.Expr) (string, bool, error) {
 	default:
 		return "", false, fmt.Errorf("codegen: unsupported expression %T", e)
 	}
+}
+
+func emitIfStmt(ie *ast.IfExpr, returnTail bool) (string, bool, error) {
+	cond, nf1, err := emitExpr(ie.Cond)
+	if err != nil {
+		return "", false, err
+	}
+	thenBody, nf2, err := emitBlock(ie.Then, returnTail)
+	if err != nil {
+		return "", false, err
+	}
+	nf := nf1 || nf2
+	var b strings.Builder
+	fmt.Fprintf(&b, "\tif %s {\n%s\t}", cond, thenBody)
+	if ie.Else != nil {
+		switch el := ie.Else.(type) {
+		case *ast.Block:
+			eb, nf3, err := emitBlock(el, returnTail)
+			if err != nil {
+				return "", false, err
+			}
+			nf = nf || nf3
+			fmt.Fprintf(&b, " else {\n%s\t}", eb)
+		case *ast.IfExpr:
+			eb, nf3, err := emitIfStmt(el, returnTail)
+			if err != nil {
+				return "", false, err
+			}
+			nf = nf || nf3
+			fmt.Fprintf(&b, " else %s", strings.TrimLeft(eb, "\t"))
+		}
+	}
+	b.WriteByte('\n')
+	return b.String(), nf, nil
 }

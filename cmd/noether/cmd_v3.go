@@ -66,6 +66,16 @@ func cmdVerifyAI(args []string) int {
 			fmt.Fprintf(os.Stderr, "error: demo-loop failed: %v\n", err)
 			return 1
 		}
+		for _, st := range steps {
+			var ec, hint string
+			if len(st.Response.Diagnostics) > 0 {
+				ec = st.Response.Diagnostics[0].Code
+			}
+			if len(st.Response.RepairHints) > 0 {
+				hint = st.Response.RepairHints[0]
+			}
+			recordMove("verify-ai", st.Request.ID, "", "aibridge", kernel.Status(st.Response.Status), 0, time.Now().Add(-time.Duration(st.Response.Metrics.WallMS*1e6)), 0, "", ec, hint)
+		}
 		if *asJSON || *mode == "json" {
 			writeJSON(map[string]any{
 				"mode":  "demo-loop",

@@ -14,7 +14,9 @@ import (
 	"noether/internal/diag"
 	"noether/internal/kernel"
 	"noether/internal/ledger"
+	"noether/internal/envelope"
 	"noether/internal/pkgcert"
+	"noether/internal/repair"
 )
 
 // cmdCells runs Level 7 deterministic atomic symbol-cell analysis on a .noe file.
@@ -222,63 +224,82 @@ func cmdVerifyPkg(args []string) int {
 	return 0
 }
 
-// cmdRepair runs a Level 8 self-aware isolated diagnostic + repair inspection loop:
-// analyzes symbol cells inside an isolated temp copy, surfaces exact failing cells
-// and learned ledger remedies, and never mutates the user's file without --apply.
+// cmdRepair runs a Level 8 self-aware isolated auto-patch + re-verify loop:
+// diagnoses refuted symbol cells in a disposable sandbox, synthesizes candidate
+// repairs, re-verifies each candidate, and only mutates the source with --apply.
 func cmdRepair(args []string) int {
-	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: noether repair <file.noe>")
-		return 2
-	}
-	file := args[0]
-	t0 := time.Now()
-	tmpDir, err := os.MkdirTemp("", "noether-sandbox-*")
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "sandbox error: %v\n", err)
-		return 1
-	}
-	defer os.RemoveAll(tmpDir)
-
-	src, err := os.ReadFile(file)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "read %s: %v\n", file, err)
-		return 1
-	}
-	isoFile := filepath.Join(tmpDir, filepath.Base(file))
-	if err := os.WriteFile(isoFile, src, 0o600); err != nil {
-		fmt.Fprintf(os.Stderr, "sandbox write: %v\n", err)
-		return 1
-	}
-
-	rep, err := cells.Analyze(isoFile)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "repair analyze error: %v\n", err)
-		return 1
-	}
-	if rep.RefutedCells == 0 {
-		recordLedgerMove("repair", file, string(rep.OverallStatus), t0, "", "", "")
-		fmt.Printf("SANDBOX CLEAN %s: 0 refuted cells (%d checked, status=%s)\n", file, rep.TotalCells, rep.OverallStatus)
-		return 0
-	}
-
-	var firstCode, firstHint string
-	fmt.Printf("SANDBOX DIAGNOSIS %s: %d/%d cells REFUTED\n", file, rep.RefutedCells, rep.TotalCells)
-	for _, c := range rep.Cells {
-		if c.Status == kernel.StatusRefuted {
-			if firstCode == "" {
-				firstCode, firstHint = c.Code, c.Hint
-			}
-			fmt.Printf("  -> cell %s (%s %s @ L%d:C%d): %s\n", c.ID, c.Kind, c.Name, c.Line, c.Col, c.Message)
-			if c.Hint != "" {
-				fmt.Printf("     suggested repair: %s\n", c.Hint)
-			}
+	file := ""
+	apply := false
+	for _, a := range args {
+		if a == "--apply" {
+			apply = true
+		} else if !strings.HasPrefix(a, "-") && file == "" {
+			file = a
 		}
 	}
-	for _, h := range rep.LearnedHints {
-		fmt.Printf("  -> ledger memory: %s\n", h)
+	if file == "" {
+		fmt.Fprintln(os.Stderr, "usage: noether repair <file.noe> [--apply]")
+		return 2
 	}
-	recordLedgerMove("repair", file, "REFUTED", t0, "", firstCode, firstHint)
-	return 1
+	t0 := time.Now()
+	res, err := repair.Attempt(file)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "repair error: %v\n", err)
+		return 1
+	}
+	if res.BeforeRefuted == 0 {
+		recordLedgerMove("repair", file, string(res.BeforeStatus), t0, "", "", "")
+		fmt.Printf("SANDBOX CLEAN %s: 0 refuted cells (status=%s)\n", file, res.BeforeStatus)
+		return 0
+	}
+	if !res.Repaired {
+		recordLedgerMove("repair", file, "REFUTED", t0, "", "E_REPAIR_UNRESOLVED", strings.Join(res.Diagnostics, "; "))
+		fmt.Printf("SANDBOX DIAGNOSIS %s: %d cells REFUTED (no auto-patch verified)\n", file, res.BeforeRefuted)
+		for _, d := range res.Diagnostics {
+			fmt.Printf("  -> %s\n", d)
+		}
+		return 1
+	}
+	fmt.Printf("SANDBOX VERIFIED REPAIR %s (%s -> %s, 0 refuted cells)\n", file, res.BeforeStatus, res.AfterStatus)
+	fmt.Printf("  strategy: %s\n", res.Strategy)
+	fmt.Printf("  - L%d: %s\n", res.Line, res.OldLine)
+	fmt.Printf("  + L%d: %s\n", res.Line, res.NewLine)
+	if apply {
+		if err := os.WriteFile(file, []byte(res.PatchedSource), 0o644); err != nil {
+			fmt.Fprintf(os.Stderr, "apply write error: %v\n", err)
+			return 1
+		}
+		fmt.Printf("  applied verified patch to %s\n", file)
+	} else {
+		fmt.Printf("  (dry-run: original file untouched; pass --apply to write verified patch)\n")
+	}
+	recordLedgerMove("repair", file, string(res.AfterStatus), t0, "", "", res.Strategy)
+	return 0
+}
+
+// cmdVerifyEnvelope independently verifies an untrusted Proof-Carrying Envelope
+// (noether.envelope/v1) from external solvers, AI agents, or sandboxes against the TCB.
+func cmdVerifyEnvelope(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: noether verify-envelope <envelope.json>")
+		return 2
+	}
+	t0 := time.Now()
+	env, err := envelope.ReadJSON(args[0])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "INVALID envelope %s: %v\n", args[0], err)
+		return 1
+	}
+	v := envelope.Verify(env)
+	recordLedgerMove("verify-envelope", args[0], string(v.VerifiedStatus), t0, v.DigestSHA256, "", v.Error)
+	if !v.Valid {
+		fmt.Fprintf(os.Stderr, "INVALID envelope %s (origin=%s, kind=%s, status=%s): %s\n",
+			args[0], v.Origin, v.Kind, v.VerifiedStatus, v.Error)
+		return 1
+	}
+	fmt.Printf("VALID envelope %s (origin=%s, kind=%s, verified_status=%s, digest=%s)\n",
+		args[0], v.Origin, v.Kind, v.VerifiedStatus, v.DigestSHA256[:12])
+	return 0
 }
 
 func recordLedgerMove(move, target, status string, start time.Time, certDigest, errCode, hint string) {
