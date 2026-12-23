@@ -11,6 +11,12 @@ import (
 
 func tmpSet(t *testing.T) map[string]bool {
 	t.Helper()
+	if filepath.Base(os.TempDir()) != "swarm-leak-tmp" {
+		d := filepath.Join(t.TempDir(), "swarm-leak-tmp")
+		if err := os.MkdirAll(d, 0o755); err == nil {
+			t.Setenv("TMPDIR", d)
+		}
+	}
 	m := map[string]bool{}
 	for _, pat := range []string{"noether-sbx-*", "noether-swarm-src-*", "noether-swarm-w*", "noether-repair-*"} {
 		ms, _ := filepath.Glob(filepath.Join(os.TempDir(), pat))
