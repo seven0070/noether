@@ -1,0 +1,1115 @@
+//noe:import noestd_errors errors
+//noe:import noestd_fmt fmt
+//noe:import noestd_big math/big
+//noe:deps diag dim num sym
+
+type noeVode_Step struct {
+	T0    *noeVnum_Interval
+	T1    *noeVnum_Interval
+	YIn   []*noeVnum_Interval
+	YHull []*noeVnum_Interval
+	YOut  []*noeVnum_Interval
+	Order int
+}
+
+
+type noeVode_Result struct {
+	Steps    []noeVode_Step
+	Verified bool
+}
+
+
+const (
+	noeVode_defaultOrder    = 6
+	noeVode_minOrder        = 1
+	noeVode_maxOrder        = 8
+	noeVode_defaultMaxDepth = 20
+	noeVode_defaultMaxSteps = 4096
+)
+
+
+type noeVode_Config struct {
+	RHS      []noeVsym_Expr
+	Vars     []string
+	TimeVar  string
+	T0       *noeVnum_Interval
+	Y0       []*noeVnum_Interval
+	StepSize *noeVnum_Rat
+	Steps    int
+	Order    int
+	Prec     uint
+
+	MaxSubstepDepth int
+
+	MaxSubsteps int
+}
+
+
+type noeVode_encloseState struct {
+	maxDepth    int
+	maxSubsteps int
+	prec        uint
+	order       int
+	steps       []noeVode_Step
+}
+
+
+func noeVode_Enclose(cfg noeVode_Config) (*noeVode_Result, error) {
+	norm, t0, y0, err := noeVode_validateConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	maxDepth := norm.MaxSubstepDepth
+	if maxDepth == 0 {
+		maxDepth = noeVode_defaultMaxDepth
+	} else if maxDepth < 0 {
+		maxDepth = 0
+	}
+	maxSteps := norm.MaxSubsteps
+	if maxSteps <= 0 {
+		maxSteps = noeVode_defaultMaxSteps
+	}
+
+	st := &noeVode_encloseState{
+		maxDepth:    maxDepth,
+		maxSubsteps: maxSteps,
+		prec:        norm.Prec,
+		order:       norm.Order,
+		steps:       make([]noeVode_Step, 0, norm.Steps),
+	}
+
+	hRat := norm.StepSize.ToBigRat()
+	curT := t0
+	curY := y0
+
+	for s := 0; s < norm.Steps; s++ {
+		nextT, nextY, err := noeVode_encloseIntervalStep(norm, curT, curY, hRat, 0, st)
+		if err != nil {
+			return nil, noestd_fmt.Errorf("ode: nominal step %d failed to certify: %w", s, err)
+		}
+		curT = nextT
+		curY = nextY
+	}
+
+	res := &noeVode_Result{
+		Steps:    st.steps,
+		Verified: true,
+	}
+	if err := noeVode_VerifyEnclosure(norm, res); err != nil {
+		return nil, noestd_fmt.Errorf("ode: internal enclosure self-check failed: %w", err)
+	}
+	return res, nil
+}
+
+
+func noeVode_VerifyEnclosure(cfg noeVode_Config, res *noeVode_Result) error {
+	if res == nil {
+		return noestd_errors.New("ode: nil result")
+	}
+	if !res.Verified {
+		return noestd_errors.New("ode: result is marked unverified")
+	}
+	if len(res.Steps) == 0 {
+		return noestd_errors.New("ode: result contains no steps")
+	}
+
+	norm, t0, y0, err := noeVode_validateConfig(cfg)
+	if err != nil {
+		return err
+	}
+	n := len(norm.Vars)
+	prec := norm.Prec
+
+	first := res.Steps[0]
+	if err := noeVode_checkInterval("steps[0].T0", first.T0); err != nil {
+		return err
+	}
+	if !t0.IsSubset(first.T0) {
+		return noestd_fmt.Errorf("ode: steps[0].T0 %s does not enclose initial T0 %s", first.T0, t0)
+	}
+	if len(first.YIn) != n {
+		return noestd_fmt.Errorf("ode: steps[0].YIn length %d != %d", len(first.YIn), n)
+	}
+	for i := 0; i < n; i++ {
+		if err := noeVode_checkInterval(noestd_fmt.Sprintf("steps[0].YIn[%d]", i), first.YIn[i]); err != nil {
+			return err
+		}
+		if !y0[i].IsSubset(first.YIn[i]) {
+			return noestd_fmt.Errorf("ode: steps[0].YIn[%d] %s does not enclose Y0[%d] %s", i, first.YIn[i], i, y0[i])
+		}
+	}
+
+	for idx, st := range res.Steps {
+		if st.Order < noeVode_minOrder || st.Order > noeVode_maxOrder {
+			return noestd_fmt.Errorf("ode: step %d order %d out of range [%d, %d]", idx, st.Order, noeVode_minOrder, noeVode_maxOrder)
+		}
+		if err := noeVode_checkInterval(noestd_fmt.Sprintf("step[%d].T0", idx), st.T0); err != nil {
+			return err
+		}
+		if err := noeVode_checkInterval(noestd_fmt.Sprintf("step[%d].T1", idx), st.T1); err != nil {
+			return err
+		}
+		if st.T0.Lo.Cmp(st.T1.Lo) > 0 || st.T0.Hi.Cmp(st.T1.Hi) > 0 {
+			return noestd_fmt.Errorf("ode: step %d has backwards time interval %s -> %s", idx, st.T0, st.T1)
+		}
+		if len(st.YIn) != n || len(st.YHull) != n || len(st.YOut) != n {
+			return noestd_fmt.Errorf("ode: step %d state vector length mismatch (got %d/%d/%d, want %d)",
+				idx, len(st.YIn), len(st.YHull), len(st.YOut), n)
+		}
+		for i := 0; i < n; i++ {
+			if err := noeVode_checkInterval(noestd_fmt.Sprintf("step[%d].YIn[%d]", idx, i), st.YIn[i]); err != nil {
+				return err
+			}
+			if err := noeVode_checkInterval(noestd_fmt.Sprintf("step[%d].YHull[%d]", idx, i), st.YHull[i]); err != nil {
+				return err
+			}
+			if err := noeVode_checkInterval(noestd_fmt.Sprintf("step[%d].YOut[%d]", idx, i), st.YOut[i]); err != nil {
+				return err
+			}
+		}
+
+		if idx > 0 {
+			prev := res.Steps[idx-1]
+			if !prev.T1.IsSubset(st.T0) {
+				return noestd_fmt.Errorf("ode: step %d T0 %s is not contiguous with step %d T1 %s", idx, st.T0, idx-1, prev.T1)
+			}
+			for i := 0; i < n; i++ {
+				if !prev.YOut[i].IsSubset(st.YIn[i]) {
+					return noestd_fmt.Errorf("ode: step %d YIn[%d] %s does not enclose step %d YOut[%d] %s",
+						idx, i, st.YIn[i], idx-1, i, prev.YOut[i])
+				}
+			}
+		}
+
+		tHull := st.T0.Hull(st.T1).RoundTo(prec)
+		hEval := noeVode_stepWidth(st.T0, st.T1, prec)
+		zeroToH := noeVode_zeroToUpper(hEval.Hi, prec)
+		env := noeVode_buildIntervalEnv(norm.Vars, norm.TimeVar, tHull, st.YHull, prec)
+		for i := 0; i < n; i++ {
+			fi, err := noeVsym_EvalInterval(norm.RHS[i], env, prec)
+			if err != nil {
+				return noestd_fmt.Errorf("ode: step %d Picard-Lindelof eval failed for RHS[%d]: %w", idx, i, err)
+			}
+			if !fi.IsFinite() {
+				return noestd_fmt.Errorf("ode: step %d Picard-Lindelof RHS[%d] is non-finite: %s", idx, i, fi)
+			}
+			picard := st.YIn[i].RoundTo(prec).Add(zeroToH.Mul(fi)).RoundTo(prec)
+			if !picard.IsSubset(st.YHull[i]) {
+				return noestd_fmt.Errorf("ode: step %d var %s failed Picard-Lindelof: %s not subset of %s",
+					idx, norm.Vars[i], picard, st.YHull[i])
+			}
+		}
+
+		yInR := noeVode_roundSlice(st.YIn, prec)
+		yHullR := noeVode_roundSlice(st.YHull, prec)
+		t0R := st.T0.RoundTo(prec)
+
+		yTaylor, err := noeVode_computeTaylorJet(norm.RHS, norm.Vars, norm.TimeVar, t0R, yInR, st.Order, prec)
+		if err != nil {
+			return noestd_fmt.Errorf("ode: step %d Taylor jet failed: %w", idx, err)
+		}
+		bRem, err := noeVode_computeTaylorJet(norm.RHS, norm.Vars, norm.TimeVar, tHull, yHullR, st.Order+1, prec)
+		if err != nil {
+			return noestd_fmt.Errorf("ode: step %d Taylor remainder failed: %w", idx, err)
+		}
+		expected, err := noeVode_computeStepOut(yTaylor, bRem, hEval, yHullR, st.Order, prec)
+		if err != nil {
+			return noestd_fmt.Errorf("ode: step %d Taylor enclosure failed: %w", idx, err)
+		}
+		for i := 0; i < n; i++ {
+			if !expected[i].IsSubset(st.YOut[i]) {
+				return noestd_fmt.Errorf("ode: step %d var %s YOut %s does not enclose recomputed Taylor bound %s",
+					idx, norm.Vars[i], st.YOut[i], expected[i])
+			}
+		}
+	}
+
+	last := res.Steps[len(res.Steps)-1]
+	totalRat := new(noestd_big.Rat).Mul(norm.StepSize.ToBigRat(), noestd_big.NewRat(int64(norm.Steps), 1))
+	t0LoR, _ := t0.Lo.Rat(nil)
+	t0HiR, _ := t0.Hi.Rat(nil)
+	tEndLo := new(noestd_big.Rat).Add(t0LoR, totalRat)
+	tEndHi := new(noestd_big.Rat).Add(t0HiR, totalRat)
+	lastLoR, _ := last.T1.Lo.Rat(nil)
+	lastHiR, _ := last.T1.Hi.Rat(nil)
+	if lastLoR.Cmp(tEndLo) > 0 || lastHiR.Cmp(tEndHi) < 0 {
+		return noestd_fmt.Errorf("ode: final T1 %s does not enclose target end time", last.T1)
+	}
+
+	return nil
+}
+
+
+func noeVode_validateConfig(cfg noeVode_Config) (noeVode_Config, *noeVnum_Interval, []*noeVnum_Interval, error) {
+	n := len(cfg.RHS)
+	if n == 0 {
+		return cfg, nil, nil, noestd_errors.New("ode: empty RHS")
+	}
+	if len(cfg.Vars) != n {
+		return cfg, nil, nil, noestd_fmt.Errorf("ode: len(Vars)=%d != len(RHS)=%d", len(cfg.Vars), n)
+	}
+	if len(cfg.Y0) != n {
+		return cfg, nil, nil, noestd_fmt.Errorf("ode: len(Y0)=%d != len(RHS)=%d", len(cfg.Y0), n)
+	}
+
+	seen := make(map[string]struct{}, n)
+	for i, v := range cfg.Vars {
+		if v == "" {
+			return cfg, nil, nil, noestd_fmt.Errorf("ode: empty variable name at index %d", i)
+		}
+		if _, dup := seen[v]; dup {
+			return cfg, nil, nil, noestd_fmt.Errorf("ode: duplicate variable name %q", v)
+		}
+		seen[v] = struct{}{}
+	}
+	if cfg.TimeVar != "" {
+		if _, dup := seen[cfg.TimeVar]; dup {
+			return cfg, nil, nil, noestd_fmt.Errorf("ode: TimeVar %q collides with state variable", cfg.TimeVar)
+		}
+	}
+	for i, e := range cfg.RHS {
+		if e == nil {
+			return cfg, nil, nil, noestd_fmt.Errorf("ode: RHS[%d] is nil", i)
+		}
+	}
+	if cfg.StepSize == nil || cfg.StepSize.Sign() <= 0 {
+		return cfg, nil, nil, noestd_errors.New("ode: StepSize must be strictly positive")
+	}
+	if cfg.Steps <= 0 {
+		return cfg, nil, nil, noestd_errors.New("ode: Steps must be >= 1")
+	}
+
+	order := cfg.Order
+	if order == 0 {
+		order = noeVode_defaultOrder
+	}
+	if order < noeVode_minOrder || order > noeVode_maxOrder {
+		return cfg, nil, nil, noestd_fmt.Errorf("ode: Order %d out of range [%d, %d]", order, noeVode_minOrder, noeVode_maxOrder)
+	}
+	prec := noeVode_normPrec(cfg.Prec)
+
+	var t0 *noeVnum_Interval
+	if cfg.T0 == nil {
+		t0 = noeVnum_NewIntervalFromInt(noeVnum_NewInt(0), prec)
+	} else {
+		if err := noeVode_checkInterval("T0", cfg.T0); err != nil {
+			return cfg, nil, nil, err
+		}
+		t0 = cfg.T0.RoundTo(prec)
+	}
+
+	y0 := make([]*noeVnum_Interval, n)
+	for i, iv := range cfg.Y0 {
+		if err := noeVode_checkInterval(noestd_fmt.Sprintf("Y0[%d]", i), iv); err != nil {
+			return cfg, nil, nil, err
+		}
+		y0[i] = iv.RoundTo(prec)
+	}
+
+	norm := cfg
+	norm.Order = order
+	norm.Prec = prec
+	norm.T0 = t0
+	norm.Y0 = y0
+	return norm, t0, y0, nil
+}
+
+
+func noeVode_normPrec(prec uint) uint {
+	if prec == 0 {
+		return noeVnum_DefaultPrec
+	}
+	if prec < noeVnum_MinPrec {
+		return noeVnum_MinPrec
+	}
+	return prec
+}
+
+
+func noeVode_checkInterval(name string, iv *noeVnum_Interval) error {
+	if iv == nil || iv.Lo == nil || iv.Hi == nil {
+		return noestd_fmt.Errorf("ode: nil interval for %s", name)
+	}
+	if !iv.IsFinite() {
+		return noestd_fmt.Errorf("ode: non-finite interval for %s: %s", name, iv)
+	}
+	if iv.Lo.Cmp(iv.Hi) > 0 {
+		return noestd_fmt.Errorf("ode: inverted interval for %s: %s", name, iv)
+	}
+	return nil
+}
+
+
+func noeVode_roundSlice(in []*noeVnum_Interval, prec uint) []*noeVnum_Interval {
+	out := make([]*noeVnum_Interval, len(in))
+	for i, iv := range in {
+		out[i] = iv.RoundTo(prec)
+	}
+	return out
+}
+
+
+func noeVode_stepWidth(t0, t1 *noeVnum_Interval, prec uint) *noeVnum_Interval {
+	h := t1.RoundTo(prec).Sub(t0.RoundTo(prec)).RoundTo(prec)
+	if h.Lo.Sign() < 0 {
+		h.Lo = new(noestd_big.Float).SetPrec(prec).SetMode(noestd_big.ToNegativeInf).SetInt64(0)
+	}
+	return h
+}
+
+
+func noeVode_zeroToUpper(hi *noestd_big.Float, prec uint) *noeVnum_Interval {
+	z := new(noestd_big.Float).SetPrec(prec).SetMode(noestd_big.ToNegativeInf).SetInt64(0)
+	h := new(noestd_big.Float).SetPrec(prec).SetMode(noestd_big.ToPositiveInf).Set(hi)
+	if h.Sign() < 0 {
+		h.SetInt64(0)
+	}
+	iv, err := noeVnum_NewInterval(z, h, prec)
+	if err != nil {
+		return noeVnum_NewIntervalFromInt(noeVnum_NewInt(0), prec)
+	}
+	return iv
+}
+
+
+func noeVode_buildIntervalEnv(vars []string, timeVar string, tIV *noeVnum_Interval, y []*noeVnum_Interval, prec uint) map[string]*noeVnum_Interval {
+	capHint := len(vars)
+	if timeVar != "" {
+		capHint++
+	}
+	env := make(map[string]*noeVnum_Interval, capHint)
+	if timeVar != "" {
+		env[timeVar] = tIV.RoundTo(prec)
+	}
+	for i, name := range vars {
+		env[name] = y[i].RoundTo(prec)
+	}
+	return env
+}
+
+
+func noeVode_encloseIntervalStep(cfg noeVode_Config, t0 *noeVnum_Interval, yIn []*noeVnum_Interval, hRat *noestd_big.Rat, depth int, st *noeVode_encloseState) (*noeVnum_Interval, []*noeVnum_Interval, error) {
+	if st.steps != nil && len(st.steps) >= st.maxSubsteps {
+		return nil, nil, noestd_fmt.Errorf("ode: exceeded max substeps (%d) at t=%s", st.maxSubsteps, t0)
+	}
+
+	prec := st.prec
+	order := st.order
+	hIV := noeVnum_NewIntervalFromBigRat(hRat, prec)
+	t1 := t0.Add(hIV).RoundTo(prec)
+	tHull := t0.Hull(t1).RoundTo(prec)
+	hEval := noeVode_stepWidth(t0, t1, prec)
+	zeroToH := noeVode_zeroToUpper(hEval.Hi, prec)
+
+	yTaylor, jetErr := noeVode_computeTaylorJet(cfg.RHS, cfg.Vars, cfg.TimeVar, t0, yIn, order, prec)
+	if jetErr != nil {
+		return nil, nil, noestd_fmt.Errorf("ode: Taylor jet undefined on state %v at t=%s: %w", yIn, t0, jetErr)
+	}
+
+	box, yOut, err := noeVode_tryCertifyStep(cfg, tHull, yIn, yTaylor, hEval, zeroToH, order, prec)
+	if err == nil {
+		st.steps = append(st.steps, noeVode_Step{
+			T0:    t0.Clone(),
+			T1:    t1.Clone(),
+			YIn:   noeVode_roundSlice(yIn, prec),
+			YHull: noeVode_roundSlice(box, prec),
+			YOut:  noeVode_roundSlice(yOut, prec),
+			Order: order,
+		})
+		return t1, yOut, nil
+	}
+
+	if depth >= st.maxDepth {
+		return nil, nil, noestd_fmt.Errorf("ode: cannot certify step h=%s at t=%s (max depth %d reached): %w",
+			hRat.FloatString(10), t0, st.maxDepth, err)
+	}
+	if len(st.steps) >= st.maxSubsteps {
+		return nil, nil, noestd_fmt.Errorf("ode: exceeded max substeps (%d) at t=%s: %w", st.maxSubsteps, t0, err)
+	}
+
+	half := new(noestd_big.Rat).Quo(hRat, noestd_big.NewRat(2, 1))
+	tMid, yMid, err1 := noeVode_encloseIntervalStep(cfg, t0, yIn, half, depth+1, st)
+	if err1 != nil {
+		return nil, nil, err1
+	}
+	return noeVode_encloseIntervalStep(cfg, tMid, yMid, half, depth+1, st)
+}
+
+
+func noeVode_tryCertifyStep(cfg noeVode_Config, tHull *noeVnum_Interval, yIn []*noeVnum_Interval, yTaylor []*noeVode_taylor, hEval, zeroToH *noeVnum_Interval, order int, prec uint) ([]*noeVnum_Interval, []*noeVnum_Interval, error) {
+	box, err := noeVode_findPicardBox(cfg.RHS, cfg.Vars, cfg.TimeVar, tHull, yIn, zeroToH, prec)
+	if err != nil {
+		return nil, nil, err
+	}
+	bRem, err := noeVode_computeTaylorJet(cfg.RHS, cfg.Vars, cfg.TimeVar, tHull, box, order+1, prec)
+	if err != nil {
+		return nil, nil, err
+	}
+	yOut, err := noeVode_computeStepOut(yTaylor, bRem, hEval, box, order, prec)
+	if err != nil {
+		return nil, nil, err
+	}
+	return box, yOut, nil
+}
+
+
+func noeVode_findPicardBox(rhs []noeVsym_Expr, vars []string, timeVar string, tHull *noeVnum_Interval, yIn []*noeVnum_Interval, zeroToH *noeVnum_Interval, prec uint) ([]*noeVnum_Interval, error) {
+	n := len(vars)
+	absMin := new(noestd_big.Float).SetPrec(prec).SetMode(noestd_big.ToPositiveInf).SetInt64(1)
+	absMin.SetMantExp(absMin, -int(prec/2))
+
+	env0 := noeVode_buildIntervalEnv(vars, timeVar, tHull, yIn, prec)
+	pred := make([]*noeVnum_Interval, n)
+	for i := 0; i < n; i++ {
+		fi, err := noeVsym_EvalInterval(rhs[i], env0, prec)
+		if err != nil {
+			return nil, noestd_fmt.Errorf("picard initial eval RHS[%d]: %w", i, err)
+		}
+		if !fi.IsFinite() {
+			return nil, noestd_fmt.Errorf("picard initial RHS[%d] non-finite", i)
+		}
+		pred[i] = yIn[i].Add(zeroToH.Mul(fi)).RoundTo(prec)
+	}
+
+	base := make([]*noeVnum_Interval, n)
+	for i := 0; i < n; i++ {
+		base[i] = yIn[i].Hull(pred[i]).RoundTo(prec)
+	}
+	initRel := new(noestd_big.Float).SetPrec(prec).SetMode(noestd_big.ToPositiveInf).SetFloat64(0.05)
+	box := make([]*noeVnum_Interval, n)
+	for i := 0; i < n; i++ {
+		box[i] = noeVode_inflateSymmetric(base[i], initRel, absMin, prec)
+	}
+
+	if _, err := noeVode_evalRHS(rhs, vars, timeVar, tHull, box, prec); err != nil {
+		tinyRel := new(noestd_big.Float).SetPrec(prec).SetMode(noestd_big.ToPositiveInf).SetFloat64(1e-6)
+		for i := 0; i < n; i++ {
+			box[i] = noeVode_inflateSymmetric(base[i], tinyRel, absMin, prec)
+		}
+	}
+
+	const maxInflate = 16
+	relSched := []float64{0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5}
+	for iter := 0; iter < maxInflate; iter++ {
+		fb, err := noeVode_evalRHS(rhs, vars, timeVar, tHull, box, prec)
+		if err != nil {
+			return nil, noestd_fmt.Errorf("picard box eval failed: %w", err)
+		}
+		allStrict := true
+		next := make([]*noeVnum_Interval, n)
+		for i := 0; i < n; i++ {
+			next[i] = yIn[i].Add(zeroToH.Mul(fb[i])).RoundTo(prec)
+			if !next[i].IsFinite() {
+				return nil, noestd_fmt.Errorf("picard box diverged for var %s", vars[i])
+			}
+			if !next[i].IsStrictSubset(box[i]) {
+				allStrict = false
+			}
+		}
+		if allStrict {
+
+			box = noeVode_tightenPicardBox(rhs, vars, timeVar, tHull, yIn, zeroToH, box, next, absMin, prec)
+			return box, nil
+		}
+
+		rf := relSched[len(relSched)-1]
+		if iter < len(relSched) {
+			rf = relSched[iter]
+		}
+		relF := new(noestd_big.Float).SetPrec(prec).SetMode(noestd_big.ToPositiveInf).SetFloat64(rf)
+		for i := 0; i < n; i++ {
+			merged := box[i].Hull(next[i]).RoundTo(prec)
+			loNeed := next[i].Lo.Cmp(box[i].Lo) <= 0
+			hiNeed := next[i].Hi.Cmp(box[i].Hi) >= 0
+			box[i] = noeVode_inflateDirectional(merged, loNeed, hiNeed, relF, absMin, prec)
+		}
+	}
+
+	return nil, noestd_errors.New("picard-lindelof box did not converge")
+}
+
+
+func noeVode_tightenPicardBox(rhs []noeVsym_Expr, vars []string, timeVar string, tHull *noeVnum_Interval, yIn []*noeVnum_Interval, zeroToH *noeVnum_Interval, best, lastNext []*noeVnum_Interval, absMin *noestd_big.Float, prec uint) []*noeVnum_Interval {
+	n := len(vars)
+	tightRel := new(noestd_big.Float).SetPrec(prec).SetMode(noestd_big.ToPositiveInf).SetFloat64(0.02)
+	for pass := 0; pass < 2; pass++ {
+		cand := make([]*noeVnum_Interval, n)
+		for i := 0; i < n; i++ {
+			cand[i] = noeVode_inflateSymmetric(lastNext[i], tightRel, absMin, prec)
+			inter, ok := cand[i].Intersect(best[i])
+			if !ok {
+				return best
+			}
+			cand[i] = inter
+		}
+		fb, err := noeVode_evalRHS(rhs, vars, timeVar, tHull, cand, prec)
+		if err != nil {
+			return best
+		}
+		okAll := true
+		next := make([]*noeVnum_Interval, n)
+		for i := 0; i < n; i++ {
+			next[i] = yIn[i].Add(zeroToH.Mul(fb[i])).RoundTo(prec)
+			if !next[i].IsFinite() || !next[i].IsStrictSubset(cand[i]) {
+				okAll = false
+				break
+			}
+		}
+		if !okAll {
+			return best
+		}
+		best = cand
+		lastNext = next
+	}
+	return best
+}
+
+
+func noeVode_evalRHS(rhs []noeVsym_Expr, vars []string, timeVar string, tHull *noeVnum_Interval, box []*noeVnum_Interval, prec uint) ([]*noeVnum_Interval, error) {
+	env := noeVode_buildIntervalEnv(vars, timeVar, tHull, box, prec)
+	out := make([]*noeVnum_Interval, len(rhs))
+	for i, e := range rhs {
+		v, err := noeVsym_EvalInterval(e, env, prec)
+		if err != nil {
+			return nil, err
+		}
+		if !v.IsFinite() {
+			return nil, noestd_fmt.Errorf("non-finite RHS[%d]", i)
+		}
+		out[i] = v
+	}
+	return out, nil
+}
+
+
+func noeVode_marginFor(iv *noeVnum_Interval, rel, absMin *noestd_big.Float, prec uint) *noestd_big.Float {
+	w := iv.WidthBig()
+	m := new(noestd_big.Float).SetPrec(prec).SetMode(noestd_big.ToPositiveInf).Mul(w, rel)
+	absHi := iv.Abs().Hi
+	scaled := new(noestd_big.Float).SetPrec(prec).SetMode(noestd_big.ToPositiveInf).Mul(absHi, rel)
+	scaled.SetMantExp(scaled, -4)
+	if scaled.Cmp(m) > 0 {
+		m = scaled
+	}
+	if absMin.Cmp(m) > 0 {
+		m = new(noestd_big.Float).SetPrec(prec).SetMode(noestd_big.ToPositiveInf).Set(absMin)
+	}
+	return m
+}
+
+
+func noeVode_inflateSymmetric(iv *noeVnum_Interval, rel, absMin *noestd_big.Float, prec uint) *noeVnum_Interval {
+	m := noeVode_marginFor(iv, rel, absMin, prec)
+	lo := new(noestd_big.Float).SetPrec(prec).SetMode(noestd_big.ToNegativeInf).Sub(iv.Lo, m)
+	hi := new(noestd_big.Float).SetPrec(prec).SetMode(noestd_big.ToPositiveInf).Add(iv.Hi, m)
+	out, _ := noeVnum_NewInterval(lo, hi, prec)
+	return out
+}
+
+
+func noeVode_inflateDirectional(iv *noeVnum_Interval, expandLo, expandHi bool, rel, absMin *noestd_big.Float, prec uint) *noeVnum_Interval {
+	m := noeVode_marginFor(iv, rel, absMin, prec)
+	lo := new(noestd_big.Float).SetPrec(prec).SetMode(noestd_big.ToNegativeInf).Set(iv.Lo)
+	hi := new(noestd_big.Float).SetPrec(prec).SetMode(noestd_big.ToPositiveInf).Set(iv.Hi)
+	if expandLo {
+		lo.Sub(lo, m)
+	}
+	if expandHi {
+		hi.Add(hi, m)
+	}
+	out, _ := noeVnum_NewInterval(lo, hi, prec)
+	return out
+}
+
+
+func noeVode_evalTaylorPoly(coeffs []*noeVnum_Interval, h *noeVnum_Interval) *noeVnum_Interval {
+	p := len(coeffs) - 1
+	acc := coeffs[p].Clone()
+	for k := p - 1; k >= 0; k-- {
+		acc = acc.Mul(h).Add(coeffs[k])
+	}
+	return acc
+}
+
+
+func noeVode_computeStepOut(yTaylor []*noeVode_taylor, bRem []*noeVode_taylor, h *noeVnum_Interval, box []*noeVnum_Interval, order int, prec uint) ([]*noeVnum_Interval, error) {
+	hPow, err := h.PowInt(int64(order + 1))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*noeVnum_Interval, len(yTaylor))
+	for i := range yTaylor {
+		poly := noeVode_evalTaylorPoly(yTaylor[i].c[:order+1], h)
+		rem := hPow.Mul(bRem[i].c[order+1])
+		total := poly.Add(rem).RoundTo(prec)
+		if !total.IsFinite() {
+			return nil, noestd_fmt.Errorf("non-finite Taylor enclosure for var %d", i)
+		}
+		inter, ok := total.Intersect(box[i])
+		if !ok {
+			return nil, noestd_fmt.Errorf("empty intersection between Taylor enclosure and Picard-Lindelof box for var %d", i)
+		}
+		out[i] = inter.RoundTo(prec)
+	}
+	return out, nil
+}
+
+
+type noeVode_taylor struct {
+	c []*noeVnum_Interval
+}
+
+
+func noeVode_newTaylorConst(val *noeVnum_Interval, order int, prec uint) *noeVode_taylor {
+	c := make([]*noeVnum_Interval, order+1)
+	c[0] = val.RoundTo(prec)
+	zero := noeVnum_NewIntervalFromInt(noeVnum_NewInt(0), prec)
+	for k := 1; k <= order; k++ {
+		c[k] = zero.Clone()
+	}
+	return &noeVode_taylor{c: c}
+}
+
+
+func noeVode_newTaylorTime(t0 *noeVnum_Interval, order int, prec uint) *noeVode_taylor {
+	t := noeVode_newTaylorConst(t0, order, prec)
+	if order >= 1 {
+		t.c[1] = noeVnum_NewIntervalFromInt(noeVnum_NewInt(1), prec)
+	}
+	return t
+}
+
+
+func (a *noeVode_taylor) prefix(order int) *noeVode_taylor {
+	c := make([]*noeVnum_Interval, order+1)
+	for k := 0; k <= order; k++ {
+		c[k] = a.c[k].Clone()
+	}
+	return &noeVode_taylor{c: c}
+}
+
+
+func noeVode_computeTaylorJet(rhs []noeVsym_Expr, vars []string, timeVar string, t0 *noeVnum_Interval, y0 []*noeVnum_Interval, order int, prec uint) ([]*noeVode_taylor, error) {
+	n := len(vars)
+	y := make([]*noeVode_taylor, n)
+	for i := 0; i < n; i++ {
+		y[i] = &noeVode_taylor{c: make([]*noeVnum_Interval, order+1)}
+		y[i].c[0] = y0[i].RoundTo(prec)
+	}
+
+	for k := 0; k < order; k++ {
+		env := make(map[string]*noeVode_taylor, n+1)
+		if timeVar != "" {
+			env[timeVar] = noeVode_newTaylorTime(t0, k, prec)
+		}
+		for i, name := range vars {
+			env[name] = y[i].prefix(k)
+		}
+		kPlus1 := noeVnum_NewIntervalFromInt(noeVnum_NewInt(int64(k+1)), prec)
+		for i, expr := range rhs {
+			fk, err := noeVode_evalTaylorExpr(expr, env, k, prec)
+			if err != nil {
+				return nil, noestd_fmt.Errorf("RHS[%d] order %d: %w", i, k, err)
+			}
+			coeff, err := fk.c[k].Div(kPlus1)
+			if err != nil {
+				return nil, err
+			}
+			if !coeff.IsFinite() {
+				return nil, noestd_fmt.Errorf("RHS[%d] order %d produced non-finite coefficient", i, k+1)
+			}
+			y[i].c[k+1] = coeff.RoundTo(prec)
+		}
+	}
+	return y, nil
+}
+
+
+func noeVode_evalTaylorExpr(e noeVsym_Expr, env map[string]*noeVode_taylor, order int, prec uint) (*noeVode_taylor, error) {
+	if e == nil {
+		return nil, noestd_errors.New("nil symbolic expression")
+	}
+	switch x := e.(type) {
+	case *noeVsym_ConstExpr:
+		return noeVode_newTaylorConst(noeVnum_NewIntervalFromBigRat(x.Val, prec), order, prec), nil
+	case *noeVsym_VarExpr:
+		t, ok := env[x.Name]
+		if !ok {
+			return nil, noestd_fmt.Errorf("unbound variable %q", x.Name)
+		}
+		return t.prefix(order), nil
+	case *noeVsym_AddExpr:
+		acc := noeVode_newTaylorConst(noeVnum_NewIntervalFromInt(noeVnum_NewInt(0), prec), order, prec)
+		for _, term := range x.Terms {
+			v, err := noeVode_evalTaylorExpr(term, env, order, prec)
+			if err != nil {
+				return nil, err
+			}
+			acc = noeVode_taylorAdd(acc, v, prec)
+		}
+		return acc, nil
+	case *noeVsym_MulExpr:
+		acc := noeVode_newTaylorConst(noeVnum_NewIntervalFromInt(noeVnum_NewInt(1), prec), order, prec)
+		for _, fac := range x.Factors {
+			v, err := noeVode_evalTaylorExpr(fac, env, order, prec)
+			if err != nil {
+				return nil, err
+			}
+			acc = noeVode_taylorMul(acc, v, prec)
+		}
+		return acc, nil
+	case *noeVsym_PowExpr:
+		base, err := noeVode_evalTaylorExpr(x.Base, env, order, prec)
+		if err != nil {
+			return nil, err
+		}
+		if ec, ok := x.Exp.(*noeVsym_ConstExpr); ok {
+			return noeVode_taylorPowRat(base, ec.Val, order, prec)
+		}
+		ex, err := noeVode_evalTaylorExpr(x.Exp, env, order, prec)
+		if err != nil {
+			return nil, err
+		}
+		lnB, err := noeVode_taylorLn(base, prec)
+		if err != nil {
+			return nil, err
+		}
+		return noeVode_taylorExp(noeVode_taylorMul(ex, lnB, prec), prec)
+	case *noeVsym_CallExpr:
+		if len(x.Args) != 1 {
+			return nil, noestd_fmt.Errorf("function %q expects 1 argument, got %d", x.Fn, len(x.Args))
+		}
+		arg, err := noeVode_evalTaylorExpr(x.Args[0], env, order, prec)
+		if err != nil {
+			return nil, err
+		}
+		switch x.Fn {
+		case "sin":
+			s, _, err := noeVode_taylorSinCos(arg, prec)
+			return s, err
+		case "cos":
+			_, c, err := noeVode_taylorSinCos(arg, prec)
+			return c, err
+		case "tan":
+			s, c, err := noeVode_taylorSinCos(arg, prec)
+			if err != nil {
+				return nil, err
+			}
+			return noeVode_taylorDiv(s, c, prec)
+		case "exp":
+			return noeVode_taylorExp(arg, prec)
+		case "ln":
+			return noeVode_taylorLn(arg, prec)
+		case "sqrt":
+			return noeVode_taylorSqrt(arg, prec)
+		case "abs":
+			return noeVode_taylorAbs(arg, order, prec)
+		default:
+			return nil, noestd_fmt.Errorf("unsupported function %q", x.Fn)
+		}
+	default:
+		return nil, noestd_fmt.Errorf("unsupported sym.Expr node %T", e)
+	}
+}
+
+
+func noeVode_taylorAdd(a, b *noeVode_taylor, prec uint) *noeVode_taylor {
+	c := make([]*noeVnum_Interval, len(a.c))
+	for k := range a.c {
+		c[k] = a.c[k].Add(b.c[k]).RoundTo(prec)
+	}
+	return &noeVode_taylor{c: c}
+}
+
+
+func noeVode_taylorNeg(a *noeVode_taylor, prec uint) *noeVode_taylor {
+	c := make([]*noeVnum_Interval, len(a.c))
+	for k := range a.c {
+		c[k] = a.c[k].Neg().RoundTo(prec)
+	}
+	return &noeVode_taylor{c: c}
+}
+
+
+func noeVode_taylorMul(a, b *noeVode_taylor, prec uint) *noeVode_taylor {
+	n := len(a.c)
+	c := make([]*noeVnum_Interval, n)
+	for k := 0; k < n; k++ {
+		acc := noeVnum_NewIntervalFromInt(noeVnum_NewInt(0), prec)
+		for j := 0; j <= k; j++ {
+			acc = acc.Add(a.c[j].Mul(b.c[k-j]))
+		}
+		c[k] = acc.RoundTo(prec)
+	}
+	return &noeVode_taylor{c: c}
+}
+
+
+func noeVode_taylorSquare(a *noeVode_taylor, prec uint) *noeVode_taylor {
+	n := len(a.c)
+	two := noeVnum_NewIntervalFromInt(noeVnum_NewInt(2), prec)
+	c := make([]*noeVnum_Interval, n)
+	for k := 0; k < n; k++ {
+		acc := noeVnum_NewIntervalFromInt(noeVnum_NewInt(0), prec)
+		if k > 0 {
+			half := (k - 1) / 2
+			for j := 0; j <= half; j++ {
+				acc = acc.Add(a.c[j].Mul(a.c[k-j]))
+			}
+			acc = acc.Mul(two)
+		}
+		if k%2 == 0 {
+			sq, _ := a.c[k/2].PowInt(2)
+			acc = acc.Add(sq)
+		}
+		c[k] = acc.RoundTo(prec)
+	}
+	return &noeVode_taylor{c: c}
+}
+
+
+func noeVode_taylorDiv(a, b *noeVode_taylor, prec uint) (*noeVode_taylor, error) {
+	if b.c[0].ContainsZero() {
+		return nil, noestd_fmt.Errorf("Taylor division by interval containing zero: %s", b.c[0])
+	}
+	n := len(a.c)
+	c := make([]*noeVnum_Interval, n)
+	w0, err := a.c[0].Div(b.c[0])
+	if err != nil {
+		return nil, err
+	}
+	c[0] = w0.RoundTo(prec)
+	for k := 1; k < n; k++ {
+		acc := a.c[k].RoundTo(prec)
+		for j := 1; j <= k; j++ {
+			acc = acc.Sub(b.c[j].Mul(c[k-j]))
+		}
+		wk, err := acc.Div(b.c[0])
+		if err != nil {
+			return nil, err
+		}
+		c[k] = wk.RoundTo(prec)
+	}
+	return &noeVode_taylor{c: c}, nil
+}
+
+
+func noeVode_taylorPowRat(base *noeVode_taylor, r *noestd_big.Rat, order int, prec uint) (*noeVode_taylor, error) {
+	if r == nil {
+		return nil, noestd_errors.New("nil exponent")
+	}
+	if r.IsInt() && r.Num().IsInt64() {
+		return noeVode_taylorPowInt(base, r.Num().Int64(), order, prec)
+	}
+
+	if r.Cmp(noestd_big.NewRat(1, 2)) == 0 {
+		return noeVode_taylorSqrt(base, prec)
+	}
+	if r.Cmp(noestd_big.NewRat(-1, 2)) == 0 {
+		s, err := noeVode_taylorSqrt(base, prec)
+		if err != nil {
+			return nil, err
+		}
+		return noeVode_taylorDiv(noeVode_newTaylorConst(noeVnum_NewIntervalFromInt(noeVnum_NewInt(1), prec), order, prec), s, prec)
+	}
+	rIV := noeVode_newTaylorConst(noeVnum_NewIntervalFromBigRat(r, prec), order, prec)
+	if base.c[0].Lo.Sign() > 0 {
+		lnB, err := noeVode_taylorLn(base, prec)
+		if err != nil {
+			return nil, err
+		}
+		return noeVode_taylorExp(noeVode_taylorMul(rIV, lnB, prec), prec)
+	}
+
+	if new(noestd_big.Int).And(r.Denom(), noestd_big.NewInt(1)).Sign() != 0 && base.c[0].Hi.Sign() < 0 {
+		negB := noeVode_taylorNeg(base, prec)
+		lnNeg, err := noeVode_taylorLn(negB, prec)
+		if err != nil {
+			return nil, err
+		}
+		mag, err := noeVode_taylorExp(noeVode_taylorMul(rIV, lnNeg, prec), prec)
+		if err != nil {
+			return nil, err
+		}
+		if new(noestd_big.Int).And(r.Num(), noestd_big.NewInt(1)).Sign() != 0 {
+			return noeVode_taylorNeg(mag, prec), nil
+		}
+		return mag, nil
+	}
+	return nil, noestd_fmt.Errorf("Taylor non-integer power %s invalid on interval %s", r.RatString(), base.c[0])
+}
+
+
+func noeVode_taylorPowInt(base *noeVode_taylor, n int64, order int, prec uint) (*noeVode_taylor, error) {
+	if n == 0 {
+		return noeVode_newTaylorConst(noeVnum_NewIntervalFromInt(noeVnum_NewInt(1), prec), order, prec), nil
+	}
+	if n == 1 {
+		return base.prefix(order), nil
+	}
+	if n < 0 {
+		absN := uint64(-n)
+		pos := noeVode_taylorPowPosUint(base, absN, order, prec)
+		return noeVode_taylorDiv(noeVode_newTaylorConst(noeVnum_NewIntervalFromInt(noeVnum_NewInt(1), prec), order, prec), pos, prec)
+	}
+	return noeVode_taylorPowPosUint(base, uint64(n), order, prec), nil
+}
+
+
+func noeVode_taylorPowPosUint(base *noeVode_taylor, n uint64, order int, prec uint) *noeVode_taylor {
+	res := noeVode_newTaylorConst(noeVnum_NewIntervalFromInt(noeVnum_NewInt(1), prec), order, prec)
+	cur := base.prefix(order)
+	for n > 0 {
+		if n&1 == 1 {
+			res = noeVode_taylorMul(res, cur, prec)
+		}
+		n >>= 1
+		if n > 0 {
+			cur = noeVode_taylorSquare(cur, prec)
+		}
+	}
+	return res
+}
+
+
+func noeVode_taylorSqrt(a *noeVode_taylor, prec uint) (*noeVode_taylor, error) {
+	if a.c[0].Lo.Sign() <= 0 {
+		return nil, noestd_fmt.Errorf("Taylor sqrt requires strictly positive base interval, got %s", a.c[0])
+	}
+	w0, err := a.c[0].Sqrt()
+	if err != nil {
+		return nil, err
+	}
+	if w0.Lo.Sign() <= 0 {
+		return nil, noestd_fmt.Errorf("Taylor sqrt denominator underflowed to non-positive: %s", w0)
+	}
+	n := len(a.c)
+	c := make([]*noeVnum_Interval, n)
+	c[0] = w0.RoundTo(prec)
+	two := noeVnum_NewIntervalFromInt(noeVnum_NewInt(2), prec)
+	denom := two.Mul(c[0]).RoundTo(prec)
+	for k := 1; k < n; k++ {
+		midSum := noeVnum_NewIntervalFromInt(noeVnum_NewInt(0), prec)
+		half := (k - 1) / 2
+		for j := 1; j <= half; j++ {
+			midSum = midSum.Add(c[j].Mul(c[k-j]))
+		}
+		midSum = midSum.Mul(two)
+		if k%2 == 0 {
+			sq, _ := c[k/2].PowInt(2)
+			midSum = midSum.Add(sq)
+		}
+		wk, err := a.c[k].Sub(midSum).Div(denom)
+		if err != nil {
+			return nil, err
+		}
+		c[k] = wk.RoundTo(prec)
+	}
+	return &noeVode_taylor{c: c}, nil
+}
+
+
+func noeVode_taylorExp(u *noeVode_taylor, prec uint) (*noeVode_taylor, error) {
+	w0, err := noeVnum_IVExp(u.c[0].RoundTo(prec))
+	if err != nil {
+		return nil, err
+	}
+	n := len(u.c)
+	c := make([]*noeVnum_Interval, n)
+	c[0] = w0.RoundTo(prec)
+	for k := 1; k < n; k++ {
+		acc := noeVnum_NewIntervalFromInt(noeVnum_NewInt(0), prec)
+		for j := 1; j <= k; j++ {
+			jIV := noeVnum_NewIntervalFromInt(noeVnum_NewInt(int64(j)), prec)
+			acc = acc.Add(jIV.Mul(u.c[j]).Mul(c[k-j]))
+		}
+		wk, err := acc.Div(noeVnum_NewIntervalFromInt(noeVnum_NewInt(int64(k)), prec))
+		if err != nil {
+			return nil, err
+		}
+		c[k] = wk.RoundTo(prec)
+	}
+	return &noeVode_taylor{c: c}, nil
+}
+
+
+func noeVode_taylorLn(u *noeVode_taylor, prec uint) (*noeVode_taylor, error) {
+	if u.c[0].Lo.Sign() <= 0 {
+		return nil, noestd_fmt.Errorf("Taylor ln requires strictly positive base interval, got %s", u.c[0])
+	}
+	w0, err := noeVnum_IVLn(u.c[0].RoundTo(prec))
+	if err != nil {
+		return nil, err
+	}
+	n := len(u.c)
+	c := make([]*noeVnum_Interval, n)
+	c[0] = w0.RoundTo(prec)
+	for k := 1; k < n; k++ {
+		acc := noeVnum_NewIntervalFromInt(noeVnum_NewInt(0), prec)
+		for j := 1; j < k; j++ {
+			jIV := noeVnum_NewIntervalFromInt(noeVnum_NewInt(int64(j)), prec)
+			acc = acc.Add(jIV.Mul(c[j]).Mul(u.c[k-j]))
+		}
+		scaled, err := acc.Div(noeVnum_NewIntervalFromInt(noeVnum_NewInt(int64(k)), prec))
+		if err != nil {
+			return nil, err
+		}
+		wk, err := u.c[k].Sub(scaled).Div(u.c[0])
+		if err != nil {
+			return nil, err
+		}
+		c[k] = wk.RoundTo(prec)
+	}
+	return &noeVode_taylor{c: c}, nil
+}
+
+
+func noeVode_taylorSinCos(u *noeVode_taylor, prec uint) (*noeVode_taylor, *noeVode_taylor, error) {
+	s0, err := noeVnum_IVSin(u.c[0].RoundTo(prec))
+	if err != nil {
+		return nil, nil, err
+	}
+	c0, err := noeVnum_IVCos(u.c[0].RoundTo(prec))
+	if err != nil {
+		return nil, nil, err
+	}
+	n := len(u.c)
+	s := make([]*noeVnum_Interval, n)
+	c := make([]*noeVnum_Interval, n)
+	s[0] = s0.RoundTo(prec)
+	c[0] = c0.RoundTo(prec)
+	for k := 1; k < n; k++ {
+		sAcc := noeVnum_NewIntervalFromInt(noeVnum_NewInt(0), prec)
+		cAcc := noeVnum_NewIntervalFromInt(noeVnum_NewInt(0), prec)
+		for j := 1; j <= k; j++ {
+			ju := noeVnum_NewIntervalFromInt(noeVnum_NewInt(int64(j)), prec).Mul(u.c[j])
+			sAcc = sAcc.Add(ju.Mul(c[k-j]))
+			cAcc = cAcc.Add(ju.Mul(s[k-j]))
+		}
+		kIV := noeVnum_NewIntervalFromInt(noeVnum_NewInt(int64(k)), prec)
+		sk, err := sAcc.Div(kIV)
+		if err != nil {
+			return nil, nil, err
+		}
+		ck, err := cAcc.Neg().Div(kIV)
+		if err != nil {
+			return nil, nil, err
+		}
+		s[k] = sk.RoundTo(prec)
+		c[k] = ck.RoundTo(prec)
+	}
+	return &noeVode_taylor{c: s}, &noeVode_taylor{c: c}, nil
+}
+
+
+func noeVode_taylorAbs(u *noeVode_taylor, order int, prec uint) (*noeVode_taylor, error) {
+	if u.c[0].Lo.Sign() > 0 {
+		return u.prefix(order), nil
+	}
+	if u.c[0].Hi.Sign() < 0 {
+		return noeVode_taylorNeg(u, prec), nil
+	}
+	return nil, noestd_fmt.Errorf("Taylor abs non-differentiable on interval containing zero: %s", u.c[0])
+}
+

@@ -29,20 +29,30 @@ const (
 	kCert   // runtime certificate (verified by verify_cert)
 	kSym    // symbolic expression (*noeSym)
 	kIv     // outward-rounded interval (noeIv)
+	kTape   // reverse-mode AD tape variable (noeTape)
+	kDual   // forward-mode dual number over Float (noeDual)
+	kUnk    // element type of an empty list literal, resolved by its first push
 )
 
 // ty is the codegen-level static type of a supported Noether value.
 type ty struct {
 	k      kind
-	elem   *ty    // kList
-	name   string // kRec, kADT (Noether type name)
-	dim    string // kQty: canonical dimension string (dim.Vec.String()), the static dimension
-	qe     kind   // kQty: statically known magnitude kind (kInt/kRat/kFloat) or kNone when only known dynamically
-	params []ty   // kFn
-	ret    *ty    // kFn
-	elems  []ty   // kTuple
-	key    *ty    // kMap
-	val    *ty    // kMap
+	elem   *ty     // kList
+	name   string  // kRec, kADT (Noether type name)
+	dim    string  // kQty: canonical dimension string (dim.Vec.String()), the static dimension
+	qe     kind    // kQty: statically known magnitude kind (kInt/kRat/kFloat) or kNone when only known dynamically
+	params []ty    // kFn
+	ret    *ty     // kFn
+	elems  []ty    // kTuple
+	key    *ty     // kMap
+	val    *ty     // kMap
+	unk    *unkVar // kUnk
+}
+
+// unkVar is a type variable shared (by pointer) by every copy of a kUnk type.
+type unkVar struct {
+	id  int
+	res *ty
 }
 
 var (
@@ -60,6 +70,8 @@ var (
 	tCert   = ty{k: kCert}
 	tSym    = ty{k: kSym}
 	tIv     = ty{k: kIv}
+	tTape   = ty{k: kTape}
+	tDual   = ty{k: kDual}
 )
 
 func listOf(e ty) ty { return ty{k: kList, elem: &e} }
@@ -83,6 +95,18 @@ func mapOf(k, v ty) ty {
 }
 
 func (t ty) eq(o ty) bool {
+	if t.k == kUnk {
+		if t.unk.res != nil {
+			return t.unk.res.eq(o)
+		}
+		return true
+	}
+	if o.k == kUnk {
+		if o.unk.res != nil {
+			return t.eq(*o.unk.res)
+		}
+		return true
+	}
 	if t.k != o.k {
 		return false
 	}
@@ -129,7 +153,7 @@ func (t ty) hasNewDepth(g *gen, depth int) bool {
 		return false
 	}
 	switch t.k {
-	case kRat, kCx, kCf, kQty, kBigInt, kStatus, kCert, kSym, kIv:
+	case kRat, kCx, kCf, kQty, kBigInt, kStatus, kCert, kSym, kIv, kTape, kDual:
 		return true
 	case kList:
 		return t.elem.hasNewDepth(g, depth+1)
@@ -212,6 +236,15 @@ func (t ty) String() string {
 		return "Sym"
 	case kIv:
 		return "Interval"
+	case kTape:
+		return "TapeVar"
+	case kDual:
+		return "Dual"
+	case kUnk:
+		if t.unk.res != nil {
+			return t.unk.res.String()
+		}
+		return "<unresolved>"
 	case kFn:
 		ps := make([]string, len(t.params))
 		for i, p := range t.params {
@@ -267,6 +300,15 @@ func (t ty) goType(g *gen) string {
 		return "*noeSym"
 	case kIv:
 		return "noeIv"
+	case kTape:
+		return "noeTape"
+	case kDual:
+		return "noeDual"
+	case kUnk:
+		if t.unk.res != nil {
+			return t.unk.res.goType(g)
+		}
+		return fmt.Sprintf("noeUNK%d", t.unk.id)
 	case kFn:
 		ps := make([]string, len(t.params))
 		for i, p := range t.params {
@@ -306,4 +348,20 @@ func mangle(name string) string {
 		return name + "_"
 	}
 	return name
+}
+
+// refine replaces resolved kUnk placeholders by their types (recursively through lists).
+func (t ty) refine() ty {
+	switch t.k {
+	case kUnk:
+		if t.unk.res != nil {
+			return t.unk.res.refine()
+		}
+	case kList:
+		if t.elem != nil {
+			e := t.elem.refine()
+			return listOf(e)
+		}
+	}
+	return t
 }

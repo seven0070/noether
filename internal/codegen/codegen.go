@@ -484,6 +484,13 @@ func generate(name string, src []byte, f *ast.File) (res Result, err error) {
 	// The extended runtime (Rat / Complex / Qty) is linked in only when the program uses it, so
 	// programs outside those features keep byte-identical generated Go.
 	bodyStr := body.String()
+	for i := len(g.unks) - 1; i >= 0; i-- {
+		u := g.unks[i]
+		if u.res == nil {
+			return Result{}, fmt.Errorf("codegen: cannot infer the element type of an empty list in %s; add a type annotation", name)
+		}
+		bodyStr = strings.ReplaceAll(bodyStr, fmt.Sprintf("noeUNK%d", u.id), u.res.goType(g))
+	}
 	gImports, gSrc := glueRuntime(bodyStr)
 	scanStr := bodyStr + gSrc
 	domRt := emitDomainRuntime(scanStr)

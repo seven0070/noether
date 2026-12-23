@@ -1,0 +1,2338 @@
+//noe:import noestd_errors errors
+//noe:import noestd_fmt fmt
+//noe:import noestd_math math
+//noe:import noestd_big math/big
+//noe:import noestd_sort sort
+//noe:import noestd_strings strings
+//noe:deps dim num
+
+func noeVsym_NewDual(val, deriv float64, dimVal, dimSeed noeVdim_Vec) noeVsym_Dual {
+	return noeVsym_Dual{
+		Val:     val,
+		Deriv:   deriv,
+		DimVal:  dimVal,
+		DimSeed: dimSeed,
+	}
+}
+
+
+func (a noeVsym_Dual) DimDeriv() noeVdim_Vec {
+	return a.DimVal.Sub(a.DimSeed)
+}
+
+
+func noeVsym_checkSameSeed(a, b noeVsym_Dual) error {
+	if !a.DimSeed.Equal(b.DimSeed) {
+		return noestd_fmt.Errorf("sym: dual seed dimension mismatch: %s vs %s (diff=%v)",
+			a.DimSeed.String(), b.DimSeed.String(), a.DimSeed.Diff(b.DimSeed))
+	}
+	return nil
+}
+
+
+func (a noeVsym_Dual) Add(b noeVsym_Dual) (noeVsym_Dual, error) {
+	if err := noeVsym_checkSameSeed(a, b); err != nil {
+		return noeVsym_Dual{}, err
+	}
+	if !a.DimVal.Equal(b.DimVal) {
+		return noeVsym_Dual{}, noestd_fmt.Errorf("sym: dual add dimension mismatch: %s vs %s (diff=%v)",
+			a.DimVal.String(), b.DimVal.String(), a.DimVal.Diff(b.DimVal))
+	}
+	return noeVsym_NewDual(a.Val+b.Val, a.Deriv+b.Deriv, a.DimVal, a.DimSeed), nil
+}
+
+
+func (a noeVsym_Dual) Sub(b noeVsym_Dual) (noeVsym_Dual, error) {
+	if err := noeVsym_checkSameSeed(a, b); err != nil {
+		return noeVsym_Dual{}, err
+	}
+	if !a.DimVal.Equal(b.DimVal) {
+		return noeVsym_Dual{}, noestd_fmt.Errorf("sym: dual sub dimension mismatch: %s vs %s (diff=%v)",
+			a.DimVal.String(), b.DimVal.String(), a.DimVal.Diff(b.DimVal))
+	}
+	return noeVsym_NewDual(a.Val-b.Val, a.Deriv-b.Deriv, a.DimVal, a.DimSeed), nil
+}
+
+
+func (a noeVsym_Dual) Mul(b noeVsym_Dual) (noeVsym_Dual, error) {
+	if err := noeVsym_checkSameSeed(a, b); err != nil {
+		return noeVsym_Dual{}, err
+	}
+	return noeVsym_NewDual(
+		a.Val*b.Val,
+		a.Deriv*b.Val+a.Val*b.Deriv,
+		a.DimVal.Add(b.DimVal),
+		a.DimSeed,
+	), nil
+}
+
+
+func (a noeVsym_Dual) Div(b noeVsym_Dual) (noeVsym_Dual, error) {
+	if err := noeVsym_checkSameSeed(a, b); err != nil {
+		return noeVsym_Dual{}, err
+	}
+	if b.Val == 0 {
+		return noeVsym_Dual{}, noestd_errors.New("sym: dual division by zero")
+	}
+	return noeVsym_NewDual(
+		a.Val/b.Val,
+		(a.Deriv*b.Val-a.Val*b.Deriv)/(b.Val*b.Val),
+		a.DimVal.Sub(b.DimVal),
+		a.DimSeed,
+	), nil
+}
+
+
+func (a noeVsym_Dual) PowRat(r *noestd_big.Rat) (noeVsym_Dual, error) {
+	if r == nil {
+		return noeVsym_Dual{}, noestd_errors.New("sym: nil exponent in PowRat")
+	}
+	if r.Sign() == 0 {
+		return noeVsym_NewDual(1, 0, noeVdim_Dimensionless(), a.DimSeed), nil
+	}
+	rf, _ := r.Float64()
+	if n, ok := noeVsym_isRatInt(r); ok {
+		if a.Val == 0 && n < 1 {
+			return noeVsym_Dual{}, noestd_errors.New("sym: dual power domain error at 0")
+		}
+		val := noestd_math.Pow(a.Val, float64(n))
+		deriv := float64(n) * noestd_math.Pow(a.Val, float64(n-1)) * a.Deriv
+		return noeVsym_NewDual(val, deriv, a.DimVal.Scale(r), a.DimSeed), nil
+	}
+	if a.Val <= 0 {
+		return noeVsym_Dual{}, noestd_fmt.Errorf("sym: dual fractional power domain error at %g", a.Val)
+	}
+	val := noestd_math.Pow(a.Val, rf)
+	deriv := rf * noestd_math.Pow(a.Val, rf-1) * a.Deriv
+	return noeVsym_NewDual(val, deriv, a.DimVal.Scale(r), a.DimSeed), nil
+}
+
+
+func (a noeVsym_Dual) Sqrt() (noeVsym_Dual, error) {
+	if a.Val <= 0 {
+		return noeVsym_Dual{}, noestd_fmt.Errorf("sym: dual sqrt domain error at %g", a.Val)
+	}
+	s := noestd_math.Sqrt(a.Val)
+	return noeVsym_NewDual(s, a.Deriv/(2*s), a.DimVal.Scale(noestd_big.NewRat(1, 2)), a.DimSeed), nil
+}
+
+
+func noeVsym_requireDimensionless(op string, d noeVdim_Vec) error {
+	if !d.IsDimensionless() {
+		return noestd_fmt.Errorf("sym: %s requires dimensionless operand, got %s", op, d.String())
+	}
+	return nil
+}
+
+
+func (a noeVsym_Dual) Sin() (noeVsym_Dual, error) {
+	if err := noeVsym_requireDimensionless("sin", a.DimVal); err != nil {
+		return noeVsym_Dual{}, err
+	}
+	return noeVsym_NewDual(noestd_math.Sin(a.Val), noestd_math.Cos(a.Val)*a.Deriv, noeVdim_Dimensionless(), a.DimSeed), nil
+}
+
+
+func (a noeVsym_Dual) Cos() (noeVsym_Dual, error) {
+	if err := noeVsym_requireDimensionless("cos", a.DimVal); err != nil {
+		return noeVsym_Dual{}, err
+	}
+	return noeVsym_NewDual(noestd_math.Cos(a.Val), -noestd_math.Sin(a.Val)*a.Deriv, noeVdim_Dimensionless(), a.DimSeed), nil
+}
+
+
+func (a noeVsym_Dual) Exp() (noeVsym_Dual, error) {
+	if err := noeVsym_requireDimensionless("exp", a.DimVal); err != nil {
+		return noeVsym_Dual{}, err
+	}
+	e := noestd_math.Exp(a.Val)
+	return noeVsym_NewDual(e, e*a.Deriv, noeVdim_Dimensionless(), a.DimSeed), nil
+}
+
+
+func (a noeVsym_Dual) Ln() (noeVsym_Dual, error) {
+	if err := noeVsym_requireDimensionless("ln", a.DimVal); err != nil {
+		return noeVsym_Dual{}, err
+	}
+	if a.Val <= 0 {
+		return noeVsym_Dual{}, noestd_fmt.Errorf("sym: dual ln domain error at %g", a.Val)
+	}
+	return noeVsym_NewDual(noestd_math.Log(a.Val), a.Deriv/a.Val, noeVdim_Dimensionless(), a.DimSeed), nil
+}
+
+
+type noeVsym_DualIV struct {
+	Val     *noeVnum_Interval
+	Deriv   *noeVnum_Interval
+	DimVal  noeVdim_Vec
+	DimSeed noeVdim_Vec
+}
+
+
+func (a noeVsym_DualIV) DimDeriv() noeVdim_Vec {
+	return a.DimVal.Sub(a.DimSeed)
+}
+
+
+func noeVsym_dualIVPrec(a, b noeVsym_DualIV) uint {
+	p := noeVsym_normIVPrec(a.Val.Prec)
+	if noeVsym_normIVPrec(b.Val.Prec) > p {
+		p = noeVsym_normIVPrec(b.Val.Prec)
+	}
+	return p
+}
+
+
+func (a noeVsym_DualIV) Add(b noeVsym_DualIV) (noeVsym_DualIV, error) {
+	if !a.DimSeed.Equal(b.DimSeed) {
+		return noeVsym_DualIV{}, noestd_fmt.Errorf("sym: dualiv seed dimension mismatch: %s vs %s", a.DimSeed.String(), b.DimSeed.String())
+	}
+	if !a.DimVal.Equal(b.DimVal) {
+		return noeVsym_DualIV{}, noestd_fmt.Errorf("sym: dualiv add dimension mismatch: %s vs %s", a.DimVal.String(), b.DimVal.String())
+	}
+	p := noeVsym_dualIVPrec(a, b)
+	return noeVsym_DualIV{
+		Val:     noeVsym_ivAdd(a.Val, b.Val, p),
+		Deriv:   noeVsym_ivAdd(a.Deriv, b.Deriv, p),
+		DimVal:  a.DimVal,
+		DimSeed: a.DimSeed,
+	}, nil
+}
+
+
+func (a noeVsym_DualIV) Sub(b noeVsym_DualIV) (noeVsym_DualIV, error) {
+	if !a.DimSeed.Equal(b.DimSeed) {
+		return noeVsym_DualIV{}, noestd_fmt.Errorf("sym: dualiv seed dimension mismatch: %s vs %s", a.DimSeed.String(), b.DimSeed.String())
+	}
+	if !a.DimVal.Equal(b.DimVal) {
+		return noeVsym_DualIV{}, noestd_fmt.Errorf("sym: dualiv sub dimension mismatch: %s vs %s", a.DimVal.String(), b.DimVal.String())
+	}
+	p := noeVsym_dualIVPrec(a, b)
+	return noeVsym_DualIV{
+		Val:     noeVsym_ivSub(a.Val, b.Val, p),
+		Deriv:   noeVsym_ivSub(a.Deriv, b.Deriv, p),
+		DimVal:  a.DimVal,
+		DimSeed: a.DimSeed,
+	}, nil
+}
+
+
+func (a noeVsym_DualIV) Mul(b noeVsym_DualIV) (noeVsym_DualIV, error) {
+	if !a.DimSeed.Equal(b.DimSeed) {
+		return noeVsym_DualIV{}, noestd_fmt.Errorf("sym: dualiv seed dimension mismatch: %s vs %s", a.DimSeed.String(), b.DimSeed.String())
+	}
+	p := noeVsym_dualIVPrec(a, b)
+	return noeVsym_DualIV{
+		Val:     noeVsym_ivMul(a.Val, b.Val, p),
+		Deriv:   noeVsym_ivAdd(noeVsym_ivMul(a.Deriv, b.Val, p), noeVsym_ivMul(a.Val, b.Deriv, p), p),
+		DimVal:  a.DimVal.Add(b.DimVal),
+		DimSeed: a.DimSeed,
+	}, nil
+}
+
+
+func (a noeVsym_DualIV) Div(b noeVsym_DualIV) (noeVsym_DualIV, error) {
+	if !a.DimSeed.Equal(b.DimSeed) {
+		return noeVsym_DualIV{}, noestd_fmt.Errorf("sym: dualiv seed dimension mismatch: %s vs %s", a.DimSeed.String(), b.DimSeed.String())
+	}
+	p := noeVsym_dualIVPrec(a, b)
+	val, err := noeVsym_ivDiv(a.Val, b.Val, p)
+	if err != nil {
+		return noeVsym_DualIV{}, err
+	}
+	numD := noeVsym_ivSub(noeVsym_ivMul(a.Deriv, b.Val, p), noeVsym_ivMul(a.Val, b.Deriv, p), p)
+	denD := noeVsym_ivPowUint(b.Val, 2, p)
+	deriv, err := noeVsym_ivDiv(numD, denD, p)
+	if err != nil {
+		return noeVsym_DualIV{}, err
+	}
+	return noeVsym_DualIV{Val: val, Deriv: deriv, DimVal: a.DimVal.Sub(b.DimVal), DimSeed: a.DimSeed}, nil
+}
+
+
+func (a noeVsym_DualIV) PowRat(r *noestd_big.Rat) (noeVsym_DualIV, error) {
+	if r == nil {
+		return noeVsym_DualIV{}, noestd_errors.New("sym: nil exponent in DualIV.PowRat")
+	}
+	p := noeVsym_normIVPrec(a.Val.Prec)
+	if r.Sign() == 0 {
+		return noeVsym_DualIV{Val: noeVsym_ivFromInt(1, p), Deriv: noeVsym_ivFromInt(0, p), DimVal: noeVdim_Dimensionless(), DimSeed: a.DimSeed}, nil
+	}
+	val, err := noeVsym_ivPowRat(a.Val, r, p)
+	if err != nil {
+		return noeVsym_DualIV{}, err
+	}
+	rMinus1 := new(noestd_big.Rat).Sub(r, noeVsym_ratOne)
+	powM1, err := noeVsym_ivPowRat(a.Val, rMinus1, p)
+	if err != nil {
+		return noeVsym_DualIV{}, err
+	}
+	deriv := noeVsym_ivMul(noeVsym_ivMul(noeVsym_ivFromRat(r, p), powM1, p), a.Deriv, p)
+	return noeVsym_DualIV{Val: val, Deriv: deriv, DimVal: a.DimVal.Scale(r), DimSeed: a.DimSeed}, nil
+}
+
+
+func (a noeVsym_DualIV) Sqrt() (noeVsym_DualIV, error) {
+	p := noeVsym_normIVPrec(a.Val.Prec)
+	if a.Val.Lo.Sign() <= 0 {
+		return noeVsym_DualIV{}, noestd_errors.New("sym: dualiv sqrt domain error (lo <= 0)")
+	}
+	val, err := noeVsym_ivSqrt(a.Val, p)
+	if err != nil {
+		return noeVsym_DualIV{}, err
+	}
+	deriv, err := noeVsym_ivDiv(a.Deriv, noeVsym_ivMul(noeVsym_ivFromInt(2, p), val, p), p)
+	if err != nil {
+		return noeVsym_DualIV{}, err
+	}
+	return noeVsym_DualIV{Val: val, Deriv: deriv, DimVal: a.DimVal.Scale(noestd_big.NewRat(1, 2)), DimSeed: a.DimSeed}, nil
+}
+
+
+func (a noeVsym_DualIV) Sin() (noeVsym_DualIV, error) {
+	if err := noeVsym_requireDimensionless("sin", a.DimVal); err != nil {
+		return noeVsym_DualIV{}, err
+	}
+	p := noeVsym_normIVPrec(a.Val.Prec)
+	return noeVsym_DualIV{Val: noeVsym_ivSin(a.Val, p), Deriv: noeVsym_ivMul(noeVsym_ivCos(a.Val, p), a.Deriv, p), DimVal: noeVdim_Dimensionless(), DimSeed: a.DimSeed}, nil
+}
+
+
+func (a noeVsym_DualIV) Cos() (noeVsym_DualIV, error) {
+	if err := noeVsym_requireDimensionless("cos", a.DimVal); err != nil {
+		return noeVsym_DualIV{}, err
+	}
+	p := noeVsym_normIVPrec(a.Val.Prec)
+	return noeVsym_DualIV{Val: noeVsym_ivCos(a.Val, p), Deriv: noeVsym_ivMul(noeVsym_ivNeg(noeVsym_ivSin(a.Val, p), p), a.Deriv, p), DimVal: noeVdim_Dimensionless(), DimSeed: a.DimSeed}, nil
+}
+
+
+func (a noeVsym_DualIV) Exp() (noeVsym_DualIV, error) {
+	if err := noeVsym_requireDimensionless("exp", a.DimVal); err != nil {
+		return noeVsym_DualIV{}, err
+	}
+	p := noeVsym_normIVPrec(a.Val.Prec)
+	e := noeVsym_ivExp(a.Val, p)
+	return noeVsym_DualIV{Val: e, Deriv: noeVsym_ivMul(e, a.Deriv, p), DimVal: noeVdim_Dimensionless(), DimSeed: a.DimSeed}, nil
+}
+
+
+func (a noeVsym_DualIV) Ln() (noeVsym_DualIV, error) {
+	if err := noeVsym_requireDimensionless("ln", a.DimVal); err != nil {
+		return noeVsym_DualIV{}, err
+	}
+	p := noeVsym_normIVPrec(a.Val.Prec)
+	val, err := noeVsym_ivLn(a.Val, p)
+	if err != nil {
+		return noeVsym_DualIV{}, err
+	}
+	deriv, err := noeVsym_ivDiv(a.Deriv, a.Val, p)
+	if err != nil {
+		return noeVsym_DualIV{}, err
+	}
+	return noeVsym_DualIV{Val: val, Deriv: deriv, DimVal: noeVdim_Dimensionless(), DimSeed: a.DimSeed}, nil
+}
+
+
+type noeVsym_Expr interface {
+	String() string
+	isExpr()
+}
+
+
+type noeVsym_Dual struct {
+	Val     float64
+	Deriv   float64
+	DimVal  noeVdim_Vec
+	DimSeed noeVdim_Vec
+}
+
+
+type noeVsym_ConstExpr struct {
+	Val *noestd_big.Rat
+}
+
+
+func (*noeVsym_ConstExpr) isExpr() {}
+
+
+type noeVsym_VarExpr struct {
+	Name string
+}
+
+
+func (*noeVsym_VarExpr) isExpr() {}
+
+
+type noeVsym_AddExpr struct {
+	Terms []noeVsym_Expr
+}
+
+
+func (*noeVsym_AddExpr) isExpr() {}
+
+
+type noeVsym_MulExpr struct {
+	Factors []noeVsym_Expr
+}
+
+
+func (*noeVsym_MulExpr) isExpr() {}
+
+
+type noeVsym_PowExpr struct {
+	Base noeVsym_Expr
+	Exp  noeVsym_Expr
+}
+
+
+func (*noeVsym_PowExpr) isExpr() {}
+
+
+type noeVsym_CallExpr struct {
+	Fn   string
+	Args []noeVsym_Expr
+}
+
+
+func (*noeVsym_CallExpr) isExpr() {}
+
+
+var noeVsym_ratZero = noestd_big.NewRat(0, 1)
+
+
+var noeVsym_ratOne = noestd_big.NewRat(1, 1)
+
+
+var noeVsym_ratNeg1 = noestd_big.NewRat(-1, 1)
+
+
+const noeVsym_maxConstPowFold = 10000
+
+
+const noeVsym_maxDistributePow = 100
+
+
+func noeVsym_cloneRat(r *noestd_big.Rat) *noestd_big.Rat {
+	if r == nil {
+		return new(noestd_big.Rat)
+	}
+	return new(noestd_big.Rat).Set(r)
+}
+
+
+func noeVsym_isRatInt(r *noestd_big.Rat) (int64, bool) {
+	if r == nil || !r.IsInt() {
+		return 0, false
+	}
+	n := r.Num()
+	if !n.IsInt64() {
+		return 0, false
+	}
+	return n.Int64(), true
+}
+
+
+func noeVsym_ratPowInt(base *noestd_big.Rat, exp int64) (*noestd_big.Rat, error) {
+	if exp == 0 {
+		return noestd_big.NewRat(1, 1), nil
+	}
+	if base.Sign() == 0 {
+		if exp < 0 {
+			return nil, noestd_errors.New("sym: division by zero in 0^negative")
+		}
+		return noestd_big.NewRat(0, 1), nil
+	}
+	if exp > noeVsym_maxConstPowFold || exp < -noeVsym_maxConstPowFold {
+		return nil, noestd_fmt.Errorf("sym: constant exponent %d exceeds fold limit", exp)
+	}
+	absExp := exp
+	if absExp < 0 {
+		absExp = -absExp
+	}
+	num := new(noestd_big.Int).Exp(base.Num(), noestd_big.NewInt(absExp), nil)
+	den := new(noestd_big.Int).Exp(base.Denom(), noestd_big.NewInt(absExp), nil)
+	if exp < 0 {
+		num, den = den, num
+	}
+	if den.Sign() < 0 {
+		num.Neg(num)
+		den.Neg(den)
+	}
+	return new(noestd_big.Rat).SetFrac(num, den), nil
+}
+
+
+func noeVsym_exactRatSqrt(r *noestd_big.Rat) (*noestd_big.Rat, bool) {
+	if r == nil || r.Sign() < 0 {
+		return nil, false
+	}
+	if r.Sign() == 0 {
+		return noestd_big.NewRat(0, 1), true
+	}
+	num := r.Num()
+	den := r.Denom()
+	sn := new(noestd_big.Int).Sqrt(num)
+	if new(noestd_big.Int).Mul(sn, sn).Cmp(num) != 0 {
+		return nil, false
+	}
+	sd := new(noestd_big.Int).Sqrt(den)
+	if new(noestd_big.Int).Mul(sd, sd).Cmp(den) != 0 {
+		return nil, false
+	}
+	return new(noestd_big.Rat).SetFrac(sn, sd), true
+}
+
+
+func noeVsym_ConstInt(n int64) noeVsym_Expr {
+	return &noeVsym_ConstExpr{Val: noestd_big.NewRat(n, 1)}
+}
+
+
+func noeVsym_ConstBigInt(n *noestd_big.Int) noeVsym_Expr {
+	if n == nil {
+		return noeVsym_ConstInt(0)
+	}
+	return &noeVsym_ConstExpr{Val: new(noestd_big.Rat).SetInt(n)}
+}
+
+
+func noeVsym_ConstRat(r *noestd_big.Rat) noeVsym_Expr {
+	return &noeVsym_ConstExpr{Val: noeVsym_cloneRat(r)}
+}
+
+
+func noeVsym_Var(name string) noeVsym_Expr {
+	return &noeVsym_VarExpr{Name: name}
+}
+
+
+func noeVsym_exprRank(e noeVsym_Expr) int {
+	switch e.(type) {
+	case *noeVsym_ConstExpr:
+		return 0
+	case *noeVsym_VarExpr:
+		return 1
+	case *noeVsym_CallExpr:
+		return 2
+	case *noeVsym_PowExpr:
+		return 3
+	case *noeVsym_MulExpr:
+		return 4
+	case *noeVsym_AddExpr:
+		return 5
+	default:
+		return 6
+	}
+}
+
+
+func noeVsym_exprCmp(a, b noeVsym_Expr) int {
+	if a == nil && b == nil {
+		return 0
+	}
+	if a == nil {
+		return -1
+	}
+	if b == nil {
+		return 1
+	}
+	ra, rb := noeVsym_exprRank(a), noeVsym_exprRank(b)
+	if ra != rb {
+		if ra < rb {
+			return -1
+		}
+		return 1
+	}
+	switch x := a.(type) {
+	case *noeVsym_ConstExpr:
+		return x.Val.Cmp(b.(*noeVsym_ConstExpr).Val)
+	case *noeVsym_VarExpr:
+		return noestd_strings.Compare(x.Name, b.(*noeVsym_VarExpr).Name)
+	case *noeVsym_CallExpr:
+		y := b.(*noeVsym_CallExpr)
+		if c := noestd_strings.Compare(x.Fn, y.Fn); c != 0 {
+			return c
+		}
+		return noeVsym_sliceExprCmp(x.Args, y.Args)
+	case *noeVsym_PowExpr:
+		y := b.(*noeVsym_PowExpr)
+		if c := noeVsym_exprCmp(x.Base, y.Base); c != 0 {
+			return c
+		}
+		return noeVsym_exprCmp(x.Exp, y.Exp)
+	case *noeVsym_MulExpr:
+		return noeVsym_sliceExprCmp(x.Factors, b.(*noeVsym_MulExpr).Factors)
+	case *noeVsym_AddExpr:
+		return noeVsym_sliceExprCmp(x.Terms, b.(*noeVsym_AddExpr).Terms)
+	default:
+		return noestd_strings.Compare(a.String(), b.String())
+	}
+}
+
+
+func noeVsym_sliceExprCmp(a, b []noeVsym_Expr) int {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	for i := 0; i < n; i++ {
+		if c := noeVsym_exprCmp(a[i], b[i]); c != 0 {
+			return c
+		}
+	}
+	if len(a) < len(b) {
+		return -1
+	}
+	if len(a) > len(b) {
+		return 1
+	}
+	return 0
+}
+
+
+func noeVsym_splitCoeffBody(e noeVsym_Expr) (*noestd_big.Rat, noeVsym_Expr) {
+	if c, ok := e.(*noeVsym_ConstExpr); ok {
+		return noeVsym_cloneRat(c.Val), nil
+	}
+	if m, ok := e.(*noeVsym_MulExpr); ok && len(m.Factors) > 0 {
+		if c, ok := m.Factors[0].(*noeVsym_ConstExpr); ok {
+			rest := m.Factors[1:]
+			if len(rest) == 1 {
+				return noeVsym_cloneRat(c.Val), rest[0]
+			}
+			cp := make([]noeVsym_Expr, len(rest))
+			copy(cp, rest)
+			return noeVsym_cloneRat(c.Val), &noeVsym_MulExpr{Factors: cp}
+		}
+	}
+	return noestd_big.NewRat(1, 1), e
+}
+
+
+func noeVsym_Add(args ...noeVsym_Expr) noeVsym_Expr {
+	var flat []noeVsym_Expr
+	var collect func(e noeVsym_Expr)
+	collect = func(e noeVsym_Expr) {
+		if e == nil {
+			return
+		}
+		if a, ok := e.(*noeVsym_AddExpr); ok {
+			for _, t := range a.Terms {
+				collect(t)
+			}
+			return
+		}
+		flat = append(flat, e)
+	}
+	for _, a := range args {
+		collect(a)
+	}
+	if len(flat) == 0 {
+		return noeVsym_ConstInt(0)
+	}
+
+	type termGroup struct {
+		coeff *noestd_big.Rat
+		body  noeVsym_Expr
+	}
+	constSum := new(noestd_big.Rat)
+	groups := make([]termGroup, 0, len(flat))
+	for _, t := range flat {
+		c, body := noeVsym_splitCoeffBody(t)
+		if c.Sign() == 0 {
+			continue
+		}
+		if body == nil {
+			constSum.Add(constSum, c)
+			continue
+		}
+		groups = append(groups, termGroup{coeff: c, body: body})
+	}
+
+	noestd_sort.Slice(groups, func(i, j int) bool {
+		return noeVsym_exprCmp(groups[i].body, groups[j].body) < 0
+	})
+
+	terms := make([]noeVsym_Expr, 0, len(groups)+1)
+	for i := 0; i < len(groups); {
+		j := i + 1
+		sum := noeVsym_cloneRat(groups[i].coeff)
+		for j < len(groups) && noeVsym_exprCmp(groups[i].body, groups[j].body) == 0 {
+			sum.Add(sum, groups[j].coeff)
+			j++
+		}
+		if sum.Sign() != 0 {
+			if sum.Cmp(noeVsym_ratOne) == 0 {
+				terms = append(terms, groups[i].body)
+			} else {
+				terms = append(terms, noeVsym_mulNoConstFold(sum, groups[i].body))
+			}
+		}
+		i = j
+	}
+	if constSum.Sign() != 0 {
+		terms = append(terms, &noeVsym_ConstExpr{Val: constSum})
+	}
+
+	switch len(terms) {
+	case 0:
+		return noeVsym_ConstInt(0)
+	case 1:
+		return terms[0]
+	default:
+		return &noeVsym_AddExpr{Terms: terms}
+	}
+}
+
+
+func noeVsym_mulNoConstFold(c *noestd_big.Rat, body noeVsym_Expr) noeVsym_Expr {
+	if c.Sign() == 0 {
+		return noeVsym_ConstInt(0)
+	}
+	if c.Cmp(noeVsym_ratOne) == 0 {
+		return body
+	}
+	if m, ok := body.(*noeVsym_MulExpr); ok {
+		out := make([]noeVsym_Expr, 0, len(m.Factors)+1)
+		out = append(out, &noeVsym_ConstExpr{Val: noeVsym_cloneRat(c)})
+		out = append(out, m.Factors...)
+		return &noeVsym_MulExpr{Factors: out}
+	}
+	return &noeVsym_MulExpr{Factors: []noeVsym_Expr{&noeVsym_ConstExpr{Val: noeVsym_cloneRat(c)}, body}}
+}
+
+
+func noeVsym_Neg(a noeVsym_Expr) noeVsym_Expr {
+	return noeVsym_Mul(noeVsym_ConstInt(-1), a)
+}
+
+
+func noeVsym_Sub(a, b noeVsym_Expr) noeVsym_Expr {
+	return noeVsym_Add(a, noeVsym_Neg(b))
+}
+
+
+func noeVsym_Mul(args ...noeVsym_Expr) noeVsym_Expr {
+	var flat []noeVsym_Expr
+	var collect func(e noeVsym_Expr)
+	collect = func(e noeVsym_Expr) {
+		if e == nil {
+			flat = append(flat, noeVsym_ConstInt(0))
+			return
+		}
+		if m, ok := e.(*noeVsym_MulExpr); ok {
+			for _, f := range m.Factors {
+				collect(f)
+			}
+			return
+		}
+		flat = append(flat, e)
+	}
+	for _, a := range args {
+		collect(a)
+	}
+	if len(flat) == 0 {
+		return noeVsym_ConstInt(1)
+	}
+
+	coeff := noestd_big.NewRat(1, 1)
+	type baseExp struct {
+		base noeVsym_Expr
+		exp  noeVsym_Expr
+	}
+	bases := make([]baseExp, 0, len(flat))
+	for _, f := range flat {
+		if c, ok := f.(*noeVsym_ConstExpr); ok {
+			if c.Val.Sign() == 0 {
+				return noeVsym_ConstInt(0)
+			}
+			coeff.Mul(coeff, c.Val)
+			continue
+		}
+		if p, ok := f.(*noeVsym_PowExpr); ok {
+			bases = append(bases, baseExp{base: p.Base, exp: p.Exp})
+			continue
+		}
+		bases = append(bases, baseExp{base: f, exp: noeVsym_ConstInt(1)})
+	}
+
+	noestd_sort.Slice(bases, func(i, j int) bool {
+		return noeVsym_exprCmp(bases[i].base, bases[j].base) < 0
+	})
+
+	factors := make([]noeVsym_Expr, 0, len(bases)+1)
+	for i := 0; i < len(bases); {
+		j := i + 1
+		exps := []noeVsym_Expr{bases[i].exp}
+		for j < len(bases) && noeVsym_exprCmp(bases[i].base, bases[j].base) == 0 {
+			exps = append(exps, bases[j].exp)
+			j++
+		}
+		var totalExp noeVsym_Expr
+		if len(exps) == 1 {
+			totalExp = exps[0]
+		} else {
+			totalExp = noeVsym_Add(exps...)
+		}
+		p := noeVsym_Pow(bases[i].base, totalExp)
+		if c, ok := p.(*noeVsym_ConstExpr); ok {
+			if c.Val.Sign() == 0 {
+				return noeVsym_ConstInt(0)
+			}
+			coeff.Mul(coeff, c.Val)
+		} else {
+			factors = append(factors, p)
+		}
+		i = j
+	}
+
+	noestd_sort.Slice(factors, func(i, j int) bool {
+		return noeVsym_exprCmp(factors[i], factors[j]) < 0
+	})
+
+	if coeff.Sign() == 0 {
+		return noeVsym_ConstInt(0)
+	}
+	if coeff.Cmp(noeVsym_ratOne) != 0 {
+		factors = append([]noeVsym_Expr{&noeVsym_ConstExpr{Val: coeff}}, factors...)
+	}
+
+	switch len(factors) {
+	case 0:
+		return noeVsym_ConstInt(1)
+	case 1:
+		return factors[0]
+	default:
+		return &noeVsym_MulExpr{Factors: factors}
+	}
+}
+
+
+func noeVsym_Div(a, b noeVsym_Expr) noeVsym_Expr {
+	if bc, ok := b.(*noeVsym_ConstExpr); ok && bc.Val.Sign() != 0 {
+		inv := new(noestd_big.Rat).Inv(bc.Val)
+		return noeVsym_Mul(a, &noeVsym_ConstExpr{Val: inv})
+	}
+	return noeVsym_Mul(a, noeVsym_Pow(b, noeVsym_ConstInt(-1)))
+}
+
+
+func noeVsym_Pow(base, exp noeVsym_Expr) noeVsym_Expr {
+	if base == nil {
+		base = noeVsym_ConstInt(0)
+	}
+	if exp == nil {
+		exp = noeVsym_ConstInt(1)
+	}
+
+	ec, expIsConst := exp.(*noeVsym_ConstExpr)
+	bc, baseIsConst := base.(*noeVsym_ConstExpr)
+
+	if expIsConst {
+		if ec.Val.Sign() == 0 {
+			if baseIsConst && bc.Val.Sign() == 0 {
+
+				return noeVsym_ConstInt(1)
+			}
+			return noeVsym_ConstInt(1)
+		}
+		if ec.Val.Cmp(noeVsym_ratOne) == 0 {
+			return base
+		}
+		if baseIsConst {
+			if bc.Val.Cmp(noeVsym_ratOne) == 0 {
+				return noeVsym_ConstInt(1)
+			}
+			if bc.Val.Sign() == 0 {
+				if ec.Val.Sign() > 0 {
+					return noeVsym_ConstInt(0)
+				}
+				return &noeVsym_PowExpr{Base: base, Exp: exp}
+			}
+			if n, ok := noeVsym_isRatInt(ec.Val); ok {
+				if res, err := noeVsym_ratPowInt(bc.Val, n); err == nil {
+					return &noeVsym_ConstExpr{Val: res}
+				}
+			}
+		}
+
+		if n2, ok2 := noeVsym_isRatInt(ec.Val); ok2 {
+			if inner, ok := base.(*noeVsym_PowExpr); ok {
+				if e1c, ok1 := inner.Exp.(*noeVsym_ConstExpr); ok1 {
+					if n1, okInt := noeVsym_isRatInt(e1c.Val); okInt {
+						if n1 >= 0 || n2 >= 0 {
+							prod := new(noestd_big.Int).Mul(noestd_big.NewInt(n1), noestd_big.NewInt(n2))
+							return noeVsym_Pow(inner.Base, noeVsym_ConstBigInt(prod))
+						}
+					}
+				}
+			}
+
+			if m, ok := base.(*noeVsym_MulExpr); ok && n2 >= -noeVsym_maxDistributePow && n2 <= noeVsym_maxDistributePow {
+				parts := make([]noeVsym_Expr, len(m.Factors))
+				for i, f := range m.Factors {
+					parts[i] = noeVsym_Pow(f, exp)
+				}
+				return noeVsym_Mul(parts...)
+			}
+		}
+	}
+
+	return &noeVsym_PowExpr{Base: base, Exp: exp}
+}
+
+
+func noeVsym_PowInt(base noeVsym_Expr, n int) noeVsym_Expr {
+	return noeVsym_Pow(base, noeVsym_ConstInt(int64(n)))
+}
+
+
+func noeVsym_Call(fn string, args ...noeVsym_Expr) noeVsym_Expr {
+	name := noestd_strings.ToLower(noestd_strings.TrimSpace(fn))
+	cp := make([]noeVsym_Expr, len(args))
+	copy(cp, args)
+	if len(cp) == 1 {
+		arg := cp[0]
+		if c, ok := arg.(*noeVsym_ConstExpr); ok {
+			switch name {
+			case "sqrt":
+				if s, ok := noeVsym_exactRatSqrt(c.Val); ok {
+					return &noeVsym_ConstExpr{Val: s}
+				}
+			case "abs":
+				if c.Val.Sign() < 0 {
+					return &noeVsym_ConstExpr{Val: new(noestd_big.Rat).Abs(c.Val)}
+				}
+				return &noeVsym_ConstExpr{Val: noeVsym_cloneRat(c.Val)}
+			case "exp":
+				if c.Val.Sign() == 0 {
+					return noeVsym_ConstInt(1)
+				}
+			case "ln":
+				if c.Val.Cmp(noeVsym_ratOne) == 0 {
+					return noeVsym_ConstInt(0)
+				}
+			case "sin", "tan":
+				if c.Val.Sign() == 0 {
+					return noeVsym_ConstInt(0)
+				}
+			case "cos":
+				if c.Val.Sign() == 0 {
+					return noeVsym_ConstInt(1)
+				}
+			}
+		}
+	}
+	return &noeVsym_CallExpr{Fn: name, Args: cp}
+}
+
+
+func noeVsym_formatRat(r *noestd_big.Rat, wrapFrac, wrapNeg bool) string {
+	if r == nil {
+		return "0"
+	}
+	if r.IsInt() {
+		s := r.Num().String()
+		if wrapNeg && r.Sign() < 0 {
+			return "(" + s + ")"
+		}
+		return s
+	}
+	s := r.RatString()
+	if wrapFrac || (wrapNeg && r.Sign() < 0) {
+		return "(" + s + ")"
+	}
+	return s
+}
+
+
+func (c *noeVsym_ConstExpr) String() string {
+	return noeVsym_formatRat(c.Val, false, false)
+}
+
+
+func (v *noeVsym_VarExpr) String() string {
+	return v.Name
+}
+
+
+func (c *noeVsym_CallExpr) String() string {
+	parts := make([]string, len(c.Args))
+	for i, a := range c.Args {
+		parts[i] = a.String()
+	}
+	return c.Fn + "(" + noestd_strings.Join(parts, ", ") + ")"
+}
+
+
+func noeVsym_formatPowAtom(e noeVsym_Expr) string {
+	switch x := e.(type) {
+	case *noeVsym_ConstExpr:
+		return noeVsym_formatRat(x.Val, true, true)
+	case *noeVsym_VarExpr, *noeVsym_CallExpr:
+		return x.String()
+	default:
+		return "(" + e.String() + ")"
+	}
+}
+
+
+func (p *noeVsym_PowExpr) String() string {
+	return noeVsym_formatPowAtom(p.Base) + "^" + noeVsym_formatPowAtom(p.Exp)
+}
+
+
+func noeVsym_formatMulFactor(e noeVsym_Expr, isFirst bool) string {
+	switch x := e.(type) {
+	case *noeVsym_AddExpr:
+		return "(" + x.String() + ")"
+	case *noeVsym_ConstExpr:
+		return noeVsym_formatRat(x.Val, true, !isFirst)
+	default:
+		return e.String()
+	}
+}
+
+
+func (m *noeVsym_MulExpr) String() string {
+	if len(m.Factors) == 0 {
+		return "1"
+	}
+
+	coeff := noestd_big.NewRat(1, 1)
+	start := 0
+	if c, ok := m.Factors[0].(*noeVsym_ConstExpr); ok {
+		coeff = noeVsym_cloneRat(c.Val)
+		start = 1
+	}
+
+	var num []noeVsym_Expr
+	var den []noeVsym_Expr
+	for _, f := range m.Factors[start:] {
+		if p, ok := f.(*noeVsym_PowExpr); ok {
+			if ec, ok := p.Exp.(*noeVsym_ConstExpr); ok && ec.Val.Sign() < 0 {
+				negExp := new(noestd_big.Rat).Neg(ec.Val)
+				if negExp.Cmp(noeVsym_ratOne) == 0 {
+					den = append(den, p.Base)
+				} else {
+					den = append(den, &noeVsym_PowExpr{Base: p.Base, Exp: &noeVsym_ConstExpr{Val: negExp}})
+				}
+				continue
+			}
+		}
+		num = append(num, f)
+	}
+
+	neg := false
+	if coeff.Sign() < 0 {
+		neg = true
+		coeff.Abs(coeff)
+	}
+
+	numParts := make([]string, 0, len(num)+1)
+	if !coeff.Num().IsInt64() || coeff.Num().Int64() != 1 || len(num) == 0 {
+		numParts = append(numParts, coeff.Num().String())
+	}
+	for i, f := range num {
+		numParts = append(numParts, noeVsym_formatMulFactor(f, i == 0 && len(numParts) == 0))
+	}
+
+	denParts := make([]string, 0, len(den)+1)
+	if !coeff.Denom().IsInt64() || coeff.Denom().Int64() != 1 {
+		denParts = append(denParts, coeff.Denom().String())
+	}
+	for i, f := range den {
+		denParts = append(denParts, noeVsym_formatMulFactor(f, i == 0 && len(denParts) == 0))
+	}
+
+	var out noestd_strings.Builder
+	if neg {
+		out.WriteByte('-')
+	}
+	out.WriteString(noestd_strings.Join(numParts, "*"))
+	if len(denParts) == 1 {
+		out.WriteByte('/')
+		out.WriteString(denParts[0])
+	} else if len(denParts) > 1 {
+		out.WriteString("/(")
+		out.WriteString(noestd_strings.Join(denParts, "*"))
+		out.WriteByte(')')
+	}
+	return out.String()
+}
+
+
+func noeVsym_isNegatedTerm(e noeVsym_Expr) (noeVsym_Expr, bool) {
+	if c, ok := e.(*noeVsym_ConstExpr); ok && c.Val.Sign() < 0 {
+		return &noeVsym_ConstExpr{Val: new(noestd_big.Rat).Abs(c.Val)}, true
+	}
+	if m, ok := e.(*noeVsym_MulExpr); ok && len(m.Factors) > 0 {
+		if c, ok := m.Factors[0].(*noeVsym_ConstExpr); ok && c.Val.Sign() < 0 {
+			absC := new(noestd_big.Rat).Abs(c.Val)
+			if absC.Cmp(noeVsym_ratOne) == 0 {
+				rest := m.Factors[1:]
+				if len(rest) == 1 {
+					return rest[0], true
+				}
+				cp := make([]noeVsym_Expr, len(rest))
+				copy(cp, rest)
+				return &noeVsym_MulExpr{Factors: cp}, true
+			}
+			cp := make([]noeVsym_Expr, len(m.Factors))
+			copy(cp, m.Factors)
+			cp[0] = &noeVsym_ConstExpr{Val: absC}
+			return &noeVsym_MulExpr{Factors: cp}, true
+		}
+	}
+	return nil, false
+}
+
+
+func (a *noeVsym_AddExpr) String() string {
+	if len(a.Terms) == 0 {
+		return "0"
+	}
+	var out noestd_strings.Builder
+	out.WriteString(a.Terms[0].String())
+	for _, t := range a.Terms[1:] {
+		if pos, neg := noeVsym_isNegatedTerm(t); neg {
+			out.WriteString(" - ")
+			out.WriteString(pos.String())
+		} else {
+			out.WriteString(" + ")
+			out.WriteString(t.String())
+		}
+	}
+	return out.String()
+}
+
+
+const noeVsym_defaultIVPrec uint = 128
+
+
+func noeVsym_normIVPrec(prec uint) uint {
+	if prec == 0 {
+		return noeVsym_defaultIVPrec
+	}
+	if prec < 53 {
+		return 53
+	}
+	return prec
+}
+
+
+func noeVsym_newF(prec uint, mode noestd_big.RoundingMode) *noestd_big.Float {
+	return new(noestd_big.Float).SetPrec(prec).SetMode(mode)
+}
+
+
+func noeVsym_copyIV(a *noeVnum_Interval, prec uint) (*noeVnum_Interval, error) {
+	if a == nil || a.Lo == nil || a.Hi == nil {
+		return nil, noestd_errors.New("sym: nil interval")
+	}
+	if a.Lo.Cmp(a.Hi) > 0 {
+		return nil, noestd_errors.New("sym: inverted interval (lo > hi)")
+	}
+	p := noeVsym_normIVPrec(prec)
+	lo := noeVsym_newF(p, noestd_big.ToNegativeInf).Set(a.Lo)
+	hi := noeVsym_newF(p, noestd_big.ToPositiveInf).Set(a.Hi)
+	return &noeVnum_Interval{Lo: lo, Hi: hi, Prec: p}, nil
+}
+
+
+func noeVsym_ivFromRat(r *noestd_big.Rat, prec uint) *noeVnum_Interval {
+	p := noeVsym_normIVPrec(prec)
+	lo := noeVsym_newF(p, noestd_big.ToNegativeInf).SetRat(r)
+	hi := noeVsym_newF(p, noestd_big.ToPositiveInf).SetRat(r)
+	return &noeVnum_Interval{Lo: lo, Hi: hi, Prec: p}
+}
+
+
+func noeVsym_ivFromInt(n int64, prec uint) *noeVnum_Interval {
+	p := noeVsym_normIVPrec(prec)
+	lo := noeVsym_newF(p, noestd_big.ToNegativeInf).SetInt64(n)
+	hi := noeVsym_newF(p, noestd_big.ToPositiveInf).SetInt64(n)
+	return &noeVnum_Interval{Lo: lo, Hi: hi, Prec: p}
+}
+
+
+func noeVsym_ivContainsZero(a *noeVnum_Interval) bool {
+	return a.Lo.Sign() <= 0 && a.Hi.Sign() >= 0
+}
+
+
+func noeVsym_ivAdd(a, b *noeVnum_Interval, prec uint) *noeVnum_Interval {
+	p := noeVsym_normIVPrec(prec)
+	lo := noeVsym_newF(p, noestd_big.ToNegativeInf).Add(a.Lo, b.Lo)
+	hi := noeVsym_newF(p, noestd_big.ToPositiveInf).Add(a.Hi, b.Hi)
+	return &noeVnum_Interval{Lo: lo, Hi: hi, Prec: p}
+}
+
+
+func noeVsym_ivSub(a, b *noeVnum_Interval, prec uint) *noeVnum_Interval {
+	p := noeVsym_normIVPrec(prec)
+	lo := noeVsym_newF(p, noestd_big.ToNegativeInf).Sub(a.Lo, b.Hi)
+	hi := noeVsym_newF(p, noestd_big.ToPositiveInf).Sub(a.Hi, b.Lo)
+	return &noeVnum_Interval{Lo: lo, Hi: hi, Prec: p}
+}
+
+
+func noeVsym_ivNeg(a *noeVnum_Interval, prec uint) *noeVnum_Interval {
+	p := noeVsym_normIVPrec(prec)
+	lo := noeVsym_newF(p, noestd_big.ToNegativeInf).Neg(a.Hi)
+	hi := noeVsym_newF(p, noestd_big.ToPositiveInf).Neg(a.Lo)
+	return &noeVnum_Interval{Lo: lo, Hi: hi, Prec: p}
+}
+
+
+func noeVsym_ivMul(a, b *noeVnum_Interval, prec uint) *noeVnum_Interval {
+	p := noeVsym_normIVPrec(prec)
+	corners := [4][2]*noestd_big.Float{
+		{a.Lo, b.Lo},
+		{a.Lo, b.Hi},
+		{a.Hi, b.Lo},
+		{a.Hi, b.Hi},
+	}
+	lo := noeVsym_newF(p, noestd_big.ToNegativeInf).Mul(corners[0][0], corners[0][1])
+	hi := noeVsym_newF(p, noestd_big.ToPositiveInf).Mul(corners[0][0], corners[0][1])
+	for i := 1; i < 4; i++ {
+		cl := noeVsym_newF(p, noestd_big.ToNegativeInf).Mul(corners[i][0], corners[i][1])
+		ch := noeVsym_newF(p, noestd_big.ToPositiveInf).Mul(corners[i][0], corners[i][1])
+		if cl.Cmp(lo) < 0 {
+			lo = cl
+		}
+		if ch.Cmp(hi) > 0 {
+			hi = ch
+		}
+	}
+	return &noeVnum_Interval{Lo: lo, Hi: hi, Prec: p}
+}
+
+
+func noeVsym_ivDiv(a, b *noeVnum_Interval, prec uint) (*noeVnum_Interval, error) {
+	if noeVsym_ivContainsZero(b) {
+		return nil, noestd_errors.New("sym: interval division by zero")
+	}
+	p := noeVsym_normIVPrec(prec)
+	corners := [4][2]*noestd_big.Float{
+		{a.Lo, b.Lo},
+		{a.Lo, b.Hi},
+		{a.Hi, b.Lo},
+		{a.Hi, b.Hi},
+	}
+	lo := noeVsym_newF(p, noestd_big.ToNegativeInf).Quo(corners[0][0], corners[0][1])
+	hi := noeVsym_newF(p, noestd_big.ToPositiveInf).Quo(corners[0][0], corners[0][1])
+	for i := 1; i < 4; i++ {
+		cl := noeVsym_newF(p, noestd_big.ToNegativeInf).Quo(corners[i][0], corners[i][1])
+		ch := noeVsym_newF(p, noestd_big.ToPositiveInf).Quo(corners[i][0], corners[i][1])
+		if cl.Cmp(lo) < 0 {
+			lo = cl
+		}
+		if ch.Cmp(hi) > 0 {
+			hi = ch
+		}
+	}
+	return &noeVnum_Interval{Lo: lo, Hi: hi, Prec: p}, nil
+}
+
+
+func noeVsym_ivAbs(a *noeVnum_Interval, prec uint) *noeVnum_Interval {
+	p := noeVsym_normIVPrec(prec)
+	if a.Lo.Sign() >= 0 {
+		return &noeVnum_Interval{
+			Lo:   noeVsym_newF(p, noestd_big.ToNegativeInf).Set(a.Lo),
+			Hi:   noeVsym_newF(p, noestd_big.ToPositiveInf).Set(a.Hi),
+			Prec: p,
+		}
+	}
+	if a.Hi.Sign() <= 0 {
+		return noeVsym_ivNeg(a, p)
+	}
+	nlo := noeVsym_newF(p, noestd_big.ToPositiveInf).Neg(a.Lo)
+	hi := noeVsym_newF(p, noestd_big.ToPositiveInf).Set(a.Hi)
+	if nlo.Cmp(hi) > 0 {
+		hi = nlo
+	}
+	return &noeVnum_Interval{
+		Lo:   noeVsym_newF(p, noestd_big.ToNegativeInf),
+		Hi:   hi,
+		Prec: p,
+	}
+}
+
+
+func noeVsym_ivSqrt(a *noeVnum_Interval, prec uint) (*noeVnum_Interval, error) {
+	if a.Lo.Sign() < 0 {
+		return nil, noestd_errors.New("sym: interval sqrt domain error (lo < 0)")
+	}
+	p := noeVsym_normIVPrec(prec)
+	lo := noeVsym_newF(p, noestd_big.ToNegativeInf).Sqrt(a.Lo)
+	hi := noeVsym_newF(p, noestd_big.ToPositiveInf).Sqrt(a.Hi)
+	return &noeVnum_Interval{Lo: lo, Hi: hi, Prec: p}, nil
+}
+
+
+func noeVsym_ivPowUint(a *noeVnum_Interval, n uint64, prec uint) *noeVnum_Interval {
+	p := noeVsym_normIVPrec(prec)
+	if n == 0 {
+		return noeVsym_ivFromInt(1, p)
+	}
+	if n == 1 {
+		return &noeVnum_Interval{
+			Lo:   noeVsym_newF(p, noestd_big.ToNegativeInf).Set(a.Lo),
+			Hi:   noeVsym_newF(p, noestd_big.ToPositiveInf).Set(a.Hi),
+			Prec: p,
+		}
+	}
+	if n%2 == 0 {
+
+		if a.Lo.Sign() <= 0 && a.Hi.Sign() >= 0 {
+			loMag := noeVsym_newF(p, noestd_big.ToPositiveInf).Neg(a.Lo)
+			maxMag := noeVsym_newF(p, noestd_big.ToPositiveInf).Set(a.Hi)
+			if loMag.Cmp(maxMag) > 0 {
+				maxMag = loMag
+			}
+			hi := noeVsym_ivPowPosMonotone(&noeVnum_Interval{Lo: maxMag, Hi: maxMag, Prec: p}, n, p).Hi
+			return &noeVnum_Interval{Lo: noeVsym_newF(p, noestd_big.ToNegativeInf), Hi: hi, Prec: p}
+		}
+		if a.Hi.Sign() < 0 {
+			return noeVsym_ivPowPosMonotone(noeVsym_ivNeg(a, p), n, p)
+		}
+		return noeVsym_ivPowPosMonotone(a, n, p)
+	}
+
+	lo := noeVsym_ivPowScalar(a.Lo, n, p, noestd_big.ToNegativeInf)
+	hi := noeVsym_ivPowScalar(a.Hi, n, p, noestd_big.ToPositiveInf)
+	return &noeVnum_Interval{Lo: lo, Hi: hi, Prec: p}
+}
+
+
+func noeVsym_ivPowScalar(x *noestd_big.Float, n uint64, prec uint, mode noestd_big.RoundingMode) *noestd_big.Float {
+	if x.Sign() == 0 {
+		return noeVsym_newF(prec, mode)
+	}
+	if x.Sign() < 0 {
+
+		oppMode := noestd_big.ToPositiveInf
+		if mode == noestd_big.ToPositiveInf {
+			oppMode = noestd_big.ToNegativeInf
+		}
+		pos := noeVsym_newF(prec, oppMode).Neg(x)
+		res := noeVsym_ivPowPosScalar(pos, n, prec, oppMode)
+		return noeVsym_newF(prec, mode).Neg(res)
+	}
+	return noeVsym_ivPowPosScalar(x, n, prec, mode)
+}
+
+
+func noeVsym_ivPowPosScalar(x *noestd_big.Float, n uint64, prec uint, mode noestd_big.RoundingMode) *noestd_big.Float {
+	res := noeVsym_newF(prec, mode).SetInt64(1)
+	base := noeVsym_newF(prec, mode).Set(x)
+	for n > 0 {
+		if n&1 == 1 {
+			res.Mul(res, base)
+		}
+		n >>= 1
+		if n > 0 {
+			base.Mul(base, base)
+		}
+	}
+	return res
+}
+
+
+func noeVsym_ivPowPosMonotone(a *noeVnum_Interval, n uint64, prec uint) *noeVnum_Interval {
+	lo := noeVsym_ivPowPosScalar(a.Lo, n, prec, noestd_big.ToNegativeInf)
+	hi := noeVsym_ivPowPosScalar(a.Hi, n, prec, noestd_big.ToPositiveInf)
+	return &noeVnum_Interval{Lo: lo, Hi: hi, Prec: prec}
+}
+
+
+func noeVsym_ivPowInt(a *noeVnum_Interval, n int64, prec uint) (*noeVnum_Interval, error) {
+	if n == 0 {
+		return noeVsym_ivFromInt(1, prec), nil
+	}
+	if n > 0 {
+		return noeVsym_ivPowUint(a, uint64(n), prec), nil
+	}
+	if noeVsym_ivContainsZero(a) {
+		return nil, noestd_errors.New("sym: interval division by zero in negative power")
+	}
+	pos := noeVsym_ivPowUint(a, uint64(-n), prec)
+	return noeVsym_ivDiv(noeVsym_ivFromInt(1, prec), pos, prec)
+}
+
+
+func noeVsym_ivUnion(a, b *noeVnum_Interval, prec uint) *noeVnum_Interval {
+	p := noeVsym_normIVPrec(prec)
+	lo := noeVsym_newF(p, noestd_big.ToNegativeInf).Set(a.Lo)
+	if b.Lo.Cmp(lo) < 0 {
+		lo.Set(b.Lo)
+	}
+	hi := noeVsym_newF(p, noestd_big.ToPositiveInf).Set(a.Hi)
+	if b.Hi.Cmp(hi) > 0 {
+		hi.Set(b.Hi)
+	}
+	return &noeVnum_Interval{Lo: lo, Hi: hi, Prec: p}
+}
+
+
+func noeVsym_ivWiden(a *noeVnum_Interval, rem *noestd_big.Float, prec uint) *noeVnum_Interval {
+	p := noeVsym_normIVPrec(prec)
+	r := noeVsym_newF(p, noestd_big.ToPositiveInf).Set(rem)
+	lo := noeVsym_newF(p, noestd_big.ToNegativeInf).Sub(a.Lo, r)
+	hi := noeVsym_newF(p, noestd_big.ToPositiveInf).Add(a.Hi, r)
+	return &noeVnum_Interval{Lo: lo, Hi: hi, Prec: p}
+}
+
+
+func noeVsym_ivClamp(a *noeVnum_Interval, loLim, hiLim int64, prec uint) *noeVnum_Interval {
+	p := noeVsym_normIVPrec(prec)
+	lo := noeVsym_newF(p, noestd_big.ToNegativeInf).Set(a.Lo)
+	hi := noeVsym_newF(p, noestd_big.ToPositiveInf).Set(a.Hi)
+	l := noeVsym_newF(p, noestd_big.ToNegativeInf).SetInt64(loLim)
+	h := noeVsym_newF(p, noestd_big.ToPositiveInf).SetInt64(hiLim)
+	if lo.Cmp(l) < 0 {
+		lo = l
+	}
+	if hi.Cmp(h) > 0 {
+		hi = h
+	}
+	return &noeVnum_Interval{Lo: lo, Hi: hi, Prec: p}
+}
+
+
+func noeVsym_ivRemTol(prec uint) *noestd_big.Float {
+	p := noeVsym_normIVPrec(prec)
+	tol := noeVsym_newF(p, noestd_big.ToPositiveInf).SetInt64(1)
+	tol.SetMantExp(tol, -int(p+16))
+	return tol
+}
+
+
+func noeVsym_ivExpScalar(x *noestd_big.Float, prec uint) *noeVnum_Interval {
+	wp := noeVsym_normIVPrec(prec) + 24
+	if x.Sign() == 0 {
+		return noeVsym_ivFromInt(1, prec)
+	}
+
+	absX := noeVsym_newF(wp, noestd_big.ToPositiveInf).Abs(x)
+	k := 0
+	half := noeVsym_newF(wp, noestd_big.ToPositiveInf).SetFloat64(0.5)
+	for absX.Cmp(half) > 0 {
+		absX.SetMantExp(absX, -1)
+		k++
+	}
+	r := noeVsym_newF(wp, noestd_big.ToNegativeInf).Set(x)
+	rHi := noeVsym_newF(wp, noestd_big.ToPositiveInf).Set(x)
+	if k > 0 {
+		r.SetMantExp(r, -k)
+		rHi.SetMantExp(rHi, -k)
+	}
+	rIV := &noeVnum_Interval{Lo: r, Hi: rHi, Prec: wp}
+
+	sum := noeVsym_ivFromInt(1, wp)
+	term := noeVsym_ivFromInt(1, wp)
+	tol := noeVsym_ivRemTol(prec)
+	absR := noeVsym_ivAbs(rIV, wp).Hi
+	for n := int64(1); n < 10000; n++ {
+		term = noeVsym_ivMul(term, rIV, wp)
+		var err error
+		term, err = noeVsym_ivDiv(term, noeVsym_ivFromInt(n, wp), wp)
+		if err != nil {
+			break
+		}
+		sum = noeVsym_ivAdd(sum, term, wp)
+
+		tAbs := noeVsym_ivAbs(term, wp).Hi
+		rem := noeVsym_newF(wp, noestd_big.ToPositiveInf).Mul(tAbs, absR)
+		rem.Mul(rem, noeVsym_newF(wp, noestd_big.ToPositiveInf).SetInt64(2))
+		rem.Quo(rem, noeVsym_newF(wp, noestd_big.ToNegativeInf).SetInt64(n+1))
+		if rem.Cmp(tol) <= 0 {
+			sum = noeVsym_ivWiden(sum, rem, wp)
+			break
+		}
+	}
+	for i := 0; i < k; i++ {
+		sum = noeVsym_ivMul(sum, sum, wp)
+	}
+	if sum.Lo.Sign() < 0 {
+		sum.Lo = noeVsym_newF(wp, noestd_big.ToNegativeInf)
+	}
+	res, _ := noeVsym_copyIV(sum, prec)
+	return res
+}
+
+
+func noeVsym_ivExp(a *noeVnum_Interval, prec uint) *noeVnum_Interval {
+	lo := noeVsym_ivExpScalar(a.Lo, prec).Lo
+	hi := noeVsym_ivExpScalar(a.Hi, prec).Hi
+	return &noeVnum_Interval{Lo: lo, Hi: hi, Prec: noeVsym_normIVPrec(prec)}
+}
+
+
+func noeVsym_ivAtanh(u *noeVnum_Interval, prec uint) *noeVnum_Interval {
+	wp := noeVsym_normIVPrec(prec) + 24
+	u2 := noeVsym_ivMul(u, u, wp)
+	sum := &noeVnum_Interval{
+		Lo:   noeVsym_newF(wp, noestd_big.ToNegativeInf).Set(u.Lo),
+		Hi:   noeVsym_newF(wp, noestd_big.ToPositiveInf).Set(u.Hi),
+		Prec: wp,
+	}
+	pow := &noeVnum_Interval{
+		Lo:   noeVsym_newF(wp, noestd_big.ToNegativeInf).Set(u.Lo),
+		Hi:   noeVsym_newF(wp, noestd_big.ToPositiveInf).Set(u.Hi),
+		Prec: wp,
+	}
+	tol := noeVsym_ivRemTol(prec)
+
+	uAbs := noeVsym_ivAbs(u, wp).Hi
+	oneMinusU2 := noeVsym_newF(wp, noestd_big.ToNegativeInf).Sub(
+		noeVsym_newF(wp, noestd_big.ToNegativeInf).SetInt64(1),
+		noeVsym_newF(wp, noestd_big.ToPositiveInf).Mul(uAbs, uAbs),
+	)
+	for k := int64(1); k < 10000; k++ {
+		pow = noeVsym_ivMul(pow, u2, wp)
+		term, _ := noeVsym_ivDiv(pow, noeVsym_ivFromInt(2*k+1, wp), wp)
+		sum = noeVsym_ivAdd(sum, term, wp)
+		rem := noeVsym_newF(wp, noestd_big.ToPositiveInf).Mul(noeVsym_ivAbs(pow, wp).Hi, uAbs)
+		rem.Mul(rem, uAbs)
+		rem.Quo(rem, noeVsym_newF(wp, noestd_big.ToNegativeInf).SetInt64(2*k+3))
+		rem.Quo(rem, oneMinusU2)
+		if rem.Cmp(tol) <= 0 {
+			sum = noeVsym_ivWiden(sum, rem, wp)
+			break
+		}
+	}
+	res, _ := noeVsym_copyIV(sum, prec)
+	return res
+}
+
+
+func noeVsym_ivLn2(prec uint) *noeVnum_Interval {
+	wp := noeVsym_normIVPrec(prec) + 24
+	oneThird := noeVsym_ivFromRat(noestd_big.NewRat(1, 3), wp)
+	t := noeVsym_ivAtanh(oneThird, wp)
+	res := noeVsym_ivMul(noeVsym_ivFromInt(2, wp), t, wp)
+	out, _ := noeVsym_copyIV(res, prec)
+	return out
+}
+
+
+func noeVsym_ivLnScalar(x *noestd_big.Float, prec uint) (*noeVnum_Interval, error) {
+	if x.Sign() <= 0 {
+		return nil, noestd_errors.New("sym: interval ln domain error (x <= 0)")
+	}
+	wp := noeVsym_normIVPrec(prec) + 24
+	mant := noeVsym_newF(wp, noestd_big.ToNegativeInf).Set(x)
+	mantHi := noeVsym_newF(wp, noestd_big.ToPositiveInf).Set(x)
+	k := mant.MantExp(mant)
+	kHi := mantHi.MantExp(mantHi)
+	if kHi != k {
+		mantHi.SetMantExp(mantHi, kHi-k)
+	}
+
+	t075 := noeVsym_newF(wp, noestd_big.ToPositiveInf).SetFloat64(0.75)
+	if mant.Cmp(t075) < 0 {
+		mant.SetMantExp(mant, 1)
+		mantHi.SetMantExp(mantHi, 1)
+		k--
+	}
+	mIV := &noeVnum_Interval{Lo: mant, Hi: mantHi, Prec: wp}
+	one := noeVsym_ivFromInt(1, wp)
+	u, err := noeVsym_ivDiv(noeVsym_ivSub(mIV, one, wp), noeVsym_ivAdd(mIV, one, wp), wp)
+	if err != nil {
+		return nil, err
+	}
+	lnM := noeVsym_ivMul(noeVsym_ivFromInt(2, wp), noeVsym_ivAtanh(u, wp), wp)
+	if k != 0 {
+		lnM = noeVsym_ivAdd(lnM, noeVsym_ivMul(noeVsym_ivFromInt(int64(k), wp), noeVsym_ivLn2(wp), wp), wp)
+	}
+	return noeVsym_copyIV(lnM, prec)
+}
+
+
+func noeVsym_ivLn(a *noeVnum_Interval, prec uint) (*noeVnum_Interval, error) {
+	if a.Lo.Sign() <= 0 {
+		return nil, noestd_errors.New("sym: interval ln domain error (lo <= 0)")
+	}
+	loIV, err := noeVsym_ivLnScalar(a.Lo, prec)
+	if err != nil {
+		return nil, err
+	}
+	hiIV, err := noeVsym_ivLnScalar(a.Hi, prec)
+	if err != nil {
+		return nil, err
+	}
+	return &noeVnum_Interval{Lo: loIV.Lo, Hi: hiIV.Hi, Prec: noeVsym_normIVPrec(prec)}, nil
+}
+
+
+func noeVsym_ivAtanInvInt(d int64, prec uint) *noeVnum_Interval {
+	wp := noeVsym_normIVPrec(prec) + 24
+	x := noeVsym_ivFromRat(noestd_big.NewRat(1, d), wp)
+	x2 := noeVsym_ivMul(x, x, wp)
+	sum := &noeVnum_Interval{
+		Lo:   noeVsym_newF(wp, noestd_big.ToNegativeInf).Set(x.Lo),
+		Hi:   noeVsym_newF(wp, noestd_big.ToPositiveInf).Set(x.Hi),
+		Prec: wp,
+	}
+	pow := &noeVnum_Interval{
+		Lo:   noeVsym_newF(wp, noestd_big.ToNegativeInf).Set(x.Lo),
+		Hi:   noeVsym_newF(wp, noestd_big.ToPositiveInf).Set(x.Hi),
+		Prec: wp,
+	}
+	tol := noeVsym_ivRemTol(prec)
+	for k := int64(1); k < 10000; k++ {
+		pow = noeVsym_ivMul(pow, x2, wp)
+		term, _ := noeVsym_ivDiv(pow, noeVsym_ivFromInt(2*k+1, wp), wp)
+		if k%2 == 1 {
+			sum = noeVsym_ivSub(sum, term, wp)
+		} else {
+			sum = noeVsym_ivAdd(sum, term, wp)
+		}
+		if noeVsym_ivAbs(term, wp).Hi.Cmp(tol) <= 0 {
+
+			sum = noeVsym_ivWiden(sum, noeVsym_ivAbs(term, wp).Hi, wp)
+			break
+		}
+	}
+	res, _ := noeVsym_copyIV(sum, prec)
+	return res
+}
+
+
+func noeVsym_ivPi(prec uint) *noeVnum_Interval {
+	wp := noeVsym_normIVPrec(prec) + 24
+	a := noeVsym_ivMul(noeVsym_ivFromInt(16, wp), noeVsym_ivAtanInvInt(5, wp), wp)
+	b := noeVsym_ivMul(noeVsym_ivFromInt(4, wp), noeVsym_ivAtanInvInt(239, wp), wp)
+	res, _ := noeVsym_copyIV(noeVsym_ivSub(a, b, wp), prec)
+	return res
+}
+
+
+func noeVsym_ivSinReduced(r *noeVnum_Interval, prec uint) *noeVnum_Interval {
+	wp := noeVsym_normIVPrec(prec) + 24
+	r2 := noeVsym_ivMul(r, r, wp)
+	sum := &noeVnum_Interval{
+		Lo:   noeVsym_newF(wp, noestd_big.ToNegativeInf).Set(r.Lo),
+		Hi:   noeVsym_newF(wp, noestd_big.ToPositiveInf).Set(r.Hi),
+		Prec: wp,
+	}
+	term := &noeVnum_Interval{
+		Lo:   noeVsym_newF(wp, noestd_big.ToNegativeInf).Set(r.Lo),
+		Hi:   noeVsym_newF(wp, noestd_big.ToPositiveInf).Set(r.Hi),
+		Prec: wp,
+	}
+	tol := noeVsym_ivRemTol(prec)
+	for k := int64(1); k < 10000; k++ {
+		term = noeVsym_ivMul(term, r2, wp)
+		denom := (2 * k) * (2*k + 1)
+		term, _ = noeVsym_ivDiv(term, noeVsym_ivFromInt(denom, wp), wp)
+		if k%2 == 1 {
+			sum = noeVsym_ivSub(sum, term, wp)
+		} else {
+			sum = noeVsym_ivAdd(sum, term, wp)
+		}
+		if noeVsym_ivAbs(term, wp).Hi.Cmp(tol) <= 0 {
+			sum = noeVsym_ivWiden(sum, noeVsym_ivAbs(term, wp).Hi, wp)
+			break
+		}
+	}
+	return noeVsym_ivClamp(sum, -1, 1, prec)
+}
+
+
+func noeVsym_ivCosReduced(r *noeVnum_Interval, prec uint) *noeVnum_Interval {
+	wp := noeVsym_normIVPrec(prec) + 24
+	r2 := noeVsym_ivMul(r, r, wp)
+	sum := noeVsym_ivFromInt(1, wp)
+	term := noeVsym_ivFromInt(1, wp)
+	tol := noeVsym_ivRemTol(prec)
+	for k := int64(1); k < 10000; k++ {
+		term = noeVsym_ivMul(term, r2, wp)
+		denom := (2*k - 1) * (2 * k)
+		term, _ = noeVsym_ivDiv(term, noeVsym_ivFromInt(denom, wp), wp)
+		if k%2 == 1 {
+			sum = noeVsym_ivSub(sum, term, wp)
+		} else {
+			sum = noeVsym_ivAdd(sum, term, wp)
+		}
+		if noeVsym_ivAbs(term, wp).Hi.Cmp(tol) <= 0 {
+			sum = noeVsym_ivWiden(sum, noeVsym_ivAbs(term, wp).Hi, wp)
+			break
+		}
+	}
+	return noeVsym_ivClamp(sum, -1, 1, prec)
+}
+
+
+func noeVsym_ivSinPoint(x *noestd_big.Float, prec uint) *noeVnum_Interval {
+	wp := noeVsym_normIVPrec(prec) + 48
+	pi := noeVsym_ivPi(wp)
+	piOver2, _ := noeVsym_ivDiv(pi, noeVsym_ivFromInt(2, wp), wp)
+	xIV := &noeVnum_Interval{
+		Lo:   noeVsym_newF(wp, noestd_big.ToNegativeInf).Set(x),
+		Hi:   noeVsym_newF(wp, noestd_big.ToPositiveInf).Set(x),
+		Prec: wp,
+	}
+	qIV, err := noeVsym_ivDiv(xIV, piOver2, wp)
+	if err != nil {
+		return noeVsym_ivFromRat(noestd_big.NewRat(0, 1), prec)
+	}
+	mid := noeVsym_newF(wp, noestd_big.ToNearestEven).Add(qIV.Lo, qIV.Hi)
+	mid.SetMantExp(mid, -1)
+	kBig, _ := mid.Int(nil)
+	kIV := &noeVnum_Interval{
+		Lo:   noeVsym_newF(wp, noestd_big.ToNegativeInf).SetInt(kBig),
+		Hi:   noeVsym_newF(wp, noestd_big.ToPositiveInf).SetInt(kBig),
+		Prec: wp,
+	}
+	r := noeVsym_ivSub(xIV, noeVsym_ivMul(kIV, piOver2, wp), wp)
+
+	if noeVsym_ivAbs(r, wp).Hi.Cmp(noeVsym_newF(wp, noestd_big.ToPositiveInf).SetFloat64(1.5)) > 0 {
+		return &noeVnum_Interval{Lo: noeVsym_newF(prec, noestd_big.ToNegativeInf).SetInt64(-1), Hi: noeVsym_newF(prec, noestd_big.ToPositiveInf).SetInt64(1), Prec: noeVsym_normIVPrec(prec)}
+	}
+	mod := new(noestd_big.Int).Mod(kBig, noestd_big.NewInt(4)).Int64()
+	var res *noeVnum_Interval
+	switch mod {
+	case 0:
+		res = noeVsym_ivSinReduced(r, wp)
+	case 1:
+		res = noeVsym_ivCosReduced(r, wp)
+	case 2:
+		res = noeVsym_ivNeg(noeVsym_ivSinReduced(r, wp), wp)
+	case 3:
+		res = noeVsym_ivNeg(noeVsym_ivCosReduced(r, wp), wp)
+	}
+	out, _ := noeVsym_copyIV(res, prec)
+	return noeVsym_ivClamp(out, -1, 1, prec)
+}
+
+
+func noeVsym_ivContainsCritical(a *noeVnum_Interval, offset, period *noeVnum_Interval, prec uint) bool {
+	wp := noeVsym_normIVPrec(prec) + 24
+
+	shifted := noeVsym_ivSub(a, offset, wp)
+	kRange, err := noeVsym_ivDiv(shifted, period, wp)
+	if err != nil {
+		return true
+	}
+	kLo, accLo := kRange.Lo.Int(nil)
+	if accLo == noestd_big.Below {
+		kLo.Add(kLo, noestd_big.NewInt(1))
+	}
+	kHi, accHi := kRange.Hi.Int(nil)
+	if accHi == noestd_big.Above {
+		kHi.Sub(kHi, noestd_big.NewInt(1))
+	}
+
+	kLo.Sub(kLo, noestd_big.NewInt(1))
+	kHi.Add(kHi, noestd_big.NewInt(1))
+	for k := new(noestd_big.Int).Set(kLo); k.Cmp(kHi) <= 0; k.Add(k, noestd_big.NewInt(1)) {
+		kIV := &noeVnum_Interval{
+			Lo:   noeVsym_newF(wp, noestd_big.ToNegativeInf).SetInt(k),
+			Hi:   noeVsym_newF(wp, noestd_big.ToPositiveInf).SetInt(k),
+			Prec: wp,
+		}
+		pt := noeVsym_ivAdd(offset, noeVsym_ivMul(kIV, period, wp), wp)
+		if pt.Hi.Cmp(a.Lo) >= 0 && pt.Lo.Cmp(a.Hi) <= 0 {
+			return true
+		}
+		if k.Cmp(new(noestd_big.Int).Add(kLo, noestd_big.NewInt(8))) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+
+func noeVsym_ivSin(a *noeVnum_Interval, prec uint) *noeVnum_Interval {
+	p := noeVsym_normIVPrec(prec)
+	wp := p + 32
+	pi := noeVsym_ivPi(wp)
+	twoPi := noeVsym_ivMul(noeVsym_ivFromInt(2, wp), pi, wp)
+	width := noeVsym_ivSub(a, &noeVnum_Interval{Lo: a.Lo, Hi: a.Lo, Prec: wp}, wp).Hi
+	if width.Cmp(twoPi.Lo) >= 0 {
+		return &noeVnum_Interval{Lo: noeVsym_newF(p, noestd_big.ToNegativeInf).SetInt64(-1), Hi: noeVsym_newF(p, noestd_big.ToPositiveInf).SetInt64(1), Prec: p}
+	}
+	sLo := noeVsym_ivSinPoint(a.Lo, wp)
+	sHi := noeVsym_ivSinPoint(a.Hi, wp)
+	res := noeVsym_ivUnion(sLo, sHi, wp)
+	piOver2, _ := noeVsym_ivDiv(pi, noeVsym_ivFromInt(2, wp), wp)
+	threePiOver2 := noeVsym_ivMul(noeVsym_ivFromInt(3, wp), piOver2, wp)
+	if noeVsym_ivContainsCritical(a, piOver2, twoPi, wp) {
+		res = noeVsym_ivUnion(res, noeVsym_ivFromInt(1, wp), wp)
+	}
+	if noeVsym_ivContainsCritical(a, threePiOver2, twoPi, wp) {
+		res = noeVsym_ivUnion(res, noeVsym_ivFromInt(-1, wp), wp)
+	}
+	return noeVsym_ivClamp(res, -1, 1, p)
+}
+
+
+func noeVsym_ivCos(a *noeVnum_Interval, prec uint) *noeVnum_Interval {
+	wp := noeVsym_normIVPrec(prec) + 32
+	piOver2, _ := noeVsym_ivDiv(noeVsym_ivPi(wp), noeVsym_ivFromInt(2, wp), wp)
+	return noeVsym_ivSin(noeVsym_ivAdd(a, piOver2, wp), prec)
+}
+
+
+func noeVsym_ivPowRat(a *noeVnum_Interval, r *noestd_big.Rat, prec uint) (*noeVnum_Interval, error) {
+	if n, ok := noeVsym_isRatInt(r); ok {
+		return noeVsym_ivPowInt(a, n, prec)
+	}
+	q := r.Denom()
+	p := r.Num()
+
+	if new(noestd_big.Int).And(q, noestd_big.NewInt(1)).Sign() == 0 && a.Lo.Sign() < 0 {
+		return nil, noestd_errors.New("sym: even-denominator rational power of negative interval")
+	}
+	if a.Lo.Sign() > 0 {
+		lnA, err := noeVsym_ivLn(a, prec+24)
+		if err != nil {
+			return nil, err
+		}
+		prod := noeVsym_ivMul(lnA, noeVsym_ivFromRat(r, prec+24), prec+24)
+		return noeVsym_ivExp(prod, prec), nil
+	}
+	if a.Lo.Sign() == 0 {
+		if r.Sign() < 0 {
+			return nil, noestd_errors.New("sym: division by zero in interval power")
+		}
+		if a.Hi.Sign() == 0 {
+			return noeVsym_ivFromInt(0, prec), nil
+		}
+		lnHi, err := noeVsym_ivLnScalar(a.Hi, prec+24)
+		if err != nil {
+			return nil, err
+		}
+		hi := noeVsym_ivExp(noeVsym_ivMul(lnHi, noeVsym_ivFromRat(r, prec+24), prec+24), prec).Hi
+		return &noeVnum_Interval{Lo: noeVsym_newF(noeVsym_normIVPrec(prec), noestd_big.ToNegativeInf), Hi: hi, Prec: noeVsym_normIVPrec(prec)}, nil
+	}
+
+	if r.Sign() < 0 && noeVsym_ivContainsZero(a) {
+		return nil, noestd_errors.New("sym: division by zero in negative rational power")
+	}
+	absIV := noeVsym_ivAbs(a, prec+24)
+	lnAbs, err := noeVsym_ivLn(absIV, prec+24)
+	if err != nil {
+		return nil, err
+	}
+	mag := noeVsym_ivExp(noeVsym_ivMul(lnAbs, noeVsym_ivFromRat(new(noestd_big.Rat).Abs(r), prec+24), prec+24), prec)
+	if a.Hi.Sign() <= 0 {
+
+		pOdd := new(noestd_big.Int).And(p, noestd_big.NewInt(1)).Sign() != 0
+		res := mag
+		if pOdd {
+			res = noeVsym_ivNeg(mag, prec)
+		}
+		if r.Sign() < 0 {
+			return noeVsym_ivDiv(noeVsym_ivFromInt(1, prec), res, prec)
+		}
+		return res, nil
+	}
+
+	pOdd := new(noestd_big.Int).And(p, noestd_big.NewInt(1)).Sign() != 0
+	if pOdd {
+		return &noeVnum_Interval{
+			Lo:   noeVsym_newF(noeVsym_normIVPrec(prec), noestd_big.ToNegativeInf).Neg(mag.Hi),
+			Hi:   noeVsym_newF(noeVsym_normIVPrec(prec), noestd_big.ToPositiveInf).Set(mag.Hi),
+			Prec: noeVsym_normIVPrec(prec),
+		}, nil
+	}
+	return &noeVnum_Interval{
+		Lo:   noeVsym_newF(noeVsym_normIVPrec(prec), noestd_big.ToNegativeInf),
+		Hi:   noeVsym_newF(noeVsym_normIVPrec(prec), noestd_big.ToPositiveInf).Set(mag.Hi),
+		Prec: noeVsym_normIVPrec(prec),
+	}, nil
+}
+
+
+func noeVsym_EvalInterval(e noeVsym_Expr, env map[string]*noeVnum_Interval, prec uint) (*noeVnum_Interval, error) {
+	if e == nil {
+		return nil, noestd_errors.New("sym: nil expression")
+	}
+	p := noeVsym_normIVPrec(prec)
+	switch x := e.(type) {
+	case *noeVsym_ConstExpr:
+		return noeVsym_ivFromRat(x.Val, p), nil
+	case *noeVsym_VarExpr:
+		iv, ok := env[x.Name]
+		if !ok {
+			return nil, noestd_fmt.Errorf("sym: unbound variable %q", x.Name)
+		}
+		return noeVsym_copyIV(iv, p)
+	case *noeVsym_AddExpr:
+		acc := noeVsym_ivFromInt(0, p)
+		for _, t := range x.Terms {
+			v, err := noeVsym_EvalInterval(t, env, p)
+			if err != nil {
+				return nil, err
+			}
+			acc = noeVsym_ivAdd(acc, v, p)
+		}
+		return acc, nil
+	case *noeVsym_MulExpr:
+		acc := noeVsym_ivFromInt(1, p)
+		for _, f := range x.Factors {
+			v, err := noeVsym_EvalInterval(f, env, p)
+			if err != nil {
+				return nil, err
+			}
+			acc = noeVsym_ivMul(acc, v, p)
+		}
+		return acc, nil
+	case *noeVsym_PowExpr:
+		b, err := noeVsym_EvalInterval(x.Base, env, p)
+		if err != nil {
+			return nil, err
+		}
+		if ec, ok := x.Exp.(*noeVsym_ConstExpr); ok {
+			return noeVsym_ivPowRat(b, ec.Val, p)
+		}
+		ex, err := noeVsym_EvalInterval(x.Exp, env, p)
+		if err != nil {
+			return nil, err
+		}
+		lnB, err := noeVsym_ivLn(b, p+24)
+		if err != nil {
+			return nil, err
+		}
+		return noeVsym_ivExp(noeVsym_ivMul(lnB, ex, p+24), p), nil
+	case *noeVsym_CallExpr:
+		if len(x.Args) != 1 {
+			return nil, noestd_fmt.Errorf("sym: function %q expects 1 argument, got %d", x.Fn, len(x.Args))
+		}
+		a, err := noeVsym_EvalInterval(x.Args[0], env, p)
+		if err != nil {
+			return nil, err
+		}
+		switch x.Fn {
+		case "sin":
+			return noeVsym_ivSin(a, p), nil
+		case "cos":
+			return noeVsym_ivCos(a, p), nil
+		case "tan":
+			s := noeVsym_ivSin(a, p)
+			c := noeVsym_ivCos(a, p)
+			return noeVsym_ivDiv(s, c, p)
+		case "exp":
+			return noeVsym_ivExp(a, p), nil
+		case "ln":
+			return noeVsym_ivLn(a, p)
+		case "sqrt":
+			return noeVsym_ivSqrt(a, p)
+		case "abs":
+			return noeVsym_ivAbs(a, p), nil
+		default:
+			return nil, noestd_fmt.Errorf("sym: unsupported function %q", x.Fn)
+		}
+	default:
+		return nil, noestd_fmt.Errorf("sym: unknown expr node %T", e)
+	}
+}
+
+
+type noeVsym_Monomial struct {
+	Exps  []int
+	Coeff *noestd_big.Rat
+}
+
+
+type noeVsym_Poly struct {
+	Vars  []string
+	Terms []noeVsym_Monomial
+}
+
+
+const noeVsym_maxPolyPow = 1000
+
+
+func noeVsym_ZeroPoly() *noeVsym_Poly {
+	return &noeVsym_Poly{}
+}
+
+
+func noeVsym_ConstPoly(r *noestd_big.Rat) *noeVsym_Poly {
+	if r == nil || r.Sign() == 0 {
+		return noeVsym_ZeroPoly()
+	}
+	return &noeVsym_Poly{
+		Terms: []noeVsym_Monomial{{Exps: nil, Coeff: noeVsym_cloneRat(r)}},
+	}
+}
+
+
+func (p *noeVsym_Poly) IsZero() bool {
+	return p == nil || len(p.Terms) == 0
+}
+
+
+func (p *noeVsym_Poly) IsConst() (*noestd_big.Rat, bool) {
+	if p.IsZero() {
+		return noestd_big.NewRat(0, 1), true
+	}
+	if len(p.Terms) != 1 {
+		return nil, false
+	}
+	for _, e := range p.Terms[0].Exps {
+		if e != 0 {
+			return nil, false
+		}
+	}
+	return noeVsym_cloneRat(p.Terms[0].Coeff), true
+}
+
+
+func (p *noeVsym_Poly) Degree() int {
+	if p.IsZero() {
+		return -1
+	}
+	best := 0
+	for _, t := range p.Terms {
+		d := 0
+		for _, e := range t.Exps {
+			d += e
+		}
+		if d > best {
+			best = d
+		}
+	}
+	return best
+}
+
+
+func (p *noeVsym_Poly) Clone() *noeVsym_Poly {
+	if p.IsZero() {
+		return noeVsym_ZeroPoly()
+	}
+	vars := make([]string, len(p.Vars))
+	copy(vars, p.Vars)
+	terms := make([]noeVsym_Monomial, len(p.Terms))
+	for i, t := range p.Terms {
+		exps := make([]int, len(t.Exps))
+		copy(exps, t.Exps)
+		terms[i] = noeVsym_Monomial{Exps: exps, Coeff: noeVsym_cloneRat(t.Coeff)}
+	}
+	return &noeVsym_Poly{Vars: vars, Terms: terms}
+}
+
+
+func noeVsym_cmpExps(a, b []int) int {
+	for i := 0; i < len(a); i++ {
+		if a[i] != b[i] {
+			if a[i] > b[i] {
+				return -1
+			}
+			return 1
+		}
+	}
+	return 0
+}
+
+
+func noeVsym_expsKey(exps []int) string {
+	if len(exps) == 0 {
+		return ""
+	}
+	var sb noestd_strings.Builder
+	for i, e := range exps {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteString(noestd_fmt.Sprintf("%d", e))
+	}
+	return sb.String()
+}
+
+
+func noeVsym_canonicalizePoly(vars []string, terms []noeVsym_Monomial) *noeVsym_Poly {
+	if len(terms) == 0 {
+		return noeVsym_ZeroPoly()
+	}
+	merged := make(map[string]noeVsym_Monomial, len(terms))
+	for _, t := range terms {
+		if t.Coeff == nil || t.Coeff.Sign() == 0 {
+			continue
+		}
+		key := noeVsym_expsKey(t.Exps)
+		if existing, ok := merged[key]; ok {
+			existing.Coeff.Add(existing.Coeff, t.Coeff)
+			if existing.Coeff.Sign() == 0 {
+				delete(merged, key)
+			} else {
+				merged[key] = existing
+			}
+		} else {
+			exps := make([]int, len(vars))
+			copy(exps, t.Exps)
+			merged[key] = noeVsym_Monomial{Exps: exps, Coeff: noeVsym_cloneRat(t.Coeff)}
+		}
+	}
+	if len(merged) == 0 {
+		return noeVsym_ZeroPoly()
+	}
+
+	used := make([]bool, len(vars))
+	outTerms := make([]noeVsym_Monomial, 0, len(merged))
+	for _, m := range merged {
+		for i, e := range m.Exps {
+			if e != 0 {
+				used[i] = true
+			}
+		}
+		outTerms = append(outTerms, m)
+	}
+
+	var keptVars []string
+	var keepIdx []int
+	for i, v := range vars {
+		if used[i] {
+			keptVars = append(keptVars, v)
+			keepIdx = append(keepIdx, i)
+		}
+	}
+	if len(keepIdx) != len(vars) {
+		for i := range outTerms {
+			ne := make([]int, len(keepIdx))
+			for j, idx := range keepIdx {
+				ne[j] = outTerms[i].Exps[idx]
+			}
+			outTerms[i].Exps = ne
+		}
+	}
+
+	noestd_sort.Slice(outTerms, func(i, j int) bool {
+		return noeVsym_cmpExps(outTerms[i].Exps, outTerms[j].Exps) < 0
+	})
+	return &noeVsym_Poly{Vars: keptVars, Terms: outTerms}
+}
+
+
+func noeVsym_alignVars(a, b *noeVsym_Poly) (vars []string, idxA, idxB []int) {
+	va := []string(nil)
+	vb := []string(nil)
+	if a != nil {
+		va = a.Vars
+	}
+	if b != nil {
+		vb = b.Vars
+	}
+	i, j := 0, 0
+	for i < len(va) && j < len(vb) {
+		switch {
+		case va[i] < vb[j]:
+			vars = append(vars, va[i])
+			idxA = append(idxA, i)
+			idxB = append(idxB, -1)
+			i++
+		case va[i] > vb[j]:
+			vars = append(vars, vb[j])
+			idxA = append(idxA, -1)
+			idxB = append(idxB, j)
+			j++
+		default:
+			vars = append(vars, va[i])
+			idxA = append(idxA, i)
+			idxB = append(idxB, j)
+			i++
+			j++
+		}
+	}
+	for ; i < len(va); i++ {
+		vars = append(vars, va[i])
+		idxA = append(idxA, i)
+		idxB = append(idxB, -1)
+	}
+	for ; j < len(vb); j++ {
+		vars = append(vars, vb[j])
+		idxA = append(idxA, -1)
+		idxB = append(idxB, j)
+	}
+	return vars, idxA, idxB
+}
+
+
+func noeVsym_liftExps(src []int, mapping []int) []int {
+	if len(mapping) == 0 {
+		return nil
+	}
+	dst := make([]int, len(mapping))
+	for i, srcIdx := range mapping {
+		if srcIdx >= 0 {
+			dst[i] = src[srcIdx]
+		}
+	}
+	return dst
+}
+
+
+func (p *noeVsym_Poly) Neg() *noeVsym_Poly {
+	if p.IsZero() {
+		return noeVsym_ZeroPoly()
+	}
+	return p.Scale(noeVsym_ratNeg1)
+}
+
+
+func (p *noeVsym_Poly) Scale(c *noestd_big.Rat) *noeVsym_Poly {
+	if p.IsZero() || c == nil || c.Sign() == 0 {
+		return noeVsym_ZeroPoly()
+	}
+	vars := make([]string, len(p.Vars))
+	copy(vars, p.Vars)
+	terms := make([]noeVsym_Monomial, len(p.Terms))
+	for i, t := range p.Terms {
+		exps := make([]int, len(t.Exps))
+		copy(exps, t.Exps)
+		terms[i] = noeVsym_Monomial{Exps: exps, Coeff: new(noestd_big.Rat).Mul(t.Coeff, c)}
+	}
+	return &noeVsym_Poly{Vars: vars, Terms: terms}
+}
+
+
+func (p *noeVsym_Poly) Add(q *noeVsym_Poly) *noeVsym_Poly {
+	if p.IsZero() {
+		return q.Clone()
+	}
+	if q.IsZero() {
+		return p.Clone()
+	}
+	vars, idxA, idxB := noeVsym_alignVars(p, q)
+	terms := make([]noeVsym_Monomial, 0, len(p.Terms)+len(q.Terms))
+	for _, t := range p.Terms {
+		terms = append(terms, noeVsym_Monomial{Exps: noeVsym_liftExps(t.Exps, idxA), Coeff: noeVsym_cloneRat(t.Coeff)})
+	}
+	for _, t := range q.Terms {
+		terms = append(terms, noeVsym_Monomial{Exps: noeVsym_liftExps(t.Exps, idxB), Coeff: noeVsym_cloneRat(t.Coeff)})
+	}
+	return noeVsym_canonicalizePoly(vars, terms)
+}
+
+
+func (p *noeVsym_Poly) Sub(q *noeVsym_Poly) *noeVsym_Poly {
+	if q.IsZero() {
+		return p.Clone()
+	}
+	return p.Add(q.Neg())
+}
+
+
+func (p *noeVsym_Poly) Mul(q *noeVsym_Poly) *noeVsym_Poly {
+	if p.IsZero() || q.IsZero() {
+		return noeVsym_ZeroPoly()
+	}
+	vars, idxA, idxB := noeVsym_alignVars(p, q)
+	terms := make([]noeVsym_Monomial, 0, len(p.Terms)*len(q.Terms))
+	for _, ta := range p.Terms {
+		ea := noeVsym_liftExps(ta.Exps, idxA)
+		for _, tb := range q.Terms {
+			eb := noeVsym_liftExps(tb.Exps, idxB)
+			var exps []int
+			if len(vars) > 0 {
+				exps = make([]int, len(vars))
+				for k := range vars {
+					exps[k] = ea[k] + eb[k]
+				}
+			}
+			terms = append(terms, noeVsym_Monomial{
+				Exps:  exps,
+				Coeff: new(noestd_big.Rat).Mul(ta.Coeff, tb.Coeff),
+			})
+		}
+	}
+	return noeVsym_canonicalizePoly(vars, terms)
+}
+
+
+func (p *noeVsym_Poly) Pow(n int) (*noeVsym_Poly, error) {
+	if n < 0 {
+		return nil, noestd_fmt.Errorf("sym: negative polynomial exponent %d", n)
+	}
+	if n > noeVsym_maxPolyPow {
+		return nil, noestd_fmt.Errorf("sym: polynomial exponent %d exceeds limit %d", n, noeVsym_maxPolyPow)
+	}
+	res := noeVsym_ConstPoly(noeVsym_ratOne)
+	base := p.Clone()
+	for n > 0 {
+		if n&1 == 1 {
+			res = res.Mul(base)
+		}
+		n >>= 1
+		if n > 0 {
+			base = base.Mul(base)
+		}
+	}
+	return res, nil
+}
+
+
+func (p *noeVsym_Poly) Equal(q *noeVsym_Poly) bool {
+	return p.Sub(q).IsZero()
+}
+
+
+func (p *noeVsym_Poly) Eval(env map[string]*noestd_big.Rat) *noestd_big.Rat {
+	sum := new(noestd_big.Rat)
+	if p.IsZero() {
+		return sum
+	}
+	vals := make([]*noestd_big.Rat, len(p.Vars))
+	for i, v := range p.Vars {
+		if r, ok := env[v]; ok && r != nil {
+			vals[i] = r
+		} else {
+			vals[i] = noeVsym_ratZero
+		}
+	}
+	for _, t := range p.Terms {
+		term := noeVsym_cloneRat(t.Coeff)
+		zero := false
+		for i, e := range t.Exps {
+			if e == 0 {
+				continue
+			}
+			if vals[i].Sign() == 0 {
+				zero = true
+				break
+			}
+			pw, err := noeVsym_ratPowInt(vals[i], int64(e))
+			if err != nil {
+				continue
+			}
+			term.Mul(term, pw)
+		}
+		if !zero {
+			sum.Add(sum, term)
+		}
+	}
+	return sum
+}
+
+
+func (p *noeVsym_Poly) ToExpr() noeVsym_Expr {
+	if p.IsZero() {
+		return noeVsym_ConstInt(0)
+	}
+	terms := make([]noeVsym_Expr, 0, len(p.Terms))
+	for _, t := range p.Terms {
+		factors := make([]noeVsym_Expr, 0, len(p.Vars)+1)
+		factors = append(factors, noeVsym_ConstRat(t.Coeff))
+		for i, e := range t.Exps {
+			if e == 0 {
+				continue
+			}
+			factors = append(factors, noeVsym_PowInt(noeVsym_Var(p.Vars[i]), e))
+		}
+		terms = append(terms, noeVsym_Mul(factors...))
+	}
+	return noeVsym_Add(terms...)
+}
+
+
+func (p *noeVsym_Poly) String() string {
+	return p.ToExpr().String()
+}
+

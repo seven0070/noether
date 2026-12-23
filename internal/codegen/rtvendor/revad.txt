@@ -1,0 +1,994 @@
+//noe:import noestd_fmt fmt
+//noe:import noestd_math math
+//noe:import noestd_big math/big
+//noe:deps diag dim tensor
+
+type noeVrevad_Var struct {
+	ID  int
+	Dim noeVdim_Vec
+}
+
+
+type noeVrevad_opKind uint8
+
+
+const (
+	noeVrevad_opConst noeVrevad_opKind = iota
+	noeVrevad_opParam
+	noeVrevad_opAdd
+	noeVrevad_opSub
+	noeVrevad_opMul
+	noeVrevad_opDiv
+	noeVrevad_opNeg
+	noeVrevad_opPowConst
+	noeVrevad_opSqrt
+	noeVrevad_opSin
+	noeVrevad_opCos
+	noeVrevad_opExp
+	noeVrevad_opLn
+	noeVrevad_opTanh
+	noeVrevad_opReLU
+	noeVrevad_opSum
+	noeVrevad_opDot
+	noeVrevad_opNorm2
+)
+
+
+type noeVrevad_node struct {
+	op     noeVrevad_opKind
+	a, b   int
+	aux    float64
+	extra  int
+	nExtra int
+	val    float64
+	dim    noeVdim_Vec
+}
+
+
+type noeVrevad_Tape struct {
+	nodes []noeVrevad_node
+	args  []int
+	adjs  []float64
+}
+
+
+func noeVrevad_NewTapeCap(capNodes int) *noeVrevad_Tape {
+	if capNodes < 0 {
+		capNodes = 0
+	}
+	return &noeVrevad_Tape{
+		nodes: make([]noeVrevad_node, 0, capNodes),
+		args:  make([]int, 0, capNodes),
+	}
+}
+
+
+func (t *noeVrevad_Tape) Reset() {
+	t.nodes = t.nodes[:0]
+	t.args = t.args[:0]
+}
+
+
+func (t *noeVrevad_Tape) Len() int {
+	return len(t.nodes)
+}
+
+
+func (t *noeVrevad_Tape) Value(v noeVrevad_Var) float64 {
+	if v.ID < 0 || v.ID >= len(t.nodes) {
+		return noestd_math.NaN()
+	}
+	return t.nodes[v.ID].val
+}
+
+
+func (t *noeVrevad_Tape) checkVar(op string, v noeVrevad_Var) error {
+	if v.ID < 0 || v.ID >= len(t.nodes) {
+		return noeVrevad_revadErr("E_REVAD_INVALID_VAR", noestd_fmt.Sprintf("%s: invalid variable id %d (tape len %d)", op, v.ID, len(t.nodes)))
+	}
+	return nil
+}
+
+
+func (t *noeVrevad_Tape) push(n noeVrevad_node) noeVrevad_Var {
+	id := len(t.nodes)
+	t.nodes = append(t.nodes, n)
+	return noeVrevad_Var{ID: id, Dim: n.dim}
+}
+
+
+func noeVrevad_revadErr(code, msg string) error {
+	return &noeVdiag_RuntimeError{
+		Diag: noeVdiag_Diagnostic{
+			Code:     code,
+			Severity: "error",
+			Message:  msg,
+		},
+	}
+}
+
+
+func noeVrevad_dimMismatchErr(op string, a, b noeVdim_Vec) error {
+	return &noeVdiag_RuntimeError{
+		Diag: noeVdiag_Diagnostic{
+			Code:     "E_DIM_MISMATCH",
+			Severity: "error",
+			Message:  noestd_fmt.Sprintf("%s: dimension mismatch between %s and %s", op, a.String(), b.String()),
+			Expected: a.String(),
+			Actual:   b.String(),
+			DimDiff:  a.Diff(b),
+		},
+	}
+}
+
+
+func noeVrevad_dimNotDimensionlessErr(op string, d noeVdim_Vec) error {
+	return &noeVdiag_RuntimeError{
+		Diag: noeVdiag_Diagnostic{
+			Code:     "E_DIM_NOT_DIMENSIONLESS",
+			Severity: "error",
+			Message:  noestd_fmt.Sprintf("%s requires dimensionless argument, got %s", op, d.String()),
+			Expected: "1",
+			Actual:   d.String(),
+			DimDiff:  d.Diff(noeVdim_Dimensionless()),
+		},
+	}
+}
+
+
+func noeVrevad_shapeMismatchErr(op, expected, actual string) error {
+	return &noeVdiag_RuntimeError{
+		Diag: noeVdiag_Diagnostic{
+			Code:     "E_SHAPE_MISMATCH",
+			Severity: "error",
+			Message:  noestd_fmt.Sprintf("%s: shape mismatch (expected %s, got %s)", op, expected, actual),
+			Expected: expected,
+			Actual:   actual,
+		},
+	}
+}
+
+
+func (t *noeVrevad_Tape) Const(v float64, d noeVdim_Vec) noeVrevad_Var {
+	return t.push(noeVrevad_node{
+		op:  noeVrevad_opConst,
+		a:   -1,
+		b:   -1,
+		val: v,
+		dim: d.Canonical(),
+	})
+}
+
+
+func (t *noeVrevad_Tape) Param(v float64, d noeVdim_Vec) noeVrevad_Var {
+	return t.push(noeVrevad_node{
+		op:  noeVrevad_opParam,
+		a:   -1,
+		b:   -1,
+		val: v,
+		dim: d.Canonical(),
+	})
+}
+
+
+func (t *noeVrevad_Tape) Add(a, b noeVrevad_Var) (noeVrevad_Var, error) {
+	if err := t.checkVar("add", a); err != nil {
+		return noeVrevad_Var{}, err
+	}
+	if err := t.checkVar("add", b); err != nil {
+		return noeVrevad_Var{}, err
+	}
+	na, nb := t.nodes[a.ID], t.nodes[b.ID]
+	if !na.dim.Equal(nb.dim) {
+		return noeVrevad_Var{}, noeVrevad_dimMismatchErr("add", na.dim, nb.dim)
+	}
+	return t.push(noeVrevad_node{
+		op:  noeVrevad_opAdd,
+		a:   a.ID,
+		b:   b.ID,
+		val: na.val + nb.val,
+		dim: na.dim,
+	}), nil
+}
+
+
+func (t *noeVrevad_Tape) Sub(a, b noeVrevad_Var) (noeVrevad_Var, error) {
+	if err := t.checkVar("sub", a); err != nil {
+		return noeVrevad_Var{}, err
+	}
+	if err := t.checkVar("sub", b); err != nil {
+		return noeVrevad_Var{}, err
+	}
+	na, nb := t.nodes[a.ID], t.nodes[b.ID]
+	if !na.dim.Equal(nb.dim) {
+		return noeVrevad_Var{}, noeVrevad_dimMismatchErr("sub", na.dim, nb.dim)
+	}
+	return t.push(noeVrevad_node{
+		op:  noeVrevad_opSub,
+		a:   a.ID,
+		b:   b.ID,
+		val: na.val - nb.val,
+		dim: na.dim,
+	}), nil
+}
+
+
+func (t *noeVrevad_Tape) Mul(a, b noeVrevad_Var) (noeVrevad_Var, error) {
+	if err := t.checkVar("mul", a); err != nil {
+		return noeVrevad_Var{}, err
+	}
+	if err := t.checkVar("mul", b); err != nil {
+		return noeVrevad_Var{}, err
+	}
+	na, nb := t.nodes[a.ID], t.nodes[b.ID]
+	return t.push(noeVrevad_node{
+		op:  noeVrevad_opMul,
+		a:   a.ID,
+		b:   b.ID,
+		val: na.val * nb.val,
+		dim: na.dim.Add(nb.dim),
+	}), nil
+}
+
+
+func (t *noeVrevad_Tape) Div(a, b noeVrevad_Var) (noeVrevad_Var, error) {
+	if err := t.checkVar("div", a); err != nil {
+		return noeVrevad_Var{}, err
+	}
+	if err := t.checkVar("div", b); err != nil {
+		return noeVrevad_Var{}, err
+	}
+	na, nb := t.nodes[a.ID], t.nodes[b.ID]
+	if nb.val == 0 {
+		return noeVrevad_Var{}, noeVrevad_revadErr("E_DIV_BY_ZERO", "div: division by zero")
+	}
+	return t.push(noeVrevad_node{
+		op:  noeVrevad_opDiv,
+		a:   a.ID,
+		b:   b.ID,
+		val: na.val / nb.val,
+		dim: na.dim.Sub(nb.dim),
+	}), nil
+}
+
+
+func (t *noeVrevad_Tape) Neg(a noeVrevad_Var) (noeVrevad_Var, error) {
+	if err := t.checkVar("neg", a); err != nil {
+		return noeVrevad_Var{}, err
+	}
+	na := t.nodes[a.ID]
+	return t.push(noeVrevad_node{
+		op:  noeVrevad_opNeg,
+		a:   a.ID,
+		b:   -1,
+		val: -na.val,
+		dim: na.dim,
+	}), nil
+}
+
+
+func noeVrevad_ratFromFloat(x float64, maxDen int64, tol float64) (*noestd_big.Rat, bool) {
+	if noestd_math.IsNaN(x) || noestd_math.IsInf(x, 0) {
+		return nil, false
+	}
+	neg := x < 0
+	if neg {
+		x = -x
+	}
+	if x == 0 {
+		return noestd_big.NewRat(0, 1), true
+	}
+	if rx := noestd_math.Round(x); noestd_math.Abs(rx-x) <= tol && rx <= noestd_math.MaxInt64 {
+		n := int64(rx)
+		if neg {
+			n = -n
+		}
+		return noestd_big.NewRat(n, 1), true
+	}
+
+	h0, k0 := int64(0), int64(1)
+	h1, k1 := int64(1), int64(0)
+	b := x
+	for i := 0; i < 64; i++ {
+		a := noestd_math.Floor(b)
+		if a > float64(maxDen) {
+			break
+		}
+		ai := int64(a)
+		h2 := ai*h1 + h0
+		k2 := ai*k1 + k0
+		if k2 > maxDen {
+			break
+		}
+		h0, k0 = h1, k1
+		h1, k1 = h2, k2
+		approx := float64(h1) / float64(k1)
+		if noestd_math.Abs(approx-x) <= tol*noestd_math.Max(1.0, x) {
+			if neg {
+				h1 = -h1
+			}
+			return noestd_big.NewRat(h1, k1), true
+		}
+		rem := b - a
+		if rem == 0 {
+			break
+		}
+		b = 1.0 / rem
+	}
+	return nil, false
+}
+
+
+func (t *noeVrevad_Tape) PowConst(x noeVrevad_Var, r float64) (noeVrevad_Var, error) {
+	if err := t.checkVar("pow", x); err != nil {
+		return noeVrevad_Var{}, err
+	}
+	if noestd_math.IsNaN(r) || noestd_math.IsInf(r, 0) {
+		return noeVrevad_Var{}, noeVrevad_revadErr("E_DIM_NONCONST_EXP", noestd_fmt.Sprintf("pow: non-finite exponent %g", r))
+	}
+	nx := t.nodes[x.ID]
+
+	var outDim noeVdim_Vec
+	if !nx.dim.IsDimensionless() {
+		qr, ok := noeVrevad_ratFromFloat(r, 10000, 1e-12)
+		if !ok {
+			return noeVrevad_Var{}, noeVrevad_revadErr("E_DIM_NONCONST_EXP", noestd_fmt.Sprintf("pow: dimensioned quantity (%s) requires rational constant exponent, got %g", nx.dim.String(), r))
+		}
+		outDim = nx.dim.Scale(qr)
+	}
+
+	var val float64
+	switch {
+	case r == 0:
+		val = 1.0
+	case nx.val == 0 && r < 0:
+		return noeVrevad_Var{}, noeVrevad_revadErr("E_RUNTIME_DOMAIN", noestd_fmt.Sprintf("pow: 0 raised to negative exponent %g", r))
+	case nx.val < 0 && r != noestd_math.Trunc(r):
+		return noeVrevad_Var{}, noeVrevad_revadErr("E_RUNTIME_DOMAIN", noestd_fmt.Sprintf("pow: negative base %g raised to non-integer exponent %g", nx.val, r))
+	default:
+		val = noestd_math.Pow(nx.val, r)
+	}
+
+	return t.push(noeVrevad_node{
+		op:  noeVrevad_opPowConst,
+		a:   x.ID,
+		b:   -1,
+		aux: r,
+		val: val,
+		dim: outDim,
+	}), nil
+}
+
+
+func (t *noeVrevad_Tape) Sqrt(x noeVrevad_Var) (noeVrevad_Var, error) {
+	if err := t.checkVar("sqrt", x); err != nil {
+		return noeVrevad_Var{}, err
+	}
+	nx := t.nodes[x.ID]
+	if nx.val < 0 {
+		return noeVrevad_Var{}, noeVrevad_revadErr("E_RUNTIME_DOMAIN", noestd_fmt.Sprintf("sqrt: negative argument %g", nx.val))
+	}
+	outDim := noeVdim_Dimensionless()
+	if !nx.dim.IsDimensionless() {
+		outDim = nx.dim.Scale(noestd_big.NewRat(1, 2))
+	}
+	return t.push(noeVrevad_node{
+		op:  noeVrevad_opSqrt,
+		a:   x.ID,
+		b:   -1,
+		val: noestd_math.Sqrt(nx.val),
+		dim: outDim,
+	}), nil
+}
+
+
+func (t *noeVrevad_Tape) unaryDimensionless(op noeVrevad_opKind, name string, x noeVrevad_Var, fn func(float64) float64) (noeVrevad_Var, error) {
+	if err := t.checkVar(name, x); err != nil {
+		return noeVrevad_Var{}, err
+	}
+	nx := t.nodes[x.ID]
+	if !nx.dim.IsDimensionless() {
+		return noeVrevad_Var{}, noeVrevad_dimNotDimensionlessErr(name, nx.dim)
+	}
+	return t.push(noeVrevad_node{
+		op:  op,
+		a:   x.ID,
+		b:   -1,
+		val: fn(nx.val),
+		dim: noeVdim_Dimensionless(),
+	}), nil
+}
+
+
+func (t *noeVrevad_Tape) Sin(x noeVrevad_Var) (noeVrevad_Var, error) {
+	return t.unaryDimensionless(noeVrevad_opSin, "sin", x, noestd_math.Sin)
+}
+
+
+func (t *noeVrevad_Tape) Cos(x noeVrevad_Var) (noeVrevad_Var, error) {
+	return t.unaryDimensionless(noeVrevad_opCos, "cos", x, noestd_math.Cos)
+}
+
+
+func (t *noeVrevad_Tape) Exp(x noeVrevad_Var) (noeVrevad_Var, error) {
+	return t.unaryDimensionless(noeVrevad_opExp, "exp", x, noestd_math.Exp)
+}
+
+
+func (t *noeVrevad_Tape) Ln(x noeVrevad_Var) (noeVrevad_Var, error) {
+	if err := t.checkVar("ln", x); err != nil {
+		return noeVrevad_Var{}, err
+	}
+	nx := t.nodes[x.ID]
+	if !nx.dim.IsDimensionless() {
+		return noeVrevad_Var{}, noeVrevad_dimNotDimensionlessErr("ln", nx.dim)
+	}
+	if nx.val <= 0 {
+		return noeVrevad_Var{}, noeVrevad_revadErr("E_RUNTIME_DOMAIN", noestd_fmt.Sprintf("ln: non-positive argument %g", nx.val))
+	}
+	return t.push(noeVrevad_node{
+		op:  noeVrevad_opLn,
+		a:   x.ID,
+		b:   -1,
+		val: noestd_math.Log(nx.val),
+		dim: noeVdim_Dimensionless(),
+	}), nil
+}
+
+
+func (t *noeVrevad_Tape) Tanh(x noeVrevad_Var) (noeVrevad_Var, error) {
+	return t.unaryDimensionless(noeVrevad_opTanh, "tanh", x, noestd_math.Tanh)
+}
+
+
+func (t *noeVrevad_Tape) ReLU(x noeVrevad_Var) (noeVrevad_Var, error) {
+	if err := t.checkVar("relu", x); err != nil {
+		return noeVrevad_Var{}, err
+	}
+	nx := t.nodes[x.ID]
+	val := nx.val
+	if val < 0 {
+		val = 0
+	}
+	return t.push(noeVrevad_node{
+		op:  noeVrevad_opReLU,
+		a:   x.ID,
+		b:   -1,
+		val: val,
+		dim: nx.dim,
+	}), nil
+}
+
+
+func (t *noeVrevad_Tape) Sum(xs []noeVrevad_Var) (noeVrevad_Var, error) {
+	if len(xs) == 0 {
+		return t.Const(0, noeVdim_Dimensionless()), nil
+	}
+	if err := t.checkVar("sum", xs[0]); err != nil {
+		return noeVrevad_Var{}, err
+	}
+	baseDim := t.nodes[xs[0].ID].dim
+	sum := 0.0
+	offset := len(t.args)
+	for _, x := range xs {
+		if err := t.checkVar("sum", x); err != nil {
+			t.args = t.args[:offset]
+			return noeVrevad_Var{}, err
+		}
+		nx := t.nodes[x.ID]
+		if !nx.dim.Equal(baseDim) {
+			t.args = t.args[:offset]
+			return noeVrevad_Var{}, noeVrevad_dimMismatchErr("sum", baseDim, nx.dim)
+		}
+		sum += nx.val
+		t.args = append(t.args, x.ID)
+	}
+	return t.push(noeVrevad_node{
+		op:     noeVrevad_opSum,
+		a:      -1,
+		b:      -1,
+		extra:  offset,
+		nExtra: len(xs),
+		val:    sum,
+		dim:    baseDim,
+	}), nil
+}
+
+
+func (t *noeVrevad_Tape) Dot(a, b []noeVrevad_Var) (noeVrevad_Var, error) {
+	if len(a) != len(b) {
+		return noeVrevad_Var{}, noeVrevad_shapeMismatchErr("dot", noestd_fmt.Sprintf("[%d]", len(a)), noestd_fmt.Sprintf("[%d]", len(b)))
+	}
+	if len(a) == 0 {
+		return t.Const(0, noeVdim_Dimensionless()), nil
+	}
+	if err := t.checkVar("dot", a[0]); err != nil {
+		return noeVrevad_Var{}, err
+	}
+	if err := t.checkVar("dot", b[0]); err != nil {
+		return noeVrevad_Var{}, err
+	}
+	outDim := t.nodes[a[0].ID].dim.Add(t.nodes[b[0].ID].dim)
+	sum := 0.0
+	offset := len(t.args)
+	for i := range a {
+		if err := t.checkVar("dot", a[i]); err != nil {
+			t.args = t.args[:offset]
+			return noeVrevad_Var{}, err
+		}
+		if err := t.checkVar("dot", b[i]); err != nil {
+			t.args = t.args[:offset]
+			return noeVrevad_Var{}, err
+		}
+		na, nb := t.nodes[a[i].ID], t.nodes[b[i].ID]
+		termDim := na.dim.Add(nb.dim)
+		if !termDim.Equal(outDim) {
+			t.args = t.args[:offset]
+			return noeVrevad_Var{}, noeVrevad_dimMismatchErr("dot", outDim, termDim)
+		}
+		sum += na.val * nb.val
+		t.args = append(t.args, a[i].ID, b[i].ID)
+	}
+	return t.push(noeVrevad_node{
+		op:     noeVrevad_opDot,
+		a:      -1,
+		b:      -1,
+		extra:  offset,
+		nExtra: 2 * len(a),
+		val:    sum,
+		dim:    outDim,
+	}), nil
+}
+
+
+func (t *noeVrevad_Tape) Norm2(xs []noeVrevad_Var) (noeVrevad_Var, error) {
+	if len(xs) == 0 {
+		return t.Const(0, noeVdim_Dimensionless()), nil
+	}
+	if err := t.checkVar("norm2", xs[0]); err != nil {
+		return noeVrevad_Var{}, err
+	}
+	baseDim := t.nodes[xs[0].ID].dim
+	sum := 0.0
+	offset := len(t.args)
+	for _, x := range xs {
+		if err := t.checkVar("norm2", x); err != nil {
+			t.args = t.args[:offset]
+			return noeVrevad_Var{}, err
+		}
+		nx := t.nodes[x.ID]
+		if !nx.dim.Equal(baseDim) {
+			t.args = t.args[:offset]
+			return noeVrevad_Var{}, noeVrevad_dimMismatchErr("norm2", baseDim, nx.dim)
+		}
+		sum += nx.val * nx.val
+		t.args = append(t.args, x.ID)
+	}
+	return t.push(noeVrevad_node{
+		op:     noeVrevad_opNorm2,
+		a:      -1,
+		b:      -1,
+		extra:  offset,
+		nExtra: len(xs),
+		val:    sum,
+		dim:    baseDim.Add(baseDim),
+	}), nil
+}
+
+
+func (t *noeVrevad_Tape) backwardAccum(loss noeVrevad_Var, adjs []float64) error {
+	if err := t.checkVar("backward", loss); err != nil {
+		return err
+	}
+	for i := 0; i <= loss.ID; i++ {
+		adjs[i] = 0
+	}
+	adjs[loss.ID] = 1.0
+
+	for i := loss.ID; i >= 0; i-- {
+		g := adjs[i]
+		if g == 0 {
+			continue
+		}
+		n := t.nodes[i]
+		switch n.op {
+		case noeVrevad_opConst, noeVrevad_opParam:
+		case noeVrevad_opAdd:
+			adjs[n.a] += g
+			adjs[n.b] += g
+		case noeVrevad_opSub:
+			adjs[n.a] += g
+			adjs[n.b] -= g
+		case noeVrevad_opMul:
+			adjs[n.a] += g * t.nodes[n.b].val
+			adjs[n.b] += g * t.nodes[n.a].val
+		case noeVrevad_opDiv:
+			va := t.nodes[n.a].val
+			vb := t.nodes[n.b].val
+			invB := 1.0 / vb
+			adjs[n.a] += g * invB
+			adjs[n.b] -= g * va * invB * invB
+		case noeVrevad_opNeg:
+			adjs[n.a] -= g
+		case noeVrevad_opPowConst:
+			r := n.aux
+			if r == 0 {
+				continue
+			}
+			if r == 1 {
+				adjs[n.a] += g
+				continue
+			}
+			va := t.nodes[n.a].val
+			if r == 2 {
+				adjs[n.a] += g * 2.0 * va
+				continue
+			}
+			if va == 0 {
+				if r > 1 {
+					continue
+				}
+				return noeVrevad_revadErr("E_RUNTIME_DOMAIN", noestd_fmt.Sprintf("pow backward: singular derivative at 0 for exponent %g", r))
+			}
+			adjs[n.a] += g * r * noestd_math.Pow(va, r-1.0)
+		case noeVrevad_opSqrt:
+			if n.val == 0 {
+				return noeVrevad_revadErr("E_RUNTIME_DOMAIN", "sqrt backward: singular derivative at 0")
+			}
+			adjs[n.a] += g / (2.0 * n.val)
+		case noeVrevad_opSin:
+			adjs[n.a] += g * noestd_math.Cos(t.nodes[n.a].val)
+		case noeVrevad_opCos:
+			adjs[n.a] -= g * noestd_math.Sin(t.nodes[n.a].val)
+		case noeVrevad_opExp:
+			adjs[n.a] += g * n.val
+		case noeVrevad_opLn:
+			adjs[n.a] += g / t.nodes[n.a].val
+		case noeVrevad_opTanh:
+			adjs[n.a] += g * (1.0 - n.val*n.val)
+		case noeVrevad_opReLU:
+			if t.nodes[n.a].val > 0 {
+				adjs[n.a] += g
+			}
+		case noeVrevad_opSum:
+			parents := t.args[n.extra : n.extra+n.nExtra]
+			for _, p := range parents {
+				adjs[p] += g
+			}
+		case noeVrevad_opDot:
+			parents := t.args[n.extra : n.extra+n.nExtra]
+			for j := 0; j < len(parents); j += 2 {
+				pa, pb := parents[j], parents[j+1]
+				adjs[pa] += g * t.nodes[pb].val
+				adjs[pb] += g * t.nodes[pa].val
+			}
+		case noeVrevad_opNorm2:
+			parents := t.args[n.extra : n.extra+n.nExtra]
+			for _, p := range parents {
+				adjs[p] += 2.0 * g * t.nodes[p].val
+			}
+		default:
+			return noeVrevad_revadErr("E_REVAD_INVALID_OP", noestd_fmt.Sprintf("backward: unknown opcode %d", n.op))
+		}
+	}
+	return nil
+}
+
+
+func (t *noeVrevad_Tape) BackwardInto(loss noeVrevad_Var, grads []float64, gradDims []noeVdim_Vec) error {
+	n := len(t.nodes)
+	if len(grads) < n || len(gradDims) < n {
+		return noeVrevad_shapeMismatchErr("backward_into", noestd_fmt.Sprintf("len >= %d", n), noestd_fmt.Sprintf("grads=%d, gradDims=%d", len(grads), len(gradDims)))
+	}
+	for i := loss.ID + 1; i < n; i++ {
+		grads[i] = 0
+	}
+	if err := t.backwardAccum(loss, grads); err != nil {
+		return err
+	}
+	lossDim := t.nodes[loss.ID].dim
+	for i := 0; i < n; i++ {
+		gradDims[i] = lossDim.Sub(t.nodes[i].dim)
+	}
+	return nil
+}
+
+
+func (t *noeVrevad_Tape) BackwardSlice(loss noeVrevad_Var) (grads []float64, gradDims []noeVdim_Vec, err error) {
+	if err = t.checkVar("backward", loss); err != nil {
+		return nil, nil, err
+	}
+	n := len(t.nodes)
+	grads = make([]float64, n)
+	gradDims = make([]noeVdim_Vec, n)
+	if err = t.backwardAccum(loss, grads); err != nil {
+		return nil, nil, err
+	}
+	lossDim := t.nodes[loss.ID].dim
+	for i := 0; i < n; i++ {
+		gradDims[i] = lossDim.Sub(t.nodes[i].dim)
+	}
+	return grads, gradDims, nil
+}
+
+
+func (t *noeVrevad_Tape) Backward(loss noeVrevad_Var) (grads map[int]float64, gradDims map[int]noeVdim_Vec, err error) {
+	gs, gds, err := t.BackwardSlice(loss)
+	if err != nil {
+		return nil, nil, err
+	}
+	n := len(gs)
+	grads = make(map[int]float64, n)
+	gradDims = make(map[int]noeVdim_Vec, n)
+	for i := 0; i < n; i++ {
+		grads[i] = gs[i]
+		gradDims[i] = gds[i]
+	}
+	return grads, gradDims, nil
+}
+
+
+func noeVrevad_normalizeDims(x []float64, dims []noeVdim_Vec) ([]noeVdim_Vec, error) {
+	if dims == nil {
+		return make([]noeVdim_Vec, len(x)), nil
+	}
+	if len(dims) != len(x) {
+		return nil, noeVrevad_shapeMismatchErr("revad", noestd_fmt.Sprintf("[%d]", len(x)), noestd_fmt.Sprintf("[%d]", len(dims)))
+	}
+	return dims, nil
+}
+
+
+func noeVrevad_RevGrad(fn func(*noeVrevad_Tape, []noeVrevad_Var) (noeVrevad_Var, error), x []float64, dims []noeVdim_Vec) (val float64, grad []float64, gradDims []noeVdim_Vec, err error) {
+	d, err := noeVrevad_normalizeDims(x, dims)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	t := noeVrevad_NewTapeCap(len(x)*4 + 16)
+	vars := make([]noeVrevad_Var, len(x))
+	for i := range x {
+		vars[i] = t.Param(x[i], d[i])
+	}
+	loss, err := fn(t, vars)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	if err := t.checkVar("rev_grad", loss); err != nil {
+		return 0, nil, nil, err
+	}
+	allGrads, allDims, err := t.BackwardSlice(loss)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	grad = make([]float64, len(x))
+	gradDims = make([]noeVdim_Vec, len(x))
+	for i, v := range vars {
+		grad[i] = allGrads[v.ID]
+		gradDims[i] = allDims[v.ID]
+	}
+	return t.nodes[loss.ID].val, grad, gradDims, nil
+}
+
+
+type noeVrevad_TapeTensor struct {
+	Shape   []int
+	Strides []int
+	Vars    []noeVrevad_Var
+	Dim     noeVdim_Vec
+}
+
+
+func noeVrevad_rowMajorStrides(shape []int) []int {
+	if len(shape) == 0 {
+		return nil
+	}
+	strides := make([]int, len(shape))
+	s := 1
+	for i := len(shape) - 1; i >= 0; i-- {
+		strides[i] = s
+		s *= shape[i]
+	}
+	return strides
+}
+
+
+func noeVrevad_shapeSize(shape []int) (int, error) {
+	if len(shape) == 0 {
+		return 0, noeVrevad_shapeMismatchErr("tensor", "non-empty shape", "[]")
+	}
+	n := 1
+	for _, s := range shape {
+		if s < 0 {
+			return 0, noeVrevad_shapeMismatchErr("tensor", "non-negative dims", noestd_fmt.Sprintf("%v", shape))
+		}
+		n *= s
+	}
+	return n, nil
+}
+
+
+func noeVrevad_sameShape(a, b []int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+
+func noeVrevad_validateTensor(op string, x *noeVtensor_Tensor) error {
+	if x == nil {
+		return noeVrevad_shapeMismatchErr(op, "non-nil tensor", "nil")
+	}
+	n, err := noeVrevad_shapeSize(x.Shape)
+	if err != nil {
+		return err
+	}
+	if len(x.Data) != n {
+		return noeVrevad_shapeMismatchErr(op, noestd_fmt.Sprintf("%d elements for shape %v", n, x.Shape), noestd_fmt.Sprintf("%d elements", len(x.Data)))
+	}
+	if len(x.Dims) != 0 && len(x.Dims) != n {
+		return noeVrevad_shapeMismatchErr(op, noestd_fmt.Sprintf("%d dims", n), noestd_fmt.Sprintf("%d dims", len(x.Dims)))
+	}
+	return nil
+}
+
+
+func noeVrevad_tensorElemDim(x *noeVtensor_Tensor, idx int) noeVdim_Vec {
+	if len(x.Dims) == len(x.Data) && idx < len(x.Dims) {
+		return x.Dims[idx].Canonical()
+	}
+	return x.Dim.Canonical()
+}
+
+
+func (t *noeVrevad_Tape) recordTensor(op string, x *noeVtensor_Tensor, isParam bool) (*noeVrevad_TapeTensor, error) {
+	if err := noeVrevad_validateTensor(op, x); err != nil {
+		return nil, err
+	}
+	shape := make([]int, len(x.Shape))
+	copy(shape, x.Shape)
+	vars := make([]noeVrevad_Var, len(x.Data))
+	for i, v := range x.Data {
+		d := noeVrevad_tensorElemDim(x, i)
+		if isParam {
+			vars[i] = t.Param(v, d)
+		} else {
+			vars[i] = t.Const(v, d)
+		}
+	}
+	return &noeVrevad_TapeTensor{
+		Shape:   shape,
+		Strides: noeVrevad_rowMajorStrides(shape),
+		Vars:    vars,
+		Dim:     x.Dim.Canonical(),
+	}, nil
+}
+
+
+func (t *noeVrevad_Tape) ParamTensor(x *noeVtensor_Tensor) (*noeVrevad_TapeTensor, error) {
+	return t.recordTensor("param_tensor", x, true)
+}
+
+
+func (t *noeVrevad_Tape) ConstTensor(x *noeVtensor_Tensor) (*noeVrevad_TapeTensor, error) {
+	return t.recordTensor("const_tensor", x, false)
+}
+
+
+func (t *noeVrevad_Tape) TensorAdd(a, b *noeVrevad_TapeTensor) (*noeVrevad_TapeTensor, error) {
+	if a == nil || b == nil {
+		return nil, noeVrevad_shapeMismatchErr("tensor_add", "non-nil tensors", "nil")
+	}
+	if !noeVrevad_sameShape(a.Shape, b.Shape) {
+		return nil, noeVrevad_shapeMismatchErr("tensor_add", noestd_fmt.Sprintf("%v", a.Shape), noestd_fmt.Sprintf("%v", b.Shape))
+	}
+	vars := make([]noeVrevad_Var, len(a.Vars))
+	for i := range a.Vars {
+		v, err := t.Add(a.Vars[i], b.Vars[i])
+		if err != nil {
+			return nil, err
+		}
+		vars[i] = v
+	}
+	shape := append([]int(nil), a.Shape...)
+	return &noeVrevad_TapeTensor{Shape: shape, Strides: noeVrevad_rowMajorStrides(shape), Vars: vars, Dim: a.Dim}, nil
+}
+
+
+func (t *noeVrevad_Tape) TensorSub(a, b *noeVrevad_TapeTensor) (*noeVrevad_TapeTensor, error) {
+	if a == nil || b == nil {
+		return nil, noeVrevad_shapeMismatchErr("tensor_sub", "non-nil tensors", "nil")
+	}
+	if !noeVrevad_sameShape(a.Shape, b.Shape) {
+		return nil, noeVrevad_shapeMismatchErr("tensor_sub", noestd_fmt.Sprintf("%v", a.Shape), noestd_fmt.Sprintf("%v", b.Shape))
+	}
+	vars := make([]noeVrevad_Var, len(a.Vars))
+	for i := range a.Vars {
+		v, err := t.Sub(a.Vars[i], b.Vars[i])
+		if err != nil {
+			return nil, err
+		}
+		vars[i] = v
+	}
+	shape := append([]int(nil), a.Shape...)
+	return &noeVrevad_TapeTensor{Shape: shape, Strides: noeVrevad_rowMajorStrides(shape), Vars: vars, Dim: a.Dim}, nil
+}
+
+
+func (t *noeVrevad_Tape) TensorMul(a, b *noeVrevad_TapeTensor) (*noeVrevad_TapeTensor, error) {
+	if a == nil || b == nil {
+		return nil, noeVrevad_shapeMismatchErr("tensor_mul", "non-nil tensors", "nil")
+	}
+	if !noeVrevad_sameShape(a.Shape, b.Shape) {
+		return nil, noeVrevad_shapeMismatchErr("tensor_mul", noestd_fmt.Sprintf("%v", a.Shape), noestd_fmt.Sprintf("%v", b.Shape))
+	}
+	vars := make([]noeVrevad_Var, len(a.Vars))
+	for i := range a.Vars {
+		v, err := t.Mul(a.Vars[i], b.Vars[i])
+		if err != nil {
+			return nil, err
+		}
+		vars[i] = v
+	}
+	shape := append([]int(nil), a.Shape...)
+	return &noeVrevad_TapeTensor{Shape: shape, Strides: noeVrevad_rowMajorStrides(shape), Vars: vars, Dim: a.Dim.Add(b.Dim)}, nil
+}
+
+
+func (t *noeVrevad_Tape) TensorMatMul(a, b *noeVrevad_TapeTensor) (*noeVrevad_TapeTensor, error) {
+	if a == nil || b == nil {
+		return nil, noeVrevad_shapeMismatchErr("matmul", "non-nil 2D tensors", "nil")
+	}
+	if len(a.Shape) != 2 || len(b.Shape) != 2 {
+		return nil, noeVrevad_shapeMismatchErr("matmul", "2D matrices", noestd_fmt.Sprintf("%v @ %v", a.Shape, b.Shape))
+	}
+	m, k1 := a.Shape[0], a.Shape[1]
+	k2, n := b.Shape[0], b.Shape[1]
+	if k1 != k2 {
+		return nil, noeVrevad_shapeMismatchErr("matmul", noestd_fmt.Sprintf("[%d, %d] @ [%d, _]", m, k1, k1), noestd_fmt.Sprintf("[%d, %d] @ [%d, %d]", m, k1, k2, n))
+	}
+	outShape := []int{m, n}
+	vars := make([]noeVrevad_Var, m*n)
+	col := make([]noeVrevad_Var, k1)
+	for i := 0; i < m; i++ {
+		row := a.Vars[i*k1 : (i+1)*k1]
+		for j := 0; j < n; j++ {
+			for p := 0; p < k1; p++ {
+				col[p] = b.Vars[p*n+j]
+			}
+			v, err := t.Dot(row, col)
+			if err != nil {
+				return nil, err
+			}
+			vars[i*n+j] = v
+		}
+	}
+	return &noeVrevad_TapeTensor{
+		Shape:   outShape,
+		Strides: noeVrevad_rowMajorStrides(outShape),
+		Vars:    vars,
+		Dim:     a.Dim.Add(b.Dim),
+	}, nil
+}
+
+
+func (t *noeVrevad_Tape) TensorSum(a *noeVrevad_TapeTensor) (noeVrevad_Var, error) {
+	if a == nil {
+		return noeVrevad_Var{}, noeVrevad_shapeMismatchErr("tensor_sum", "non-nil tensor", "nil")
+	}
+	return t.Sum(a.Vars)
+}
+
+
+func (t *noeVrevad_Tape) TensorNorm2(a *noeVrevad_TapeTensor) (noeVrevad_Var, error) {
+	if a == nil {
+		return noeVrevad_Var{}, noeVrevad_shapeMismatchErr("tensor_norm2", "non-nil tensor", "nil")
+	}
+	return t.Norm2(a.Vars)
+}
+

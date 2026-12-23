@@ -1,0 +1,377 @@
+//noe:import noestd_fmt fmt
+//noe:import noestd_big math/big
+//noe:import noestd_sort sort
+//noe:import noestd_strings strings
+//noe:deps 
+
+const (
+	noeVdim_L = iota
+	noeVdim_M
+	noeVdim_T
+	noeVdim_I
+	noeVdim_Theta
+	noeVdim_N
+	noeVdim_J
+	noeVdim_NumSI = 7
+)
+
+
+type noeVdim_CustomDim struct {
+	ID  uint16
+	Exp *noestd_big.Rat
+}
+
+
+type noeVdim_Vec struct {
+	SI     [noeVdim_NumSI]*noestd_big.Rat
+	Custom []noeVdim_CustomDim
+}
+
+
+var noeVdim_siNames = [noeVdim_NumSI]string{
+	noeVdim_L:     "L",
+	noeVdim_M:     "M",
+	noeVdim_T:     "T",
+	noeVdim_I:     "I",
+	noeVdim_Theta: "Theta",
+	noeVdim_N:     "N",
+	noeVdim_J:     "J",
+}
+
+
+var noeVdim_siPrintOrder = [noeVdim_NumSI]int{noeVdim_M, noeVdim_L, noeVdim_T, noeVdim_I, noeVdim_Theta, noeVdim_N, noeVdim_J}
+
+
+func noeVdim_cloneRat(r *noestd_big.Rat) *noestd_big.Rat {
+	if r == nil || r.Sign() == 0 {
+		return nil
+	}
+	return new(noestd_big.Rat).Set(r)
+}
+
+
+func noeVdim_ratZero(r *noestd_big.Rat) bool {
+	return r == nil || r.Sign() == 0
+}
+
+
+func noeVdim_ratEqual(a, b *noestd_big.Rat) bool {
+	za := noeVdim_ratZero(a)
+	zb := noeVdim_ratZero(b)
+	if za && zb {
+		return true
+	}
+	if za != zb {
+		return false
+	}
+	return a.Cmp(b) == 0
+}
+
+
+func noeVdim_ratAdd(a, b *noestd_big.Rat) *noestd_big.Rat {
+	if noeVdim_ratZero(a) {
+		return noeVdim_cloneRat(b)
+	}
+	if noeVdim_ratZero(b) {
+		return noeVdim_cloneRat(a)
+	}
+	res := new(noestd_big.Rat).Add(a, b)
+	if res.Sign() == 0 {
+		return nil
+	}
+	return res
+}
+
+
+func noeVdim_ratSub(a, b *noestd_big.Rat) *noestd_big.Rat {
+	if noeVdim_ratZero(a) {
+		return noeVdim_ratNeg(b)
+	}
+	if noeVdim_ratZero(b) {
+		return noeVdim_cloneRat(a)
+	}
+	res := new(noestd_big.Rat).Sub(a, b)
+	if res.Sign() == 0 {
+		return nil
+	}
+	return res
+}
+
+
+func noeVdim_ratScale(a, s *noestd_big.Rat) *noestd_big.Rat {
+	if noeVdim_ratZero(a) || noeVdim_ratZero(s) {
+		return nil
+	}
+	res := new(noestd_big.Rat).Mul(a, s)
+	if res.Sign() == 0 {
+		return nil
+	}
+	return res
+}
+
+
+func noeVdim_ratNeg(a *noestd_big.Rat) *noestd_big.Rat {
+	if noeVdim_ratZero(a) {
+		return nil
+	}
+	return new(noestd_big.Rat).Neg(a)
+}
+
+
+func noeVdim_formatSignedRat(r *noestd_big.Rat) string {
+	if r.Sign() > 0 {
+		return "+" + r.RatString()
+	}
+	return r.RatString()
+}
+
+
+func noeVdim_Dimensionless() noeVdim_Vec {
+	return noeVdim_Vec{}
+}
+
+
+func (v noeVdim_Vec) Canonical() noeVdim_Vec {
+	var out noeVdim_Vec
+	for i := 0; i < noeVdim_NumSI; i++ {
+		out.SI[i] = noeVdim_cloneRat(v.SI[i])
+	}
+	if len(v.Custom) == 0 {
+		return out
+	}
+	merged := make(map[uint16]*noestd_big.Rat, len(v.Custom))
+	for _, c := range v.Custom {
+		if noeVdim_ratZero(c.Exp) {
+			continue
+		}
+		if cur, ok := merged[c.ID]; ok {
+			sum := noeVdim_ratAdd(cur, c.Exp)
+			if sum == nil {
+				delete(merged, c.ID)
+			} else {
+				merged[c.ID] = sum
+			}
+		} else {
+			merged[c.ID] = noeVdim_cloneRat(c.Exp)
+		}
+	}
+	if len(merged) == 0 {
+		return out
+	}
+	ids := make([]uint16, 0, len(merged))
+	for id := range merged {
+		ids = append(ids, id)
+	}
+	noestd_sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	out.Custom = make([]noeVdim_CustomDim, len(ids))
+	for i, id := range ids {
+		out.Custom[i] = noeVdim_CustomDim{ID: id, Exp: merged[id]}
+	}
+	return out
+}
+
+
+func (v noeVdim_Vec) IsDimensionless() bool {
+	c := v.Canonical()
+	for i := 0; i < noeVdim_NumSI; i++ {
+		if c.SI[i] != nil {
+			return false
+		}
+	}
+	return len(c.Custom) == 0
+}
+
+
+func (v noeVdim_Vec) Equal(o noeVdim_Vec) bool {
+	a := v.Canonical()
+	b := o.Canonical()
+	for i := 0; i < noeVdim_NumSI; i++ {
+		if !noeVdim_ratEqual(a.SI[i], b.SI[i]) {
+			return false
+		}
+	}
+	if len(a.Custom) != len(b.Custom) {
+		return false
+	}
+	for i := range a.Custom {
+		if a.Custom[i].ID != b.Custom[i].ID || !noeVdim_ratEqual(a.Custom[i].Exp, b.Custom[i].Exp) {
+			return false
+		}
+	}
+	return true
+}
+
+
+func (v noeVdim_Vec) Add(o noeVdim_Vec) noeVdim_Vec {
+	a := v.Canonical()
+	b := o.Canonical()
+	var out noeVdim_Vec
+	for i := 0; i < noeVdim_NumSI; i++ {
+		out.SI[i] = noeVdim_ratAdd(a.SI[i], b.SI[i])
+	}
+	out.Custom = noeVdim_mergeCustom(a.Custom, b.Custom, false)
+	return out
+}
+
+
+func (v noeVdim_Vec) Sub(o noeVdim_Vec) noeVdim_Vec {
+	a := v.Canonical()
+	b := o.Canonical()
+	var out noeVdim_Vec
+	for i := 0; i < noeVdim_NumSI; i++ {
+		out.SI[i] = noeVdim_ratSub(a.SI[i], b.SI[i])
+	}
+	out.Custom = noeVdim_mergeCustom(a.Custom, b.Custom, true)
+	return out
+}
+
+
+func noeVdim_mergeCustom(a, b []noeVdim_CustomDim, sub bool) []noeVdim_CustomDim {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	out := make([]noeVdim_CustomDim, 0, len(a)+len(b))
+	i, j := 0, 0
+	for i < len(a) && j < len(b) {
+		switch {
+		case a[i].ID < b[j].ID:
+			out = append(out, noeVdim_CustomDim{ID: a[i].ID, Exp: noeVdim_cloneRat(a[i].Exp)})
+			i++
+		case a[i].ID > b[j].ID:
+			var exp *noestd_big.Rat
+			if sub {
+				exp = noeVdim_ratNeg(b[j].Exp)
+			} else {
+				exp = noeVdim_cloneRat(b[j].Exp)
+			}
+			out = append(out, noeVdim_CustomDim{ID: b[j].ID, Exp: exp})
+			j++
+		default:
+			var exp *noestd_big.Rat
+			if sub {
+				exp = noeVdim_ratSub(a[i].Exp, b[j].Exp)
+			} else {
+				exp = noeVdim_ratAdd(a[i].Exp, b[j].Exp)
+			}
+			if exp != nil {
+				out = append(out, noeVdim_CustomDim{ID: a[i].ID, Exp: exp})
+			}
+			i++
+			j++
+		}
+	}
+	for ; i < len(a); i++ {
+		out = append(out, noeVdim_CustomDim{ID: a[i].ID, Exp: noeVdim_cloneRat(a[i].Exp)})
+	}
+	for ; j < len(b); j++ {
+		var exp *noestd_big.Rat
+		if sub {
+			exp = noeVdim_ratNeg(b[j].Exp)
+		} else {
+			exp = noeVdim_cloneRat(b[j].Exp)
+		}
+		out = append(out, noeVdim_CustomDim{ID: b[j].ID, Exp: exp})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+
+func (v noeVdim_Vec) Scale(r *noestd_big.Rat) noeVdim_Vec {
+	if noeVdim_ratZero(r) {
+		return noeVdim_Vec{}
+	}
+	c := v.Canonical()
+	var out noeVdim_Vec
+	for i := 0; i < noeVdim_NumSI; i++ {
+		out.SI[i] = noeVdim_ratScale(c.SI[i], r)
+	}
+	if len(c.Custom) > 0 {
+		out.Custom = make([]noeVdim_CustomDim, 0, len(c.Custom))
+		for _, cd := range c.Custom {
+			if e := noeVdim_ratScale(cd.Exp, r); e != nil {
+				out.Custom = append(out.Custom, noeVdim_CustomDim{ID: cd.ID, Exp: e})
+			}
+		}
+		if len(out.Custom) == 0 {
+			out.Custom = nil
+		}
+	}
+	return out
+}
+
+
+func (v noeVdim_Vec) Neg() noeVdim_Vec {
+	c := v.Canonical()
+	var out noeVdim_Vec
+	for i := 0; i < noeVdim_NumSI; i++ {
+		out.SI[i] = noeVdim_ratNeg(c.SI[i])
+	}
+	if len(c.Custom) > 0 {
+		out.Custom = make([]noeVdim_CustomDim, len(c.Custom))
+		for i, cd := range c.Custom {
+			out.Custom[i] = noeVdim_CustomDim{ID: cd.ID, Exp: noeVdim_ratNeg(cd.Exp)}
+		}
+	}
+	return out
+}
+
+
+func (v noeVdim_Vec) Diff(o noeVdim_Vec) map[string]string {
+	return v.DiffWithNames(o, nil)
+}
+
+
+func (v noeVdim_Vec) DiffWithNames(o noeVdim_Vec, customNames map[uint16]string) map[string]string {
+	d := v.Sub(o)
+	var out map[string]string
+	for _, idx := range noeVdim_siPrintOrder {
+		if d.SI[idx] != nil {
+			if out == nil {
+				out = make(map[string]string)
+			}
+			out[noeVdim_siNames[idx]] = noeVdim_formatSignedRat(d.SI[idx])
+		}
+	}
+	for _, cd := range d.Custom {
+		if out == nil {
+			out = make(map[string]string)
+		}
+		name, ok := customNames[cd.ID]
+		if !ok || name == "" {
+			name = noestd_fmt.Sprintf("custom#%d", cd.ID)
+		}
+		out[name] = noeVdim_formatSignedRat(cd.Exp)
+	}
+	return out
+}
+
+
+func (v noeVdim_Vec) String() string {
+	return v.StringWithNames(nil)
+}
+
+
+func (v noeVdim_Vec) StringWithNames(customNames map[uint16]string) string {
+	c := v.Canonical()
+	var parts []string
+	for _, idx := range noeVdim_siPrintOrder {
+		if c.SI[idx] != nil {
+			parts = append(parts, noestd_fmt.Sprintf("%s^%s", noeVdim_siNames[idx], c.SI[idx].RatString()))
+		}
+	}
+	for _, cd := range c.Custom {
+		name, ok := customNames[cd.ID]
+		if !ok || name == "" {
+			name = noestd_fmt.Sprintf("custom#%d", cd.ID)
+		}
+		parts = append(parts, noestd_fmt.Sprintf("%s^%s", name, cd.Exp.RatString()))
+	}
+	if len(parts) == 0 {
+		return "1"
+	}
+	return noestd_strings.Join(parts, " ")
+}
+

@@ -1,0 +1,168 @@
+//noe:when noeOdeEnclose
+// noeSymToV converts the runtime's symbolic expression into the vendored sym.Expr.
+func noeSymToV(s *noeSym) noeVsym_Expr {
+	switch s.kind {
+	case noeSymNum:
+		return noeVsym_ConstRat(s.num)
+	case noeSymVarK:
+		return noeVsym_Var(s.name)
+	case noeSymAddK:
+		return noeVsym_Add(noeSymToV(s.l), noeSymToV(s.r))
+	case noeSymSubK:
+		return noeVsym_Sub(noeSymToV(s.l), noeSymToV(s.r))
+	case noeSymMulK:
+		return noeVsym_Mul(noeSymToV(s.l), noeSymToV(s.r))
+	case noeSymDivK:
+		return noeVsym_Div(noeSymToV(s.l), noeSymToV(s.r))
+	case noeSymPowK:
+		return noeVsym_Pow(noeSymToV(s.l), noeVsym_ConstBigInt(noebig.NewInt(s.exp)))
+	case noeSymNegK:
+		return noeVsym_Neg(noeSymToV(s.l))
+	case noeSymSqrtK:
+		return noeVsym_Call("sqrt", noeSymToV(s.l))
+	}
+	noeFail("E_TYPE_MISMATCH", "unsupported symbolic expression in ode_enclose")
+	return nil
+}
+
+func noeSpecSymVarNames(v any) []string {
+	items := noeSpecList(v, "ode_enclose")
+	out := make([]string, len(items))
+	for i, it := range items {
+		if s, ok := it.(*noeSym); ok && s.kind == noeSymVarK {
+			out[i] = s.name
+		} else if str, ok := it.(string); ok {
+			out[i] = str
+		} else {
+			noeFail("E_TYPE_MISMATCH", "ode_enclose() expects List[Sym|String]")
+		}
+	}
+	return out
+}
+
+func noeOdeEnclose(spec noeSpec) noeOdeRec {
+	const fn = "ode_enclose"
+	rhsVal, ok := spec["rhs"]
+	if !ok {
+		noeFail("E_RUNTIME_DOMAIN", "ode_enclose() requires rhs: List[Sym]")
+	}
+	var rhs []noeVsym_Expr
+	for _, it := range noeSpecList(rhsVal, fn) {
+		switch x := it.(type) {
+		case *noeSym:
+			rhs = append(rhs, noeSymToV(x))
+		case int64:
+			rhs = append(rhs, noeVsym_ConstBigInt(noebig.NewInt(x)))
+		case *noebig.Rat:
+			rhs = append(rhs, noeVsym_ConstRat(x))
+		default:
+			noeFail("E_TYPE_MISMATCH", "ode_enclose() rhs must be List[Sym]")
+		}
+	}
+	varsVal, ok := spec["vars"]
+	if !ok {
+		noeFail("E_RUNTIME_DOMAIN", "ode_enclose() requires vars: List[Sym|String]")
+	}
+	vars := noeSpecSymVarNames(varsVal)
+	tVar := "t"
+	if tv, ok := spec["t_var"]; ok {
+		tVar = noeDispX(tv)
+	}
+	prec := uint(128)
+	if pv, ok := spec["prec"]; ok {
+		if p64 := noeSpecInt(pv, fn); p64 >= 53 {
+			prec = uint(p64)
+		}
+	}
+	t0 := noeVnum_NewIntervalFromInt(noeVnum_NewInt(0), prec)
+	if t0v, ok := spec["t0"]; ok {
+		t0 = noeSpecToInterval(t0v, prec)
+	}
+	y0List, ok := spec["y0"]
+	if !ok {
+		noeFail("E_TYPE_MISMATCH", "ode_enclose() requires y0: List[Interval|Rat|Int]")
+	}
+	y0Items := noeSpecList(y0List, fn)
+	y0 := make([]*noeVnum_Interval, len(y0Items))
+	for i, it := range y0Items {
+		y0[i] = noeSpecToInterval(it, prec)
+	}
+	dtVal, ok := spec["dt"]
+	if !ok {
+		noeFail("E_RUNTIME_DOMAIN", "ode_enclose() requires dt: Rat|Int")
+	}
+	dt, ok := noeSpecRat(dtVal)
+	if !ok {
+		noeFail("E_TYPE_MISMATCH", "ode_enclose() dt must be exact Rat or Int")
+	}
+	steps := int64(1)
+	if sv, ok := spec["steps"]; ok {
+		steps = noeSpecInt(sv, fn)
+	}
+	order := 6
+	if ov, ok := spec["order"]; ok {
+		order = int(noeSpecInt(ov, fn))
+	}
+	cfg := noeVode_Config{
+		RHS:      rhs,
+		Vars:     vars,
+		TimeVar:  tVar,
+		T0:       t0,
+		Y0:       y0,
+		StepSize: noeVnum_NewRatFromBig(dt),
+		Steps:    int(steps),
+		Order:    order,
+		Prec:     prec,
+	}
+	res, err := noeVode_Enclose(cfg)
+	if err != nil {
+		noeFail("E_RUNTIME_DOMAIN", err.Error())
+	}
+	last := res.Steps[len(res.Steps)-1]
+	yEnd := make([]noeIv, len(last.YOut))
+	widths := make([]float64, len(last.YOut))
+	for i, iv := range last.YOut {
+		yEnd[i] = noeIvFromNum(iv)
+		widths[i] = iv.Width()
+	}
+	rhsStrs := make([]string, len(rhs))
+	for i, ex := range rhs {
+		rhsStrs[i] = ex.String()
+	}
+	evSteps := make([]noeVkernel_OdeStepEvidence, len(res.Steps))
+	for i, st := range res.Steps {
+		yin := make([][2]string, len(st.YIn))
+		yhull := make([][2]string, len(st.YHull))
+		yout := make([][2]string, len(st.YOut))
+		for j := range st.YIn {
+			yin[j] = noeIvRatPair(st.YIn[j])
+			yhull[j] = noeIvRatPair(st.YHull[j])
+			yout[j] = noeIvRatPair(st.YOut[j])
+		}
+		evSteps[i] = noeVkernel_OdeStepEvidence{
+			T0:    noeIvRatPair(st.T0),
+			T1:    noeIvRatPair(st.T1),
+			YIn:   yin,
+			YHull: yhull,
+			YOut:  yout,
+			Order: st.Order,
+		}
+	}
+	status := noeVkernel_StatusCertified
+	ev := noeVkernel_OdeEnclosureEvidence{TVar: tVar, Vars: vars, RHS: rhsStrs, Steps: evSteps, Prec: prec}
+	obl := noeKNewObl("ode", status, noeVkernel_RuleOdeEnclosure, "certified ODE interval enclosure", ev)
+	if verr := noeVkernel_VerifyObligation(&obl); verr != nil {
+		status = noeVkernel_StatusUnknown
+		obl.Status = noeVkernel_StatusUnknown
+		obl.Rule = noeVkernel_RuleRuntimeCheck
+	}
+	return noeOdeRec{
+		status:   noeStatus(status),
+		verified: res.Verified && status == noeVkernel_StatusCertified,
+		steps:    int64(len(res.Steps)),
+		t_end:    noeIvFromNum(last.T1),
+		y_end:    yEnd,
+		widths:   widths,
+		cert:     noeKCertOf(obl),
+	}
+}

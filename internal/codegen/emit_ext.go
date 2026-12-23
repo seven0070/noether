@@ -429,68 +429,7 @@ func (g *gen) callUntypedFn(name string, fd *ast.FnDecl, x *ast.CallExpr) ev {
 		}
 		keyParts[i] = paramTys[i].String()
 	}
-	key := name + "(" + strings.Join(keyParts, ",") + ")"
-	ms, ok := g.monos[key]
-	if !ok {
-		goName := mangle(name) + fmt.Sprintf("_m%d", len(g.monoOrder)+1)
-		for g.pkg[goName] {
-			goName += "_"
-		}
-		g.pkg[goName] = true
-		retTy := tNone
-		if fd.ReturnType != nil {
-			retTy = g.tyOf(fd.ReturnType)
-		}
-		ms = &monoSpec{fd: fd, goName: goName, params: paramTys, ret: retTy}
-		g.monos[key] = ms
-		g.monoOrder = append(g.monoOrder, key)
-
-		oldInFn, oldFnRet, oldUsed, oldScopes := g.inFn, g.fnRet, g.used, g.scopes
-		g.inFn = true
-		g.fnRet = retTy
-		g.used = map[string]bool{}
-		for k := range g.pkg {
-			g.used[k] = true
-		}
-		g.scopes = []map[string]*sym{g.scopes[0], {}}
-		var paramDecls []string
-		for i, p := range fd.Params {
-			s := g.declare(p.Name, paramTys[i])
-			paramDecls = append(paramDecls, s.goName+" "+paramTys[i].goType(g))
-		}
-		var bodyCode string
-		if retTy.k != kNone {
-			bodyCode = g.capture(func() { g.block(fd.Body, &target{kind: tgRet}) })
-		} else {
-			retName := g.tmp()
-			tg := &target{kind: tgAssign, name: retName}
-			bodyCode = g.capture(func() {
-				g.block(fd.Body, tg)
-			})
-			if tg.rt.k != kNone && tg.rt.k != kUnit {
-				ms.ret = tg.rt
-				bodyCode = fmt.Sprintf("var %s %s\n%sreturn %s\n", retName, ms.ret.goType(g), bodyCode, retName)
-			} else if g.fnRet.k != kNone && g.fnRet.k != kUnit {
-				ms.ret = g.fnRet
-				bodyCode = bodyCode + fmt.Sprintf("panic(\"noether: function %s ended without a value\")\n", name)
-			} else {
-				ms.ret = tUnit
-			}
-		}
-		g.inFn, g.fnRet, g.used, g.scopes = oldInFn, oldFnRet, oldUsed, oldScopes
-
-		retSig := ""
-		if ms.ret.k != kUnit {
-			retSig = " " + ms.ret.goType(g)
-		}
-		var fnBuf strings.Builder
-		fmt.Fprintf(&fnBuf, "func %s(%s)%s {\n%s", ms.goName, strings.Join(paramDecls, ", "), retSig, bodyCode)
-		if ms.ret.k != kUnit && retTy.k != kNone {
-			fmt.Fprintf(&fnBuf, "panic(\"noether: function %s ended without a value\")\n", name)
-		}
-		fnBuf.WriteString("}\n\n")
-		g.monoCode.WriteString(fnBuf.String())
-	}
+	ms := g.instantiateMono(name, fd, paramTys)
 	parts := make([]string, len(evs))
 	for i, a := range evs {
 		parts[i] = a.s
@@ -593,7 +532,7 @@ func (g *gen) ensureBuiltinRec(name string, fields []recField) ty {
 // ---- Extended builtins (HOFs, ilog2, Collatz, Prime, verify_cert) ----
 
 func (g *gen) callExt(x *ast.CallExpr, name string, args func(func(int, []ev) ty) []ev, hint ty) (ev, bool) {
-	if v, ok := g.callV2(x, name); ok {
+	if v, ok := g.callV2(x, name, args); ok {
 		return v, true
 	}
 	if v, ok := g.callSym(x, name, args); ok {
@@ -923,3 +862,75 @@ func (g *gen) callExt(x *ast.CallExpr, name string, args func(func(int, []ev) ty
 }
 
 var _ = math.MaxInt64
+
+// instantiateMono returns (emitting it on first use) the monomorphic instance of an untyped function
+// for the given parameter types.
+func (g *gen) instantiateMono(name string, fd *ast.FnDecl, paramTys []ty) *monoSpec {
+	keyParts := make([]string, len(paramTys))
+	for i, pt := range paramTys {
+		keyParts[i] = pt.String()
+	}
+	key := name + "(" + strings.Join(keyParts, ",") + ")"
+	ms, ok := g.monos[key]
+	if !ok {
+		goName := mangle(name) + fmt.Sprintf("_m%d", len(g.monoOrder)+1)
+		for g.pkg[goName] {
+			goName += "_"
+		}
+		g.pkg[goName] = true
+		retTy := tNone
+		if fd.ReturnType != nil {
+			retTy = g.tyOf(fd.ReturnType)
+		}
+		ms = &monoSpec{fd: fd, goName: goName, params: paramTys, ret: retTy}
+		g.monos[key] = ms
+		g.monoOrder = append(g.monoOrder, key)
+
+		oldInFn, oldFnRet, oldUsed, oldScopes := g.inFn, g.fnRet, g.used, g.scopes
+		g.inFn = true
+		g.fnRet = retTy
+		g.used = map[string]bool{}
+		for k := range g.pkg {
+			g.used[k] = true
+		}
+		g.scopes = []map[string]*sym{g.scopes[0], {}}
+		var paramDecls []string
+		for i, p := range fd.Params {
+			s := g.declare(p.Name, paramTys[i])
+			paramDecls = append(paramDecls, s.goName+" "+paramTys[i].goType(g))
+		}
+		var bodyCode string
+		if retTy.k != kNone {
+			bodyCode = g.capture(func() { g.block(fd.Body, &target{kind: tgRet}) })
+		} else {
+			retName := g.tmp()
+			tg := &target{kind: tgAssign, name: retName}
+			bodyCode = g.capture(func() {
+				g.block(fd.Body, tg)
+			})
+			if tg.rt.k != kNone && tg.rt.k != kUnit {
+				ms.ret = tg.rt
+				bodyCode = fmt.Sprintf("var %s %s\n%sreturn %s\n", retName, ms.ret.goType(g), bodyCode, retName)
+			} else if g.fnRet.k != kNone && g.fnRet.k != kUnit {
+				ms.ret = g.fnRet
+				bodyCode = bodyCode + fmt.Sprintf("panic(\"noether: function %s ended without a value\")\n", name)
+			} else {
+				ms.ret = tUnit
+			}
+		}
+		g.inFn, g.fnRet, g.used, g.scopes = oldInFn, oldFnRet, oldUsed, oldScopes
+
+		retSig := ""
+		if ms.ret.k != kUnit {
+			retSig = " " + ms.ret.goType(g)
+		}
+		var fnBuf strings.Builder
+		fmt.Fprintf(&fnBuf, "func %s(%s)%s {\n%s", ms.goName, strings.Join(paramDecls, ", "), retSig, bodyCode)
+		if ms.ret.k != kUnit && retTy.k != kNone {
+			fmt.Fprintf(&fnBuf, "panic(\"noether: function %s ended without a value\")\n", name)
+		}
+		fnBuf.WriteString("}\n\n")
+		g.monoCode.WriteString(fnBuf.String())
+	}
+	return ms
+}

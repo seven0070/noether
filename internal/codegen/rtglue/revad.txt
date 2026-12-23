@@ -1,0 +1,100 @@
+//noe:when noeTape noeRevGrad noeDual
+// ---- reverse-mode AD / forward Dual / ODE enclosure / SVG plots (ports of the interpreter builtins) ----
+
+type noeTape struct {
+	tp *noeVrevad_Tape
+	v  noeVrevad_Var
+}
+
+func noeTpErr(v noeVrevad_Var, err error) noeVrevad_Var {
+	if err != nil {
+		noeFail("E_RUNTIME_DOMAIN", err.Error())
+	}
+	return v
+}
+
+func noeTpLift(ref noeTape, f float64) noeTape {
+	return noeTape{ref.tp, ref.tp.Const(f, noeVdim_Dimensionless())}
+}
+
+func noeTpOp(op string, a, b noeTape) noeTape {
+	if a.tp != b.tp {
+		noeFail("E_REVAD_INVALID_VAR", "cannot mix RevAD variables from different tapes")
+	}
+	var v noeVrevad_Var
+	var err error
+	switch op {
+	case "+":
+		v, err = a.tp.Add(a.v, b.v)
+	case "-":
+		v, err = a.tp.Sub(a.v, b.v)
+	case "*":
+		v, err = a.tp.Mul(a.v, b.v)
+	case "/":
+		v, err = a.tp.Div(a.v, b.v)
+	default:
+		noeFail("E_TYPE_MISMATCH", "operator "+op+" not supported on TapeVar")
+	}
+	return noeTape{a.tp, noeTpErr(v, err)}
+}
+
+func noeTpNeg(a noeTape) noeTape {
+	v, err := a.tp.Neg(a.v)
+	return noeTape{a.tp, noeTpErr(v, err)}
+}
+
+func noeTpPow(a noeTape, e float64) noeTape {
+	v, err := a.tp.PowConst(a.v, e)
+	return noeTape{a.tp, noeTpErr(v, err)}
+}
+
+func noeTpFn(name string, a noeTape) noeTape {
+	var v noeVrevad_Var
+	var err error
+	switch name {
+	case "sqrt":
+		v, err = a.tp.Sqrt(a.v)
+	case "sin":
+		v, err = a.tp.Sin(a.v)
+	case "cos":
+		v, err = a.tp.Cos(a.v)
+	case "exp":
+		v, err = a.tp.Exp(a.v)
+	case "ln", "log":
+		v, err = a.tp.Ln(a.v)
+	case "tanh":
+		v, err = a.tp.Tanh(a.v)
+	case "relu":
+		v, err = a.tp.ReLU(a.v)
+	default:
+		noeFail("E_TYPE_MISMATCH", name+"() not supported for RevAD TapeVar")
+	}
+	return noeTape{a.tp, noeTpErr(v, err)}
+}
+
+func noeTpVal(a noeTape) float64 { return a.tp.Value(a.v) }
+
+func noeRevGrad(f func([]noeTape) noeTape, xs []float64) noeRevGradRec {
+	val, grad, _, err := noeVrevad_RevGrad(func(tp *noeVrevad_Tape, vars []noeVrevad_Var) (noeVrevad_Var, error) {
+		items := make([]noeTape, len(vars))
+		for i, v := range vars {
+			items[i] = noeTape{tp, v}
+		}
+		res := f(items)
+		if res.tp != tp {
+			return noeVrevad_Var{}, noestd_fmt.Errorf("cannot mix RevAD variables from different tapes")
+		}
+		return res.v, nil
+	}, xs, nil)
+	if err != nil {
+		noeFail("E_RUNTIME_DOMAIN", err.Error())
+	}
+	return noeRevGradRec{value: val, grad: grad, status: noeStatus(noeVkernel_StatusChecked)}
+}
+
+// ---- forward-mode dual numbers over Float ----
+
+type noeDual struct{ v, d float64 }
+
+func (x noeDual) noeFmt() string { return "Dual(" + noeFmtF(x.v) + ", " + noeFmtF(x.d) + ")" }
+

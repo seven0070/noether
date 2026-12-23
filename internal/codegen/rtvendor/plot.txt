@@ -1,0 +1,655 @@
+//noe:import noestd_bytes bytes
+//noe:import noestd_xml encoding/xml
+//noe:import noestd_fmt fmt
+//noe:import noestd_math math
+//noe:import noestd_os os
+//noe:import noestd_filepath path/filepath
+//noe:import noestd_strings strings
+//noe:deps 
+
+const noeVplot_ErrCodeRuntimeDomain = "E_RUNTIME_DOMAIN"
+
+
+const (
+	noeVplot_defaultWidth  = 800
+	noeVplot_defaultHeight = 500
+)
+
+
+type noeVplot_DomainError struct {
+	Code    string
+	Message string
+}
+
+
+func (e *noeVplot_DomainError) Error() string {
+	return e.Code + ": " + e.Message
+}
+
+
+func noeVplot_domainErr(format string, args ...any) error {
+	return &noeVplot_DomainError{
+		Code:    noeVplot_ErrCodeRuntimeDomain,
+		Message: noestd_fmt.Sprintf(format, args...),
+	}
+}
+
+
+type noeVplot_CurveSpec struct {
+	Title  string
+	XLabel string
+	YLabel string
+	Width  int
+	Height int
+	XS     []float64
+	YS     []float64
+}
+
+
+type noeVplot_Series struct {
+	Name  string
+	Color string
+	XS    []float64
+	YS    []float64
+}
+
+
+type noeVplot_MultiCurveSpec struct {
+	Title  string
+	XLabel string
+	YLabel string
+	Width  int
+	Height int
+	Series []noeVplot_Series
+}
+
+
+type noeVplot_HeatmapSpec struct {
+	Title   string
+	Width   int
+	Height  int
+	Rows    int
+	Cols    int
+	Data    []float64
+	Palette string
+}
+
+
+var noeVplot_defaultSeriesColors = []string{
+	"#1f77b4",
+	"#d62728",
+	"#2ca02c",
+	"#ff7f0e",
+	"#9467bd",
+	"#17becf",
+	"#8c564b",
+	"#e377c2",
+}
+
+
+type noeVplot_rgb struct {
+	r, g, b uint8
+}
+
+
+var noeVplot_viridisLUT = []noeVplot_rgb{
+	{68, 1, 84},
+	{72, 40, 120},
+	{62, 74, 137},
+	{49, 104, 142},
+	{38, 130, 142},
+	{31, 158, 137},
+	{53, 183, 121},
+	{109, 205, 89},
+	{180, 222, 44},
+	{253, 231, 37},
+}
+
+
+var noeVplot_rdbuLUT = []noeVplot_rgb{
+	{5, 48, 97},
+	{33, 102, 172},
+	{67, 147, 195},
+	{146, 197, 222},
+	{209, 229, 240},
+	{247, 247, 247},
+	{253, 219, 199},
+	{244, 165, 130},
+	{214, 96, 77},
+	{178, 24, 43},
+	{103, 0, 31},
+}
+
+
+func noeVplot_sampleLUT(lut []noeVplot_rgb, t float64) string {
+	if noestd_math.IsNaN(t) || t <= 0 {
+		c := lut[0]
+		return noestd_fmt.Sprintf("#%02x%02x%02x", c.r, c.g, c.b)
+	}
+	if t >= 1 {
+		c := lut[len(lut)-1]
+		return noestd_fmt.Sprintf("#%02x%02x%02x", c.r, c.g, c.b)
+	}
+	pos := t * float64(len(lut)-1)
+	idx := int(noestd_math.Floor(pos))
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(lut)-1 {
+		idx = len(lut) - 2
+	}
+	frac := pos - float64(idx)
+	c0, c1 := lut[idx], lut[idx+1]
+	r := uint8(noestd_math.Round(float64(c0.r) + frac*float64(int(c1.r)-int(c0.r))))
+	g := uint8(noestd_math.Round(float64(c0.g) + frac*float64(int(c1.g)-int(c0.g))))
+	b := uint8(noestd_math.Round(float64(c0.b) + frac*float64(int(c1.b)-int(c0.b))))
+	return noestd_fmt.Sprintf("#%02x%02x%02x", r, g, b)
+}
+
+
+func noeVplot_xmlEscape(s string) string {
+	var buf noestd_bytes.Buffer
+	_ = noestd_xml.EscapeText(&buf, []byte(s))
+	return buf.String()
+}
+
+
+func noeVplot_sanitizeColor(c, fallback string) string {
+	c = noestd_strings.TrimSpace(c)
+	if len(c) == 4 || len(c) == 7 {
+		if c[0] == '#' {
+			valid := true
+			for i := 1; i < len(c); i++ {
+				ch := c[i]
+				if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')) {
+					valid = false
+					break
+				}
+			}
+			if valid {
+				return c
+			}
+		}
+	}
+	if len(c) > 0 && len(c) <= 24 {
+		valid := true
+		for i := 0; i < len(c); i++ {
+			ch := c[i]
+			if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			return c
+		}
+	}
+	return fallback
+}
+
+
+func noeVplot_resolveDimensions(w, h int) (int, int, error) {
+	if w < 0 {
+		return 0, 0, noeVplot_domainErr("plot width must be non-negative, got %d", w)
+	}
+	if h < 0 {
+		return 0, 0, noeVplot_domainErr("plot height must be non-negative, got %d", h)
+	}
+	if w == 0 {
+		w = noeVplot_defaultWidth
+	}
+	if h == 0 {
+		h = noeVplot_defaultHeight
+	}
+	return w, h, nil
+}
+
+
+func noeVplot_validateSeries(name string, xs, ys []float64) error {
+	prefix := ""
+	if name != "" {
+		prefix = noestd_fmt.Sprintf("series %q: ", name)
+	}
+	if len(xs) == 0 || len(ys) == 0 {
+		return noeVplot_domainErr("%sempty plot data", prefix)
+	}
+	if len(xs) != len(ys) {
+		return noeVplot_domainErr("%smismatched data lengths: xs=%d, ys=%d", prefix, len(xs), len(ys))
+	}
+	for i := range xs {
+		if noestd_math.IsNaN(xs[i]) || noestd_math.IsInf(xs[i], 0) {
+			return noeVplot_domainErr("%sinvalid x value %v at index %d", prefix, xs[i], i)
+		}
+		if noestd_math.IsNaN(ys[i]) || noestd_math.IsInf(ys[i], 0) {
+			return noeVplot_domainErr("%sinvalid y value %v at index %d", prefix, ys[i], i)
+		}
+	}
+	return nil
+}
+
+
+func noeVplot_norm01(v, minV, maxV float64) float64 {
+	if !(maxV > minV) {
+		return 0.5
+	}
+	var t float64
+	span := maxV - minV
+	if !noestd_math.IsInf(span, 0) && !noestd_math.IsNaN(span) && span > 0 {
+		num := v - minV
+		if !noestd_math.IsInf(num, 0) && !noestd_math.IsNaN(num) {
+			t = num / span
+		} else {
+			halfMin := minV * 0.5
+			halfMax := maxV * 0.5
+			halfSpan := halfMax - halfMin
+			if halfSpan == 0 || noestd_math.IsNaN(halfSpan) {
+				return 0.5
+			}
+			t = (v*0.5 - halfMin) / halfSpan
+		}
+	} else {
+		halfMin := minV * 0.5
+		halfMax := maxV * 0.5
+		halfSpan := halfMax - halfMin
+		if halfSpan == 0 || noestd_math.IsNaN(halfSpan) {
+			return 0.5
+		}
+		t = (v*0.5 - halfMin) / halfSpan
+	}
+	if noestd_math.IsNaN(t) {
+		return 0.5
+	}
+	if t < 0 {
+		return 0
+	}
+	if t > 1 {
+		return 1
+	}
+	return t
+}
+
+
+func noeVplot_lerpTick(minV, maxV, frac float64) float64 {
+	if frac <= 0 {
+		return minV
+	}
+	if frac >= 1 {
+		return maxV
+	}
+	if minV == maxV {
+		return minV
+	}
+	span := maxV - minV
+	if !noestd_math.IsInf(span, 0) && !noestd_math.IsNaN(span) {
+		v := minV + frac*span
+		if !noestd_math.IsInf(v, 0) && !noestd_math.IsNaN(v) {
+			return v
+		}
+	}
+	v := (1.0-frac)*minV + frac*maxV
+	if noestd_math.IsNaN(v) {
+		return minV
+	}
+	if noestd_math.IsInf(v, 1) {
+		return maxV
+	}
+	if noestd_math.IsInf(v, -1) {
+		return minV
+	}
+	return v
+}
+
+
+func noeVplot_expandConstantBounds(minV, maxV float64) (float64, float64) {
+	if maxV > minV {
+		return minV, maxV
+	}
+	pad := noestd_math.Abs(minV) * 0.1
+	if pad == 0 {
+		pad = 1.0
+	}
+	lo := minV - pad
+	hi := maxV + pad
+	if noestd_math.IsInf(lo, 0) || noestd_math.IsInf(hi, 0) {
+		if noestd_math.IsInf(lo, 0) {
+			lo = minV
+		}
+		if noestd_math.IsInf(hi, 0) {
+			hi = maxV
+		}
+		if hi <= lo {
+			if minV >= 0 {
+				lo = minV * 0.9
+				hi = maxV
+			} else {
+				lo = minV
+				hi = maxV * 0.9
+			}
+		}
+	}
+	return lo, hi
+}
+
+
+func noeVplot_formatTick(v float64) string {
+	if noestd_math.Abs(v) < 1e-12 {
+		return "0"
+	}
+	if noestd_math.Abs(v) >= 1e4 || noestd_math.Abs(v) < 1e-3 {
+		return noestd_fmt.Sprintf("%.2e", v)
+	}
+	return noestd_fmt.Sprintf("%.4g", v)
+}
+
+
+func noeVplot_writeSVGHeader(sb *noestd_strings.Builder, w, h int, title string) {
+	noestd_fmt.Fprintf(sb, `<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" viewBox="0 0 %d %d" font-family="sans-serif">`, w, h, w, h)
+	sb.WriteByte('\n')
+	if title != "" {
+		noestd_fmt.Fprintf(sb, `  <title>%s</title>`+"\n", noeVplot_xmlEscape(title))
+	}
+	noestd_fmt.Fprintf(sb, `  <rect x="0" y="0" width="%d" height="%d" fill="#ffffff"/>`+"\n", w, h)
+}
+
+
+func noeVplot_RenderCurveSVG(spec noeVplot_CurveSpec) (string, error) {
+	return noeVplot_RenderMultiCurveSVG(noeVplot_MultiCurveSpec{
+		Title:  spec.Title,
+		XLabel: spec.XLabel,
+		YLabel: spec.YLabel,
+		Width:  spec.Width,
+		Height: spec.Height,
+		Series: []noeVplot_Series{
+			{
+				Color: noeVplot_defaultSeriesColors[0],
+				XS:    spec.XS,
+				YS:    spec.YS,
+			},
+		},
+	})
+}
+
+
+func noeVplot_RenderMultiCurveSVG(spec noeVplot_MultiCurveSpec) (string, error) {
+	w, h, err := noeVplot_resolveDimensions(spec.Width, spec.Height)
+	if err != nil {
+		return "", err
+	}
+	if len(spec.Series) == 0 {
+		return "", noeVplot_domainErr("empty series list")
+	}
+
+	minX, maxX := noestd_math.Inf(1), noestd_math.Inf(-1)
+	minY, maxY := noestd_math.Inf(1), noestd_math.Inf(-1)
+	hasLegend := false
+	for _, s := range spec.Series {
+		if err := noeVplot_validateSeries(s.Name, s.XS, s.YS); err != nil {
+			return "", err
+		}
+		if s.Name != "" {
+			hasLegend = true
+		}
+		for i := range s.XS {
+			if s.XS[i] < minX {
+				minX = s.XS[i]
+			}
+			if s.XS[i] > maxX {
+				maxX = s.XS[i]
+			}
+			if s.YS[i] < minY {
+				minY = s.YS[i]
+			}
+			if s.YS[i] > maxY {
+				maxY = s.YS[i]
+			}
+		}
+	}
+	minX, maxX = noeVplot_expandConstantBounds(minX, maxX)
+	minY, maxY = noeVplot_expandConstantBounds(minY, maxY)
+
+	marginLeft := 72.0
+	marginRight := 28.0
+	if hasLegend {
+		marginRight = 150.0
+	}
+	marginTop := 48.0
+	marginBottom := 56.0
+	if w < 220 {
+		marginLeft = float64(w) * 0.15
+		marginRight = float64(w) * 0.08
+	}
+	if h < 160 {
+		marginTop = float64(h) * 0.15
+		marginBottom = float64(h) * 0.18
+	}
+	plotW := float64(w) - marginLeft - marginRight
+	plotH := float64(h) - marginTop - marginBottom
+	if plotW < 1 {
+		plotW = 1
+	}
+	if plotH < 1 {
+		plotH = 1
+	}
+
+	mapX := func(x float64) float64 {
+		return marginLeft + noeVplot_norm01(x, minX, maxX)*plotW
+	}
+	mapY := func(y float64) float64 {
+		return marginTop + plotH - noeVplot_norm01(y, minY, maxY)*plotH
+	}
+
+	var sb noestd_strings.Builder
+	noeVplot_writeSVGHeader(&sb, w, h, spec.Title)
+
+	if spec.Title != "" {
+		noestd_fmt.Fprintf(&sb, `  <text x="%.2f" y="%.2f" text-anchor="middle" font-size="16" font-weight="bold" fill="#222222">%s</text>`+"\n",
+			marginLeft+plotW/2, noestd_math.Max(18, marginTop*0.55), noeVplot_xmlEscape(spec.Title))
+	}
+
+	noestd_fmt.Fprintf(&sb, `  <rect x="%.2f" y="%.2f" width="%.2f" height="%.2f" fill="#fafafa" stroke="#333333" stroke-width="1"/>`+"\n",
+		marginLeft, marginTop, plotW, plotH)
+
+	const ticks = 4
+	for i := 0; i <= ticks; i++ {
+		frac := float64(i) / float64(ticks)
+		xv := noeVplot_lerpTick(minX, maxX, frac)
+		px := marginLeft + frac*plotW
+		if i > 0 && i < ticks {
+			noestd_fmt.Fprintf(&sb, `  <line x1="%.2f" y1="%.2f" x2="%.2f" y2="%.2f" stroke="#e0e0e0" stroke-width="1"/>`+"\n",
+				px, marginTop, px, marginTop+plotH)
+		}
+		noestd_fmt.Fprintf(&sb, `  <line x1="%.2f" y1="%.2f" x2="%.2f" y2="%.2f" stroke="#333333" stroke-width="1"/>`+"\n",
+			px, marginTop+plotH, px, marginTop+plotH+5)
+		noestd_fmt.Fprintf(&sb, `  <text x="%.2f" y="%.2f" text-anchor="middle" font-size="11" fill="#444444">%s</text>`+"\n",
+			px, marginTop+plotH+19, noeVplot_xmlEscape(noeVplot_formatTick(xv)))
+
+		yv := noeVplot_lerpTick(minY, maxY, frac)
+		py := marginTop + plotH - frac*plotH
+		if i > 0 && i < ticks {
+			noestd_fmt.Fprintf(&sb, `  <line x1="%.2f" y1="%.2f" x2="%.2f" y2="%.2f" stroke="#e0e0e0" stroke-width="1"/>`+"\n",
+				marginLeft, py, marginLeft+plotW, py)
+		}
+		noestd_fmt.Fprintf(&sb, `  <line x1="%.2f" y1="%.2f" x2="%.2f" y2="%.2f" stroke="#333333" stroke-width="1"/>`+"\n",
+			marginLeft-5, py, marginLeft, py)
+		noestd_fmt.Fprintf(&sb, `  <text x="%.2f" y="%.2f" text-anchor="end" font-size="11" fill="#444444">%s</text>`+"\n",
+			marginLeft-9, py+4, noeVplot_xmlEscape(noeVplot_formatTick(yv)))
+	}
+
+	if spec.XLabel != "" {
+		noestd_fmt.Fprintf(&sb, `  <text x="%.2f" y="%.2f" text-anchor="middle" font-size="12" fill="#222222">%s</text>`+"\n",
+			marginLeft+plotW/2, float64(h)-14, noeVplot_xmlEscape(spec.XLabel))
+	}
+	if spec.YLabel != "" {
+		cy := marginTop + plotH/2
+		noestd_fmt.Fprintf(&sb, `  <text x="18" y="%.2f" text-anchor="middle" font-size="12" fill="#222222" transform="rotate(-90 18 %.2f)">%s</text>`+"\n",
+			cy, cy, noeVplot_xmlEscape(spec.YLabel))
+	}
+
+	for si, s := range spec.Series {
+		color := noeVplot_sanitizeColor(s.Color, noeVplot_defaultSeriesColors[si%len(noeVplot_defaultSeriesColors)])
+		var pts noestd_strings.Builder
+		for i := range s.XS {
+			if i > 0 {
+				pts.WriteByte(' ')
+			}
+			noestd_fmt.Fprintf(&pts, "%.2f,%.2f", mapX(s.XS[i]), mapY(s.YS[i]))
+		}
+		noestd_fmt.Fprintf(&sb, `  <polyline fill="none" stroke="%s" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="%s"/>`+"\n",
+			noeVplot_xmlEscape(color), pts.String())
+	}
+
+	if hasLegend {
+		lx := marginLeft + plotW + 14
+		ly := marginTop + 8
+		for si, s := range spec.Series {
+			if s.Name == "" {
+				continue
+			}
+			color := noeVplot_sanitizeColor(s.Color, noeVplot_defaultSeriesColors[si%len(noeVplot_defaultSeriesColors)])
+			noestd_fmt.Fprintf(&sb, `  <line x1="%.2f" y1="%.2f" x2="%.2f" y2="%.2f" stroke="%s" stroke-width="2.5"/>`+"\n",
+				lx, ly, lx+18, ly, noeVplot_xmlEscape(color))
+			noestd_fmt.Fprintf(&sb, `  <text x="%.2f" y="%.2f" font-size="11" fill="#222222">%s</text>`+"\n",
+				lx+24, ly+4, noeVplot_xmlEscape(s.Name))
+			ly += 18
+		}
+	}
+
+	sb.WriteString("</svg>\n")
+	return sb.String(), nil
+}
+
+
+func noeVplot_RenderHeatmapSVG(spec noeVplot_HeatmapSpec) (string, error) {
+	w, h, err := noeVplot_resolveDimensions(spec.Width, spec.Height)
+	if err != nil {
+		return "", err
+	}
+	if spec.Rows <= 0 || spec.Cols <= 0 {
+		return "", noeVplot_domainErr("heatmap rows and cols must be positive, got rows=%d cols=%d", spec.Rows, spec.Cols)
+	}
+	if spec.Rows > noestd_math.MaxInt/spec.Cols {
+		return "", noeVplot_domainErr("heatmap dimensions overflow: rows=%d cols=%d", spec.Rows, spec.Cols)
+	}
+	expected := spec.Rows * spec.Cols
+	if len(spec.Data) == 0 {
+		return "", noeVplot_domainErr("empty heatmap data")
+	}
+	if len(spec.Data) != expected {
+		return "", noeVplot_domainErr("heatmap data length mismatch: got %d, want %d (%dx%d)", len(spec.Data), expected, spec.Rows, spec.Cols)
+	}
+
+	palette := noestd_strings.ToLower(noestd_strings.TrimSpace(spec.Palette))
+	var lut []noeVplot_rgb
+	isDiverging := false
+	switch palette {
+	case "", "viridis":
+		lut = noeVplot_viridisLUT
+	case "rdbu":
+		lut = noeVplot_rdbuLUT
+		isDiverging = true
+	default:
+		return "", noeVplot_domainErr("unknown heatmap palette %q (want \"viridis\" or \"rdbu\")", spec.Palette)
+	}
+
+	minV, maxV := noestd_math.Inf(1), noestd_math.Inf(-1)
+	for i, v := range spec.Data {
+		if noestd_math.IsNaN(v) || noestd_math.IsInf(v, 0) {
+			return "", noeVplot_domainErr("invalid heatmap value %v at index %d", v, i)
+		}
+		if v < minV {
+			minV = v
+		}
+		if v > maxV {
+			maxV = v
+		}
+	}
+	if isDiverging && minV < 0 && maxV > 0 {
+		absMax := noestd_math.Max(noestd_math.Abs(minV), noestd_math.Abs(maxV))
+		minV, maxV = -absMax, absMax
+	}
+
+	marginLeft := 36.0
+	marginRight := 88.0
+	marginTop := 48.0
+	marginBottom := 28.0
+	if w < 180 {
+		marginLeft = float64(w) * 0.08
+		marginRight = float64(w) * 0.25
+	}
+	if h < 120 {
+		marginTop = float64(h) * 0.18
+		marginBottom = float64(h) * 0.12
+	}
+	plotW := float64(w) - marginLeft - marginRight
+	plotH := float64(h) - marginTop - marginBottom
+	if plotW < 1 {
+		plotW = 1
+	}
+	if plotH < 1 {
+		plotH = 1
+	}
+	cellW := plotW / float64(spec.Cols)
+	cellH := plotH / float64(spec.Rows)
+
+	var sb noestd_strings.Builder
+	noeVplot_writeSVGHeader(&sb, w, h, spec.Title)
+
+	if spec.Title != "" {
+		noestd_fmt.Fprintf(&sb, `  <text x="%.2f" y="%.2f" text-anchor="middle" font-size="16" font-weight="bold" fill="#222222">%s</text>`+"\n",
+			marginLeft+plotW/2, noestd_math.Max(18, marginTop*0.55), noeVplot_xmlEscape(spec.Title))
+	}
+
+	for r := 0; r < spec.Rows; r++ {
+		for c := 0; c < spec.Cols; c++ {
+			v := spec.Data[r*spec.Cols+c]
+			t := noeVplot_norm01(v, minV, maxV)
+			color := noeVplot_sampleLUT(lut, t)
+			x := marginLeft + float64(c)*cellW
+			y := marginTop + float64(r)*cellH
+			noestd_fmt.Fprintf(&sb, `  <rect x="%.2f" y="%.2f" width="%.2f" height="%.2f" fill="%s"/>`+"\n",
+				x, y, cellW+0.25, cellH+0.25, color)
+		}
+	}
+	noestd_fmt.Fprintf(&sb, `  <rect x="%.2f" y="%.2f" width="%.2f" height="%.2f" fill="none" stroke="#333333" stroke-width="1"/>`+"\n",
+		marginLeft, marginTop, plotW, plotH)
+
+	cbX := marginLeft + plotW + 16
+	cbW := 16.0
+	const cbSteps = 64
+	stepH := plotH / float64(cbSteps)
+	for i := 0; i < cbSteps; i++ {
+		t := 1.0 - float64(i)/float64(cbSteps-1)
+		y := marginTop + float64(i)*stepH
+		noestd_fmt.Fprintf(&sb, `  <rect x="%.2f" y="%.2f" width="%.2f" height="%.2f" fill="%s"/>`+"\n",
+			cbX, y, cbW, stepH+0.5, noeVplot_sampleLUT(lut, t))
+	}
+	noestd_fmt.Fprintf(&sb, `  <rect x="%.2f" y="%.2f" width="%.2f" height="%.2f" fill="none" stroke="#333333" stroke-width="1"/>`+"\n",
+		cbX, marginTop, cbW, plotH)
+	noestd_fmt.Fprintf(&sb, `  <text x="%.2f" y="%.2f" font-size="11" fill="#444444">%s</text>`+"\n",
+		cbX+cbW+6, marginTop+8, noeVplot_xmlEscape(noeVplot_formatTick(maxV)))
+	noestd_fmt.Fprintf(&sb, `  <text x="%.2f" y="%.2f" font-size="11" fill="#444444">%s</text>`+"\n",
+		cbX+cbW+6, marginTop+plotH/2+4, noeVplot_xmlEscape(noeVplot_formatTick(noeVplot_lerpTick(minV, maxV, 0.5))))
+	noestd_fmt.Fprintf(&sb, `  <text x="%.2f" y="%.2f" font-size="11" fill="#444444">%s</text>`+"\n",
+		cbX+cbW+6, marginTop+plotH, noeVplot_xmlEscape(noeVplot_formatTick(minV)))
+
+	sb.WriteString("</svg>\n")
+	return sb.String(), nil
+}
+
+
+func noeVplot_WriteFile(path, content string) error {
+	if noestd_strings.TrimSpace(path) == "" {
+		return noeVplot_domainErr("output file path must not be empty")
+	}
+	dir := noestd_filepath.Dir(path)
+	if dir != "" && dir != "." {
+		if err := noestd_os.MkdirAll(dir, 0o755); err != nil {
+			return noestd_fmt.Errorf("plot: mkdir %q: %w", dir, err)
+		}
+	}
+	if err := noestd_os.WriteFile(path, []byte(content), 0o644); err != nil {
+		return noestd_fmt.Errorf("plot: write %q: %w", path, err)
+	}
+	return nil
+}
+

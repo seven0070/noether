@@ -1,0 +1,50 @@
+//noe:when noeIvToNum noeIvFromNum noeIvRatPair noeSpecToInterval
+// ---- interval conversions between the runtime's noeIv and the vendored num.Interval ----
+
+func noeIvToNum(iv noeIv) *noeVnum_Interval {
+	p := iv.lo.Prec()
+	if q := iv.hi.Prec(); q > p {
+		p = q
+	}
+	if p < 128 {
+		p = 128
+	}
+	out, err := noeVnum_NewInterval(iv.lo, iv.hi, p)
+	if err != nil {
+		noeFail("E_RUNTIME_DOMAIN", err.Error())
+	}
+	return out
+}
+
+func noeIvFromNum(iv *noeVnum_Interval) noeIv { return noeIv{lo: iv.Lo, hi: iv.Hi} }
+
+func noeIvRatPair(iv *noeVnum_Interval) [2]string {
+	if iv == nil || iv.Lo == nil || iv.Hi == nil {
+		return [2]string{"0", "0"}
+	}
+	lo, _ := iv.Lo.Rat(nil)
+	hi, _ := iv.Hi.Rat(nil)
+	if lo == nil {
+		lo = noebig.NewRat(0, 1)
+	}
+	if hi == nil {
+		hi = noebig.NewRat(0, 1)
+	}
+	return [2]string{lo.RatString(), hi.RatString()}
+}
+
+func noeSpecToInterval(v any, prec uint) *noeVnum_Interval {
+	switch x := v.(type) {
+	case noeIv:
+		return noeIvToNum(x)
+	case int64:
+		return noeVnum_NewIntervalFromBigRat(noebig.NewRat(x, 1), prec)
+	case *noebig.Rat:
+		return noeVnum_NewIntervalFromBigRat(x, prec)
+	case float64:
+		noeFail("E_TYPE_MISMATCH", "E_PROMO_UNCERTIFIED: cannot mix Interval and Float; use interval_from_float() or interval_ulp()")
+	}
+	noeFail("E_TYPE_MISMATCH", "cannot convert value to Interval")
+	return nil
+}
+

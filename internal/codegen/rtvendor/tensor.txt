@@ -1,0 +1,933 @@
+//noe:import noestd_fmt fmt
+//noe:import noestd_math math
+//noe:deps diag dim num
+
+const (
+	noeVtensor_ErrShapeMismatch = "E_SHAPE_MISMATCH"
+	noeVtensor_ErrDimMismatch   = "E_DIM_MISMATCH"
+	noeVtensor_ErrFFTSize       = "E_FFT_SIZE"
+	noeVtensor_ErrRuntimeDomain = "E_RUNTIME_DOMAIN"
+)
+
+
+type noeVtensor_Tensor struct {
+	Shape   []int
+	Strides []int
+	Data    []float64
+	Dim     noeVdim_Vec
+	Dims    []noeVdim_Vec
+}
+
+
+func noeVtensor_tensorErr(code, msg string) error {
+	return &noeVdiag_RuntimeError{
+		Diag: noeVdiag_Diagnostic{
+			Code:     code,
+			Severity: "error",
+			Message:  msg,
+		},
+	}
+}
+
+
+func noeVtensor_dimMismatchErr(op string, expected, actual noeVdim_Vec) error {
+	return &noeVdiag_RuntimeError{
+		Diag: noeVdiag_Diagnostic{
+			Code:     noeVtensor_ErrDimMismatch,
+			Severity: "error",
+			Message:  noestd_fmt.Sprintf("%s: incompatible dimensions %s and %s", op, expected.String(), actual.String()),
+			Expected: expected.String(),
+			Actual:   actual.String(),
+			DimDiff:  expected.Diff(actual),
+		},
+	}
+}
+
+
+func noeVtensor_checkedNumel(shape []int) (int, error) {
+	n := 1
+	for i, s := range shape {
+		if s < 0 {
+			return 0, noeVtensor_tensorErr(noeVtensor_ErrShapeMismatch, noestd_fmt.Sprintf("negative shape dimension %d at axis %d", s, i))
+		}
+		if s == 0 {
+			return 0, nil
+		}
+		if n > noestd_math.MaxInt/s {
+			return 0, noeVtensor_tensorErr(noeVtensor_ErrShapeMismatch, noestd_fmt.Sprintf("tensor shape %v overflows int", shape))
+		}
+		n *= s
+	}
+	return n, nil
+}
+
+
+func noeVtensor_rowMajorStrides(shape []int) []int {
+	if len(shape) == 0 {
+		return []int{}
+	}
+	strides := make([]int, len(shape))
+	acc := 1
+	for i := len(shape) - 1; i >= 0; i-- {
+		strides[i] = acc
+		if shape[i] == 0 {
+
+			continue
+		}
+		acc *= shape[i]
+	}
+	return strides
+}
+
+
+func noeVtensor_formatShape(s []int) string {
+	return noestd_fmt.Sprintf("%v", s)
+}
+
+
+func noeVtensor_cloneInts(s []int) []int {
+	if len(s) == 0 {
+		return []int{}
+	}
+	out := make([]int, len(s))
+	copy(out, s)
+	return out
+}
+
+
+func noeVtensor_cloneDims(ds []noeVdim_Vec) []noeVdim_Vec {
+	if len(ds) == 0 {
+		return nil
+	}
+	out := make([]noeVdim_Vec, len(ds))
+	for i, d := range ds {
+		out[i] = d.Canonical()
+	}
+	return out
+}
+
+
+func noeVtensor_sameShape(a, b []int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+
+func noeVtensor_isContiguous(t *noeVtensor_Tensor) bool {
+	if len(t.Shape) == 0 {
+		return len(t.Data) >= 1
+	}
+	if len(t.Strides) != len(t.Shape) {
+		return false
+	}
+	expected := 1
+	for i := len(t.Shape) - 1; i >= 0; i-- {
+		if t.Shape[i] == 0 {
+			return true
+		}
+		if t.Shape[i] > 1 && t.Strides[i] != expected {
+			return false
+		}
+		expected *= t.Shape[i]
+	}
+	return true
+}
+
+
+func (t *noeVtensor_Tensor) validate(name string) error {
+	if t == nil {
+		return noeVtensor_tensorErr(noeVtensor_ErrRuntimeDomain, noestd_fmt.Sprintf("%s: nil tensor", name))
+	}
+	numel, err := noeVtensor_checkedNumel(t.Shape)
+	if err != nil {
+		return err
+	}
+	if len(t.Strides) != len(t.Shape) {
+		return noeVtensor_tensorErr(noeVtensor_ErrShapeMismatch, noestd_fmt.Sprintf("%s: strides length %d does not match rank %d", name, len(t.Strides), len(t.Shape)))
+	}
+	if numel > len(t.Data) && noeVtensor_isContiguous(t) {
+		return noeVtensor_tensorErr(noeVtensor_ErrShapeMismatch, noestd_fmt.Sprintf("%s: data length %d smaller than numel %d", name, len(t.Data), numel))
+	}
+	if len(t.Dims) > 0 && len(t.Dims) != numel {
+		return noeVtensor_tensorErr(noeVtensor_ErrShapeMismatch, noestd_fmt.Sprintf("%s: dims length %d does not match numel %d", name, len(t.Dims), numel))
+	}
+	return nil
+}
+
+
+func (t *noeVtensor_Tensor) flatOffset(idx []int) (int, error) {
+	if len(idx) != len(t.Shape) {
+		return 0, noeVtensor_tensorErr(noeVtensor_ErrShapeMismatch, noestd_fmt.Sprintf("index rank %d does not match tensor rank %d", len(idx), len(t.Shape)))
+	}
+	off := 0
+	for i, k := range idx {
+		if k < 0 || k >= t.Shape[i] {
+			return 0, noeVtensor_tensorErr(noeVtensor_ErrShapeMismatch, noestd_fmt.Sprintf("index %d out of bounds for axis %d with size %d", k, i, t.Shape[i]))
+		}
+		off += k * t.Strides[i]
+	}
+	return off, nil
+}
+
+
+func (t *noeVtensor_Tensor) elemDim(flat int) noeVdim_Vec {
+	if len(t.Dims) > 0 {
+		return t.Dims[flat]
+	}
+	return t.Dim
+}
+
+
+func (t *noeVtensor_Tensor) contiguousData() ([]float64, []noeVdim_Vec) {
+	numel, err := noeVtensor_checkedNumel(t.Shape)
+	if err != nil || numel == 0 {
+		var d []noeVdim_Vec
+		if len(t.Dims) > 0 {
+			d = []noeVdim_Vec{}
+		}
+		return []float64{}, d
+	}
+	if noeVtensor_isContiguous(t) && len(t.Data) == numel {
+		data := make([]float64, numel)
+		copy(data, t.Data)
+		return data, noeVtensor_cloneDims(t.Dims)
+	}
+	data := make([]float64, numel)
+	var dims []noeVdim_Vec
+	if len(t.Dims) > 0 {
+		dims = make([]noeVdim_Vec, numel)
+	}
+	rank := len(t.Shape)
+	if rank == 0 {
+		data[0] = t.Data[0]
+		if dims != nil {
+			dims[0] = t.Dims[0].Canonical()
+		}
+		return data, dims
+	}
+	coords := make([]int, rank)
+	off := 0
+	for i := 0; i < numel; i++ {
+		data[i] = t.Data[off]
+		if dims != nil {
+			dims[i] = t.Dims[off].Canonical()
+		}
+		for a := rank - 1; a >= 0; a-- {
+			coords[a]++
+			off += t.Strides[a]
+			if coords[a] < t.Shape[a] {
+				break
+			}
+			off -= coords[a] * t.Strides[a]
+			coords[a] = 0
+		}
+	}
+	return data, dims
+}
+
+
+func (t *noeVtensor_Tensor) Clone() *noeVtensor_Tensor {
+	if t == nil {
+		return nil
+	}
+	data, dims := t.contiguousData()
+	sh := noeVtensor_cloneInts(t.Shape)
+	return &noeVtensor_Tensor{
+		Shape:   sh,
+		Strides: noeVtensor_rowMajorStrides(sh),
+		Data:    data,
+		Dim:     t.Dim.Canonical(),
+		Dims:    dims,
+	}
+}
+
+
+func (t *noeVtensor_Tensor) Rank() int {
+	if t == nil {
+		return 0
+	}
+	return len(t.Shape)
+}
+
+
+func (t *noeVtensor_Tensor) Numel() int {
+	if t == nil {
+		return 0
+	}
+	n, err := noeVtensor_checkedNumel(t.Shape)
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
+
+func (t *noeVtensor_Tensor) At(idx ...int) (float64, error) {
+	if err := t.validate("At"); err != nil {
+		return 0, err
+	}
+	off, err := t.flatOffset(idx)
+	if err != nil {
+		return 0, err
+	}
+	return t.Data[off], nil
+}
+
+
+func (t *noeVtensor_Tensor) DimAt(idx ...int) (noeVdim_Vec, error) {
+	if err := t.validate("DimAt"); err != nil {
+		return noeVdim_Dimensionless(), err
+	}
+	off, err := t.flatOffset(idx)
+	if err != nil {
+		return noeVdim_Dimensionless(), err
+	}
+	return t.elemDim(off).Canonical(), nil
+}
+
+
+func (t *noeVtensor_Tensor) Set(val float64, idx ...int) error {
+	if err := t.validate("Set"); err != nil {
+		return err
+	}
+	off, err := t.flatOffset(idx)
+	if err != nil {
+		return err
+	}
+	t.Data[off] = val
+	return nil
+}
+
+
+func (t *noeVtensor_Tensor) Reshape(newShape ...int) (*noeVtensor_Tensor, error) {
+	if err := t.validate("Reshape"); err != nil {
+		return nil, err
+	}
+	numel := t.Numel()
+	inferIdx := -1
+	known := 1
+	hasZero := false
+	sh := make([]int, len(newShape))
+	for i, s := range newShape {
+		if s < -1 {
+			return nil, noeVtensor_tensorErr(noeVtensor_ErrShapeMismatch, noestd_fmt.Sprintf("Reshape: invalid dimension %d at axis %d", s, i))
+		}
+		if s == -1 {
+			if inferIdx >= 0 {
+				return nil, noeVtensor_tensorErr(noeVtensor_ErrShapeMismatch, "Reshape: can only specify one unknown dimension (-1)")
+			}
+			inferIdx = i
+			continue
+		}
+		sh[i] = s
+		if s == 0 {
+			hasZero = true
+		} else if !hasZero {
+			if known > noestd_math.MaxInt/s {
+				return nil, noeVtensor_tensorErr(noeVtensor_ErrShapeMismatch, noestd_fmt.Sprintf("Reshape: shape %v overflows int", newShape))
+			}
+			known *= s
+		}
+	}
+	if inferIdx >= 0 {
+		if hasZero {
+			if numel != 0 {
+				return nil, noeVtensor_tensorErr(noeVtensor_ErrShapeMismatch, noestd_fmt.Sprintf("Reshape: cannot reshape numel %d into %v", numel, newShape))
+			}
+			sh[inferIdx] = 0
+		} else {
+			if numel%known != 0 {
+				return nil, noeVtensor_tensorErr(noeVtensor_ErrShapeMismatch, noestd_fmt.Sprintf("Reshape: cannot reshape numel %d into %v", numel, newShape))
+			}
+			sh[inferIdx] = numel / known
+		}
+	} else {
+		newNumel := known
+		if hasZero {
+			newNumel = 0
+		}
+		if newNumel != numel {
+			return nil, noeVtensor_tensorErr(noeVtensor_ErrShapeMismatch, noestd_fmt.Sprintf("Reshape: cannot reshape shape %v (numel %d) into %v (numel %d)", t.Shape, numel, newShape, newNumel))
+		}
+	}
+	data, dims := t.contiguousData()
+	return &noeVtensor_Tensor{
+		Shape:   sh,
+		Strides: noeVtensor_rowMajorStrides(sh),
+		Data:    data,
+		Dim:     t.Dim.Canonical(),
+		Dims:    dims,
+	}, nil
+}
+
+
+func (t *noeVtensor_Tensor) Transpose(axes ...int) (*noeVtensor_Tensor, error) {
+	if err := t.validate("Transpose"); err != nil {
+		return nil, err
+	}
+	rank := len(t.Shape)
+	var perm []int
+	if len(axes) == 0 {
+		perm = make([]int, rank)
+		for i := 0; i < rank; i++ {
+			perm[i] = rank - 1 - i
+		}
+	} else {
+		if len(axes) != rank {
+			return nil, noeVtensor_tensorErr(noeVtensor_ErrShapeMismatch, noestd_fmt.Sprintf("Transpose: permutation length %d does not match rank %d", len(axes), rank))
+		}
+		seen := make([]bool, rank)
+		perm = make([]int, rank)
+		for i, a := range axes {
+			if a < 0 || a >= rank {
+				return nil, noeVtensor_tensorErr(noeVtensor_ErrShapeMismatch, noestd_fmt.Sprintf("Transpose: axis %d out of range for rank %d", a, rank))
+			}
+			if seen[a] {
+				return nil, noeVtensor_tensorErr(noeVtensor_ErrShapeMismatch, noestd_fmt.Sprintf("Transpose: repeated axis %d in permutation %v", a, axes))
+			}
+			seen[a] = true
+			perm[i] = a
+		}
+	}
+
+	outShape := make([]int, rank)
+	inStridesPerm := make([]int, rank)
+	for i, a := range perm {
+		outShape[i] = t.Shape[a]
+		inStridesPerm[i] = t.Strides[a]
+	}
+	outStrides := noeVtensor_rowMajorStrides(outShape)
+	numel, err := noeVtensor_checkedNumel(outShape)
+	if err != nil {
+		return nil, err
+	}
+	outData := make([]float64, numel)
+	var outDims []noeVdim_Vec
+	if len(t.Dims) > 0 {
+		outDims = make([]noeVdim_Vec, numel)
+	}
+	if numel > 0 {
+		if rank == 0 {
+			outData[0] = t.Data[0]
+			if outDims != nil {
+				outDims[0] = t.Dims[0].Canonical()
+			}
+		} else {
+			coords := make([]int, rank)
+			inOff := 0
+			for i := 0; i < numel; i++ {
+				outData[i] = t.Data[inOff]
+				if outDims != nil {
+					outDims[i] = t.Dims[inOff].Canonical()
+				}
+				for a := rank - 1; a >= 0; a-- {
+					coords[a]++
+					inOff += inStridesPerm[a]
+					if coords[a] < outShape[a] {
+						break
+					}
+					inOff -= coords[a] * inStridesPerm[a]
+					coords[a] = 0
+				}
+			}
+		}
+	}
+	return &noeVtensor_Tensor{
+		Shape:   outShape,
+		Strides: outStrides,
+		Data:    outData,
+		Dim:     t.Dim.Canonical(),
+		Dims:    outDims,
+	}, nil
+}
+
+
+func (t *noeVtensor_Tensor) Slice(start, end int) (*noeVtensor_Tensor, error) {
+	return t.SliceAxis(0, start, end)
+}
+
+
+func (t *noeVtensor_Tensor) SliceAxis(axis, start, end int) (*noeVtensor_Tensor, error) {
+	if err := t.validate("Slice"); err != nil {
+		return nil, err
+	}
+	rank := len(t.Shape)
+	if rank == 0 {
+		return nil, noeVtensor_tensorErr(noeVtensor_ErrShapeMismatch, "Slice: cannot slice a 0-D scalar tensor")
+	}
+	if axis < 0 || axis >= rank {
+		return nil, noeVtensor_tensorErr(noeVtensor_ErrShapeMismatch, noestd_fmt.Sprintf("Slice: axis %d out of range for rank %d", axis, rank))
+	}
+	if start < 0 || end < start || end > t.Shape[axis] {
+		return nil, noeVtensor_tensorErr(noeVtensor_ErrShapeMismatch, noestd_fmt.Sprintf("Slice: range [%d, %d) out of bounds for axis %d with size %d", start, end, axis, t.Shape[axis]))
+	}
+	outShape := noeVtensor_cloneInts(t.Shape)
+	outShape[axis] = end - start
+	outStrides := noeVtensor_rowMajorStrides(outShape)
+	numel, err := noeVtensor_checkedNumel(outShape)
+	if err != nil {
+		return nil, err
+	}
+	outData := make([]float64, numel)
+	var outDims []noeVdim_Vec
+	if len(t.Dims) > 0 {
+		outDims = make([]noeVdim_Vec, numel)
+	}
+	if numel > 0 {
+		coords := make([]int, rank)
+		inOff := start * t.Strides[axis]
+		for i := 0; i < numel; i++ {
+			outData[i] = t.Data[inOff]
+			if outDims != nil {
+				outDims[i] = t.Dims[inOff].Canonical()
+			}
+			for a := rank - 1; a >= 0; a-- {
+				coords[a]++
+				inOff += t.Strides[a]
+				if coords[a] < outShape[a] {
+					break
+				}
+				inOff -= coords[a] * t.Strides[a]
+				coords[a] = 0
+			}
+		}
+	}
+	return &noeVtensor_Tensor{
+		Shape:   outShape,
+		Strides: outStrides,
+		Data:    outData,
+		Dim:     t.Dim.Canonical(),
+		Dims:    outDims,
+	}, nil
+}
+
+
+func noeVtensor_BroadcastShape(a, b []int) ([]int, error) {
+	if _, err := noeVtensor_checkedNumel(a); err != nil {
+		return nil, err
+	}
+	if _, err := noeVtensor_checkedNumel(b); err != nil {
+		return nil, err
+	}
+	ra, rb := len(a), len(b)
+	rank := ra
+	if rb > rank {
+		rank = rb
+	}
+	out := make([]int, rank)
+	for i := 0; i < rank; i++ {
+		da := 1
+		if idx := ra - 1 - i; idx >= 0 {
+			da = a[idx]
+		}
+		db := 1
+		if idx := rb - 1 - i; idx >= 0 {
+			db = b[idx]
+		}
+		switch {
+		case da == db:
+			out[rank-1-i] = da
+		case da == 1:
+			out[rank-1-i] = db
+		case db == 1:
+			out[rank-1-i] = da
+		default:
+			return nil, noeVtensor_tensorErr(noeVtensor_ErrShapeMismatch, noestd_fmt.Sprintf("cannot broadcast shapes %s and %s", noeVtensor_formatShape(a), noeVtensor_formatShape(b)))
+		}
+	}
+	if _, err := noeVtensor_checkedNumel(out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+
+type noeVtensor_elemOp uint8
+
+
+const (
+	noeVtensor_opAdd noeVtensor_elemOp = iota
+	noeVtensor_opSub
+	noeVtensor_opMul
+	noeVtensor_opDiv
+)
+
+
+func (op noeVtensor_elemOp) name() string {
+	switch op {
+	case noeVtensor_opAdd:
+		return "Add"
+	case noeVtensor_opSub:
+		return "Sub"
+	case noeVtensor_opMul:
+		return "Mul"
+	case noeVtensor_opDiv:
+		return "Div"
+	default:
+		return "ElemOp"
+	}
+}
+
+
+func noeVtensor_combineDim(op noeVtensor_elemOp, da, db noeVdim_Vec) (noeVdim_Vec, error) {
+	switch op {
+	case noeVtensor_opAdd, noeVtensor_opSub:
+		if !da.Equal(db) {
+			return noeVdim_Dimensionless(), noeVtensor_dimMismatchErr(op.name(), da, db)
+		}
+		return da.Canonical(), nil
+	case noeVtensor_opMul:
+		return da.Add(db), nil
+	case noeVtensor_opDiv:
+		return da.Sub(db), nil
+	default:
+		return noeVdim_Dimensionless(), noeVtensor_tensorErr(noeVtensor_ErrRuntimeDomain, "unknown elementwise op")
+	}
+}
+
+
+func noeVtensor_broadcastStrides(shape, strides, outShape []int) []int {
+	rank := len(outShape)
+	bStrides := make([]int, rank)
+	diff := rank - len(shape)
+	for i := 0; i < len(shape); i++ {
+		if shape[i] == 1 {
+			bStrides[diff+i] = 0
+		} else {
+			bStrides[diff+i] = strides[i]
+		}
+	}
+	return bStrides
+}
+
+
+func noeVtensor_binaryOp(a, b *noeVtensor_Tensor, op noeVtensor_elemOp) (*noeVtensor_Tensor, error) {
+	name := op.name()
+	if err := a.validate(name); err != nil {
+		return nil, err
+	}
+	if err := b.validate(name); err != nil {
+		return nil, err
+	}
+	outShape, err := noeVtensor_BroadcastShape(a.Shape, b.Shape)
+	if err != nil {
+		return nil, err
+	}
+	numel, err := noeVtensor_checkedNumel(outShape)
+	if err != nil {
+		return nil, err
+	}
+	outStrides := noeVtensor_rowMajorStrides(outShape)
+	hetero := len(a.Dims) > 0 || len(b.Dims) > 0
+
+	if !hetero {
+		outDim, err := noeVtensor_combineDim(op, a.Dim, b.Dim)
+		if err != nil {
+			return nil, err
+		}
+		outData := make([]float64, numel)
+		if numel > 0 && noeVtensor_sameShape(a.Shape, b.Shape) && noeVtensor_isContiguous(a) && noeVtensor_isContiguous(b) {
+			ad, bd := a.Data, b.Data
+			switch op {
+			case noeVtensor_opAdd:
+				for i := 0; i < numel; i++ {
+					outData[i] = ad[i] + bd[i]
+				}
+			case noeVtensor_opSub:
+				for i := 0; i < numel; i++ {
+					outData[i] = ad[i] - bd[i]
+				}
+			case noeVtensor_opMul:
+				for i := 0; i < numel; i++ {
+					outData[i] = ad[i] * bd[i]
+				}
+			case noeVtensor_opDiv:
+				for i := 0; i < numel; i++ {
+					outData[i] = ad[i] / bd[i]
+				}
+			}
+		} else if numel > 0 {
+			rank := len(outShape)
+			if rank == 0 {
+				outData[0] = noeVtensor_applyScalarOp(op, a.Data[0], b.Data[0])
+			} else {
+				sa := noeVtensor_broadcastStrides(a.Shape, a.Strides, outShape)
+				sb := noeVtensor_broadcastStrides(b.Shape, b.Strides, outShape)
+				coords := make([]int, rank)
+				oa, ob := 0, 0
+				for i := 0; i < numel; i++ {
+					outData[i] = noeVtensor_applyScalarOp(op, a.Data[oa], b.Data[ob])
+					for ax := rank - 1; ax >= 0; ax-- {
+						coords[ax]++
+						oa += sa[ax]
+						ob += sb[ax]
+						if coords[ax] < outShape[ax] {
+							break
+						}
+						oa -= coords[ax] * sa[ax]
+						ob -= coords[ax] * sb[ax]
+						coords[ax] = 0
+					}
+				}
+			}
+		}
+		return &noeVtensor_Tensor{
+			Shape:   outShape,
+			Strides: outStrides,
+			Data:    outData,
+			Dim:     outDim,
+		}, nil
+	}
+
+	outData := make([]float64, numel)
+	outDims := make([]noeVdim_Vec, numel)
+	if numel > 0 {
+		rank := len(outShape)
+		if rank == 0 {
+			dv, err := noeVtensor_combineDim(op, a.elemDim(0), b.elemDim(0))
+			if err != nil {
+				return nil, err
+			}
+			outData[0] = noeVtensor_applyScalarOp(op, a.Data[0], b.Data[0])
+			outDims[0] = dv
+		} else {
+			sa := noeVtensor_broadcastStrides(a.Shape, a.Strides, outShape)
+			sb := noeVtensor_broadcastStrides(b.Shape, b.Strides, outShape)
+			coords := make([]int, rank)
+			oa, ob := 0, 0
+			for i := 0; i < numel; i++ {
+				dv, err := noeVtensor_combineDim(op, a.elemDim(oa), b.elemDim(ob))
+				if err != nil {
+					return nil, err
+				}
+				outData[i] = noeVtensor_applyScalarOp(op, a.Data[oa], b.Data[ob])
+				outDims[i] = dv
+				for ax := rank - 1; ax >= 0; ax-- {
+					coords[ax]++
+					oa += sa[ax]
+					ob += sb[ax]
+					if coords[ax] < outShape[ax] {
+						break
+					}
+					oa -= coords[ax] * sa[ax]
+					ob -= coords[ax] * sb[ax]
+					coords[ax] = 0
+				}
+			}
+		}
+	}
+	return &noeVtensor_Tensor{
+		Shape:   outShape,
+		Strides: outStrides,
+		Data:    outData,
+		Dims:    outDims,
+	}, nil
+}
+
+
+func noeVtensor_applyScalarOp(op noeVtensor_elemOp, a, b float64) float64 {
+	switch op {
+	case noeVtensor_opAdd:
+		return a + b
+	case noeVtensor_opSub:
+		return a - b
+	case noeVtensor_opMul:
+		return a * b
+	case noeVtensor_opDiv:
+		return a / b
+	default:
+		return noestd_math.NaN()
+	}
+}
+
+
+func (a *noeVtensor_Tensor) Add(b *noeVtensor_Tensor) (*noeVtensor_Tensor, error) {
+	return noeVtensor_binaryOp(a, b, noeVtensor_opAdd)
+}
+
+
+func (a *noeVtensor_Tensor) Sub(b *noeVtensor_Tensor) (*noeVtensor_Tensor, error) {
+	return noeVtensor_binaryOp(a, b, noeVtensor_opSub)
+}
+
+
+func (a *noeVtensor_Tensor) Mul(b *noeVtensor_Tensor) (*noeVtensor_Tensor, error) {
+	return noeVtensor_binaryOp(a, b, noeVtensor_opMul)
+}
+
+
+func (a *noeVtensor_Tensor) Div(b *noeVtensor_Tensor) (*noeVtensor_Tensor, error) {
+	return noeVtensor_binaryOp(a, b, noeVtensor_opDiv)
+}
+
+
+func (t *noeVtensor_Tensor) Scale(s float64) *noeVtensor_Tensor {
+	if t == nil {
+		return nil
+	}
+	out := t.Clone()
+	for i := range out.Data {
+		out.Data[i] *= s
+	}
+	return out
+}
+
+
+func (t *noeVtensor_Tensor) ScaleDim(s float64, d noeVdim_Vec) *noeVtensor_Tensor {
+	if t == nil {
+		return nil
+	}
+	out := t.Clone()
+	for i := range out.Data {
+		out.Data[i] *= s
+	}
+	if len(out.Dims) > 0 {
+		for i := range out.Dims {
+			out.Dims[i] = out.Dims[i].Add(d)
+		}
+	} else {
+		out.Dim = out.Dim.Add(d)
+	}
+	return out
+}
+
+
+func (t *noeVtensor_Tensor) Map(fn func(float64) float64) *noeVtensor_Tensor {
+	if t == nil {
+		return nil
+	}
+	out := t.Clone()
+	if fn == nil {
+		return out
+	}
+	for i, v := range out.Data {
+		out.Data[i] = fn(v)
+	}
+	return out
+}
+
+
+func (t *noeVtensor_Tensor) checkUniformDim(op string) (noeVdim_Vec, error) {
+	if len(t.Dims) == 0 {
+		return t.Dim.Canonical(), nil
+	}
+	first := t.Dims[0].Canonical()
+	for i := 1; i < len(t.Dims); i++ {
+		if !first.Equal(t.Dims[i]) {
+			return noeVdim_Dimensionless(), noeVtensor_dimMismatchErr(op, first, t.Dims[i])
+		}
+	}
+	return first, nil
+}
+
+
+func noeVtensor_neumaierSum(data []float64) float64 {
+	var sum, c float64
+	for _, x := range data {
+		t := sum + x
+		if noestd_math.Abs(sum) >= noestd_math.Abs(x) {
+			c += (sum - t) + x
+		} else {
+			c += (x - t) + sum
+		}
+		sum = t
+	}
+	return sum + c
+}
+
+
+func (t *noeVtensor_Tensor) Sum() (float64, error) {
+	if err := t.validate("Sum"); err != nil {
+		return 0, err
+	}
+	if _, err := t.checkUniformDim("Sum"); err != nil {
+		return 0, err
+	}
+	data, _ := t.contiguousData()
+	return noeVtensor_neumaierSum(data), nil
+}
+
+
+func (t *noeVtensor_Tensor) Mean() (float64, error) {
+	if err := t.validate("Mean"); err != nil {
+		return 0, err
+	}
+	if _, err := t.checkUniformDim("Mean"); err != nil {
+		return 0, err
+	}
+	data, _ := t.contiguousData()
+	if len(data) == 0 {
+		return 0, noeVtensor_tensorErr(noeVtensor_ErrRuntimeDomain, "Mean: empty tensor")
+	}
+	return noeVtensor_neumaierSum(data) / float64(len(data)), nil
+}
+
+
+func (t *noeVtensor_Tensor) Norm() (float64, error) {
+	if err := t.validate("Norm"); err != nil {
+		return 0, err
+	}
+	if _, err := t.checkUniformDim("Norm"); err != nil {
+		return 0, err
+	}
+	data, _ := t.contiguousData()
+	if len(data) == 0 {
+		return 0, nil
+	}
+	maxAbs := 0.0
+	for _, v := range data {
+		a := noestd_math.Abs(v)
+		if noestd_math.IsNaN(a) {
+			return noestd_math.NaN(), nil
+		}
+		if a > maxAbs {
+			maxAbs = a
+		}
+	}
+	if maxAbs == 0 || noestd_math.IsInf(maxAbs, 1) {
+		return maxAbs, nil
+	}
+	var sum, c float64
+	for _, v := range data {
+		r := v / maxAbs
+		x := r * r
+		t := sum + x
+		if noestd_math.Abs(sum) >= noestd_math.Abs(x) {
+			c += (sum - t) + x
+		} else {
+			c += (x - t) + sum
+		}
+		sum = t
+	}
+	return maxAbs * noestd_math.Sqrt(sum+c), nil
+}
+
+
+func (t *noeVtensor_Tensor) NormInf() (float64, error) {
+	if err := t.validate("NormInf"); err != nil {
+		return 0, err
+	}
+	if _, err := t.checkUniformDim("NormInf"); err != nil {
+		return 0, err
+	}
+	data, _ := t.contiguousData()
+	maxAbs := 0.0
+	for _, v := range data {
+		a := noestd_math.Abs(v)
+		if noestd_math.IsNaN(a) {
+			return noestd_math.NaN(), nil
+		}
+		if a > maxAbs {
+			maxAbs = a
+		}
+	}
+	return maxAbs, nil
+}
+

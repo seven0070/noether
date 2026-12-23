@@ -32,3 +32,11 @@ func (d noeVdiag_Diagnostic) Error() string {
 	return noestd_fmt.Sprintf("%s[%s]: %s (%s)", d.Severity, d.Code, d.Message, d.Span)
 }
 
+
+type noeVdiag_RuntimeError struct {
+	Diag noeVdiag_Diagnostic
+}
+
+
+func (e *noeVdiag_RuntimeError) Error() string { return e.Diag.Error() }
+

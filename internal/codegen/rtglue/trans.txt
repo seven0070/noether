@@ -1,0 +1,37 @@
+//noe:when noeLnF noeIvFnRat noeIvFnIv
+// ---- transcendental helpers (Float domain checks; exact/interval arguments give outward-rounded Intervals) ----
+
+func noeLnF(name string, x float64) float64 {
+	if x <= 0 || x != x {
+		noeFail("E_RUNTIME_DOMAIN", name+"() requires positive argument")
+	}
+	return math.Log(x)
+}
+
+func noeIvFnIv(name string, iv noeIv) noeIv {
+	x := noeIvToNum(iv)
+	var out *noeVnum_Interval
+	var err error
+	switch name {
+	case "sin":
+		out, err = noeVnum_IVSin(x)
+	case "cos":
+		out, err = noeVnum_IVCos(x)
+	case "tan":
+		out, err = noeVnum_IVTan(x)
+	case "exp":
+		out, err = noeVnum_IVExp(x)
+	case "ln", "log":
+		out, err = noeVnum_IVLn(x)
+	default:
+		noeFail("E_TYPE_MISMATCH", name+"() is not supported for Interval in compiled code")
+	}
+	if err != nil {
+		noeFail("E_RUNTIME_DOMAIN", err.Error())
+	}
+	return noeIvFromNum(out)
+}
+
+func noeIvFnRat(name string, r *noebig.Rat) noeIv {
+	return noeIvFnIv(name, noeIvFromNum(noeVnum_NewIntervalFromBigRat(r, 128)))
+}

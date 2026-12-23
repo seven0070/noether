@@ -1,20 +1,6 @@
 //noe:when noeSmtSolve noeBmcCheck noeSynthesize
 // ---- smt_solve / bmc_check / synthesize (ports of the interpreter builtins over the vendored engines) ----
 
-func noeKCertOf(obl noeVkernel_Obligation) noeCert {
-	if noeVkernel_IsV2Rule(obl.Rule) {
-		c := noeVkernel_FinalizeCertV2("", []noeVkernel_Obligation{obl})
-		return noeCert{kind: "kernel", verify: func() bool { return noeVkernel_Verify(c) == nil }}
-	}
-	o := obl
-	return noeCert{kind: "kernel", verify: func() bool { return noeVkernel_VerifyObligation(&o) == nil }}
-}
-
-func noeKNewObl(id string, status noeVkernel_Status, rule noeVkernel_Rule, goal string, ev any, subs ...noeVkernel_Obligation) noeVkernel_Obligation {
-	o, _ := noeVkernel_NewObligation(id, noeVdiag_Span{}, status, rule, goal, ev, subs...)
-	return o
-}
-
 func noeSmtSolve(spec noeSpec) noeSmtSolveRec {
 	const fn = "smt_solve"
 	s := noeVsmt_NewSolver()

@@ -89,6 +89,7 @@ type gen struct {
 	stepDebt  int       // opcodes owed by enclosing if-then branches when a tail value returns
 	stepNoRet bool      // the value being delivered is a TAIL_CALL result: no RETURN follows
 	globals   []string  // Go "var" lines
+	unks      []*unkVar // placeholder element types of empty list literals
 
 	reg     *dim.Registry      // unit/dimension registry replaying the program's dimension/unit declarations
 	dimVecs map[string]dim.Vec // canonical dimension string -> vector (for Qty static types)
@@ -130,6 +131,9 @@ func (g *gen) pop()  { g.scopes = g.scopes[:len(g.scopes)-1] }
 func (g *gen) lookup(name string) *sym {
 	for i := len(g.scopes) - 1; i >= 0; i-- {
 		if s, ok := g.scopes[i][name]; ok {
+			if s.t.k == kList || s.t.k == kUnk {
+				s.t = s.t.refine()
+			}
 			return s
 		}
 	}
@@ -340,6 +344,10 @@ func (g *gen) expr(e ast.Expr, hint ty) ev {
 			return ev{s: "noeBigNeg(" + o.s + ")", t: tBigInt}
 		case x.Op == "-" && o.t.k == kFloat:
 			return ev{s: "(-" + o.s + ")", t: tFloat}
+		case x.Op == "-" && o.t.k == kIv:
+			return ev{s: "noeIvNeg(" + o.s + ")", t: tIv}
+		case x.Op == "-" && o.t.k == kTape:
+			return ev{s: "noeTpNeg(" + o.s + ")", t: tTape}
 		case x.Op == "-" && o.t.k == kSym:
 			return ev{s: "noeSymNeg(" + o.s + ")", t: tSym}
 		case x.Op == "!" && o.t.k == kBool:
@@ -414,7 +422,11 @@ func (g *gen) expr(e ast.Expr, hint ty) ev {
 func (g *gen) listLit(x *ast.ListExpr, hint ty) ev {
 	if len(x.Elems) == 0 {
 		if hint.k != kList {
-			g.fail(x, "cannot infer the element type of an empty list; add a type annotation")
+			// element type is fixed by the first push into this list (resolved when the program is assembled)
+			u := &unkVar{id: len(g.unks) + 1}
+			g.unks = append(g.unks, u)
+			lt := listOf(ty{k: kUnk, unk: u})
+			return ev{s: lt.goType(g) + "{}", t: lt, lit: false}
 		}
 		return ev{s: hint.goType(g) + "{}", t: hint, lit: false}
 	}
@@ -543,6 +555,9 @@ func (g *gen) binary(x *ast.BinaryExpr) ev {
 	}
 	if bv, ok := g.bigIntBinary(x, l, r); ok {
 		return bv
+	}
+	if tv, ok := g.tapeBinary(x, l, r); ok {
+		return tv
 	}
 	if nv, ok := g.numBinary(x, x.Op, l, r, x.Right); ok {
 		return nv
@@ -819,8 +834,10 @@ func (g *gen) call(x *ast.CallExpr, hint ty) ev {
 			return ev{s: "float64(" + v.s + ")", t: tFloat}
 		case kFloat:
 			return v
+		case kRat:
+			return ev{s: "noeRToF(" + v.s + ")", t: tFloat}
 		}
-		g.fail(x, "to_float() supports Int and Float, got %s", v.t)
+		g.fail(x, "to_float() supports Int, Rat and Float, got %s", v.t)
 	case "floor", "ceil":
 		arity(1, 1)
 		v := args(nil)[0]
@@ -854,11 +871,15 @@ func (g *gen) call(x *ast.CallExpr, hint ty) ev {
 			return tNone
 		})
 		need(evs[0], kList, "first argument")
+		if evs[0].t.elem.k == kUnk && evs[0].t.elem.unk.res == nil {
+			r := evs[1].t.refine()
+			evs[0].t.elem.unk.res = &r
+		}
 		pv, pok := g.coerce(evs[1], *evs[0].t.elem)
 		if !pok {
 			g.fail(x, "push() element type mismatch: %s vs %s", evs[1].t, evs[0].t.elem)
 		}
-		lt := listOf(joinQty(*evs[0].t.elem, pv.t))
+		lt := listOf(joinQty(evs[0].t.elem.refine(), pv.t))
 		return ev{s: fmt.Sprintf("noePush(%s, %s)", evs[0].s, pv.s), t: lt}
 	case "range":
 		arity(2, 2)

@@ -1,0 +1,72 @@
+//noe:when noePlotCurveSVG noePlotHeatmapSVG noePlotSVG
+// ---- SVG plots ----
+
+func noePlotCurveSVG(spec noeSpec) string {
+	const fn = "plot_curve_svg"
+	var s noeVplot_CurveSpec
+	if v, ok := spec["title"]; ok {
+		s.Title = noeDispX(v)
+	}
+	if v, ok := spec["x_label"]; ok {
+		s.XLabel = noeDispX(v)
+	}
+	if v, ok := spec["y_label"]; ok {
+		s.YLabel = noeDispX(v)
+	}
+	if v, ok := spec["xs"]; ok {
+		s.XS = noeSpecFloats(v, fn)
+	}
+	if v, ok := spec["ys"]; ok {
+		s.YS = noeSpecFloats(v, fn)
+	}
+	if v, ok := spec["width"]; ok {
+		s.Width = int(noeSpecInt(v, fn))
+	}
+	if v, ok := spec["height"]; ok {
+		s.Height = int(noeSpecInt(v, fn))
+	}
+	svg, err := noeVplot_RenderCurveSVG(s)
+	if err != nil {
+		noeFail("E_RUNTIME_DOMAIN", err.Error())
+	}
+	return svg
+}
+
+func noePlotHeatmapSVG(spec noeSpec) string {
+	const fn = "plot_heatmap_svg"
+	var s noeVplot_HeatmapSpec
+	if v, ok := spec["title"]; ok {
+		s.Title = noeDispX(v)
+	}
+	if v, ok := spec["rows"]; ok {
+		s.Rows = int(noeSpecInt(v, fn))
+	}
+	if v, ok := spec["cols"]; ok {
+		s.Cols = int(noeSpecInt(v, fn))
+	}
+	if v, ok := spec["data"]; ok {
+		s.Data = noeSpecFloats(v, fn)
+	}
+	if v, ok := spec["palette"]; ok {
+		s.Palette = noeDispX(v)
+	}
+	if v, ok := spec["width"]; ok {
+		s.Width = int(noeSpecInt(v, fn))
+	}
+	if v, ok := spec["height"]; ok {
+		s.Height = int(noeSpecInt(v, fn))
+	}
+	svg, err := noeVplot_RenderHeatmapSVG(s)
+	if err != nil {
+		noeFail("E_RUNTIME_DOMAIN", err.Error())
+	}
+	return svg
+}
+
+func noePlotSVG(path, svg string) string {
+	if err := noeVplot_WriteFile(path, svg); err != nil {
+		noeFail("E_RUNTIME_DOMAIN", err.Error())
+	}
+	return path
+}
+
