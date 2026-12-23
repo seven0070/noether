@@ -134,6 +134,45 @@ func TestVerifyAISubcommand(t *testing.T) {
 	if code != 2 {
 		t.Fatalf("verify-ai --mode=bogus: want exit 2, got %d", code)
 	}
+
+	// 8) verified swarm session and independent batch
+	trace := filepath.Join(t.TempDir(), "swarm.jsonl")
+	code, stdout, stderr = runCLI(t, bin, "verify-ai", "--swarm", "--trace", trace)
+	if code != 0 {
+		t.Fatalf("verify-ai --swarm: want exit 0, got %d (stderr=%s)", code, stderr)
+	}
+	if !strings.Contains(stdout, "halt=complete") || !strings.Contains(stdout, "tcb_verified=true") || !strings.Contains(stdout, "REFUTED") || !strings.Contains(stdout, "PROVED") {
+		t.Fatalf("verify-ai --swarm unexpected output:\n%s", stdout)
+	}
+	traceBytes, readErr := os.ReadFile(trace)
+	if readErr != nil || !strings.Contains(string(traceBytes), `"role":"assessor"`) || !strings.Contains(string(traceBytes), `"role":"verifier"`) {
+		t.Fatalf("verify-ai --swarm trace missing roles: %v\n%s", readErr, traceBytes)
+	}
+	code, _, stderr = runCLI(t, bin, "verify-ai", "--swarm", "--demo-loop")
+	if code != 2 {
+		t.Fatalf("verify-ai --swarm --demo-loop: want exit 2, got %d (stderr=%s)", code, stderr)
+	}
+	code, stdout, stderr = runCLI(t, bin, "verify-ai", "--swarm", "--max-turns=6")
+	if code != 0 || !strings.Contains(stdout, "halt=complete") || !strings.Contains(stdout, "turns=6") {
+		t.Fatalf("verify-ai --swarm --max-turns=6: code=%d stderr=%s out=%s", code, stderr, stdout)
+	}
+	code, _, stderr = runCLI(t, bin, "verify-ai", "--swarm", "--max-turns=0")
+	if code != 2 {
+		t.Fatalf("verify-ai --swarm --max-turns=0: want exit 2, got %d (stderr=%s)", code, stderr)
+	}
+	code, _, stderr = runCLI(t, bin, "verify-ai", "--trace", trace)
+	if code != 2 {
+		t.Fatalf("verify-ai --trace without --swarm: want exit 2, got %d (stderr=%s)", code, stderr)
+	}
+	batchIn := reqOK + "\n" + `{"id":"bad","mode":"program","id":"dup"}` + "\n"
+	code, stdout, stderr = runCLIWithStdin(t, bin, batchIn, "verify-ai", "--batch", "--workers=2")
+	if code != 0 {
+		t.Fatalf("verify-ai --batch: want exit 0, got %d (stderr=%s)", code, stderr)
+	}
+	lines = strings.Split(strings.TrimSpace(stdout), "\n")
+	if len(lines) != 2 || !strings.Contains(lines[0], `"PROVED"`) || !strings.Contains(lines[1], `"INVALID"`) {
+		t.Fatalf("verify-ai --batch unexpected output:\n%s", stdout)
+	}
 }
 
 func TestExportCNFSubcommand(t *testing.T) {

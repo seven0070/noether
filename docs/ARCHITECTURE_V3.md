@@ -100,7 +100,8 @@ Reuse `RamseyCNF` (`tseitin.go`) and `FormatDIMACS` (`dimacs.go`). Add:
 
 ## 5. Priority 3: Trustworthy AI Bridge (`internal/aibridge` + `noether verify-ai`)
 
-- **CLI (`cmd/noether`):** `noether verify-ai [--mode=auto|json|ndjson|rpc] [--file=<p>] [--worker] [--allow-import=<dirs>]`.
+- **CLI (`cmd/noether`):** `noether verify-ai [--mode=auto|json|ndjson|rpc] [--file=<p>] [--worker] [--allow-import=<dirs>] [--demo-loop] [--swarm] [--batch] [--max-turns=N] [--workers=N] [--trace=<p>] [--json]`.
+- **Verified swarm (`--swarm`, `internal/aibridge/swarm.go`):** Planner, proposer, verifier, repairer, and assessor hand off in that order. The only execution tool is `VerifyRequest`. The repairer may forward `repair_hints` and may not issue a verdict. The assessor copies `Response.Status` and accepts `PROVED`, `CERTIFIED`, or `REFUTED` only when `cert_valid` and `tcb_verified` are both true. `--max-turns` is a hard budget from 1 to 32; exhausting it before the proposer finishes halts with `honest=false`. A proposer that finishes exactly at the budget halts as `complete`. `--trace` writes the handoff audit as JSON Lines. `--batch` verifies independent NDJSON requests, optionally with 1..8 workers, and returns responses in input order. Malformed lines stay `INVALID` and are not upgraded.
 - **Schemas:** Strict JSON decoder (reject dup keys, depth `>128`, trailing tokens, 1 MiB frame cap).
   - Request: `{id, mode: "program"|"conjecture"|"witness", source, cert_json?, strategy?, limits?: {max_steps, max_depth, max_mem_mb, timeout_ms}, strict?: bool}`.
   - Response: `{id, status: "PROVED"|"REFUTED"|"CERTIFIED"|"BOUNDED"|"CHECKED"|"UNKNOWN"|"INVALID", cert_valid: bool, cert_digest, tcb_verified: bool, counterexample?, witness?, stdout_excerpt?, diagnostics[], repair_hints[], metrics: {wall_ms, steps, engine}}`.
