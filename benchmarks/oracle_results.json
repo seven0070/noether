@@ -1,0 +1,514 @@
+{
+  "host": "linux/amd64 4 vCPU 15GiB RAM",
+  "versions": {
+    "kissat": "4.0.5",
+    "cadical": "3.1.1",
+    "drat_trim": "marijnheule/drat-trim HEAD"
+  },
+  "results": [
+    {
+      "group": "track_b",
+      "instance": "wr3_shift_10_n152.cnf",
+      "path": "discoveries/proofs/track_b/wr3_shift_10_n152.cnf",
+      "backends": {
+        "builtin": {
+          "exit_code": 0,
+          "total_wall_ms": 258.74,
+          "status": "UNSAT",
+          "verified_by_tcb": true,
+          "solver_elapsed_ms": 91.23,
+          "rup_steps": 5323,
+          "rat_steps": 0,
+          "del_steps": 1064,
+          "cross_checker": "",
+          "cross_check_ok": false
+        },
+        "kissat": {
+          "exit_code": 0,
+          "total_wall_ms": 1671.53,
+          "status": "UNSAT",
+          "verified_by_tcb": true,
+          "solver_elapsed_ms": 546.28,
+          "rup_steps": 29050,
+          "rat_steps": 0,
+          "del_steps": 27325,
+          "cross_checker": "drat-trim",
+          "cross_check_ok": true
+        },
+        "cadical": {
+          "exit_code": 0,
+          "total_wall_ms": 1978.14,
+          "status": "UNSAT",
+          "verified_by_tcb": true,
+          "solver_elapsed_ms": 548.24,
+          "rup_steps": 30802,
+          "rat_steps": 0,
+          "del_steps": 31979,
+          "cross_checker": "drat-trim",
+          "cross_check_ok": true
+        }
+      }
+    },
+    {
+      "group": "track_b",
+      "instance": "wr3_shift_5_n87.cnf",
+      "path": "discoveries/proofs/track_b/wr3_shift_5_n87.cnf",
+      "backends": {
+        "builtin": {
+          "exit_code": 0,
+          "total_wall_ms": 273.01,
+          "status": "UNSAT",
+          "verified_by_tcb": true,
+          "solver_elapsed_ms": 99.4,
+          "rup_steps": 7039,
+          "rat_steps": 0,
+          "del_steps": 2256,
+          "cross_checker": "",
+          "cross_check_ok": false
+        },
+        "kissat": {
+          "exit_code": 0,
+          "total_wall_ms": 817.29,
+          "status": "UNSAT",
+          "verified_by_tcb": true,
+          "solver_elapsed_ms": 252.82,
+          "rup_steps": 13786,
+          "rat_steps": 0,
+          "del_steps": 12296,
+          "cross_checker": "drat-trim",
+          "cross_check_ok": true
+        },
+        "cadical": {
+          "exit_code": 0,
+          "total_wall_ms": 614.96,
+          "status": "UNSAT",
+          "verified_by_tcb": true,
+          "solver_elapsed_ms": 157.13,
+          "rup_steps": 12568,
+          "rat_steps": 0,
+          "del_steps": 13957,
+          "cross_checker": "drat-trim",
+          "cross_check_ok": true
+        }
+      }
+    },
+    {
+      "group": "track_b",
+      "instance": "wr3_shift_0_n24.cnf",
+      "path": "discoveries/proofs/track_b/wr3_shift_0_n24.cnf",
+      "backends": {
+        "builtin": {
+          "exit_code": 0,
+          "total_wall_ms": 114.25,
+          "status": "UNSAT",
+          "verified_by_tcb": true,
+          "solver_elapsed_ms": 41.88,
+          "rup_steps": 3921,
+          "rat_steps": 0,
+          "del_steps": 970,
+          "cross_checker": "",
+          "cross_check_ok": false
+        },
+        "kissat": {
+          "exit_code": 0,
+          "total_wall_ms": 494.3,
+          "status": "UNSAT",
+          "verified_by_tcb": true,
+          "solver_elapsed_ms": 109.44,
+          "rup_steps": 8423,
+          "rat_steps": 0,
+          "del_steps": 7869,
+          "cross_checker": "drat-trim",
+          "cross_check_ok": true
+        },
+        "cadical": {
+          "exit_code": 0,
+          "total_wall_ms": 307.77,
+          "status": "UNSAT",
+          "verified_by_tcb": true,
+          "solver_elapsed_ms": 56.28,
+          "rup_steps": 4859,
+          "rat_steps": 0,
+          "del_steps": 3232,
+          "cross_checker": "drat-trim",
+          "cross_check_ok": true
+        }
+      }
+    },
+    {
+      "group": "track_a",
+      "instance": "wr3_1_4_5_n55.cnf",
+      "path": "discoveries/proofs/track_a/wr3_1_4_5_n55.cnf",
+      "backends": {
+        "builtin": {
+          "exit_code": 0,
+          "total_wall_ms": 42053.0,
+          "status": "UNSAT",
+          "verified_by_tcb": true,
+          "solver_elapsed_ms": 9516.88,
+          "rup_steps": 138445,
+          "rat_steps": 0,
+          "del_steps": 77109,
+          "cross_checker": "",
+          "cross_check_ok": false
+        },
+        "kissat": {
+          "exit_code": 0,
+          "total_wall_ms": 45925.66,
+          "status": "UNSAT",
+          "verified_by_tcb": true,
+          "solver_elapsed_ms": 7109.91,
+          "rup_steps": 193756,
+          "rat_steps": 0,
+          "del_steps": 169100,
+          "cross_checker": "drat-trim",
+          "cross_check_ok": true
+        },
+        "cadical": {
+          "exit_code": -1,
+          "status": "TIMEOUT",
+          "verified_by_tcb": false,
+          "total_wall_ms": 45000.0
+        }
+      }
+    },
+    {
+      "group": "track_a",
+      "instance": "wr3_2_3_5_n48.cnf",
+      "path": "discoveries/proofs/track_a/wr3_2_3_5_n48.cnf",
+      "backends": {
+        "builtin": {
+          "exit_code": 0,
+          "total_wall_ms": 25115.16,
+          "status": "UNSAT",
+          "verified_by_tcb": true,
+          "solver_elapsed_ms": 5651.61,
+          "rup_steps": 109404,
+          "rat_steps": 0,
+          "del_steps": 52194,
+          "cross_checker": "",
+          "cross_check_ok": false
+        },
+        "kissat": {
+          "exit_code": 0,
+          "total_wall_ms": 31673.94,
+          "status": "UNSAT",
+          "verified_by_tcb": true,
+          "solver_elapsed_ms": 5285.84,
+          "rup_steps": 152684,
+          "rat_steps": 0,
+          "del_steps": 141576,
+          "cross_checker": "drat-trim",
+          "cross_check_ok": true
+        },
+        "cadical": {
+          "exit_code": -1,
+          "status": "TIMEOUT",
+          "verified_by_tcb": false,
+          "total_wall_ms": 45000.0
+        }
+      }
+    },
+    {
+      "group": "autonomous",
+      "instance": "family-3color-x-2y-1z_n58.cnf",
+      "path": "discoveries/autonomous/proofs/family-3color-x-2y-1z_n58.cnf",
+      "backends": {
+        "builtin": {
+          "exit_code": 0,
+          "total_wall_ms": 68.2,
+          "status": "UNSAT",
+          "verified_by_tcb": true,
+          "solver_elapsed_ms": 26.49,
+          "rup_steps": 2171,
+          "rat_steps": 0,
+          "del_steps": 136,
+          "cross_checker": "",
+          "cross_check_ok": false
+        },
+        "kissat": {
+          "exit_code": 0,
+          "total_wall_ms": 422.94,
+          "status": "UNSAT",
+          "verified_by_tcb": true,
+          "solver_elapsed_ms": 147.37,
+          "rup_steps": 5084,
+          "rat_steps": 0,
+          "del_steps": 4102,
+          "cross_checker": "drat-trim",
+          "cross_check_ok": true
+        },
+        "cadical": {
+          "exit_code": 0,
+          "total_wall_ms": 309.02,
+          "status": "UNSAT",
+          "verified_by_tcb": true,
+          "solver_elapsed_ms": 49.13,
+          "rup_steps": 3165,
+          "rat_steps": 0,
+          "del_steps": 2469,
+          "cross_checker": "drat-trim",
+          "cross_check_ok": true
+        }
+      }
+    },
+    {
+      "group": "autonomous",
+      "instance": "family-3color-x-2y-5z_n85.cnf",
+      "path": "discoveries/autonomous/proofs/family-3color-x-2y-5z_n85.cnf",
+      "backends": {
+        "builtin": {
+          "exit_code": 0,
+          "total_wall_ms": 555.15,
+          "status": "UNSAT",
+          "verified_by_tcb": true,
+          "solver_elapsed_ms": 218.97,
+          "rup_steps": 10172,
+          "rat_steps": 0,
+          "del_steps": 4380,
+          "cross_checker": "",
+          "cross_check_ok": false
+        },
+        "kissat": {
+          "exit_code": 0,
+          "total_wall_ms": 1681.65,
+          "status": "UNSAT",
+          "verified_by_tcb": true,
+          "solver_elapsed_ms": 459.7,
+          "rup_steps": 17341,
+          "rat_steps": 0,
+          "del_steps": 12355,
+          "cross_checker": "drat-trim",
+          "cross_check_ok": true
+        },
+        "cadical": {
+          "exit_code": 0,
+          "total_wall_ms": 1215.64,
+          "status": "UNSAT",
+          "verified_by_tcb": true,
+          "solver_elapsed_ms": 333.17,
+          "rup_steps": 19310,
+          "rat_steps": 0,
+          "del_steps": 19985,
+          "cross_checker": "drat-trim",
+          "cross_check_ok": true
+        }
+      }
+    },
+    {
+      "group": "autonomous",
+      "instance": "family-3color-x-2y-7z_n183.cnf",
+      "path": "discoveries/autonomous/proofs/family-3color-x-2y-7z_n183.cnf",
+      "backends": {
+        "builtin": {
+          "exit_code": 0,
+          "total_wall_ms": 1757.27,
+          "status": "UNSAT",
+          "verified_by_tcb": true,
+          "solver_elapsed_ms": 636.69,
+          "rup_steps": 19002,
+          "rat_steps": 0,
+          "del_steps": 7727,
+          "cross_checker": "",
+          "cross_check_ok": false
+        },
+        "kissat": {
+          "exit_code": 0,
+          "total_wall_ms": 4937.04,
+          "status": "UNSAT",
+          "verified_by_tcb": true,
+          "solver_elapsed_ms": 1447.36,
+          "rup_steps": 47442,
+          "rat_steps": 0,
+          "del_steps": 47609,
+          "cross_checker": "drat-trim",
+          "cross_check_ok": true
+        },
+        "cadical": {
+          "exit_code": 0,
+          "total_wall_ms": 3218.41,
+          "status": "UNSAT",
+          "verified_by_tcb": true,
+          "solver_elapsed_ms": 927.15,
+          "rup_steps": 34040,
+          "rat_steps": 0,
+          "del_steps": 31598,
+          "cross_checker": "drat-trim",
+          "cross_check_ok": true
+        }
+      }
+    },
+    {
+      "group": "autonomous",
+      "instance": "family-3color-x-2y-8z_n786.cnf",
+      "path": "discoveries/autonomous/proofs/family-3color-x-2y-8z_n786.cnf",
+      "backends": {
+        "builtin": {
+          "exit_code": 0,
+          "total_wall_ms": 4189.81,
+          "status": "UNSAT",
+          "verified_by_tcb": true,
+          "solver_elapsed_ms": 1159.19,
+          "rup_steps": 8566,
+          "rat_steps": 0,
+          "del_steps": 2634,
+          "cross_checker": "",
+          "cross_check_ok": false
+        },
+        "kissat": {
+          "exit_code": 0,
+          "total_wall_ms": 5483.26,
+          "status": "UNSAT",
+          "verified_by_tcb": true,
+          "solver_elapsed_ms": 928.61,
+          "rup_steps": 7958,
+          "rat_steps": 0,
+          "del_steps": 6315,
+          "cross_checker": "drat-trim",
+          "cross_check_ok": true
+        },
+        "cadical": {
+          "exit_code": 0,
+          "total_wall_ms": 5883.53,
+          "status": "UNSAT",
+          "verified_by_tcb": true,
+          "solver_elapsed_ms": 1392.8,
+          "rup_steps": 10038,
+          "rat_steps": 0,
+          "del_steps": 3263,
+          "cross_checker": "drat-trim",
+          "cross_check_ok": true
+        }
+      }
+    },
+    {
+      "group": "sat_lower",
+      "instance": "family-3color-x-2y-1z_n57.cnf",
+      "path": "discoveries/autonomous/proofs/family-3color-x-2y-1z_n57.cnf",
+      "backends": {
+        "builtin": {
+          "exit_code": 0,
+          "total_wall_ms": 10.76,
+          "status": "SAT",
+          "verified_by_tcb": true,
+          "solver_elapsed_ms": 3.69,
+          "rup_steps": 0,
+          "rat_steps": 0,
+          "del_steps": 0,
+          "cross_checker": "",
+          "cross_check_ok": false
+        },
+        "kissat": {
+          "exit_code": 0,
+          "total_wall_ms": 73.17,
+          "status": "SAT",
+          "verified_by_tcb": true,
+          "solver_elapsed_ms": 65.64,
+          "rup_steps": 0,
+          "rat_steps": 0,
+          "del_steps": 0,
+          "cross_checker": "",
+          "cross_check_ok": false
+        },
+        "cadical": {
+          "exit_code": 0,
+          "total_wall_ms": 22.09,
+          "status": "SAT",
+          "verified_by_tcb": true,
+          "solver_elapsed_ms": 15.72,
+          "rup_steps": 0,
+          "rat_steps": 0,
+          "del_steps": 0,
+          "cross_checker": "",
+          "cross_check_ok": false
+        }
+      }
+    },
+    {
+      "group": "sat_lower",
+      "instance": "family-3color-x-2y-5z_n84.cnf",
+      "path": "discoveries/autonomous/proofs/family-3color-x-2y-5z_n84.cnf",
+      "backends": {
+        "builtin": {
+          "exit_code": 0,
+          "total_wall_ms": 26.64,
+          "status": "SAT",
+          "verified_by_tcb": true,
+          "solver_elapsed_ms": 17.82,
+          "rup_steps": 0,
+          "rat_steps": 0,
+          "del_steps": 0,
+          "cross_checker": "",
+          "cross_check_ok": false
+        },
+        "kissat": {
+          "exit_code": 0,
+          "total_wall_ms": 75.57,
+          "status": "SAT",
+          "verified_by_tcb": true,
+          "solver_elapsed_ms": 68.37,
+          "rup_steps": 0,
+          "rat_steps": 0,
+          "del_steps": 0,
+          "cross_checker": "",
+          "cross_check_ok": false
+        },
+        "cadical": {
+          "exit_code": 0,
+          "total_wall_ms": 38.79,
+          "status": "SAT",
+          "verified_by_tcb": true,
+          "solver_elapsed_ms": 32.13,
+          "rup_steps": 0,
+          "rat_steps": 0,
+          "del_steps": 0,
+          "cross_checker": "",
+          "cross_check_ok": false
+        }
+      }
+    },
+    {
+      "group": "sat_lower",
+      "instance": "family-3color-x-2y-7z_n182.cnf",
+      "path": "discoveries/autonomous/proofs/family-3color-x-2y-7z_n182.cnf",
+      "backends": {
+        "builtin": {
+          "exit_code": 0,
+          "total_wall_ms": 173.84,
+          "status": "SAT",
+          "verified_by_tcb": true,
+          "solver_elapsed_ms": 146.3,
+          "rup_steps": 0,
+          "rat_steps": 0,
+          "del_steps": 0,
+          "cross_checker": "",
+          "cross_check_ok": false
+        },
+        "kissat": {
+          "exit_code": 0,
+          "total_wall_ms": 76.67,
+          "status": "SAT",
+          "verified_by_tcb": true,
+          "solver_elapsed_ms": 59.47,
+          "rup_steps": 0,
+          "rat_steps": 0,
+          "del_steps": 0,
+          "cross_checker": "",
+          "cross_check_ok": false
+        },
+        "cadical": {
+          "exit_code": 0,
+          "total_wall_ms": 294.28,
+          "status": "SAT",
+          "verified_by_tcb": true,
+          "solver_elapsed_ms": 279.47,
+          "rup_steps": 0,
+          "rat_steps": 0,
+          "del_steps": 0,
+          "cross_checker": "",
+          "cross_check_ok": false
+        }
+      }
+    }
+  ]
+}

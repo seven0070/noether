@@ -152,7 +152,7 @@ func RunExternalSAT(ctx context.Context, binPath, backendName, dimacsPath string
 	case strings.Contains(lower, "cadical"):
 		args = []string{"--no-binary", dimacsPath, dratPath}
 	case strings.Contains(lower, "kissat"):
-		args = []string{"--no-binary", dimacsPath, dratPath}
+		args = []string{"--no-binary", "--factor=false", dimacsPath, dratPath}
 	case strings.Contains(lower, "minisat"):
 		args = []string{dimacsPath, dratPath}
 	default:
