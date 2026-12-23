@@ -1,0 +1,16 @@
+// Noether Level 10 Self-Hosting Epistemic & Algebraic Bootstrap Spec
+// Proves core algebraic laws verified independently by bin/noether-verify.
+
+theorem lattice_idempotent_square(a: Int, b: Int) {
+  (a + b) * (a + b) == a^2 + 2*a*b + b^2
+}
+
+theorem lattice_diff_of_squares(a: Int, b: Int) {
+  (a + b) * (a - b) == a^2 - b^2
+}
+
+fn fib(n: Int) -> Int {
+  if n <= 1 { n } else { fib(n - 1) + fib(n - 2) }
+}
+
+println(fib(10))

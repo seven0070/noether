@@ -1,0 +1,16 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Noether Level 6/10 WebAssembly Demo</title></head>
+<body style="font-family:monospace;padding:24px;background:#111;color:#eee">
+  <h2>Noether .noe -> Go -> WebAssembly Demo</h2>
+  <p>Compiled directly from <code>bootstrap/noether_selfcheck.noe</code> (computes <code>fib(10)</code>).</p>
+  <pre id="out">Loading selfcheck.wasm...</pre>
+  <script src="wasm_exec.js"></script>
+  <script>
+    const go = new Go();
+    const origLog = console.log;
+    console.log = (...args) => { document.getElementById("out").textContent = "WASM stdout: " + args.join(" "); origLog(...args); };
+    WebAssembly.instantiateStreaming(fetch("selfcheck.wasm"), go.importObject).then(r => go.run(r.instance));
+  </script>
+</body>
+</html>

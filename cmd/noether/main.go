@@ -79,6 +79,20 @@ func main() {
 		os.Exit(cmdRepair(args))
 	case "verify-envelope":
 		os.Exit(cmdVerifyEnvelope(args))
+	case "solve-ext":
+		os.Exit(cmdSolveExt(args))
+	case "shortcuts":
+		os.Exit(cmdShortcuts(args))
+	case "swarm":
+		os.Exit(cmdSwarm(args))
+	case "rsi":
+		os.Exit(cmdRSI(args))
+	case "audit-effects":
+		os.Exit(cmdAuditEffects(args))
+	case "transval":
+		os.Exit(cmdTransval(args))
+	case "level10-check":
+		os.Exit(cmdLevel10Check(args))
 	case "help", "-h", "--help":
 		usage()
 		os.Exit(0)
