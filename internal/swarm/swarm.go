@@ -15,15 +15,15 @@ import (
 
 // WorkerResult is the verified outcome of one isolated swarm worker.
 type WorkerResult struct {
-	WorkerID      int           `json:"worker_id"`
-	Target        string        `json:"target"`
-	Mode          string        `json:"mode"` // "cells" or "repair"
-	Status        kernel.Status `json:"status"`
-	RefutedCells  int           `json:"refuted_cells"`
-	Repaired      bool          `json:"repaired"`
-	Strategy      string        `json:"strategy,omitempty"`
-	ElapsedMs     float64       `json:"elapsed_ms"`
-	Error         string        `json:"error,omitempty"`
+	WorkerID     int           `json:"worker_id"`
+	Target       string        `json:"target"`
+	Mode         string        `json:"mode"` // "cells" or "repair"
+	Status       kernel.Status `json:"status"`
+	RefutedCells int           `json:"refuted_cells"`
+	Repaired     bool          `json:"repaired"`
+	Strategy     string        `json:"strategy,omitempty"`
+	ElapsedMs    float64       `json:"elapsed_ms"`
+	Error        string        `json:"error,omitempty"`
 }
 
 // Report summarizes an N-worker isolated swarm run.

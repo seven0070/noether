@@ -1,0 +1,47 @@
+// Noether Level-6 rich WebAssembly demo.
+// Compiled .noe -> Go -> WebAssembly by internal/codegen (status CHECKED, never PROVED).
+// Exercises: records, recursion, multi-function calls, floats, strings, lists, loops, match, assert_eq.
+
+type Point = { x: Int, y: Int }
+
+theorem diff_of_squares(a: Int, b: Int) {
+  (a + b) * (a - b) == a^2 - b^2
+}
+
+fn fib(n: Int) -> Int {
+  if n <= 1 { n } else { fib(n - 1) + fib(n - 2) }
+}
+
+fn manhattan(p: Point) -> Int { abs(p.x) + abs(p.y) }
+
+fn sum_to(n: Int) -> Int {
+  let mut acc = 0
+  for i in 1..=n { acc = acc + i }
+  acc
+}
+
+fn classify(n: Int) -> String {
+  match n {
+    0 => "zero",
+    1 | 2 | 3 => "small",
+    _ => { if n % 2 == 0 { "even" } else { "odd" } },
+  }
+}
+
+fn mean(xs: [Float]) -> Float {
+  let mut s = 0.0f
+  for x in xs { s = s + x }
+  s / to_float(len(xs))
+}
+
+let p = Point { x: fib(10), y: -3 }
+println("fib(10) =", fib(10))
+println("point:", p, "manhattan =", manhattan(p))
+println("sum_to(100) =", sum_to(100))
+println("classify:", classify(0), classify(2), classify(10), classify(11))
+println("mean([1.5, 2.5, 4.0]) =", mean([1.5f, 2.5f, 4.0f]))
+println("sqrt(2) =", sqrt(2.0f))
+println("primes:", [2, 3, 5, 7, 11], "len =", len([2, 3, 5, 7, 11]))
+println("status: CHECKED (compiled, never PROVED)")
+assert_eq(fib(10), 55)
+assert_eq(sum_to(100), 5050)

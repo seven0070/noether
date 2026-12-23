@@ -1,0 +1,22 @@
+{
+  "status": "CHECKED",
+  "note": "Compiled by internal/codegen; equivalence to the interpreter is evidenced by differential execution only. Never PROVED.",
+  "programs": {
+    "demo": {
+      "source": "demo.noe",
+      "title": "Rich demo: records, recursion, floats, strings, lists, match",
+      "source_sha256": "dd4675f30e403b89a52eee784de8a40034dddf0215f2472ddf233fdd02ece9fc",
+      "go_sha256": "bda34657d5b67e59934a9ecf8711a3e004dd62e24728a0ba29650e18950a3940",
+      "wasm_sha256": "cb6e7eac9bfa5556009471485cadd72c306c5cf7c4894da39636d01dd36705b7",
+      "expected_stdout": "fib(10) = 55\npoint: Point { x: 55, y: -3 } manhattan = 58\nsum_to(100) = 5050\nclassify: zero small even odd\nmean([1.5, 2.5, 4.0]) = 2.6666666666666665\nsqrt(2) = 1.4142135623730951\nprimes: [2, 3, 5, 7, 11] len = 5\nstatus: CHECKED (compiled, never PROVED)\n"
+    },
+    "selfcheck": {
+      "source": "noether_selfcheck.noe",
+      "title": "Bootstrap self-check: fib(10) (theorems are kernel-verified, not compiled)",
+      "source_sha256": "25af6ce0e34e0357b5047152499db63140adec6df3b7912bdaffeeaf98d40690",
+      "go_sha256": "d3781b7f154dc95e7b54b5818c38661a15b38d68b975fef274b938c26ace406b",
+      "wasm_sha256": "da4afdc4d81e09c9ab74de333448ca02679356c1a9e1625c53d5df744f5c9f88",
+      "expected_stdout": "55\n"
+    }
+  }
+}

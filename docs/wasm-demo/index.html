@@ -1,16 +1,108 @@
 <!doctype html>
-<html>
-<head><meta charset="utf-8"><title>Noether Level 6/10 WebAssembly Demo</title></head>
-<body style="font-family:monospace;padding:24px;background:#111;color:#eee">
-  <h2>Noether .noe -> Go -> WebAssembly Demo</h2>
-  <p>Compiled directly from <code>bootstrap/noether_selfcheck.noe</code> (computes <code>fib(10)</code>).</p>
-  <pre id="out">Loading selfcheck.wasm...</pre>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Noether .noe → Go → WebAssembly demo</title>
+  <style>
+    body { font-family: ui-monospace, Menlo, Consolas, monospace; margin: 0; padding: 24px; background: #111; color: #eee; max-width: 920px; }
+    h2 { margin-top: 0; }
+    select, button { font: inherit; padding: 4px 10px; background: #222; color: #eee; border: 1px solid #555; border-radius: 4px; }
+    button { cursor: pointer; }
+    pre { background: #000; border: 1px solid #333; padding: 12px; border-radius: 6px; white-space: pre-wrap; min-height: 3em; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 10px; background: #5a4a00; color: #ffe27a; font-weight: bold; }
+    .ok { color: #7dff9b; } .bad { color: #ff7d7d; } .dim { color: #999; }
+    table { border-collapse: collapse; margin-top: 8px; } td { padding: 2px 12px 2px 0; vertical-align: top; word-break: break-all; }
+  </style>
+</head>
+<body>
+  <h2>Noether <code>.noe</code> → Go → WebAssembly</h2>
+  <p>Compiled by <code>internal/codegen</code> (Go standard library only, <code>CGO_ENABLED=0</code>, <code>GOOS=js GOARCH=wasm</code>).
+     Epistemic status: <span class="badge">CHECKED</span> <span class="dim">— differential-execution evidence only, never PROVED.
+     Theorems in the source are verified by the Noether kernel, not by this WebAssembly module.</span></p>
+
+  <p>
+    <label for="prog">Program:</label>
+    <select id="prog"></select>
+    <button id="run">Run</button>
+  </p>
+  <p id="title" class="dim"></p>
+
+  <h3>stdout</h3>
+  <pre id="out">Loading manifest.json …</pre>
+
+  <h3>Verification</h3>
+  <table id="facts"></table>
+  <p class="dim">Serve this folder over HTTP (e.g. <code>python3 -m http.server</code> in <code>docs/wasm-demo</code>) and open <code>index.html</code>.
+     Regenerate artifacts with <code>UPDATE_WASM_DEMO=1 CGO_ENABLED=0 go test ./internal/codegen -run TestWasmDemo</code>.</p>
+
   <script src="wasm_exec.js"></script>
   <script>
-    const go = new Go();
-    const origLog = console.log;
-    console.log = (...args) => { document.getElementById("out").textContent = "WASM stdout: " + args.join(" "); origLog(...args); };
-    WebAssembly.instantiateStreaming(fetch("selfcheck.wasm"), go.importObject).then(r => go.run(r.instance));
+    const $ = (id) => document.getElementById(id);
+    let manifest = null;
+
+    async function sha256Hex(buf) {
+      if (!(window.crypto && crypto.subtle)) return null;
+      const d = await crypto.subtle.digest("SHA-256", buf);
+      return Array.from(new Uint8Array(d)).map((b) => b.toString(16).padStart(2, "0")).join("");
+    }
+
+    function renderFacts(rows) {
+      $("facts").innerHTML = rows.map(([k, v, cls]) => "<tr><td class='dim'>" + k + "</td><td class='" + (cls || "") + "'>" + v + "</td></tr>").join("");
+    }
+
+    async function run() {
+      const name = $("prog").value;
+      const p = manifest.programs[name];
+      $("title").textContent = p.title;
+      $("out").textContent = "Running " + name + ".wasm …";
+      const lines = [];
+      const origLog = console.log;
+      let exitCode = 0;
+      try {
+        const resp = await fetch(name + ".wasm");
+        const bytes = await resp.arrayBuffer();
+        const got = await sha256Hex(bytes);
+        const go = new Go();
+        go.exit = (c) => { exitCode = c; };
+        console.log = (...args) => { lines.push(args.join(" ")); };
+        const { instance } = await WebAssembly.instantiate(bytes, go.importObject);
+        await go.run(instance);
+        console.log = origLog;
+        const stdout = lines.join("\n") + (lines.length ? "\n" : "");
+        $("out").textContent = stdout || "(no output)";
+        renderFacts([
+          ["status", "CHECKED (never PROVED)", ""],
+          ["exit code", String(exitCode), exitCode === 0 ? "ok" : "bad"],
+          ["stdout matches expected", stdout === p.expected_stdout ? "yes" : "NO", stdout === p.expected_stdout ? "ok" : "bad"],
+          ["wasm sha256", got === null ? "(crypto.subtle unavailable: open over http://localhost or https)" : got, ""],
+          ["manifest wasm sha256", p.wasm_sha256, got === null ? "" : got === p.wasm_sha256 ? "ok" : "bad"],
+          ["source sha256", p.source_sha256, ""],
+          ["generated Go sha256", p.go_sha256, ""],
+        ]);
+      } catch (e) {
+        console.log = origLog;
+        $("out").textContent = "Error: " + e;
+        renderFacts([["status", "failed to run", "bad"]]);
+      }
+    }
+
+    (async () => {
+      try {
+        manifest = await (await fetch("manifest.json")).json();
+      } catch (e) {
+        $("out").textContent = "Could not load manifest.json (serve this folder over HTTP): " + e;
+        return;
+      }
+      for (const name of Object.keys(manifest.programs)) {
+        const o = document.createElement("option");
+        o.value = name; o.textContent = name + " — " + manifest.programs[name].source;
+        $("prog").appendChild(o);
+      }
+      $("run").onclick = run;
+      $("prog").onchange = run;
+      run();
+    })();
   </script>
 </body>
 </html>

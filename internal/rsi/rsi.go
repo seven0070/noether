@@ -11,14 +11,14 @@ import (
 // CycleReport records one Verifier-Gated RSI cycle:
 // Baseline -> Diagnose -> Sandbox Repair -> Verify -> Promote/Rollback.
 type CycleReport struct {
-	Cycle             int           `json:"cycle"`
-	BaselineTargets   int           `json:"baseline_targets"`
-	PromotedRepairs   int           `json:"promoted_repairs"`
-	RolledBack        int           `json:"rolled_back"`
-	OverallStatus     kernel.Status `json:"overall_status"`
-	ElapsedMs         float64       `json:"elapsed_ms"`
-	Summary           string        `json:"summary"`
-	SwarmReport       swarm.Report  `json:"swarm_report"`
+	Cycle           int           `json:"cycle"`
+	BaselineTargets int           `json:"baseline_targets"`
+	PromotedRepairs int           `json:"promoted_repairs"`
+	RolledBack      int           `json:"rolled_back"`
+	OverallStatus   kernel.Status `json:"overall_status"`
+	ElapsedMs       float64       `json:"elapsed_ms"`
+	Summary         string        `json:"summary"`
+	SwarmReport     swarm.Report  `json:"swarm_report"`
 }
 
 // RunCycle executes one isolated, verifier-gated RSI cycle across a target suite.
