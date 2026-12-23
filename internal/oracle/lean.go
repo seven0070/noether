@@ -116,14 +116,30 @@ func ExportLean4Rado(spec RadoWitnessSpec) (string, error) {
 	fmt.Fprintf(&b, "    let x := x0 + 1\n")
 	fmt.Fprintf(&b, "    (List.range %s_N).all (fun y0 =>\n", thmName)
 	fmt.Fprintf(&b, "      let y := y0 + 1\n")
-	fmt.Fprintf(&b, "      (List.range %s_N).all (fun z0 =>\n", thmName)
-	fmt.Fprintf(&b, "        let z := z0 + 1\n")
-	fmt.Fprintf(&b, "        if (%s_distinctOk x y z) && ((%d : Int) * x + (%d : Int) * y + (%d : Int) == (%d : Int) * z) then\n",
-		thmName, spec.A, spec.B, spec.Offset, spec.C)
-	fmt.Fprintf(&b, "          !(%s_colorAt x == %s_colorAt y && %s_colorAt y == %s_colorAt z)\n",
-		thmName, thmName, thmName, thmName)
-	fmt.Fprintf(&b, "        else true)))\n\n")
-	fmt.Fprintf(&b, "theorem %s_valid : %s_isValid = true := by decide\n\n", thmName, thmName)
+	fmt.Fprintf(&b, "      let lhs : Int := (%d : Int) * x + (%d : Int) * y + (%d : Int)\n", spec.A, spec.B, spec.Offset)
+	if spec.C == 0 {
+		fmt.Fprintf(&b, "      if lhs == 0 then false else true))\n\n")
+	} else {
+		fmt.Fprintf(&b, "      let c : Int := %d\n", spec.C)
+		fmt.Fprintf(&b, "      if lhs %% c != 0 then true\n")
+		fmt.Fprintf(&b, "      else\n")
+		fmt.Fprintf(&b, "        let zInt := lhs / c\n")
+		fmt.Fprintf(&b, "        if zInt < 1 || zInt > (%s_N : Int) then true\n", thmName)
+		fmt.Fprintf(&b, "        else\n")
+		fmt.Fprintf(&b, "          let z := zInt.toNat\n")
+		fmt.Fprintf(&b, "          if %s_distinctOk x y z then\n", thmName)
+		fmt.Fprintf(&b, "            !(%s_colorAt x == %s_colorAt y && %s_colorAt y == %s_colorAt z)\n",
+			thmName, thmName, thmName, thmName)
+		fmt.Fprintf(&b, "          else true))\n\n")
+	}
+	tactic := "decide"
+	if spec.N > 200 {
+		tactic = "native_decide"
+		fmt.Fprintf(&b, "/- NOTE: Uses `native_decide` (Lean.ofReduceBool) because List.getD makes kernel `decide` O(N^3) at N=%d. -/\n\n", spec.N)
+	} else if spec.N > 100 {
+		fmt.Fprintf(&b, "set_option maxRecDepth 100000\nset_option maxHeartbeats 0\n\n")
+	}
+	fmt.Fprintf(&b, "theorem %s_valid : %s_isValid = true := by %s\n\n", thmName, thmName, tactic)
 	fmt.Fprintf(&b, "end NoetherExport\n")
 	return b.String(), nil
 }
