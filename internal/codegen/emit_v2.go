@@ -55,6 +55,98 @@ func (g *gen) callV2(x *ast.CallExpr, name string, args func(func(int, []ev) ty)
 		return g.dualCall(x, name, args), true
 	case "sqrt", "sin", "cos", "tan", "exp", "ln", "log", "tanh", "sinh", "cosh", "atan":
 		return g.transCall(x, name, args)
+	case "pauli_x", "pauli_y", "pauli_z":
+		if len(x.Args) != 0 {
+			g.fail(x, "%s() expects 0 arguments, got %d", name, len(x.Args))
+		}
+		k := map[string]int{"pauli_x": 0, "pauli_y": 1, "pauli_z": 2}[name]
+		return ev{s: fmt.Sprintf("noeQuant_Pauli(%d)", k), t: listOf(listOf(tCx))}, true
+	case "kron", "commutator":
+		evs := args(nil)
+		if len(evs) != 2 {
+			g.fail(x, "%s() expects 2 arguments, got %d", name, len(evs))
+		}
+		mode := g.qMode(x, evs[0].t)
+		if !evs[0].t.eq(evs[1].t) {
+			g.fail(x, "%s() cannot mix Complex matrix kinds (%s vs %s)", name, evs[0].t, evs[1].t)
+		}
+		op := "kron"
+		if name == "commutator" {
+			op = "comm"
+		}
+		return ev{s: fmt.Sprintf("noeQuant_Op2%s(%q, %s, %s)", mode, op, evs[0].s, evs[1].s), t: evs[0].t}, true
+	case "is_hermitian", "is_unitary":
+		evs := args(nil)
+		if len(evs) != 1 {
+			g.fail(x, "%s() expects 1 argument, got %d", name, len(evs))
+		}
+		mode := g.qMode(x, evs[0].t)
+		rt := g.ensureGenRec("noeQuantChkRec", []recField{
+			{name: "ok", goName: "ok", t: tBool},
+			{name: "status", goName: "status", t: tStatus},
+			{name: "cert", goName: "cert", t: tCert},
+		})
+		return ev{s: fmt.Sprintf("noeQuant_Chk%s(%v, %s)", mode, name == "is_hermitian", evs[0].s), t: rt}, true
+	case "expect":
+		evs := args(nil)
+		if len(evs) != 2 {
+			g.fail(x, "expect() expects 2 arguments, got %d", len(evs))
+		}
+		mode := g.qMode(x, evs[1].t)
+		if !evs[0].t.eq(listOf(g.qElem(mode))) {
+			g.fail(x, "expect() state vector must be a List of the matrix's complex kind, got %s", evs[0].t)
+		}
+		return ev{s: fmt.Sprintf("noeQuant_Expect%s(%s, %s)", mode, evs[0].s, evs[1].s), t: g.qElem(mode)}, true
+	case "heisenberg_check":
+		evs := args(nil)
+		if len(evs) != 3 {
+			g.fail(x, "heisenberg_check() expects 3 arguments, got %d", len(evs))
+		}
+		mode := g.qMode(x, evs[1].t)
+		if !evs[1].t.eq(evs[2].t) || !evs[0].t.eq(listOf(g.qElem(mode))) {
+			g.fail(x, "heisenberg_check() cannot mix Complex kinds")
+		}
+		rt := g.ensureGenRec("noeQuantHeisRec", []recField{
+			{name: "ok", goName: "ok", t: tBool},
+			{name: "tight", goName: "tight", t: tBool},
+			{name: "status", goName: "status", t: tStatus},
+			{name: "cert", goName: "cert", t: tCert},
+		})
+		return ev{s: fmt.Sprintf("noeQuant_Heis%s(%s, %s, %s)", mode, evs[0].s, evs[1].s, evs[2].s), t: rt}, true
+	case "complex_iv":
+		evs := args(nil)
+		if len(evs) != 2 {
+			g.fail(x, "complex_iv() expects 2 arguments, got %d", len(evs))
+		}
+		parts := make([]string, 2)
+		for i, v := range evs {
+			switch v.t.k {
+			case kIv:
+				parts[i] = v.s
+			case kInt, kRat:
+				parts[i] = "noeIvFromRat(" + g.toRat(v).s + ")"
+			default:
+				g.fail(x, "complex_iv() arg %d: cannot convert %s to Interval", i+1, v.t)
+			}
+		}
+		return ev{s: fmt.Sprintf("noeQuant_CivMk(%s, %s)", parts[0], parts[1]), t: tCiv}, true
+	case "schrodinger_split_step", "schrodinger_cn":
+		if len(x.Args) != 1 {
+			g.fail(x, "%s() expects 1 argument, got %d", name, len(x.Args))
+		}
+		rt := g.ensureGenRec("noeSchrodRec", []recField{
+			{name: "status", goName: "status", t: tStatus},
+			{name: "steps", goName: "steps", t: tInt},
+			{name: "max_norm_err", goName: "max_norm_err", t: tFloat},
+			{name: "unitarity_err", goName: "unitarity_err", t: tFloat},
+			{name: "energy0", goName: "energy0", t: tFloat},
+			{name: "max_energy_drift", goName: "max_energy_drift", t: tFloat},
+			{name: "mean_x", goName: "mean_x", t: tFloat},
+			{name: "prob", goName: "prob", t: listOf(tFloat)},
+			{name: "x", goName: "x", t: listOf(tFloat)},
+			{name: "cert", goName: "cert", t: tCert},
+		})
+		return ev{s: fmt.Sprintf("noeQuant_Schrod(%s, %v)", g.specAny(x.Args[0]), name == "schrodinger_split_step"), t: rt}, true
 	case "navier_stokes_2d":
 		if len(x.Args) != 1 {
 			g.fail(x, "navier_stokes_2d() expects 1 argument, got %d", len(x.Args))
@@ -336,4 +428,30 @@ func (g *gen) tapeBinary(x *ast.BinaryExpr, l, r ev) (ev, bool) {
 	}
 	g.fail(x, "operator %s is not supported on TapeVar", x.Op)
 	return ev{}, false
+}
+
+// qMode classifies a complex matrix type: "Rat", "IV" or "F64".
+func (g *gen) qMode(n ast.Node, t ty) string {
+	if t.k == kList && t.elem.k == kList {
+		switch t.elem.elem.k {
+		case kCx:
+			return "Rat"
+		case kCiv:
+			return "IV"
+		case kCf:
+			return "F64"
+		}
+	}
+	g.fail(n, "expected a matrix of Complex values, got %s", t)
+	return ""
+}
+
+func (g *gen) qElem(mode string) ty {
+	switch mode {
+	case "Rat":
+		return tCx
+	case "IV":
+		return tCiv
+	}
+	return tCf
 }

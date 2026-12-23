@@ -633,7 +633,7 @@ func (g *gen) disp(v ev) string {
 		return "noeRStr(" + v.s + ")"
 	case kBigInt:
 		return "(" + v.s + ").String()"
-	case kCx, kCf, kQty, kStatus, kCert, kADT, kTuple, kMap:
+	case kCx, kCf, kCiv, kQty, kStatus, kCert, kADT, kTuple, kMap:
 		return "(" + v.s + ").noeFmt()"
 	}
 	if v.t.hasNew(g) {

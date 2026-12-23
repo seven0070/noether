@@ -1,0 +1,514 @@
+//noe:when noeCiv noeQuant_
+// ---- quantum operator algebra and Schrödinger solvers (ports of internal/eval/builtins_v2_phys.go) ----
+
+type noeCiv struct{ re, im noeIv }
+
+func (z noeCiv) noeFmt() string {
+	return "(" + noeDispX(z.re) + ") + (" + noeDispX(z.im) + ")i"
+}
+
+func noeQuant_Rat(m [][]noeCx) noeVquantum_MatRat {
+	out := make(noeVquantum_MatRat, len(m))
+	for i, r := range m {
+		out[i] = make([]noeVnum_ComplexRat, len(r))
+		for j, c := range r {
+			out[i][j] = noeVnum_ComplexRat{Re: noeVnum_NewRatFromBig(c.re), Im: noeVnum_NewRatFromBig(c.im)}
+		}
+	}
+	return out
+}
+
+func noeQuant_RatVec(v []noeCx) []noeVnum_ComplexRat {
+	out := make([]noeVnum_ComplexRat, len(v))
+	for i, c := range v {
+		out[i] = noeVnum_ComplexRat{Re: noeVnum_NewRatFromBig(c.re), Im: noeVnum_NewRatFromBig(c.im)}
+	}
+	return out
+}
+
+func noeQuant_FromRat(m noeVquantum_MatRat) [][]noeCx {
+	out := make([][]noeCx, len(m))
+	for i, r := range m {
+		out[i] = make([]noeCx, len(r))
+		for j, c := range r {
+			out[i][j] = noeCx{new(noebig.Rat).Set(c.Re.ToBigRat()), new(noebig.Rat).Set(c.Im.ToBigRat())}
+		}
+	}
+	return out
+}
+
+func noeQuant_IV(m [][]noeCiv) noeVquantum_MatIV {
+	out := make(noeVquantum_MatIV, len(m))
+	for i, r := range m {
+		out[i] = make([]noeVnum_ComplexIV, len(r))
+		for j, c := range r {
+			out[i][j] = noeVnum_ComplexIV{Re: noeIvToNum(c.re), Im: noeIvToNum(c.im)}
+		}
+	}
+	return out
+}
+
+func noeQuant_IVVec(v []noeCiv) []noeVnum_ComplexIV {
+	out := make([]noeVnum_ComplexIV, len(v))
+	for i, c := range v {
+		out[i] = noeVnum_ComplexIV{Re: noeIvToNum(c.re), Im: noeIvToNum(c.im)}
+	}
+	return out
+}
+
+func noeQuant_FromIV(m noeVquantum_MatIV) [][]noeCiv {
+	out := make([][]noeCiv, len(m))
+	for i, r := range m {
+		out[i] = make([]noeCiv, len(r))
+		for j, c := range r {
+			out[i][j] = noeCiv{noeIvFromNum(c.Re), noeIvFromNum(c.Im)}
+		}
+	}
+	return out
+}
+
+func noeQuant_F64(m [][]noeCf) noeVquantum_MatF64 {
+	out := make(noeVquantum_MatF64, len(m))
+	for i, r := range m {
+		out[i] = make([]noeVnum_ComplexFloat, len(r))
+		for j, c := range r {
+			out[i][j] = noeVnum_NewComplexFloat(c.re, c.im)
+		}
+	}
+	return out
+}
+
+func noeQuant_F64Vec(v []noeCf) []noeVnum_ComplexFloat {
+	out := make([]noeVnum_ComplexFloat, len(v))
+	for i, c := range v {
+		out[i] = noeVnum_NewComplexFloat(c.re, c.im)
+	}
+	return out
+}
+
+func noeQuant_FromF64(m noeVquantum_MatF64) [][]noeCf {
+	out := make([][]noeCf, len(m))
+	for i, r := range m {
+		out[i] = make([]noeCf, len(r))
+		for j, c := range r {
+			out[i][j] = noeCf{c.Re, c.Im}
+		}
+	}
+	return out
+}
+
+func noeQuant_Pauli(k int) [][]noeCx {
+	switch k {
+	case 0:
+		return noeQuant_FromRat(noeVquantum_PauliX())
+	case 1:
+		return noeQuant_FromRat(noeVquantum_PauliY())
+	}
+	return noeQuant_FromRat(noeVquantum_PauliZ())
+}
+
+func noeQuant_Err(err error) {
+	if err != nil {
+		noeFail("E_RUNTIME_DOMAIN", err.Error())
+	}
+}
+
+func noeQuant_RatEntries(m noeVquantum_MatRat) [][]noeVkernel_ComplexRatEntry {
+	out := make([][]noeVkernel_ComplexRatEntry, len(m))
+	for i, r := range m {
+		out[i] = make([]noeVkernel_ComplexRatEntry, len(r))
+		for j, c := range r {
+			out[i][j] = noeVkernel_ComplexRatEntry{noeQuant_RatStr(c.Re), noeQuant_RatStr(c.Im)}
+		}
+	}
+	return out
+}
+
+func noeQuant_RatStr(r *noeVnum_Rat) string {
+	if r == nil || r.V == nil {
+		return "0"
+	}
+	return r.ToBigRat().RatString()
+}
+
+func noeQuant_RatVecEntries(v []noeVnum_ComplexRat) []noeVkernel_ComplexRatEntry {
+	out := make([]noeVkernel_ComplexRatEntry, len(v))
+	for i, c := range v {
+		out[i] = noeVkernel_ComplexRatEntry{noeQuant_RatStr(c.Re), noeQuant_RatStr(c.Im)}
+	}
+	return out
+}
+
+func noeQuant_IVEntries(m noeVquantum_MatIV) [][]noeVkernel_ComplexIVEntry {
+	out := make([][]noeVkernel_ComplexIVEntry, len(m))
+	for i, r := range m {
+		out[i] = make([]noeVkernel_ComplexIVEntry, len(r))
+		for j, c := range r {
+			out[i][j] = noeVkernel_ComplexIVEntry{Re: noeIvRatPair(c.Re), Im: noeIvRatPair(c.Im)}
+		}
+	}
+	return out
+}
+
+func noeQuant_IVVecEntries(v []noeVnum_ComplexIV) []noeVkernel_ComplexIVEntry {
+	out := make([]noeVkernel_ComplexIVEntry, len(v))
+	for i, c := range v {
+		out[i] = noeVkernel_ComplexIVEntry{Re: noeIvRatPair(c.Re), Im: noeIvRatPair(c.Im)}
+	}
+	return out
+}
+
+func noeQuant_F64Entries(m noeVquantum_MatF64) [][]noeVkernel_ComplexRatEntry {
+	out := make([][]noeVkernel_ComplexRatEntry, len(m))
+	for i, r := range m {
+		out[i] = make([]noeVkernel_ComplexRatEntry, len(r))
+		for j, c := range r {
+			out[i][j] = noeVkernel_ComplexRatEntry{
+				strconv.FormatFloat(c.Re, 'g', -1, 64),
+				strconv.FormatFloat(c.Im, 'g', -1, 64),
+			}
+		}
+	}
+	return out
+}
+
+func noeQuant_F64VecEntries(v []noeVnum_ComplexFloat) []noeVkernel_ComplexRatEntry {
+	out := make([]noeVkernel_ComplexRatEntry, len(v))
+	for i, c := range v {
+		out[i] = noeVkernel_ComplexRatEntry{
+			strconv.FormatFloat(c.Re, 'g', -1, 64),
+			strconv.FormatFloat(c.Im, 'g', -1, 64),
+		}
+	}
+	return out
+}
+
+// noeQuant_Cert mirrors Evaluator.emitQuantumCert: a failed kernel check downgrades the status to UNKNOWN.
+func noeQuant_Cert(st *noeVkernel_Status, goal string, ev noeVkernel_QuantumCertEvidence) noeCert {
+	obl := noeKNewObl("quantum", *st, noeVkernel_RuleQuantumCert, goal, ev)
+	if noeVkernel_VerifyObligation(&obl) != nil {
+		*st = noeVkernel_StatusUnknown
+		obl.Status = noeVkernel_StatusUnknown
+		obl.Rule = noeVkernel_RuleRuntimeCheck
+	}
+	return noeKCertOf(obl)
+}
+
+func noeQuant_Prom(okSt noeVkernel_Status, st noeVkernel_Status) bool { return st == okSt }
+
+// ---- is_hermitian / is_unitary ----
+
+func noeQuant_ChkRat(herm bool, a [][]noeCx) noeQuantChkRec {
+	m := noeQuant_Rat(a)
+	var res noeVquantum_Result
+	var err error
+	kind, goal := "unitary", "is_unitary(U)"
+	if herm {
+		kind, goal = "hermitian", "is_hermitian(A)"
+		res, err = noeVquantum_IsHermitianRat(m)
+	} else {
+		res, err = noeVquantum_IsUnitaryRat(m)
+	}
+	noeQuant_Err(err)
+	st := noeVkernel_Status(res.Status)
+	ev := noeVkernel_QuantumCertEvidence{Kind: kind, Mode: "ComplexRat", A: noeQuant_RatEntries(m)}
+	cv := noeQuant_Cert(&st, goal, ev)
+	return noeQuantChkRec{ok: st == noeVkernel_StatusProved, status: noeStatus(st), cert: cv}
+}
+
+func noeQuant_ChkIV(herm bool, a [][]noeCiv) noeQuantChkRec {
+	m := noeQuant_IV(a)
+	var res noeVquantum_Result
+	var err error
+	kind, goal := "unitary", "is_unitary(U)"
+	if herm {
+		kind, goal = "hermitian", "is_hermitian(A)"
+		res, err = noeVquantum_IsHermitianIV(m)
+	} else {
+		res, err = noeVquantum_IsUnitaryIV(m)
+	}
+	noeQuant_Err(err)
+	st := noeVkernel_Status(res.Status)
+	ev := noeVkernel_QuantumCertEvidence{Kind: kind, Mode: "ComplexIV", AIv: noeQuant_IVEntries(m)}
+	cv := noeQuant_Cert(&st, goal, ev)
+	return noeQuantChkRec{ok: st == noeVkernel_StatusCertified, status: noeStatus(st), cert: cv}
+}
+
+func noeQuant_ChkF64(herm bool, a [][]noeCf) noeQuantChkRec {
+	m := noeQuant_F64(a)
+	var res noeVquantum_Result
+	var err error
+	kind, goal := "unitary", "is_unitary(U) [float64]"
+	if herm {
+		kind, goal = "hermitian", "is_hermitian(A) [float64]"
+		res, err = noeVquantum_IsHermitianF64(m, noeVquantum_DefaultFloatTol)
+	} else {
+		res, err = noeVquantum_IsUnitaryF64(m, noeVquantum_DefaultFloatTol)
+	}
+	noeQuant_Err(err)
+	st := noeVkernel_Status(res.Status)
+	ev := noeVkernel_QuantumCertEvidence{Kind: kind, Mode: "ComplexFloat", A: noeQuant_F64Entries(m), Tol: noeVquantum_DefaultFloatTol}
+	cv := noeQuant_Cert(&st, goal, ev)
+	return noeQuantChkRec{ok: st == noeVkernel_StatusChecked, status: noeStatus(st), cert: cv}
+}
+
+// ---- kron / commutator ----
+
+func noeQuant_Op2Rat(op string, a, b [][]noeCx) [][]noeCx {
+	var out noeVquantum_MatRat
+	var err error
+	if op == "kron" {
+		out, err = noeVquantum_Kron(noeQuant_Rat(a), noeQuant_Rat(b))
+	} else {
+		out, err = noeVquantum_CommutatorRat(noeQuant_Rat(a), noeQuant_Rat(b))
+	}
+	noeQuant_Err(err)
+	return noeQuant_FromRat(out)
+}
+
+func noeQuant_Op2IV(op string, a, b [][]noeCiv) [][]noeCiv {
+	var out noeVquantum_MatIV
+	var err error
+	if op == "kron" {
+		out, err = noeVquantum_KronIV(noeQuant_IV(a), noeQuant_IV(b))
+	} else {
+		out, err = noeVquantum_CommutatorIV(noeQuant_IV(a), noeQuant_IV(b))
+	}
+	noeQuant_Err(err)
+	return noeQuant_FromIV(out)
+}
+
+func noeQuant_Op2F64(op string, a, b [][]noeCf) [][]noeCf {
+	var out noeVquantum_MatF64
+	var err error
+	if op == "kron" {
+		out, err = noeVquantum_KronF64(noeQuant_F64(a), noeQuant_F64(b))
+	} else {
+		out, err = noeVquantum_CommutatorF64(noeQuant_F64(a), noeQuant_F64(b))
+	}
+	noeQuant_Err(err)
+	return noeQuant_FromF64(out)
+}
+
+// ---- expect ----
+
+func noeQuant_ExpectRat(psi []noeCx, a [][]noeCx) noeCx {
+	out, err := noeVquantum_ExpectRat(noeQuant_Rat(a), noeQuant_RatVec(psi))
+	noeQuant_Err(err)
+	return noeQuant_FromRat(noeVquantum_MatRat{{out}})[0][0]
+}
+
+func noeQuant_ExpectIV(psi []noeCiv, a [][]noeCiv) noeCiv {
+	out, err := noeVquantum_ExpectIV(noeQuant_IV(a), noeQuant_IVVec(psi))
+	noeQuant_Err(err)
+	return noeCiv{noeIvFromNum(out.Re), noeIvFromNum(out.Im)}
+}
+
+func noeQuant_ExpectF64(psi []noeCf, a [][]noeCf) noeCf {
+	out, err := noeVquantum_ExpectF64(noeQuant_F64(a), noeQuant_F64Vec(psi))
+	noeQuant_Err(err)
+	return noeCf{out.Re, out.Im}
+}
+
+// ---- heisenberg_check ----
+
+const noeQuant_HeisGoal = "Var(A)*Var(B) >= 1/4*|<[A,B]>|^2"
+
+func noeQuant_HeisRat(psi []noeCx, a, b [][]noeCx) noeQuantHeisRec {
+	pa, pb, pp := noeQuant_Rat(a), noeQuant_Rat(b), noeQuant_RatVec(psi)
+	res, err := noeVquantum_HeisenbergCheckRat(pa, pb, pp)
+	noeQuant_Err(err)
+	st := noeVkernel_Status(res.Status)
+	ev := noeVkernel_QuantumCertEvidence{Kind: "heisenberg", Mode: "ComplexRat", A: noeQuant_RatEntries(pa), B: noeQuant_RatEntries(pb), Psi: noeQuant_RatVecEntries(pp)}
+	cv := noeQuant_Cert(&st, noeQuant_HeisGoal, ev)
+	return noeQuantHeisRec{ok: st == noeVkernel_StatusProved, tight: res.Tight, status: noeStatus(st), cert: cv}
+}
+
+func noeQuant_HeisIV(psi []noeCiv, a, b [][]noeCiv) noeQuantHeisRec {
+	pa, pb, pp := noeQuant_IV(a), noeQuant_IV(b), noeQuant_IVVec(psi)
+	res, err := noeVquantum_HeisenbergCheckIV(pa, pb, pp)
+	noeQuant_Err(err)
+	st := noeVkernel_Status(res.Status)
+	ev := noeVkernel_QuantumCertEvidence{Kind: "heisenberg", Mode: "ComplexIV", AIv: noeQuant_IVEntries(pa), BIv: noeQuant_IVEntries(pb), PsiIv: noeQuant_IVVecEntries(pp)}
+	cv := noeQuant_Cert(&st, noeQuant_HeisGoal, ev)
+	return noeQuantHeisRec{ok: st == noeVkernel_StatusCertified, tight: res.Tight, status: noeStatus(st), cert: cv}
+}
+
+func noeQuant_HeisF64(psi []noeCf, a, b [][]noeCf) noeQuantHeisRec {
+	pa, pb, pp := noeQuant_F64(a), noeQuant_F64(b), noeQuant_F64Vec(psi)
+	res, err := noeVquantum_HeisenbergCheckF64(pa, pb, pp, noeVquantum_DefaultFloatTol)
+	noeQuant_Err(err)
+	st := noeVkernel_Status(res.Status)
+	ev := noeVkernel_QuantumCertEvidence{Kind: "heisenberg", Mode: "ComplexFloat", A: noeQuant_F64Entries(pa), B: noeQuant_F64Entries(pb), Psi: noeQuant_F64VecEntries(pp), Tol: noeVquantum_DefaultFloatTol}
+	cv := noeQuant_Cert(&st, noeQuant_HeisGoal+" [float64]", ev)
+	return noeQuantHeisRec{ok: st == noeVkernel_StatusChecked, tight: res.Tight, status: noeStatus(st), cert: cv}
+}
+
+// ---- complex_iv ----
+
+func noeQuant_CivMk(re, im noeIv) noeCiv { return noeCiv{re, im} }
+
+// ---- Schrödinger solvers ----
+
+func noeQuant_Complexes(v any, fn string) []noeVnum_ComplexFloat {
+	switch xs := v.(type) {
+	case []noeCf:
+		return noeQuant_F64Vec(xs)
+	case []noeCx:
+		out := make([]noeVnum_ComplexFloat, len(xs))
+		for i, c := range xs {
+			re, _ := c.re.Float64()
+			im, _ := c.im.Float64()
+			out[i] = noeVnum_NewComplexFloat(re, im)
+		}
+		return out
+	case []float64:
+		out := make([]noeVnum_ComplexFloat, len(xs))
+		for i, f := range xs {
+			out[i] = noeVnum_NewComplexFloat(f, 0)
+		}
+		return out
+	}
+	items := noeSpecList(v, fn)
+	out := make([]noeVnum_ComplexFloat, len(items))
+	for i, it := range items {
+		switch c := it.(type) {
+		case noeCf:
+			out[i] = noeVnum_NewComplexFloat(c.re, c.im)
+		case noeCx:
+			re, _ := c.re.Float64()
+			im, _ := c.im.Float64()
+			out[i] = noeVnum_NewComplexFloat(re, im)
+		default:
+			out[i] = noeVnum_NewComplexFloat(noeSpecFloat(it, fn), 0)
+		}
+	}
+	return out
+}
+
+func noeQuant_Gaussian(n int, L float64, periodic bool, x0, sigma, k0 float64) []noeVnum_ComplexFloat {
+	psi := make([]noeVnum_ComplexFloat, n)
+	var dx float64
+	if periodic {
+		dx = L / float64(n)
+	} else {
+		dx = L / float64(n-1)
+	}
+	norm := 0.0
+	for i := 0; i < n; i++ {
+		if !periodic && (i == 0 || i == n-1) {
+			continue
+		}
+		x := float64(i) * dx
+		d := (x - x0) / sigma
+		env := math.Exp(-0.5 * d * d)
+		re := env * math.Cos(k0*x)
+		im := env * math.Sin(k0*x)
+		psi[i] = noeVnum_NewComplexFloat(re, im)
+		norm += (re*re + im*im) * dx
+	}
+	s := 1.0
+	if norm > 0 {
+		s = 1.0 / math.Sqrt(norm)
+	}
+	for i := range psi {
+		psi[i] = noeVnum_NewComplexFloat(psi[i].Re*s, psi[i].Im*s)
+	}
+	return psi
+}
+
+func noeQuant_Schrod(spec noeSpec, split bool) noeSchrodRec {
+	fn := "schrodinger_cn"
+	if split {
+		fn = "schrodinger_split_step"
+	}
+	n, L, dt, steps := 201, 20.0, 0.01, 100
+	if split {
+		n, L, dt, steps = 256, 40.0, 0.02, 100
+	}
+	mass, hbar, tol, etol := 1.0, 1.0, noeVquantum_DefaultSchrodingerTol, 0.0
+	var V []float64
+	var psi0 []noeVnum_ComplexFloat
+	if v, ok := spec["n"]; ok {
+		n = int(noeSpecInt(v, fn))
+	}
+	if v, ok := spec["l"]; ok {
+		L = noeSpecFloat(v, fn)
+	}
+	if v, ok := spec["mass"]; ok {
+		mass = noeSpecFloat(v, fn)
+	}
+	if v, ok := spec["hbar"]; ok {
+		hbar = noeSpecFloat(v, fn)
+	}
+	if v, ok := spec["dt"]; ok {
+		dt = noeSpecFloat(v, fn)
+	}
+	if v, ok := spec["steps"]; ok {
+		steps = int(noeSpecInt(v, fn))
+	}
+	if v, ok := spec["tol"]; ok {
+		tol = noeSpecFloat(v, fn)
+	}
+	if v, ok := spec["energy_tol"]; ok {
+		etol = noeSpecFloat(v, fn)
+	}
+	if v, ok := spec["v"]; ok {
+		V = noeSpecFloats(v, fn)
+	}
+	if v, ok := spec["psi0"]; ok {
+		psi0 = noeQuant_Complexes(v, fn)
+	} else if split {
+		psi0 = noeQuant_Gaussian(n, L, true, 0.35*L, 1.5, 2.0)
+	} else {
+		psi0 = noeQuant_Gaussian(n, L, false, 0.35*L, 1.0, 2.0)
+	}
+	var res noeVquantum_SchrodingerResult
+	var err error
+	if split {
+		res, err = noeVquantum_SplitStep(noeVquantum_SplitStepConfig{N: n, L: L, Mass: mass, HBar: hbar, Dt: dt, Steps: steps, Tol: tol, EnergyTol: etol, V: V, Psi0: psi0})
+	} else {
+		res, err = noeVquantum_CrankNicolson(noeVquantum_CrankNicolsonConfig{N: n, L: L, Mass: mass, HBar: hbar, Dt: dt, Steps: steps, Tol: tol, EnergyTol: etol, V: V, Psi0: psi0})
+	}
+	noeQuant_Err(err)
+	m := len(res.Prob)
+	dx := res.Dx
+	xs := make([]float64, m)
+	meanX, normSum := 0.0, 0.0
+	for i := 0; i < m; i++ {
+		x := float64(i) * dx
+		xs[i] = x
+		meanX += x * res.Prob[i] * dx
+		normSum += res.Prob[i] * dx
+	}
+	if normSum > 0 {
+		meanX /= normSum
+	}
+	st := noeVkernel_Status(res.Status)
+	var cert noeCert
+	if st == noeVkernel_StatusChecked {
+		t := math.Max(1e-6, math.Max(res.MaxNormErr, res.UnitarityErr)*2)
+		ev := noeVkernel_PdeMonitorEvidence{Scheme: res.Scheme, CFL: 0, CFLLimit: 1, MaxDiv: 0, EnergyRatio: 1, NormErr: res.MaxNormErr, Tol: t}
+		obl := noeKNewObl("schrod", st, noeVkernel_RulePdeMonitor, res.Scheme+" norm/unitarity monitor", ev)
+		if noeVkernel_VerifyObligation(&obl) != nil {
+			obl.Status = noeVkernel_StatusUnknown
+			obl.Rule = noeVkernel_RuleRuntimeCheck
+		}
+		cert = noeKCertOf(obl)
+	} else {
+		obl := noeKNewObl("schrod", st, noeVkernel_RuleRuntimeCheck, res.Scheme, nil)
+		cert = noeKCertOf(obl)
+	}
+	return noeSchrodRec{
+		status:           noeStatus(st),
+		steps:            int64(res.Steps),
+		max_norm_err:     res.MaxNormErr,
+		unitarity_err:    res.UnitarityErr,
+		energy0:          res.InitialEnergy,
+		max_energy_drift: res.MaxEnergyDrift,
+		mean_x:           meanX,
+		prob:             res.Prob,
+		x:                xs,
+		cert:             cert,
+	}
+}

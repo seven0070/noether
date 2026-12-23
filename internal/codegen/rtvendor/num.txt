@@ -2,6 +2,7 @@
 //noe:import noestd_fmt fmt
 //noe:import noestd_math math
 //noe:import noestd_big math/big
+//noe:import noestd_cmplx math/cmplx
 //noe:import noestd_strconv strconv
 //noe:deps 
 
@@ -227,6 +228,779 @@ func noeVnum_CollatzRange(lo, hi *noeVnum_Int) (*noeVnum_CollatzResult, error) {
 		cur.Add(cur, noeVnum_bigOne)
 	}
 	return res, nil
+}
+
+
+type noeVnum_ComplexRat struct {
+	Re *noeVnum_Rat
+	Im *noeVnum_Rat
+}
+
+
+func noeVnum_NewComplexRat(re, im *noeVnum_Rat) *noeVnum_ComplexRat {
+	return &noeVnum_ComplexRat{
+		Re: noeVnum_NewRatFromBig(re.bigVal()),
+		Im: noeVnum_NewRatFromBig(im.bigVal()),
+	}
+}
+
+
+func (a *noeVnum_ComplexRat) ensure() *noeVnum_ComplexRat {
+	if a == nil {
+		return noeVnum_NewComplexRat(nil, nil)
+	}
+	return &noeVnum_ComplexRat{
+		Re: noeVnum_NewRatFromBig(a.Re.bigVal()),
+		Im: noeVnum_NewRatFromBig(a.Im.bigVal()),
+	}
+}
+
+
+func (a *noeVnum_ComplexRat) Add(b *noeVnum_ComplexRat) *noeVnum_ComplexRat {
+	x, y := a.ensure(), b.ensure()
+	return &noeVnum_ComplexRat{Re: x.Re.Add(y.Re), Im: x.Im.Add(y.Im)}
+}
+
+
+func (a *noeVnum_ComplexRat) Sub(b *noeVnum_ComplexRat) *noeVnum_ComplexRat {
+	x, y := a.ensure(), b.ensure()
+	return &noeVnum_ComplexRat{Re: x.Re.Sub(y.Re), Im: x.Im.Sub(y.Im)}
+}
+
+
+func (a *noeVnum_ComplexRat) Neg() *noeVnum_ComplexRat {
+	x := a.ensure()
+	return &noeVnum_ComplexRat{Re: x.Re.Neg(), Im: x.Im.Neg()}
+}
+
+
+func (a *noeVnum_ComplexRat) Mul(b *noeVnum_ComplexRat) *noeVnum_ComplexRat {
+	x, y := a.ensure(), b.ensure()
+	re := x.Re.Mul(y.Re).Sub(x.Im.Mul(y.Im))
+	im := x.Re.Mul(y.Im).Add(x.Im.Mul(y.Re))
+	return &noeVnum_ComplexRat{Re: re, Im: im}
+}
+
+
+func (a *noeVnum_ComplexRat) Div(b *noeVnum_ComplexRat) (*noeVnum_ComplexRat, error) {
+	x, y := a.ensure(), b.ensure()
+	denom := y.Abs2()
+	if denom.IsZero() {
+		return nil, noeVnum_errDivByZero
+	}
+	reNum := x.Re.Mul(y.Re).Add(x.Im.Mul(y.Im))
+	imNum := x.Im.Mul(y.Re).Sub(x.Re.Mul(y.Im))
+	re, err := reNum.Quo(denom)
+	if err != nil {
+		return nil, err
+	}
+	im, err := imNum.Quo(denom)
+	if err != nil {
+		return nil, err
+	}
+	return &noeVnum_ComplexRat{Re: re, Im: im}, nil
+}
+
+
+func (a *noeVnum_ComplexRat) Conj() *noeVnum_ComplexRat {
+	x := a.ensure()
+	return &noeVnum_ComplexRat{Re: x.Re, Im: x.Im.Neg()}
+}
+
+
+func (a *noeVnum_ComplexRat) Abs2() *noeVnum_Rat {
+	x := a.ensure()
+	return x.Re.Mul(x.Re).Add(x.Im.Mul(x.Im))
+}
+
+
+func (a *noeVnum_ComplexRat) PowInt(n int64) (*noeVnum_ComplexRat, error) {
+	x := a.ensure()
+	if n == 0 {
+		return noeVnum_NewComplexRat(noeVnum_NewRat(1, 1), noeVnum_NewRat(0, 1)), nil
+	}
+	if n > noeVnum_maxPowExp || n < -noeVnum_maxPowExp {
+		return nil, noestd_fmt.Errorf("%w: %d exceeds %d", noeVnum_errExpLimit, n, noeVnum_maxPowExp)
+	}
+	if n < 0 {
+		if x.IsZero() {
+			return nil, noeVnum_errDivByZero
+		}
+		var err error
+		x, err = noeVnum_NewComplexRat(noeVnum_NewRat(1, 1), noeVnum_NewRat(0, 1)).Div(x)
+		if err != nil {
+			return nil, err
+		}
+		n = -n
+	}
+	if x.IsZero() {
+		return noeVnum_NewComplexRat(noeVnum_NewRat(0, 1), noeVnum_NewRat(0, 1)), nil
+	}
+	res := noeVnum_NewComplexRat(noeVnum_NewRat(1, 1), noeVnum_NewRat(0, 1))
+	base := x
+	e := n
+	for e > 0 {
+		if e&1 == 1 {
+			res = res.Mul(base)
+		}
+		e >>= 1
+		if e > 0 {
+			base = base.Mul(base)
+		}
+	}
+	return res, nil
+}
+
+
+func (a *noeVnum_ComplexRat) Equal(b *noeVnum_ComplexRat) bool {
+	x, y := a.ensure(), b.ensure()
+	return x.Re.Equal(y.Re) && x.Im.Equal(y.Im)
+}
+
+
+func (a *noeVnum_ComplexRat) IsZero() bool {
+	x := a.ensure()
+	return x.Re.IsZero() && x.Im.IsZero()
+}
+
+
+func (a *noeVnum_ComplexRat) String() string {
+	x := a.ensure()
+	if x.Im.IsZero() {
+		return x.Re.String()
+	}
+	if x.Re.IsZero() {
+		return x.Im.String() + "i"
+	}
+	if x.Im.Sign() > 0 {
+		return x.Re.String() + "+" + x.Im.String() + "i"
+	}
+	return x.Re.String() + x.Im.String() + "i"
+}
+
+
+type noeVnum_ComplexIV struct {
+	Re *noeVnum_Interval
+	Im *noeVnum_Interval
+}
+
+
+func noeVnum_NewComplexIV(re, im *noeVnum_Interval) *noeVnum_ComplexIV {
+	var p uint = noeVnum_DefaultPrec
+	if re != nil && im != nil {
+		p = noeVnum_maxPrec(re.Prec, im.Prec)
+	} else if re != nil {
+		p = noeVnum_normPrec(re.Prec)
+	} else if im != nil {
+		p = noeVnum_normPrec(im.Prec)
+	}
+	var r, i *noeVnum_Interval
+	if re != nil {
+		r = re.Clone()
+	} else {
+		r = noeVnum_NewIntervalFromInt(noeVnum_NewInt(0), p)
+	}
+	if im != nil {
+		i = im.Clone()
+	} else {
+		i = noeVnum_NewIntervalFromInt(noeVnum_NewInt(0), p)
+	}
+	return &noeVnum_ComplexIV{Re: r, Im: i}
+}
+
+
+func (a *noeVnum_ComplexIV) ensure() *noeVnum_ComplexIV {
+	if a == nil {
+		z := noeVnum_NewIntervalFromInt(noeVnum_NewInt(0), noeVnum_DefaultPrec)
+		return &noeVnum_ComplexIV{Re: z, Im: z.Clone()}
+	}
+	return noeVnum_NewComplexIV(a.Re, a.Im)
+}
+
+
+func (a *noeVnum_ComplexIV) prec() uint {
+	return noeVnum_maxPrec(a.Re.Prec, a.Im.Prec)
+}
+
+
+func (a *noeVnum_ComplexIV) Add(b *noeVnum_ComplexIV) *noeVnum_ComplexIV {
+	x, y := a.ensure(), b.ensure()
+	return &noeVnum_ComplexIV{Re: x.Re.Add(y.Re), Im: x.Im.Add(y.Im)}
+}
+
+
+func (a *noeVnum_ComplexIV) Sub(b *noeVnum_ComplexIV) *noeVnum_ComplexIV {
+	x, y := a.ensure(), b.ensure()
+	return &noeVnum_ComplexIV{Re: x.Re.Sub(y.Re), Im: x.Im.Sub(y.Im)}
+}
+
+
+func (a *noeVnum_ComplexIV) Neg() *noeVnum_ComplexIV {
+	x := a.ensure()
+	return &noeVnum_ComplexIV{Re: x.Re.Neg(), Im: x.Im.Neg()}
+}
+
+
+func (a *noeVnum_ComplexIV) Mul(b *noeVnum_ComplexIV) *noeVnum_ComplexIV {
+	x, y := a.ensure(), b.ensure()
+	re := x.Re.Mul(y.Re).Sub(x.Im.Mul(y.Im))
+	im := x.Re.Mul(y.Im).Add(x.Im.Mul(y.Re))
+	return &noeVnum_ComplexIV{Re: re, Im: im}
+}
+
+
+func (a *noeVnum_ComplexIV) squareIV() *noeVnum_ComplexIV {
+	x := a.ensure()
+	re2, err := x.Re.PowInt(2)
+	if err != nil {
+		panic(err)
+	}
+	im2, err := x.Im.PowInt(2)
+	if err != nil {
+		panic(err)
+	}
+	two := noeVnum_NewIntervalFromInt(noeVnum_NewInt(2), x.prec())
+	return &noeVnum_ComplexIV{
+		Re: re2.Sub(im2),
+		Im: two.Mul(x.Re).Mul(x.Im),
+	}
+}
+
+
+func (a *noeVnum_ComplexIV) Div(b *noeVnum_ComplexIV) (*noeVnum_ComplexIV, error) {
+	x, y := a.ensure(), b.ensure()
+	denom := y.Abs2()
+	if denom.ContainsZero() {
+		return nil, noestd_fmt.Errorf("%w: complex interval division by %s", noeVnum_errIntervalDivZero, y.String())
+	}
+	reNum := x.Re.Mul(y.Re).Add(x.Im.Mul(y.Im))
+	imNum := x.Im.Mul(y.Re).Sub(x.Re.Mul(y.Im))
+	re, err := reNum.Div(denom)
+	if err != nil {
+		return nil, err
+	}
+	im, err := imNum.Div(denom)
+	if err != nil {
+		return nil, err
+	}
+	return &noeVnum_ComplexIV{Re: re, Im: im}, nil
+}
+
+
+func (a *noeVnum_ComplexIV) Conj() *noeVnum_ComplexIV {
+	x := a.ensure()
+	return &noeVnum_ComplexIV{Re: x.Re, Im: x.Im.Neg()}
+}
+
+
+func (a *noeVnum_ComplexIV) Abs2() *noeVnum_Interval {
+	x := a.ensure()
+	re2, err := x.Re.PowInt(2)
+	if err != nil {
+		panic(err)
+	}
+	im2, err := x.Im.PowInt(2)
+	if err != nil {
+		panic(err)
+	}
+	return re2.Add(im2)
+}
+
+
+func (a *noeVnum_ComplexIV) Abs() (*noeVnum_Interval, error) {
+	return a.Abs2().Sqrt()
+}
+
+
+func (a *noeVnum_ComplexIV) Arg() (*noeVnum_Interval, error) {
+	x := a.ensure()
+	return noeVnum_IVAtan2(x.Im, x.Re)
+}
+
+
+func (a *noeVnum_ComplexIV) Exp() (*noeVnum_ComplexIV, error) {
+	x := a.ensure()
+	ex, err := noeVnum_IVExp(x.Re)
+	if err != nil {
+		return nil, err
+	}
+	cy, err := noeVnum_IVCos(x.Im)
+	if err != nil {
+		return nil, err
+	}
+	sy, err := noeVnum_IVSin(x.Im)
+	if err != nil {
+		return nil, err
+	}
+	return &noeVnum_ComplexIV{Re: ex.Mul(cy), Im: ex.Mul(sy)}, nil
+}
+
+
+func noeVnum_hypotPointIV(x, y *noestd_big.Float, wp uint) *noeVnum_Interval {
+	xIV := noeVnum_makeInterval(x, x, wp)
+	yIV := noeVnum_makeInterval(y, y, wp)
+	x2, err := xIV.PowInt(2)
+	if err != nil {
+		panic(err)
+	}
+	y2, err := yIV.PowInt(2)
+	if err != nil {
+		panic(err)
+	}
+	r, err := x2.Add(y2).Sqrt()
+	if err != nil {
+		panic(err)
+	}
+	return r
+}
+
+
+func noeVnum_sqrtPlusHalf(x, y *noestd_big.Float, wp uint) *noeVnum_Interval {
+
+	r := noeVnum_hypotPointIV(x, y, wp)
+	xIV := noeVnum_makeInterval(x, x, wp)
+	two := noeVnum_NewIntervalFromInt(noeVnum_NewInt(2), wp)
+	q, err := r.Add(xIV).Div(two)
+	if err != nil {
+		panic(err)
+	}
+	if q.Lo.Sign() < 0 {
+		q.Lo.SetFloat64(0)
+	}
+	res, err := q.Sqrt()
+	if err != nil {
+		panic(err)
+	}
+	return res
+}
+
+
+func noeVnum_sqrtMinusHalf(x, y *noestd_big.Float, wp uint) *noeVnum_Interval {
+
+	r := noeVnum_hypotPointIV(x, y, wp)
+	xIV := noeVnum_makeInterval(x, x, wp)
+	two := noeVnum_NewIntervalFromInt(noeVnum_NewInt(2), wp)
+	q, err := r.Sub(xIV).Div(two)
+	if err != nil {
+		panic(err)
+	}
+	if q.Lo.Sign() < 0 {
+		q.Lo.SetFloat64(0)
+	}
+	res, err := q.Sqrt()
+	if err != nil {
+		panic(err)
+	}
+	return res
+}
+
+
+func (a *noeVnum_ComplexIV) Sqrt() (*noeVnum_ComplexIV, error) {
+	z := a.ensure()
+	p := z.prec()
+	if !z.Re.IsFinite() || !z.Im.IsFinite() {
+		return nil, noestd_fmt.Errorf("%w: complex sqrt of non-finite interval %s", noeVnum_errIntervalDomain, z.String())
+	}
+	wp := p + 32
+	x := z.Re.RoundTo(wp)
+	y := z.Im.RoundTo(wp)
+	two := noeVnum_NewIntervalFromInt(noeVnum_NewInt(2), wp)
+
+	if y.Hi.Sign() < 0 {
+		res, err := z.Conj().Sqrt()
+		if err != nil {
+			return nil, err
+		}
+		return res.Conj(), nil
+	}
+
+	if y.Lo.Sign() > 0 {
+		if x.Lo.Sign() >= 0 {
+
+			uLo := noeVnum_sqrtPlusHalf(x.Lo, y.Lo, wp)
+			uHi := noeVnum_sqrtPlusHalf(x.Hi, y.Hi, wp)
+			denomLo := two.Mul(noeVnum_sqrtPlusHalf(x.Hi, y.Lo, wp))
+			vLo, err := noeVnum_makeInterval(y.Lo, y.Lo, wp).Div(denomLo)
+			if err != nil {
+				return nil, err
+			}
+			denomHi := two.Mul(noeVnum_sqrtPlusHalf(x.Lo, y.Hi, wp))
+			vHi, err := noeVnum_makeInterval(y.Hi, y.Hi, wp).Div(denomHi)
+			if err != nil {
+				return nil, err
+			}
+			return &noeVnum_ComplexIV{
+				Re: noeVnum_makeInterval(uLo.Lo, uHi.Hi, p),
+				Im: noeVnum_makeInterval(vLo.Lo, vHi.Hi, p),
+			}, nil
+		}
+		if x.Hi.Sign() <= 0 {
+
+			vLo := noeVnum_sqrtMinusHalf(x.Hi, y.Lo, wp)
+			vHi := noeVnum_sqrtMinusHalf(x.Lo, y.Hi, wp)
+			denomLo := two.Mul(noeVnum_sqrtMinusHalf(x.Lo, y.Lo, wp))
+			uLo, err := noeVnum_makeInterval(y.Lo, y.Lo, wp).Div(denomLo)
+			if err != nil {
+				return nil, err
+			}
+			denomHi := two.Mul(noeVnum_sqrtMinusHalf(x.Hi, y.Hi, wp))
+			uHi, err := noeVnum_makeInterval(y.Hi, y.Hi, wp).Div(denomHi)
+			if err != nil {
+				return nil, err
+			}
+			return &noeVnum_ComplexIV{
+				Re: noeVnum_makeInterval(uLo.Lo, uHi.Hi, p),
+				Im: noeVnum_makeInterval(vLo.Lo, vHi.Hi, p),
+			}, nil
+		}
+
+		denomULo := two.Mul(noeVnum_sqrtMinusHalf(x.Lo, y.Lo, wp))
+		uLo, err := noeVnum_makeInterval(y.Lo, y.Lo, wp).Div(denomULo)
+		if err != nil {
+			return nil, err
+		}
+		uHi := noeVnum_sqrtPlusHalf(x.Hi, y.Hi, wp)
+		denomVLo := two.Mul(noeVnum_sqrtPlusHalf(x.Hi, y.Lo, wp))
+		vLo, err := noeVnum_makeInterval(y.Lo, y.Lo, wp).Div(denomVLo)
+		if err != nil {
+			return nil, err
+		}
+		vHi := noeVnum_sqrtMinusHalf(x.Lo, y.Hi, wp)
+		return &noeVnum_ComplexIV{
+			Re: noeVnum_makeInterval(uLo.Lo, uHi.Hi, p),
+			Im: noeVnum_makeInterval(vLo.Lo, vHi.Hi, p),
+		}, nil
+	}
+
+	if y.Lo.Sign() == 0 && y.Hi.Sign() == 0 {
+		if x.Lo.Sign() >= 0 {
+			re, err := x.Sqrt()
+			if err != nil {
+				return nil, err
+			}
+			return &noeVnum_ComplexIV{Re: re.RoundTo(p), Im: noeVnum_NewIntervalFromInt(noeVnum_NewInt(0), p)}, nil
+		}
+		if x.Hi.Sign() <= 0 {
+			im, err := x.Neg().Sqrt()
+			if err != nil {
+				return nil, err
+			}
+			return &noeVnum_ComplexIV{Re: noeVnum_NewIntervalFromInt(noeVnum_NewInt(0), p), Im: im.RoundTo(p)}, nil
+		}
+
+		reHi, err := noeVnum_makeInterval(x.Hi, x.Hi, wp).Sqrt()
+		if err != nil {
+			return nil, err
+		}
+		imHi, err := noeVnum_makeInterval(x.Lo, x.Lo, wp).Neg().Sqrt()
+		if err != nil {
+			return nil, err
+		}
+		return &noeVnum_ComplexIV{
+			Re: noeVnum_makeInterval(noeVnum_newLo(p).SetFloat64(0), reHi.Hi, p),
+			Im: noeVnum_makeInterval(noeVnum_newLo(p).SetFloat64(0), imHi.Hi, p),
+		}, nil
+	}
+
+	absYMax := y.Abs().Hi
+	if x.Lo.Sign() >= 0 {
+		uLo, err := noeVnum_makeInterval(x.Lo, x.Lo, wp).Sqrt()
+		if err != nil {
+			return nil, err
+		}
+		uHi := noeVnum_sqrtPlusHalf(x.Hi, absYMax, wp)
+		vLo := noeVnum_newLo(p).SetFloat64(0)
+		if y.Lo.Sign() < 0 {
+			negYLo := noeVnum_newHi(wp).Neg(y.Lo)
+			denom := two.Mul(noeVnum_sqrtPlusHalf(x.Lo, negYLo, wp))
+			q, err := noeVnum_makeInterval(y.Lo, y.Lo, wp).Div(denom)
+			if err != nil {
+				return nil, err
+			}
+			vLo = noeVnum_newLo(p).Set(q.Lo)
+		}
+		vHi := noeVnum_newHi(p).SetFloat64(0)
+		if y.Hi.Sign() > 0 {
+			denom := two.Mul(noeVnum_sqrtPlusHalf(x.Lo, y.Hi, wp))
+			q, err := noeVnum_makeInterval(y.Hi, y.Hi, wp).Div(denom)
+			if err != nil {
+				return nil, err
+			}
+			vHi = noeVnum_newHi(p).Set(q.Hi)
+		}
+		return &noeVnum_ComplexIV{
+			Re: noeVnum_makeInterval(uLo.Lo, uHi.Hi, p),
+			Im: noeVnum_makeInterval(vLo, vHi, p),
+		}, nil
+	}
+
+	var uHi *noeVnum_Interval
+	if x.Hi.Sign() >= 0 {
+		uHi = noeVnum_sqrtPlusHalf(x.Hi, absYMax, wp)
+	} else {
+		denom := two.Mul(noeVnum_sqrtMinusHalf(x.Hi, absYMax, wp))
+		q, err := noeVnum_makeInterval(absYMax, absYMax, wp).Div(denom)
+		if err != nil {
+			return nil, err
+		}
+		uHi = q
+	}
+	vLo := noeVnum_newLo(p).SetFloat64(0)
+	if y.Lo.Sign() < 0 {
+		negYLo := noeVnum_newHi(wp).Neg(y.Lo)
+		vLo = noeVnum_newLo(p).Neg(noeVnum_sqrtMinusHalf(x.Lo, negYLo, wp).Hi)
+	}
+	vHi := noeVnum_newHi(p).SetFloat64(0)
+	if y.Hi.Sign() > 0 {
+		vHi = noeVnum_newHi(p).Set(noeVnum_sqrtMinusHalf(x.Lo, y.Hi, wp).Hi)
+	}
+	return &noeVnum_ComplexIV{
+		Re: noeVnum_makeInterval(noeVnum_newLo(p).SetFloat64(0), uHi.Hi, p),
+		Im: noeVnum_makeInterval(vLo, vHi, p),
+	}, nil
+}
+
+
+func (a *noeVnum_ComplexIV) PowInt(n int64) (*noeVnum_ComplexIV, error) {
+	x := a.ensure()
+	p := x.prec()
+	if n == 0 {
+		return noeVnum_NewComplexIV(noeVnum_NewIntervalFromInt(noeVnum_NewInt(1), p), noeVnum_NewIntervalFromInt(noeVnum_NewInt(0), p)), nil
+	}
+	if n > noeVnum_maxPowExp || n < -noeVnum_maxPowExp {
+		return nil, noestd_fmt.Errorf("%w: %d exceeds %d", noeVnum_errExpLimit, n, noeVnum_maxPowExp)
+	}
+	if n < 0 {
+		one := noeVnum_NewComplexIV(noeVnum_NewIntervalFromInt(noeVnum_NewInt(1), p), noeVnum_NewIntervalFromInt(noeVnum_NewInt(0), p))
+		var err error
+		x, err = one.Div(x)
+		if err != nil {
+			return nil, err
+		}
+		n = -n
+	}
+	if n == 1 {
+		return x, nil
+	}
+	if n == 2 {
+		return x.squareIV(), nil
+	}
+	res := noeVnum_NewComplexIV(noeVnum_NewIntervalFromInt(noeVnum_NewInt(1), p), noeVnum_NewIntervalFromInt(noeVnum_NewInt(0), p))
+	base := x
+	e := n
+	for e > 0 {
+		if e&1 == 1 {
+			res = res.Mul(base)
+		}
+		e >>= 1
+		if e > 0 {
+			base = base.squareIV()
+		}
+	}
+	return res, nil
+}
+
+
+func (a *noeVnum_ComplexIV) Pow(b *noeVnum_ComplexIV) (*noeVnum_ComplexIV, error) {
+	x, y := a.ensure(), b.ensure()
+	if y.Im.Lo.Sign() == 0 && y.Im.Hi.Sign() == 0 &&
+		y.Re.Lo.Cmp(y.Re.Hi) == 0 && y.Re.Lo.IsInt() {
+		if ei, acc := y.Re.Lo.Int64(); acc == noestd_big.Exact {
+			return x.PowInt(ei)
+		}
+	}
+	if x.Abs2().ContainsZero() {
+		return nil, noestd_fmt.Errorf("%w: complex power base contains zero: %s", noeVnum_errIntervalDomain, x.String())
+	}
+	absX, err := x.Abs()
+	if err != nil {
+		return nil, err
+	}
+	lnAbs, err := noeVnum_IVLn(absX)
+	if err != nil {
+		return nil, err
+	}
+	argX, err := x.Arg()
+	if err != nil {
+		return nil, err
+	}
+	lnX := &noeVnum_ComplexIV{Re: lnAbs, Im: argX}
+	return y.Mul(lnX).Exp()
+}
+
+
+func (a *noeVnum_ComplexIV) CmpEq(b *noeVnum_ComplexIV) noeVnum_TriBool {
+	x, y := a.ensure(), b.ensure()
+	reCmp := x.Re.CmpEq(y.Re)
+	imCmp := x.Im.CmpEq(y.Im)
+	if reCmp == noeVnum_TriFalse || imCmp == noeVnum_TriFalse {
+		return noeVnum_TriFalse
+	}
+	if reCmp == noeVnum_TriTrue && imCmp == noeVnum_TriTrue {
+		return noeVnum_TriTrue
+	}
+	return noeVnum_TriUnknown
+}
+
+
+func (a *noeVnum_ComplexIV) IsZero() bool {
+	x := a.ensure()
+	return x.Re.Lo.Sign() == 0 && x.Re.Hi.Sign() == 0 &&
+		x.Im.Lo.Sign() == 0 && x.Im.Hi.Sign() == 0
+}
+
+
+func (a *noeVnum_ComplexIV) ContainsZero() bool {
+	x := a.ensure()
+	return x.Re.ContainsZero() && x.Im.ContainsZero()
+}
+
+
+func (a *noeVnum_ComplexIV) String() string {
+	x := a.ensure()
+	return noestd_fmt.Sprintf("%s+%si", x.Re.String(), x.Im.String())
+}
+
+
+type noeVnum_ComplexFloat struct {
+	Re float64
+	Im float64
+}
+
+
+func noeVnum_NewComplexFloat(re, im float64) noeVnum_ComplexFloat {
+	return noeVnum_ComplexFloat{Re: re, Im: im}
+}
+
+
+func (a noeVnum_ComplexFloat) Add(b noeVnum_ComplexFloat) noeVnum_ComplexFloat {
+	return noeVnum_ComplexFloat{Re: a.Re + b.Re, Im: a.Im + b.Im}
+}
+
+
+func (a noeVnum_ComplexFloat) Sub(b noeVnum_ComplexFloat) noeVnum_ComplexFloat {
+	return noeVnum_ComplexFloat{Re: a.Re - b.Re, Im: a.Im - b.Im}
+}
+
+
+func (a noeVnum_ComplexFloat) Neg() noeVnum_ComplexFloat {
+	return noeVnum_ComplexFloat{Re: -a.Re, Im: -a.Im}
+}
+
+
+func (a noeVnum_ComplexFloat) Mul(b noeVnum_ComplexFloat) noeVnum_ComplexFloat {
+	return noeVnum_ComplexFloat{
+		Re: a.Re*b.Re - a.Im*b.Im,
+		Im: a.Re*b.Im + a.Im*b.Re,
+	}
+}
+
+
+func (a noeVnum_ComplexFloat) Div(b noeVnum_ComplexFloat) (noeVnum_ComplexFloat, error) {
+	if b.Re == 0 && b.Im == 0 {
+		return noeVnum_ComplexFloat{}, noeVnum_errDivByZero
+	}
+	q := complex(a.Re, a.Im) / complex(b.Re, b.Im)
+	return noeVnum_ComplexFloat{Re: real(q), Im: imag(q)}, nil
+}
+
+
+func (a noeVnum_ComplexFloat) Conj() noeVnum_ComplexFloat {
+	return noeVnum_ComplexFloat{Re: a.Re, Im: -a.Im}
+}
+
+
+func (a noeVnum_ComplexFloat) Abs2() float64 {
+	return a.Re*a.Re + a.Im*a.Im
+}
+
+
+func (a noeVnum_ComplexFloat) Abs() float64 {
+	return noestd_math.Hypot(a.Re, a.Im)
+}
+
+
+func (a noeVnum_ComplexFloat) Arg() float64 {
+	return noestd_math.Atan2(a.Im, a.Re)
+}
+
+
+func (a noeVnum_ComplexFloat) Exp() noeVnum_ComplexFloat {
+	e := noestd_cmplx.Exp(complex(a.Re, a.Im))
+	return noeVnum_ComplexFloat{Re: real(e), Im: imag(e)}
+}
+
+
+func (a noeVnum_ComplexFloat) Sqrt() noeVnum_ComplexFloat {
+	s := noestd_cmplx.Sqrt(complex(a.Re, a.Im))
+	return noeVnum_ComplexFloat{Re: real(s), Im: imag(s)}
+}
+
+
+func (a noeVnum_ComplexFloat) PowInt(n int64) (noeVnum_ComplexFloat, error) {
+	if n == 0 {
+		return noeVnum_ComplexFloat{Re: 1, Im: 0}, nil
+	}
+	base := a
+	var e uint64
+	if n < 0 {
+		if a.IsZero() {
+			return noeVnum_ComplexFloat{}, noeVnum_errDivByZero
+		}
+		var err error
+		base, err = noeVnum_ComplexFloat{Re: 1, Im: 0}.Div(a)
+		if err != nil {
+			return noeVnum_ComplexFloat{}, err
+		}
+		if n == noestd_math.MinInt64 {
+			e = 1 << 63
+		} else {
+			e = uint64(-n)
+		}
+	} else {
+		e = uint64(n)
+	}
+	res := noeVnum_ComplexFloat{Re: 1, Im: 0}
+	for e > 0 {
+		if e&1 == 1 {
+			res = res.Mul(base)
+		}
+		e >>= 1
+		if e > 0 {
+			base = base.Mul(base)
+		}
+	}
+	return res, nil
+}
+
+
+func (a noeVnum_ComplexFloat) Pow(b noeVnum_ComplexFloat) noeVnum_ComplexFloat {
+	p := noestd_cmplx.Pow(complex(a.Re, a.Im), complex(b.Re, b.Im))
+	return noeVnum_ComplexFloat{Re: real(p), Im: imag(p)}
+}
+
+
+func (a noeVnum_ComplexFloat) Equal(b noeVnum_ComplexFloat) bool {
+	return a.Re == b.Re && a.Im == b.Im
+}
+
+
+func (a noeVnum_ComplexFloat) IsZero() bool {
+	return a.Re == 0 && a.Im == 0
+}
+
+
+func (a noeVnum_ComplexFloat) String() string {
+	if a.Im == 0 {
+		return noestd_strconv.FormatFloat(a.Re, 'g', -1, 64)
+	}
+	if a.Re == 0 {
+		return noestd_strconv.FormatFloat(a.Im, 'g', -1, 64) + "i"
+	}
+	if a.Im > 0 || noestd_math.IsNaN(a.Im) {
+		return noestd_fmt.Sprintf("%g+%gi", a.Re, a.Im)
+	}
+	return noestd_fmt.Sprintf("%g%gi", a.Re, a.Im)
 }
 
 
@@ -2446,5 +3220,299 @@ func noeVnum_cosReduced(r *noeVnum_Interval, wp uint) *noeVnum_Interval {
 			return noeVnum_expandSym(sum, remHi)
 		}
 	}
+}
+
+
+func noeVnum_ivHalfPi(wp uint) *noeVnum_Interval {
+	return noeVnum_IVConstPi(wp).Mul(noeVnum_NewIntervalFromRat(noeVnum_NewRat(1, 2), wp))
+}
+
+
+func noeVnum_ivThirdPi(wp uint) *noeVnum_Interval {
+	pi := noeVnum_IVConstPi(wp)
+	res, err := pi.Div(noeVnum_NewIntervalFromInt(noeVnum_NewInt(3), wp))
+	if err != nil {
+		panic(err)
+	}
+	return res
+}
+
+
+func noeVnum_ivSixthPi(wp uint) *noeVnum_Interval {
+	pi := noeVnum_IVConstPi(wp)
+	res, err := pi.Div(noeVnum_NewIntervalFromInt(noeVnum_NewInt(6), wp))
+	if err != nil {
+		panic(err)
+	}
+	return res
+}
+
+
+func noeVnum_atanPi6Transform(u *noeVnum_Interval, wp uint) *noeVnum_Interval {
+	sqrt3, err := noeVnum_NewIntervalFromInt(noeVnum_NewInt(3), wp).Sqrt()
+	if err != nil {
+		panic(err)
+	}
+	four := noeVnum_NewIntervalFromInt(noeVnum_NewInt(4), wp)
+	q, err := four.Div(sqrt3.Add(u))
+	if err != nil {
+		panic(err)
+	}
+	return sqrt3.Sub(q)
+}
+
+
+func noeVnum_atanSeries(u *noeVnum_Interval, wp uint, targetBits uint) *noeVnum_Interval {
+	if u.Lo.Sign() == 0 && u.Hi.Sign() == 0 {
+		return noeVnum_NewIntervalFromInt(noeVnum_NewInt(0), wp)
+	}
+	absU := u.Abs()
+	absUHi := noeVnum_newHi(wp).Set(absU.Hi)
+	if absUHi.Cmp(noeVnum_newHi(wp).SetFloat64(1)) >= 0 {
+		panic("num: atanSeries requires |u| < 1")
+	}
+	absU2Hi := noeVnum_newHi(wp).Mul(absUHi, absUHi)
+	powHi := noeVnum_newHi(wp).Set(absUHi)
+
+	var thresh *noestd_big.Float
+	if u.ContainsZero() {
+		thresh = noeVnum_pow2Threshold(targetBits, wp)
+	} else {
+		rel := noeVnum_newLo(wp).SetFloat64(1)
+		rel.SetMantExp(rel, -int(targetBits))
+		thresh = noeVnum_newLo(wp).Mul(noeVnum_newLo(wp).Set(absU.Lo), rel)
+		if thresh.Sign() <= 0 {
+			thresh = noeVnum_pow2Threshold(targetBits, wp)
+		}
+	}
+
+	u2 := u.Mul(u)
+	sum := noeVnum_NewIntervalFromInt(noeVnum_NewInt(0), wp)
+	uPow := u
+	for k := int64(0); ; k++ {
+		term, err := uPow.Div(noeVnum_NewIntervalFromInt(noeVnum_NewInt(2*k+1), wp))
+		if err != nil {
+			panic(err)
+		}
+		if k%2 == 0 {
+			sum = sum.Add(term)
+		} else {
+			sum = sum.Sub(term)
+		}
+		powHi.Mul(powHi, absU2Hi)
+		remHi := noeVnum_newHi(wp).Quo(powHi, noeVnum_newLo(wp).SetInt64(2*k+3))
+		if remHi.Cmp(thresh) < 0 {
+			return noeVnum_expandSym(sum, remHi)
+		}
+		uPow = uPow.Mul(u2)
+	}
+}
+
+
+func noeVnum_atanPoint(v *noestd_big.Float, targetPrec uint) *noeVnum_Interval {
+	if v.Sign() == 0 {
+		return noeVnum_NewIntervalFromInt(noeVnum_NewInt(0), targetPrec)
+	}
+	neg := v.Sign() < 0
+	wp := noeVnum_maxPrec(targetPrec, v.Prec()) + 64
+	if v.IsInf() {
+		halfPi := noeVnum_ivHalfPi(wp)
+		if neg {
+			return halfPi.Neg().RoundTo(targetPrec)
+		}
+		return halfPi.RoundTo(targetPrec)
+	}
+
+	absV := new(noestd_big.Float).SetPrec(noeVnum_normPrec(v.Prec())).Abs(v)
+	vIV := noeVnum_makeInterval(absV, absV, wp)
+	one := noeVnum_NewIntervalFromInt(noeVnum_NewInt(1), wp)
+	redThresh := noeVnum_newHi(wp).SetFloat64(0.27)
+
+	var res *noeVnum_Interval
+	if vIV.Lo.Cmp(one.Lo) > 0 {
+
+		u, err := one.Div(vIV)
+		if err != nil {
+			panic(err)
+		}
+		if u.Abs().Hi.Cmp(redThresh) <= 0 {
+
+			res = noeVnum_ivHalfPi(wp).Sub(noeVnum_atanSeries(u, wp, wp-16))
+		} else {
+
+			t := noeVnum_atanPi6Transform(u, wp)
+			res = noeVnum_ivThirdPi(wp).Sub(noeVnum_atanSeries(t, wp, wp-16))
+		}
+	} else {
+
+		if vIV.Hi.Cmp(redThresh) <= 0 {
+			res = noeVnum_atanSeries(vIV, wp, wp-16)
+		} else {
+
+			t := noeVnum_atanPi6Transform(vIV, wp)
+			res = noeVnum_ivSixthPi(wp).Add(noeVnum_atanSeries(t, wp, wp-16))
+		}
+	}
+	if neg {
+		res = res.Neg()
+	}
+	return res.RoundTo(targetPrec)
+}
+
+
+func noeVnum_IVAtan(x *noeVnum_Interval) (*noeVnum_Interval, error) {
+	a := x.ensure()
+	p := noeVnum_normPrec(a.Prec)
+	loIV := noeVnum_atanPoint(a.Lo, p)
+	hiIV := noeVnum_atanPoint(a.Hi, p)
+	res := &noeVnum_Interval{
+		Lo:   noeVnum_newLo(p).Set(loIV.Lo),
+		Hi:   noeVnum_newHi(p).Set(hiIV.Hi),
+		Prec: p,
+	}
+	halfPi := noeVnum_ivHalfPi(p + 32).RoundTo(p)
+	negHalfPiLo := noeVnum_newLo(p).Neg(halfPi.Hi)
+	if res.Lo.Cmp(negHalfPiLo) < 0 {
+		res.Lo = negHalfPiLo
+	}
+	if res.Hi.Cmp(halfPi.Hi) > 0 {
+		res.Hi = noeVnum_newHi(p).Set(halfPi.Hi)
+	}
+	return res, nil
+}
+
+
+func noeVnum_IVAtan2(y, x *noeVnum_Interval) (*noeVnum_Interval, error) {
+	yi := y.ensure()
+	xi := x.ensure()
+	p := noeVnum_maxPrec(yi.Prec, xi.Prec)
+	wp := p + 32
+	pi := noeVnum_IVConstPi(wp)
+	halfPi := noeVnum_ivHalfPi(wp)
+	negHalfPi := halfPi.Neg()
+
+	if !yi.IsFinite() || !xi.IsFinite() {
+		return pi.Neg().Hull(pi).RoundTo(p), nil
+	}
+
+	yZero := yi.Lo.Sign() == 0 && yi.Hi.Sign() == 0
+	xZero := xi.Lo.Sign() == 0 && xi.Hi.Sign() == 0
+	if xZero && yZero {
+		return nil, noestd_fmt.Errorf("%w: atan2(0, 0) is undefined", noeVnum_errIntervalDomain)
+	}
+
+	yW := yi.RoundTo(wp)
+	xW := xi.RoundTo(wp)
+
+	clamp := func(res *noeVnum_Interval) *noeVnum_Interval {
+		piP := pi.RoundTo(p)
+		out := res.RoundTo(p)
+		negPiLo := noeVnum_newLo(p).Neg(piP.Hi)
+		if out.Lo.Cmp(negPiLo) < 0 {
+			out.Lo = negPiLo
+		}
+		if out.Hi.Cmp(piP.Hi) > 0 {
+			out.Hi = noeVnum_newHi(p).Set(piP.Hi)
+		}
+		return out
+	}
+
+	if yZero {
+		if xW.Hi.Sign() < 0 {
+			return pi.RoundTo(p), nil
+		}
+		if xW.Lo.Sign() >= 0 {
+			return noeVnum_NewIntervalFromInt(noeVnum_NewInt(0), p), nil
+		}
+
+		return noeVnum_makeInterval(noeVnum_newLo(p).SetFloat64(0), pi.RoundTo(p).Hi, p), nil
+	}
+
+	if xW.Lo.Sign() > 0 {
+		q, err := yW.Div(xW)
+		if err != nil {
+			return nil, err
+		}
+		res, err := noeVnum_IVAtan(q)
+		if err != nil {
+			return nil, err
+		}
+		return clamp(res), nil
+	}
+
+	if yW.Lo.Sign() > 0 {
+		q, err := xW.Div(yW)
+		if err != nil {
+			return nil, err
+		}
+		at, err := noeVnum_IVAtan(q)
+		if err != nil {
+			return nil, err
+		}
+		return clamp(halfPi.Sub(at)), nil
+	}
+
+	if yW.Hi.Sign() < 0 {
+		q, err := xW.Div(yW)
+		if err != nil {
+			return nil, err
+		}
+		at, err := noeVnum_IVAtan(q)
+		if err != nil {
+			return nil, err
+		}
+		return clamp(negHalfPi.Sub(at)), nil
+	}
+
+	if yW.Lo.Sign() == 0 {
+
+		if xW.Lo.Sign() >= 0 {
+
+			if xW.Hi.Sign() == 0 {
+				return halfPi.RoundTo(p), nil
+			}
+			return noeVnum_makeInterval(noeVnum_newLo(p).SetFloat64(0), halfPi.RoundTo(p).Hi, p), nil
+		}
+		if xW.Hi.Sign() <= 0 {
+
+			var lo *noestd_big.Float
+			if xW.Hi.Sign() == 0 {
+				lo = halfPi.Lo
+			} else {
+				q, err := noeVnum_makeInterval(xW.Hi, xW.Hi, wp).Div(noeVnum_makeInterval(yW.Hi, yW.Hi, wp))
+				if err != nil {
+					return nil, err
+				}
+				at, err := noeVnum_IVAtan(q)
+				if err != nil {
+					return nil, err
+				}
+				lo = halfPi.Sub(at).Lo
+			}
+			return clamp(noeVnum_makeInterval(lo, pi.Hi, wp)), nil
+		}
+
+		return noeVnum_makeInterval(noeVnum_newLo(p).SetFloat64(0), pi.RoundTo(p).Hi, p), nil
+	}
+
+	if yW.Hi.Sign() == 0 {
+
+		if xW.Lo.Sign() >= 0 {
+
+			if xW.Hi.Sign() == 0 {
+				return negHalfPi.RoundTo(p), nil
+			}
+			return noeVnum_makeInterval(negHalfPi.RoundTo(p).Lo, noeVnum_newHi(p).SetFloat64(0), p), nil
+		}
+
+		return pi.Neg().Hull(pi).RoundTo(p), nil
+	}
+
+	if xW.Lo.Sign() >= 0 {
+
+		return negHalfPi.Hull(halfPi).RoundTo(p), nil
+	}
+
+	return pi.Neg().Hull(pi).RoundTo(p), nil
 }
 

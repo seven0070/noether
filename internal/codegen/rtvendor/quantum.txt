@@ -1,0 +1,1908 @@
+//noe:import noestd_fmt fmt
+//noe:import noestd_math math
+//noe:deps diag dim num tensor
+
+type noeVquantum_Result struct {
+	Status  string
+	Value   float64
+	NormErr float64
+	Energy  float64
+	Wave    []noeVnum_ComplexFloat
+}
+
+
+const (
+	noeVquantum_StatusProved    = "PROVED"
+	noeVquantum_StatusCertified = "CERTIFIED"
+	noeVquantum_StatusChecked   = "CHECKED"
+	noeVquantum_StatusRefuted   = "REFUTED"
+	noeVquantum_StatusUnknown   = "UNKNOWN"
+)
+
+
+const noeVquantum_DefaultIVPrec uint = 256
+
+
+const noeVquantum_DefaultFloatTol = 1e-12
+
+
+type noeVquantum_MatRat [][]noeVnum_ComplexRat
+
+
+type noeVquantum_MatIV [][]noeVnum_ComplexIV
+
+
+type noeVquantum_MatF64 [][]noeVnum_ComplexFloat
+
+
+type noeVquantum_HeisenbergResult struct {
+	Status        string
+	Reason        string
+	NormSq        float64
+	NormErr       float64
+	VarA          float64
+	VarB          float64
+	LHS           float64
+	RHS           float64
+	CommExpect    noeVnum_ComplexFloat
+	Tight         bool
+	VarARat       *noeVnum_Rat
+	VarBRat       *noeVnum_Rat
+	LHSRat        *noeVnum_Rat
+	RHSRat        *noeVnum_Rat
+	CommExpectRat *noeVnum_ComplexRat
+	NormSqRat     *noeVnum_Rat
+	VarAIV        *noeVnum_Interval
+	VarBIV        *noeVnum_Interval
+	LHSIV         *noeVnum_Interval
+	RHSIV         *noeVnum_Interval
+	CommExpectIV  *noeVnum_ComplexIV
+	NormSqIV      *noeVnum_Interval
+}
+
+
+func (h noeVquantum_HeisenbergResult) ToResult() noeVquantum_Result {
+	return noeVquantum_Result{
+		Status:  h.Status,
+		Value:   h.LHS - h.RHS,
+		NormErr: h.NormErr,
+	}
+}
+
+
+func noeVquantum_quantumErr(code, msg string) error {
+	return &noeVdiag_RuntimeError{
+		Diag: noeVdiag_Diagnostic{
+			Code:     code,
+			Severity: "error",
+			Message:  msg,
+		},
+	}
+}
+
+
+func noeVquantum_ratEnsure(r *noeVnum_Rat) *noeVnum_Rat {
+	if r == nil || r.V == nil {
+		return noeVnum_NewRat(0, 1)
+	}
+	return r
+}
+
+
+func noeVquantum_cRatFromInt(re, im int64) noeVnum_ComplexRat {
+	return noeVnum_ComplexRat{Re: noeVnum_NewRat(re, 1), Im: noeVnum_NewRat(im, 1)}
+}
+
+
+func noeVquantum_cRatZero() noeVnum_ComplexRat { return noeVquantum_cRatFromInt(0, 0) }
+
+
+func noeVquantum_cRatOne() noeVnum_ComplexRat { return noeVquantum_cRatFromInt(1, 0) }
+
+
+func noeVquantum_cRatI() noeVnum_ComplexRat { return noeVquantum_cRatFromInt(0, 1) }
+
+
+func noeVquantum_cRatNegI() noeVnum_ComplexRat { return noeVquantum_cRatFromInt(0, -1) }
+
+
+func noeVquantum_cRatAdd(a, b noeVnum_ComplexRat) noeVnum_ComplexRat {
+	return noeVnum_ComplexRat{
+		Re: noeVquantum_ratEnsure(a.Re).Add(noeVquantum_ratEnsure(b.Re)),
+		Im: noeVquantum_ratEnsure(a.Im).Add(noeVquantum_ratEnsure(b.Im)),
+	}
+}
+
+
+func noeVquantum_cRatSub(a, b noeVnum_ComplexRat) noeVnum_ComplexRat {
+	return noeVnum_ComplexRat{
+		Re: noeVquantum_ratEnsure(a.Re).Sub(noeVquantum_ratEnsure(b.Re)),
+		Im: noeVquantum_ratEnsure(a.Im).Sub(noeVquantum_ratEnsure(b.Im)),
+	}
+}
+
+
+func noeVquantum_cRatMul(a, b noeVnum_ComplexRat) noeVnum_ComplexRat {
+	ar, ai := noeVquantum_ratEnsure(a.Re), noeVquantum_ratEnsure(a.Im)
+	br, bi := noeVquantum_ratEnsure(b.Re), noeVquantum_ratEnsure(b.Im)
+	re := ar.Mul(br).Sub(ai.Mul(bi))
+	im := ar.Mul(bi).Add(ai.Mul(br))
+	return noeVnum_ComplexRat{Re: re, Im: im}
+}
+
+
+func noeVquantum_cRatConj(a noeVnum_ComplexRat) noeVnum_ComplexRat {
+	return noeVnum_ComplexRat{Re: noeVquantum_ratEnsure(a.Re), Im: noeVquantum_ratEnsure(a.Im).Neg()}
+}
+
+
+func noeVquantum_cRatAbs2(a noeVnum_ComplexRat) *noeVnum_Rat {
+	ar, ai := noeVquantum_ratEnsure(a.Re), noeVquantum_ratEnsure(a.Im)
+	return ar.Mul(ar).Add(ai.Mul(ai))
+}
+
+
+func noeVquantum_cRatEqual(a, b noeVnum_ComplexRat) bool {
+	return noeVquantum_ratEnsure(a.Re).Equal(noeVquantum_ratEnsure(b.Re)) && noeVquantum_ratEnsure(a.Im).Equal(noeVquantum_ratEnsure(b.Im))
+}
+
+
+func noeVquantum_ratToFloat(r *noeVnum_Rat) float64 {
+	f, _ := noeVquantum_ratEnsure(r).Float64()
+	return f
+}
+
+
+func noeVquantum_cRatToF64(a noeVnum_ComplexRat) noeVnum_ComplexFloat {
+	return noeVnum_ComplexFloat{Re: noeVquantum_ratToFloat(a.Re), Im: noeVquantum_ratToFloat(a.Im)}
+}
+
+
+func noeVquantum_cIVPrec(a noeVnum_ComplexIV) uint {
+	var p uint = noeVquantum_DefaultIVPrec
+	if a.Re != nil && a.Re.Prec > p {
+		p = a.Re.Prec
+	}
+	if a.Im != nil && a.Im.Prec > p {
+		p = a.Im.Prec
+	}
+	return p
+}
+
+
+func noeVquantum_cIVEnsure(a noeVnum_ComplexIV, prec uint) noeVnum_ComplexIV {
+	re, im := a.Re, a.Im
+	if re == nil {
+		re = noeVnum_NewIntervalFromRat(noeVnum_NewRat(0, 1), prec)
+	}
+	if im == nil {
+		im = noeVnum_NewIntervalFromRat(noeVnum_NewRat(0, 1), prec)
+	}
+	return noeVnum_ComplexIV{Re: re, Im: im}
+}
+
+
+func noeVquantum_cIVFromRat(a noeVnum_ComplexRat, prec uint) noeVnum_ComplexIV {
+	if prec == 0 {
+		prec = noeVquantum_DefaultIVPrec
+	}
+	return noeVnum_ComplexIV{
+		Re: noeVnum_NewIntervalFromRat(noeVquantum_ratEnsure(a.Re), prec),
+		Im: noeVnum_NewIntervalFromRat(noeVquantum_ratEnsure(a.Im), prec),
+	}
+}
+
+
+func noeVquantum_cIVAdd(a, b noeVnum_ComplexIV) noeVnum_ComplexIV {
+	p := max(noeVquantum_cIVPrec(a), noeVquantum_cIVPrec(b))
+	x, y := noeVquantum_cIVEnsure(a, p), noeVquantum_cIVEnsure(b, p)
+	return noeVnum_ComplexIV{Re: x.Re.Add(y.Re), Im: x.Im.Add(y.Im)}
+}
+
+
+func noeVquantum_cIVSub(a, b noeVnum_ComplexIV) noeVnum_ComplexIV {
+	p := max(noeVquantum_cIVPrec(a), noeVquantum_cIVPrec(b))
+	x, y := noeVquantum_cIVEnsure(a, p), noeVquantum_cIVEnsure(b, p)
+	return noeVnum_ComplexIV{Re: x.Re.Sub(y.Re), Im: x.Im.Sub(y.Im)}
+}
+
+
+func noeVquantum_cIVMul(a, b noeVnum_ComplexIV) noeVnum_ComplexIV {
+	p := max(noeVquantum_cIVPrec(a), noeVquantum_cIVPrec(b))
+	x, y := noeVquantum_cIVEnsure(a, p), noeVquantum_cIVEnsure(b, p)
+	re := x.Re.Mul(y.Re).Sub(x.Im.Mul(y.Im))
+	im := x.Re.Mul(y.Im).Add(x.Im.Mul(y.Re))
+	return noeVnum_ComplexIV{Re: re, Im: im}
+}
+
+
+func noeVquantum_cIVConj(a noeVnum_ComplexIV) noeVnum_ComplexIV {
+	x := noeVquantum_cIVEnsure(a, noeVquantum_cIVPrec(a))
+	return noeVnum_ComplexIV{Re: x.Re.Clone(), Im: x.Im.Neg()}
+}
+
+
+func noeVquantum_ivSquare(x *noeVnum_Interval) *noeVnum_Interval {
+	sq, err := x.PowInt(2)
+	if err != nil {
+		return x.Mul(x)
+	}
+	return sq
+}
+
+
+func noeVquantum_cIVAbs2(a noeVnum_ComplexIV) *noeVnum_Interval {
+	x := noeVquantum_cIVEnsure(a, noeVquantum_cIVPrec(a))
+	return noeVquantum_ivSquare(x.Re).Add(noeVquantum_ivSquare(x.Im))
+}
+
+
+func noeVquantum_triAnd(a, b noeVnum_TriBool) noeVnum_TriBool {
+	if a == noeVnum_TriFalse || b == noeVnum_TriFalse {
+		return noeVnum_TriFalse
+	}
+	if a == noeVnum_TriTrue && b == noeVnum_TriTrue {
+		return noeVnum_TriTrue
+	}
+	return noeVnum_TriUnknown
+}
+
+
+func noeVquantum_cIVCmpEq(a, b noeVnum_ComplexIV) noeVnum_TriBool {
+	p := max(noeVquantum_cIVPrec(a), noeVquantum_cIVPrec(b))
+	x, y := noeVquantum_cIVEnsure(a, p), noeVquantum_cIVEnsure(b, p)
+	return noeVquantum_triAnd(x.Re.CmpEq(y.Re), x.Im.CmpEq(y.Im))
+}
+
+
+func noeVquantum_ivMidFloat(x *noeVnum_Interval) float64 {
+	if x == nil {
+		return 0
+	}
+	f, _ := x.Midpoint().Float64()
+	return f
+}
+
+
+func noeVquantum_cF64Add(a, b noeVnum_ComplexFloat) noeVnum_ComplexFloat {
+	return noeVnum_ComplexFloat{Re: a.Re + b.Re, Im: a.Im + b.Im}
+}
+
+
+func noeVquantum_cF64Sub(a, b noeVnum_ComplexFloat) noeVnum_ComplexFloat {
+	return noeVnum_ComplexFloat{Re: a.Re - b.Re, Im: a.Im - b.Im}
+}
+
+
+func noeVquantum_cF64Mul(a, b noeVnum_ComplexFloat) noeVnum_ComplexFloat {
+	return noeVnum_ComplexFloat{
+		Re: a.Re*b.Re - a.Im*b.Im,
+		Im: a.Re*b.Im + a.Im*b.Re,
+	}
+}
+
+
+func noeVquantum_cF64Conj(a noeVnum_ComplexFloat) noeVnum_ComplexFloat {
+	return noeVnum_ComplexFloat{Re: a.Re, Im: -a.Im}
+}
+
+
+func noeVquantum_cF64Abs2(a noeVnum_ComplexFloat) float64 {
+	return a.Re*a.Re + a.Im*a.Im
+}
+
+
+func noeVquantum_cF64Abs(a noeVnum_ComplexFloat) float64 {
+	return noestd_math.Hypot(a.Re, a.Im)
+}
+
+
+func noeVquantum_cF64IsFinite(a noeVnum_ComplexFloat) bool {
+	return !noestd_math.IsNaN(a.Re) && !noestd_math.IsInf(a.Re, 0) && !noestd_math.IsNaN(a.Im) && !noestd_math.IsInf(a.Im, 0)
+}
+
+
+func noeVquantum_PauliX() noeVquantum_MatRat {
+	return noeVquantum_MatRat{
+		{noeVquantum_cRatZero(), noeVquantum_cRatOne()},
+		{noeVquantum_cRatOne(), noeVquantum_cRatZero()},
+	}
+}
+
+
+func noeVquantum_PauliY() noeVquantum_MatRat {
+	return noeVquantum_MatRat{
+		{noeVquantum_cRatZero(), noeVquantum_cRatNegI()},
+		{noeVquantum_cRatI(), noeVquantum_cRatZero()},
+	}
+}
+
+
+func noeVquantum_PauliZ() noeVquantum_MatRat {
+	return noeVquantum_MatRat{
+		{noeVquantum_cRatOne(), noeVquantum_cRatZero()},
+		{noeVquantum_cRatZero(), noeVquantum_cRatFromInt(-1, 0)},
+	}
+}
+
+
+func noeVquantum_shapeRat(a noeVquantum_MatRat) (int, int, error) {
+	if len(a) == 0 || len(a[0]) == 0 {
+		return 0, 0, noeVquantum_quantumErr("E_SHAPE_MISMATCH", "matrix must be non-empty")
+	}
+	cols := len(a[0])
+	for i := 1; i < len(a); i++ {
+		if len(a[i]) != cols {
+			return 0, 0, noeVquantum_quantumErr("E_SHAPE_MISMATCH", noestd_fmt.Sprintf("ragged matrix: row %d has %d cols, want %d", i, len(a[i]), cols))
+		}
+	}
+	return len(a), cols, nil
+}
+
+
+func noeVquantum_squareRat(a noeVquantum_MatRat) (int, error) {
+	r, c, err := noeVquantum_shapeRat(a)
+	if err != nil {
+		return 0, err
+	}
+	if r != c {
+		return 0, noeVquantum_quantumErr("E_SHAPE_MISMATCH", noestd_fmt.Sprintf("matrix must be square, got %dx%d", r, c))
+	}
+	return r, nil
+}
+
+
+func noeVquantum_shapeIV(a noeVquantum_MatIV) (int, int, uint, error) {
+	if len(a) == 0 || len(a[0]) == 0 {
+		return 0, 0, noeVquantum_DefaultIVPrec, noeVquantum_quantumErr("E_SHAPE_MISMATCH", "matrix must be non-empty")
+	}
+	cols := len(a[0])
+	prec := noeVquantum_DefaultIVPrec
+	for i := range a {
+		if len(a[i]) != cols {
+			return 0, 0, prec, noeVquantum_quantumErr("E_SHAPE_MISMATCH", noestd_fmt.Sprintf("ragged matrix: row %d has %d cols, want %d", i, len(a[i]), cols))
+		}
+		for j := range a[i] {
+			if p := noeVquantum_cIVPrec(a[i][j]); p > prec {
+				prec = p
+			}
+		}
+	}
+	return len(a), cols, prec, nil
+}
+
+
+func noeVquantum_squareIV(a noeVquantum_MatIV) (int, uint, error) {
+	r, c, prec, err := noeVquantum_shapeIV(a)
+	if err != nil {
+		return 0, prec, err
+	}
+	if r != c {
+		return 0, prec, noeVquantum_quantumErr("E_SHAPE_MISMATCH", noestd_fmt.Sprintf("matrix must be square, got %dx%d", r, c))
+	}
+	return r, prec, nil
+}
+
+
+func noeVquantum_shapeF64(a noeVquantum_MatF64) (int, int, error) {
+	if len(a) == 0 || len(a[0]) == 0 {
+		return 0, 0, noeVquantum_quantumErr("E_SHAPE_MISMATCH", "matrix must be non-empty")
+	}
+	cols := len(a[0])
+	for i := 1; i < len(a); i++ {
+		if len(a[i]) != cols {
+			return 0, 0, noeVquantum_quantumErr("E_SHAPE_MISMATCH", noestd_fmt.Sprintf("ragged matrix: row %d has %d cols, want %d", i, len(a[i]), cols))
+		}
+	}
+	return len(a), cols, nil
+}
+
+
+func noeVquantum_squareF64(a noeVquantum_MatF64) (int, error) {
+	r, c, err := noeVquantum_shapeF64(a)
+	if err != nil {
+		return 0, err
+	}
+	if r != c {
+		return 0, noeVquantum_quantumErr("E_SHAPE_MISMATCH", noestd_fmt.Sprintf("matrix must be square, got %dx%d", r, c))
+	}
+	return r, nil
+}
+
+
+func noeVquantum_allFiniteF64(a noeVquantum_MatF64) bool {
+	for _, row := range a {
+		for _, v := range row {
+			if !noeVquantum_cF64IsFinite(v) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+
+func noeVquantum_Kron(a, b noeVquantum_MatRat) (noeVquantum_MatRat, error) {
+	ra, ca, err := noeVquantum_shapeRat(a)
+	if err != nil {
+		return nil, err
+	}
+	rb, cb, err := noeVquantum_shapeRat(b)
+	if err != nil {
+		return nil, err
+	}
+	out := make(noeVquantum_MatRat, ra*rb)
+	for i := range ra * rb {
+		out[i] = make([]noeVnum_ComplexRat, ca*cb)
+	}
+	for i := range ra {
+		for j := range ca {
+			aij := a[i][j]
+			for p := range rb {
+				for q := range cb {
+					out[i*rb+p][j*cb+q] = noeVquantum_cRatMul(aij, b[p][q])
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+
+func noeVquantum_KronIV(a, b noeVquantum_MatIV) (noeVquantum_MatIV, error) {
+	ra, ca, _, err := noeVquantum_shapeIV(a)
+	if err != nil {
+		return nil, err
+	}
+	rb, cb, _, err := noeVquantum_shapeIV(b)
+	if err != nil {
+		return nil, err
+	}
+	out := make(noeVquantum_MatIV, ra*rb)
+	for i := range ra * rb {
+		out[i] = make([]noeVnum_ComplexIV, ca*cb)
+	}
+	for i := range ra {
+		for j := range ca {
+			aij := a[i][j]
+			for p := range rb {
+				for q := range cb {
+					out[i*rb+p][j*cb+q] = noeVquantum_cIVMul(aij, b[p][q])
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+
+func noeVquantum_KronF64(a, b noeVquantum_MatF64) (noeVquantum_MatF64, error) {
+	ra, ca, err := noeVquantum_shapeF64(a)
+	if err != nil {
+		return nil, err
+	}
+	rb, cb, err := noeVquantum_shapeF64(b)
+	if err != nil {
+		return nil, err
+	}
+	out := make(noeVquantum_MatF64, ra*rb)
+	for i := range ra * rb {
+		out[i] = make([]noeVnum_ComplexFloat, ca*cb)
+	}
+	for i := range ra {
+		for j := range ca {
+			aij := a[i][j]
+			for p := range rb {
+				for q := range cb {
+					out[i*rb+p][j*cb+q] = noeVquantum_cF64Mul(aij, b[p][q])
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+
+func noeVquantum_MatMulRat(a, b noeVquantum_MatRat) (noeVquantum_MatRat, error) {
+	ra, ca, err := noeVquantum_shapeRat(a)
+	if err != nil {
+		return nil, err
+	}
+	rb, cb, err := noeVquantum_shapeRat(b)
+	if err != nil {
+		return nil, err
+	}
+	if ca != rb {
+		return nil, noeVquantum_quantumErr("E_SHAPE_MISMATCH", noestd_fmt.Sprintf("cannot multiply %dx%d by %dx%d", ra, ca, rb, cb))
+	}
+	out := make(noeVquantum_MatRat, ra)
+	for i := range ra {
+		row := make([]noeVnum_ComplexRat, cb)
+		for j := range cb {
+			acc := noeVquantum_cRatZero()
+			for k := range ca {
+				acc = noeVquantum_cRatAdd(acc, noeVquantum_cRatMul(a[i][k], b[k][j]))
+			}
+			row[j] = acc
+		}
+		out[i] = row
+	}
+	return out, nil
+}
+
+
+func noeVquantum_MatSubRat(a, b noeVquantum_MatRat) (noeVquantum_MatRat, error) {
+	ra, ca, err := noeVquantum_shapeRat(a)
+	if err != nil {
+		return nil, err
+	}
+	rb, cb, err := noeVquantum_shapeRat(b)
+	if err != nil {
+		return nil, err
+	}
+	if ra != rb || ca != cb {
+		return nil, noeVquantum_quantumErr("E_SHAPE_MISMATCH", noestd_fmt.Sprintf("cannot subtract %dx%d and %dx%d", ra, ca, rb, cb))
+	}
+	out := make(noeVquantum_MatRat, ra)
+	for i := range ra {
+		row := make([]noeVnum_ComplexRat, ca)
+		for j := range ca {
+			row[j] = noeVquantum_cRatSub(a[i][j], b[i][j])
+		}
+		out[i] = row
+	}
+	return out, nil
+}
+
+
+func noeVquantum_ConjTransposeRat(a noeVquantum_MatRat) (noeVquantum_MatRat, error) {
+	r, c, err := noeVquantum_shapeRat(a)
+	if err != nil {
+		return nil, err
+	}
+	out := make(noeVquantum_MatRat, c)
+	for i := range c {
+		row := make([]noeVnum_ComplexRat, r)
+		for j := range r {
+			row[j] = noeVquantum_cRatConj(a[j][i])
+		}
+		out[i] = row
+	}
+	return out, nil
+}
+
+
+func noeVquantum_matVecRat(a noeVquantum_MatRat, v []noeVnum_ComplexRat) []noeVnum_ComplexRat {
+	n := len(a)
+	out := make([]noeVnum_ComplexRat, n)
+	for i := range n {
+		acc := noeVquantum_cRatZero()
+		for j := range n {
+			acc = noeVquantum_cRatAdd(acc, noeVquantum_cRatMul(a[i][j], v[j]))
+		}
+		out[i] = acc
+	}
+	return out
+}
+
+
+func noeVquantum_innerRat(bra, ket []noeVnum_ComplexRat) noeVnum_ComplexRat {
+	acc := noeVquantum_cRatZero()
+	for i := range bra {
+		acc = noeVquantum_cRatAdd(acc, noeVquantum_cRatMul(noeVquantum_cRatConj(bra[i]), ket[i]))
+	}
+	return acc
+}
+
+
+func noeVquantum_normSqRat(psi []noeVnum_ComplexRat) *noeVnum_Rat {
+	acc := noeVnum_NewRat(0, 1)
+	for _, x := range psi {
+		acc = acc.Add(noeVquantum_cRatAbs2(x))
+	}
+	return acc
+}
+
+
+func noeVquantum_IsHermitianRat(a noeVquantum_MatRat) (noeVquantum_Result, error) {
+	n, err := noeVquantum_squareRat(a)
+	if err != nil {
+		return noeVquantum_Result{Status: noeVquantum_StatusRefuted}, err
+	}
+	for i := range n {
+		for j := i; j < n; j++ {
+			if !noeVquantum_cRatEqual(a[i][j], noeVquantum_cRatConj(a[j][i])) {
+				diff := noeVquantum_cRatSub(a[i][j], noeVquantum_cRatConj(a[j][i]))
+				return noeVquantum_Result{
+					Status: noeVquantum_StatusRefuted,
+					Value:  noestd_math.Sqrt(noeVquantum_ratToFloat(noeVquantum_cRatAbs2(diff))),
+				}, nil
+			}
+		}
+	}
+	return noeVquantum_Result{Status: noeVquantum_StatusProved, Value: 0}, nil
+}
+
+
+func noeVquantum_IsUnitaryRat(u noeVquantum_MatRat) (noeVquantum_Result, error) {
+	n, err := noeVquantum_squareRat(u)
+	if err != nil {
+		return noeVquantum_Result{Status: noeVquantum_StatusRefuted}, err
+	}
+	uh, err := noeVquantum_ConjTransposeRat(u)
+	if err != nil {
+		return noeVquantum_Result{Status: noeVquantum_StatusRefuted}, err
+	}
+	prod, err := noeVquantum_MatMulRat(uh, u)
+	if err != nil {
+		return noeVquantum_Result{Status: noeVquantum_StatusRefuted}, err
+	}
+	maxErr := 0.0
+	for i := range n {
+		for j := range n {
+			want := noeVquantum_cRatZero()
+			if i == j {
+				want = noeVquantum_cRatOne()
+			}
+			if !noeVquantum_cRatEqual(prod[i][j], want) {
+				diff := noeVquantum_cRatSub(prod[i][j], want)
+				e := noestd_math.Sqrt(noeVquantum_ratToFloat(noeVquantum_cRatAbs2(diff)))
+				if e > maxErr {
+					maxErr = e
+				}
+			}
+		}
+	}
+	if maxErr > 0 {
+		return noeVquantum_Result{Status: noeVquantum_StatusRefuted, Value: maxErr, NormErr: maxErr}, nil
+	}
+	return noeVquantum_Result{Status: noeVquantum_StatusProved, Value: 0, NormErr: 0}, nil
+}
+
+
+func noeVquantum_CommutatorRat(a, b noeVquantum_MatRat) (noeVquantum_MatRat, error) {
+	na, err := noeVquantum_squareRat(a)
+	if err != nil {
+		return nil, err
+	}
+	nb, err := noeVquantum_squareRat(b)
+	if err != nil {
+		return nil, err
+	}
+	if na != nb {
+		return nil, noeVquantum_quantumErr("E_SHAPE_MISMATCH", noestd_fmt.Sprintf("commutator size mismatch: %dx%d vs %dx%d", na, na, nb, nb))
+	}
+	ab, err := noeVquantum_MatMulRat(a, b)
+	if err != nil {
+		return nil, err
+	}
+	ba, err := noeVquantum_MatMulRat(b, a)
+	if err != nil {
+		return nil, err
+	}
+	return noeVquantum_MatSubRat(ab, ba)
+}
+
+
+func noeVquantum_ExpectRat(a noeVquantum_MatRat, psi []noeVnum_ComplexRat) (noeVnum_ComplexRat, error) {
+	n, err := noeVquantum_squareRat(a)
+	if err != nil {
+		return noeVquantum_cRatZero(), err
+	}
+	if len(psi) != n {
+		return noeVquantum_cRatZero(), noeVquantum_quantumErr("E_SHAPE_MISMATCH", noestd_fmt.Sprintf("state vector length %d does not match matrix size %d", len(psi), n))
+	}
+	return noeVquantum_innerRat(psi, noeVquantum_matVecRat(a, psi)), nil
+}
+
+
+func noeVquantum_HeisenbergCheckRat(a, b noeVquantum_MatRat, psi []noeVnum_ComplexRat) (noeVquantum_HeisenbergResult, error) {
+	na, err := noeVquantum_squareRat(a)
+	if err != nil {
+		return noeVquantum_HeisenbergResult{Status: noeVquantum_StatusRefuted}, err
+	}
+	nb, err := noeVquantum_squareRat(b)
+	if err != nil {
+		return noeVquantum_HeisenbergResult{Status: noeVquantum_StatusRefuted}, err
+	}
+	if na != nb || len(psi) != na {
+		return noeVquantum_HeisenbergResult{Status: noeVquantum_StatusRefuted}, noeVquantum_quantumErr("E_SHAPE_MISMATCH", noestd_fmt.Sprintf("dimension mismatch: A=%dx%d, B=%dx%d, len(psi)=%d", na, na, nb, nb, len(psi)))
+	}
+
+	hA, _ := noeVquantum_IsHermitianRat(a)
+	if hA.Status != noeVquantum_StatusProved {
+		return noeVquantum_HeisenbergResult{Status: noeVquantum_StatusRefuted, Reason: "operator A is not Hermitian"}, nil
+	}
+	hB, _ := noeVquantum_IsHermitianRat(b)
+	if hB.Status != noeVquantum_StatusProved {
+		return noeVquantum_HeisenbergResult{Status: noeVquantum_StatusRefuted, Reason: "operator B is not Hermitian"}, nil
+	}
+
+	one := noeVnum_NewRat(1, 1)
+	nsq := noeVquantum_normSqRat(psi)
+	normErr := noeVquantum_ratToFloat(nsq.Sub(one).Abs())
+	if !nsq.Equal(one) {
+		return noeVquantum_HeisenbergResult{
+			Status:    noeVquantum_StatusRefuted,
+			Reason:    noestd_fmt.Sprintf("state is not normalized: ||psi||^2 = %s != 1", nsq.String()),
+			NormSq:    noeVquantum_ratToFloat(nsq),
+			NormErr:   normErr,
+			NormSqRat: nsq,
+		}, nil
+	}
+
+	aPsi := noeVquantum_matVecRat(a, psi)
+	expA := noeVquantum_innerRat(psi, aPsi)
+	expA2 := noeVquantum_innerRat(aPsi, aPsi)
+	varA := noeVquantum_ratEnsure(expA2.Re).Sub(noeVquantum_ratEnsure(expA.Re).Mul(noeVquantum_ratEnsure(expA.Re)))
+
+	bPsi := noeVquantum_matVecRat(b, psi)
+	expB := noeVquantum_innerRat(psi, bPsi)
+	expB2 := noeVquantum_innerRat(bPsi, bPsi)
+	varB := noeVquantum_ratEnsure(expB2.Re).Sub(noeVquantum_ratEnsure(expB.Re).Mul(noeVquantum_ratEnsure(expB.Re)))
+
+	comm, err := noeVquantum_CommutatorRat(a, b)
+	if err != nil {
+		return noeVquantum_HeisenbergResult{Status: noeVquantum_StatusRefuted}, err
+	}
+	expComm := noeVquantum_innerRat(psi, noeVquantum_matVecRat(comm, psi))
+	lhs := varA.Mul(varB)
+	rhs := noeVnum_NewRat(1, 4).Mul(noeVquantum_cRatAbs2(expComm))
+
+	res := noeVquantum_HeisenbergResult{
+		NormSq:        noeVquantum_ratToFloat(nsq),
+		NormErr:       normErr,
+		VarA:          noeVquantum_ratToFloat(varA),
+		VarB:          noeVquantum_ratToFloat(varB),
+		LHS:           noeVquantum_ratToFloat(lhs),
+		RHS:           noeVquantum_ratToFloat(rhs),
+		CommExpect:    noeVquantum_cRatToF64(expComm),
+		Tight:         lhs.Equal(rhs),
+		VarARat:       varA,
+		VarBRat:       varB,
+		LHSRat:        lhs,
+		RHSRat:        rhs,
+		CommExpectRat: &expComm,
+		NormSqRat:     nsq,
+	}
+	if lhs.Cmp(rhs) >= 0 {
+		res.Status = noeVquantum_StatusProved
+	} else {
+		res.Status = noeVquantum_StatusRefuted
+		res.Reason = noestd_fmt.Sprintf("uncertainty inequality violated: %s < %s", lhs.String(), rhs.String())
+	}
+	return res, nil
+}
+
+
+func noeVquantum_MatMulIV(a, b noeVquantum_MatIV) (noeVquantum_MatIV, error) {
+	ra, ca, precA, err := noeVquantum_shapeIV(a)
+	if err != nil {
+		return nil, err
+	}
+	rb, cb, precB, err := noeVquantum_shapeIV(b)
+	if err != nil {
+		return nil, err
+	}
+	if ca != rb {
+		return nil, noeVquantum_quantumErr("E_SHAPE_MISMATCH", noestd_fmt.Sprintf("cannot multiply %dx%d by %dx%d", ra, ca, rb, cb))
+	}
+	prec := max(precA, precB)
+	out := make(noeVquantum_MatIV, ra)
+	for i := range ra {
+		row := make([]noeVnum_ComplexIV, cb)
+		for j := range cb {
+			acc := noeVquantum_cIVFromRat(noeVquantum_cRatZero(), prec)
+			for k := range ca {
+				acc = noeVquantum_cIVAdd(acc, noeVquantum_cIVMul(a[i][k], b[k][j]))
+			}
+			row[j] = acc
+		}
+		out[i] = row
+	}
+	return out, nil
+}
+
+
+func noeVquantum_CommutatorIV(a, b noeVquantum_MatIV) (noeVquantum_MatIV, error) {
+	na, precA, err := noeVquantum_squareIV(a)
+	if err != nil {
+		return nil, err
+	}
+	nb, precB, err := noeVquantum_squareIV(b)
+	if err != nil {
+		return nil, err
+	}
+	if na != nb {
+		return nil, noeVquantum_quantumErr("E_SHAPE_MISMATCH", noestd_fmt.Sprintf("commutator size mismatch: %dx%d vs %dx%d", na, na, nb, nb))
+	}
+	_ = max(precA, precB)
+	ab, err := noeVquantum_MatMulIV(a, b)
+	if err != nil {
+		return nil, err
+	}
+	ba, err := noeVquantum_MatMulIV(b, a)
+	if err != nil {
+		return nil, err
+	}
+	out := make(noeVquantum_MatIV, na)
+	for i := range na {
+		row := make([]noeVnum_ComplexIV, na)
+		for j := range na {
+			row[j] = noeVquantum_cIVSub(ab[i][j], ba[i][j])
+		}
+		out[i] = row
+	}
+	return out, nil
+}
+
+
+func noeVquantum_matVecIV(a noeVquantum_MatIV, v []noeVnum_ComplexIV, prec uint) []noeVnum_ComplexIV {
+	n := len(a)
+	out := make([]noeVnum_ComplexIV, n)
+	for i := range n {
+		acc := noeVquantum_cIVFromRat(noeVquantum_cRatZero(), prec)
+		for j := range n {
+			acc = noeVquantum_cIVAdd(acc, noeVquantum_cIVMul(a[i][j], v[j]))
+		}
+		out[i] = acc
+	}
+	return out
+}
+
+
+func noeVquantum_innerIV(bra, ket []noeVnum_ComplexIV, prec uint) noeVnum_ComplexIV {
+	acc := noeVquantum_cIVFromRat(noeVquantum_cRatZero(), prec)
+	for i := range bra {
+		acc = noeVquantum_cIVAdd(acc, noeVquantum_cIVMul(noeVquantum_cIVConj(bra[i]), ket[i]))
+	}
+	return acc
+}
+
+
+func noeVquantum_ExpectIV(a noeVquantum_MatIV, psi []noeVnum_ComplexIV) (noeVnum_ComplexIV, error) {
+	n, prec, err := noeVquantum_squareIV(a)
+	if err != nil {
+		return noeVnum_ComplexIV{}, err
+	}
+	if len(psi) != n {
+		return noeVnum_ComplexIV{}, noeVquantum_quantumErr("E_SHAPE_MISMATCH", noestd_fmt.Sprintf("state vector length %d does not match matrix size %d", len(psi), n))
+	}
+	for _, x := range psi {
+		if p := noeVquantum_cIVPrec(x); p > prec {
+			prec = p
+		}
+	}
+	return noeVquantum_innerIV(psi, noeVquantum_matVecIV(a, psi, prec), prec), nil
+}
+
+
+func noeVquantum_isHermitianIVTri(a noeVquantum_MatIV) (noeVnum_TriBool, float64, error) {
+	n, _, err := noeVquantum_squareIV(a)
+	if err != nil {
+		return noeVnum_TriFalse, noestd_math.Inf(1), err
+	}
+	status := noeVnum_TriTrue
+	maxErr := 0.0
+	for i := range n {
+		for j := i; j < n; j++ {
+			cmp := noeVquantum_cIVCmpEq(a[i][j], noeVquantum_cIVConj(a[j][i]))
+			status = noeVquantum_triAnd(status, cmp)
+			if cmp != noeVnum_TriTrue {
+				diff := noeVquantum_cIVSub(a[i][j], noeVquantum_cIVConj(a[j][i]))
+				if e := noestd_math.Sqrt(noeVquantum_ivMidFloat(noeVquantum_cIVAbs2(diff))); e > maxErr {
+					maxErr = e
+				}
+			}
+		}
+	}
+	return status, maxErr, nil
+}
+
+
+func noeVquantum_IsHermitianIV(a noeVquantum_MatIV) (noeVquantum_Result, error) {
+	tri, maxErr, err := noeVquantum_isHermitianIVTri(a)
+	if err != nil {
+		return noeVquantum_Result{Status: noeVquantum_StatusRefuted}, err
+	}
+	switch tri {
+	case noeVnum_TriTrue:
+		return noeVquantum_Result{Status: noeVquantum_StatusCertified, Value: 0}, nil
+	case noeVnum_TriFalse:
+		return noeVquantum_Result{Status: noeVquantum_StatusRefuted, Value: maxErr}, nil
+	default:
+		return noeVquantum_Result{Status: noeVquantum_StatusUnknown, Value: maxErr}, nil
+	}
+}
+
+
+func noeVquantum_IsUnitaryIV(u noeVquantum_MatIV) (noeVquantum_Result, error) {
+	n, prec, err := noeVquantum_squareIV(u)
+	if err != nil {
+		return noeVquantum_Result{Status: noeVquantum_StatusRefuted}, err
+	}
+	uh := make(noeVquantum_MatIV, n)
+	for i := range n {
+		row := make([]noeVnum_ComplexIV, n)
+		for j := range n {
+			row[j] = noeVquantum_cIVConj(u[j][i])
+		}
+		uh[i] = row
+	}
+	prod, err := noeVquantum_MatMulIV(uh, u)
+	if err != nil {
+		return noeVquantum_Result{Status: noeVquantum_StatusRefuted}, err
+	}
+	zero := noeVquantum_cIVFromRat(noeVquantum_cRatZero(), prec)
+	one := noeVquantum_cIVFromRat(noeVquantum_cRatOne(), prec)
+	status := noeVnum_TriTrue
+	maxErr := 0.0
+	for i := range n {
+		for j := range n {
+			want := zero
+			if i == j {
+				want = one
+			}
+			cmp := noeVquantum_cIVCmpEq(prod[i][j], want)
+			status = noeVquantum_triAnd(status, cmp)
+			if cmp != noeVnum_TriTrue {
+				diff := noeVquantum_cIVSub(prod[i][j], want)
+				if e := noestd_math.Sqrt(noeVquantum_ivMidFloat(noeVquantum_cIVAbs2(diff))); e > maxErr {
+					maxErr = e
+				}
+			}
+		}
+	}
+	switch status {
+	case noeVnum_TriTrue:
+		return noeVquantum_Result{Status: noeVquantum_StatusCertified, Value: 0, NormErr: 0}, nil
+	case noeVnum_TriFalse:
+		return noeVquantum_Result{Status: noeVquantum_StatusRefuted, Value: maxErr, NormErr: maxErr}, nil
+	default:
+		return noeVquantum_Result{Status: noeVquantum_StatusUnknown, Value: maxErr, NormErr: maxErr}, nil
+	}
+}
+
+
+func noeVquantum_varianceIV(a noeVquantum_MatIV, psi []noeVnum_ComplexIV, prec uint, hermTri, normTri noeVnum_TriBool) *noeVnum_Interval {
+	n := len(a)
+	aPsi := noeVquantum_matVecIV(a, psi, prec)
+	expA := noeVquantum_innerIV(psi, aPsi, prec)
+	expA2 := noeVquantum_innerIV(aPsi, aPsi, prec)
+	var1 := expA2.Re.Sub(noeVquantum_ivSquare(expA.Re))
+
+	var2 := noeVnum_NewIntervalFromRat(noeVnum_NewRat(0, 1), prec)
+	for i := range n {
+		shifted := noeVquantum_cIVSub(aPsi[i], noeVnum_ComplexIV{
+			Re: expA.Re.Mul(noeVquantum_cIVEnsure(psi[i], prec).Re),
+			Im: expA.Re.Mul(noeVquantum_cIVEnsure(psi[i], prec).Im),
+		})
+		var2 = var2.Add(noeVquantum_cIVAbs2(shifted))
+	}
+	if hermTri == noeVnum_TriTrue && normTri == noeVnum_TriTrue {
+		if inter, ok := var1.Intersect(var2); ok {
+			return inter
+		}
+	}
+	return var2
+}
+
+
+func noeVquantum_HeisenbergCheckIV(a, b noeVquantum_MatIV, psi []noeVnum_ComplexIV) (noeVquantum_HeisenbergResult, error) {
+	na, precA, err := noeVquantum_squareIV(a)
+	if err != nil {
+		return noeVquantum_HeisenbergResult{Status: noeVquantum_StatusRefuted}, err
+	}
+	nb, precB, err := noeVquantum_squareIV(b)
+	if err != nil {
+		return noeVquantum_HeisenbergResult{Status: noeVquantum_StatusRefuted}, err
+	}
+	if na != nb || len(psi) != na {
+		return noeVquantum_HeisenbergResult{Status: noeVquantum_StatusRefuted}, noeVquantum_quantumErr("E_SHAPE_MISMATCH", noestd_fmt.Sprintf("dimension mismatch: A=%dx%d, B=%dx%d, len(psi)=%d", na, na, nb, nb, len(psi)))
+	}
+	prec := max(precA, precB)
+	for _, x := range psi {
+		if p := noeVquantum_cIVPrec(x); p > prec {
+			prec = p
+		}
+	}
+
+	hermA, _, _ := noeVquantum_isHermitianIVTri(a)
+	if hermA == noeVnum_TriFalse {
+		return noeVquantum_HeisenbergResult{Status: noeVquantum_StatusRefuted, Reason: "operator A is provably not Hermitian"}, nil
+	}
+	hermB, _, _ := noeVquantum_isHermitianIVTri(b)
+	if hermB == noeVnum_TriFalse {
+		return noeVquantum_HeisenbergResult{Status: noeVquantum_StatusRefuted, Reason: "operator B is provably not Hermitian"}, nil
+	}
+
+	zeroIV := noeVnum_NewIntervalFromRat(noeVnum_NewRat(0, 1), prec)
+	oneIV := noeVnum_NewIntervalFromRat(noeVnum_NewRat(1, 1), prec)
+	quarterIV := noeVnum_NewIntervalFromRat(noeVnum_NewRat(1, 4), prec)
+
+	nsq := zeroIV.Clone()
+	for _, x := range psi {
+		nsq = nsq.Add(noeVquantum_cIVAbs2(x))
+	}
+	normTri := nsq.CmpEq(oneIV)
+	normErr := noestd_math.Abs(noeVquantum_ivMidFloat(nsq) - 1.0)
+	if normTri == noeVnum_TriFalse {
+		return noeVquantum_HeisenbergResult{
+			Status:   noeVquantum_StatusRefuted,
+			Reason:   noestd_fmt.Sprintf("state is provably not normalized: ||psi||^2 in %s", nsq.String()),
+			NormSq:   noeVquantum_ivMidFloat(nsq),
+			NormErr:  normErr,
+			NormSqIV: nsq,
+		}, nil
+	}
+
+	varA := noeVquantum_varianceIV(a, psi, prec, hermA, normTri)
+	varB := noeVquantum_varianceIV(b, psi, prec, hermB, normTri)
+	comm, err := noeVquantum_CommutatorIV(a, b)
+	if err != nil {
+		return noeVquantum_HeisenbergResult{Status: noeVquantum_StatusRefuted}, err
+	}
+	expComm := noeVquantum_innerIV(psi, noeVquantum_matVecIV(comm, psi, prec), prec)
+	lhs := varA.Mul(varB)
+	rhs := quarterIV.Mul(noeVquantum_cIVAbs2(expComm))
+	cmp := lhs.CmpGe(rhs)
+
+	res := noeVquantum_HeisenbergResult{
+		NormSq:       noeVquantum_ivMidFloat(nsq),
+		NormErr:      normErr,
+		VarA:         noeVquantum_ivMidFloat(varA),
+		VarB:         noeVquantum_ivMidFloat(varB),
+		LHS:          noeVquantum_ivMidFloat(lhs),
+		RHS:          noeVquantum_ivMidFloat(rhs),
+		CommExpect:   noeVnum_ComplexFloat{Re: noeVquantum_ivMidFloat(expComm.Re), Im: noeVquantum_ivMidFloat(expComm.Im)},
+		Tight:        lhs.CmpEq(rhs) == noeVnum_TriTrue,
+		VarAIV:       varA,
+		VarBIV:       varB,
+		LHSIV:        lhs,
+		RHSIV:        rhs,
+		CommExpectIV: &expComm,
+		NormSqIV:     nsq,
+	}
+	switch {
+	case cmp == noeVnum_TriFalse:
+		res.Status = noeVquantum_StatusRefuted
+		res.Reason = noestd_fmt.Sprintf("uncertainty inequality refuted: %s < %s", lhs.String(), rhs.String())
+	case hermA == noeVnum_TriTrue && hermB == noeVnum_TriTrue && normTri == noeVnum_TriTrue && cmp == noeVnum_TriTrue:
+		res.Status = noeVquantum_StatusCertified
+	default:
+		res.Status = noeVquantum_StatusUnknown
+		res.Reason = noestd_fmt.Sprintf("interval enclosure inconclusive (hermA=%s, hermB=%s, norm=%s, lhs>=rhs=%s)", hermA, hermB, normTri, cmp)
+	}
+	return res, nil
+}
+
+
+func noeVquantum_normTolF64(tol float64) float64 {
+	if tol <= 0 || noestd_math.IsNaN(tol) || noestd_math.IsInf(tol, 0) {
+		return noeVquantum_DefaultFloatTol
+	}
+	return tol
+}
+
+
+func noeVquantum_MatMulF64(a, b noeVquantum_MatF64) (noeVquantum_MatF64, error) {
+	ra, ca, err := noeVquantum_shapeF64(a)
+	if err != nil {
+		return nil, err
+	}
+	rb, cb, err := noeVquantum_shapeF64(b)
+	if err != nil {
+		return nil, err
+	}
+	if ca != rb {
+		return nil, noeVquantum_quantumErr("E_SHAPE_MISMATCH", noestd_fmt.Sprintf("cannot multiply %dx%d by %dx%d", ra, ca, rb, cb))
+	}
+	out := make(noeVquantum_MatF64, ra)
+	for i := range ra {
+		row := make([]noeVnum_ComplexFloat, cb)
+		for j := range cb {
+			var acc noeVnum_ComplexFloat
+			for k := range ca {
+				acc = noeVquantum_cF64Add(acc, noeVquantum_cF64Mul(a[i][k], b[k][j]))
+			}
+			row[j] = acc
+		}
+		out[i] = row
+	}
+	return out, nil
+}
+
+
+func noeVquantum_matVecF64(a noeVquantum_MatF64, v []noeVnum_ComplexFloat) []noeVnum_ComplexFloat {
+	n := len(a)
+	out := make([]noeVnum_ComplexFloat, n)
+	for i := range n {
+		var acc noeVnum_ComplexFloat
+		for j := range n {
+			acc = noeVquantum_cF64Add(acc, noeVquantum_cF64Mul(a[i][j], v[j]))
+		}
+		out[i] = acc
+	}
+	return out
+}
+
+
+func noeVquantum_innerF64(bra, ket []noeVnum_ComplexFloat) noeVnum_ComplexFloat {
+	var acc noeVnum_ComplexFloat
+	for i := range bra {
+		acc = noeVquantum_cF64Add(acc, noeVquantum_cF64Mul(noeVquantum_cF64Conj(bra[i]), ket[i]))
+	}
+	return acc
+}
+
+
+func noeVquantum_IsHermitianF64(a noeVquantum_MatF64, tol float64) (noeVquantum_Result, error) {
+	n, err := noeVquantum_squareF64(a)
+	if err != nil {
+		return noeVquantum_Result{Status: noeVquantum_StatusRefuted}, err
+	}
+	if !noeVquantum_allFiniteF64(a) {
+		return noeVquantum_Result{Status: noeVquantum_StatusUnknown, Value: noestd_math.NaN()}, nil
+	}
+	tol = noeVquantum_normTolF64(tol)
+	maxErr := 0.0
+	for i := range n {
+		for j := i; j < n; j++ {
+			e := noeVquantum_cF64Abs(noeVquantum_cF64Sub(a[i][j], noeVquantum_cF64Conj(a[j][i])))
+			if e > maxErr {
+				maxErr = e
+			}
+		}
+	}
+	if maxErr <= tol {
+		return noeVquantum_Result{Status: noeVquantum_StatusChecked, Value: maxErr}, nil
+	}
+	return noeVquantum_Result{Status: noeVquantum_StatusRefuted, Value: maxErr}, nil
+}
+
+
+func noeVquantum_IsUnitaryF64(u noeVquantum_MatF64, tol float64) (noeVquantum_Result, error) {
+	n, err := noeVquantum_squareF64(u)
+	if err != nil {
+		return noeVquantum_Result{Status: noeVquantum_StatusRefuted}, err
+	}
+	if !noeVquantum_allFiniteF64(u) {
+		return noeVquantum_Result{Status: noeVquantum_StatusUnknown, Value: noestd_math.NaN(), NormErr: noestd_math.NaN()}, nil
+	}
+	tol = noeVquantum_normTolF64(tol)
+	uh := make(noeVquantum_MatF64, n)
+	for i := range n {
+		row := make([]noeVnum_ComplexFloat, n)
+		for j := range n {
+			row[j] = noeVquantum_cF64Conj(u[j][i])
+		}
+		uh[i] = row
+	}
+	prod, err := noeVquantum_MatMulF64(uh, u)
+	if err != nil {
+		return noeVquantum_Result{Status: noeVquantum_StatusRefuted}, err
+	}
+	maxErr := 0.0
+	for i := range n {
+		for j := range n {
+			want := noeVnum_ComplexFloat{}
+			if i == j {
+				want.Re = 1
+			}
+			e := noeVquantum_cF64Abs(noeVquantum_cF64Sub(prod[i][j], want))
+			if e > maxErr {
+				maxErr = e
+			}
+		}
+	}
+	if maxErr <= tol {
+		return noeVquantum_Result{Status: noeVquantum_StatusChecked, Value: maxErr, NormErr: maxErr}, nil
+	}
+	return noeVquantum_Result{Status: noeVquantum_StatusRefuted, Value: maxErr, NormErr: maxErr}, nil
+}
+
+
+func noeVquantum_CommutatorF64(a, b noeVquantum_MatF64) (noeVquantum_MatF64, error) {
+	na, err := noeVquantum_squareF64(a)
+	if err != nil {
+		return nil, err
+	}
+	nb, err := noeVquantum_squareF64(b)
+	if err != nil {
+		return nil, err
+	}
+	if na != nb {
+		return nil, noeVquantum_quantumErr("E_SHAPE_MISMATCH", noestd_fmt.Sprintf("commutator size mismatch: %dx%d vs %dx%d", na, na, nb, nb))
+	}
+	ab, err := noeVquantum_MatMulF64(a, b)
+	if err != nil {
+		return nil, err
+	}
+	ba, err := noeVquantum_MatMulF64(b, a)
+	if err != nil {
+		return nil, err
+	}
+	out := make(noeVquantum_MatF64, na)
+	for i := range na {
+		row := make([]noeVnum_ComplexFloat, na)
+		for j := range na {
+			row[j] = noeVquantum_cF64Sub(ab[i][j], ba[i][j])
+		}
+		out[i] = row
+	}
+	return out, nil
+}
+
+
+func noeVquantum_ExpectF64(a noeVquantum_MatF64, psi []noeVnum_ComplexFloat) (noeVnum_ComplexFloat, error) {
+	n, err := noeVquantum_squareF64(a)
+	if err != nil {
+		return noeVnum_ComplexFloat{}, err
+	}
+	if len(psi) != n {
+		return noeVnum_ComplexFloat{}, noeVquantum_quantumErr("E_SHAPE_MISMATCH", noestd_fmt.Sprintf("state vector length %d does not match matrix size %d", len(psi), n))
+	}
+	return noeVquantum_innerF64(psi, noeVquantum_matVecF64(a, psi)), nil
+}
+
+
+func noeVquantum_HeisenbergCheckF64(a, b noeVquantum_MatF64, psi []noeVnum_ComplexFloat, tol float64) (noeVquantum_HeisenbergResult, error) {
+	na, err := noeVquantum_squareF64(a)
+	if err != nil {
+		return noeVquantum_HeisenbergResult{Status: noeVquantum_StatusRefuted}, err
+	}
+	nb, err := noeVquantum_squareF64(b)
+	if err != nil {
+		return noeVquantum_HeisenbergResult{Status: noeVquantum_StatusRefuted}, err
+	}
+	if na != nb || len(psi) != na {
+		return noeVquantum_HeisenbergResult{Status: noeVquantum_StatusRefuted}, noeVquantum_quantumErr("E_SHAPE_MISMATCH", noestd_fmt.Sprintf("dimension mismatch: A=%dx%d, B=%dx%d, len(psi)=%d", na, na, nb, nb, len(psi)))
+	}
+	tol = noeVquantum_normTolF64(tol)
+	for _, x := range psi {
+		if !noeVquantum_cF64IsFinite(x) {
+			return noeVquantum_HeisenbergResult{Status: noeVquantum_StatusUnknown, Reason: "non-finite entry in state vector"}, nil
+		}
+	}
+
+	hA, _ := noeVquantum_IsHermitianF64(a, tol)
+	if hA.Status != noeVquantum_StatusChecked {
+		return noeVquantum_HeisenbergResult{Status: noeVquantum_StatusRefuted, Reason: "operator A is not Hermitian within tol"}, nil
+	}
+	hB, _ := noeVquantum_IsHermitianF64(b, tol)
+	if hB.Status != noeVquantum_StatusChecked {
+		return noeVquantum_HeisenbergResult{Status: noeVquantum_StatusRefuted, Reason: "operator B is not Hermitian within tol"}, nil
+	}
+
+	nsq := 0.0
+	for _, x := range psi {
+		nsq += noeVquantum_cF64Abs2(x)
+	}
+	normErr := noestd_math.Abs(nsq - 1.0)
+	if normErr > tol {
+		return noeVquantum_HeisenbergResult{
+			Status:  noeVquantum_StatusRefuted,
+			Reason:  noestd_fmt.Sprintf("state not normalized: | ||psi||^2 - 1 | = %.3e > %.3e", normErr, tol),
+			NormSq:  nsq,
+			NormErr: normErr,
+		}, nil
+	}
+
+	aPsi := noeVquantum_matVecF64(a, psi)
+	expA := noeVquantum_innerF64(psi, aPsi)
+	varA := 0.0
+	for i := range na {
+		diff := noeVquantum_cF64Sub(aPsi[i], noeVnum_ComplexFloat{Re: expA.Re * psi[i].Re, Im: expA.Re * psi[i].Im})
+		varA += noeVquantum_cF64Abs2(diff)
+	}
+
+	bPsi := noeVquantum_matVecF64(b, psi)
+	expB := noeVquantum_innerF64(psi, bPsi)
+	varB := 0.0
+	for i := range nb {
+		diff := noeVquantum_cF64Sub(bPsi[i], noeVnum_ComplexFloat{Re: expB.Re * psi[i].Re, Im: expB.Re * psi[i].Im})
+		varB += noeVquantum_cF64Abs2(diff)
+	}
+
+	comm, err := noeVquantum_CommutatorF64(a, b)
+	if err != nil {
+		return noeVquantum_HeisenbergResult{Status: noeVquantum_StatusRefuted}, err
+	}
+	expComm := noeVquantum_innerF64(psi, noeVquantum_matVecF64(comm, psi))
+	lhs := varA * varB
+	rhs := 0.25 * noeVquantum_cF64Abs2(expComm)
+
+	res := noeVquantum_HeisenbergResult{
+		NormSq:     nsq,
+		NormErr:    normErr,
+		VarA:       varA,
+		VarB:       varB,
+		LHS:        lhs,
+		RHS:        rhs,
+		CommExpect: expComm,
+		Tight:      noestd_math.Abs(lhs-rhs) <= tol,
+	}
+	if lhs+tol >= rhs {
+		res.Status = noeVquantum_StatusChecked
+	} else {
+		res.Status = noeVquantum_StatusRefuted
+		res.Reason = noestd_fmt.Sprintf("uncertainty inequality violated: %.6e < %.6e", lhs, rhs)
+	}
+	return res, nil
+}
+
+
+const noeVquantum_DefaultSchrodingerTol = 1e-10
+
+
+type noeVquantum_SplitStepConfig struct {
+	N         int
+	L         float64
+	Mass      float64
+	HBar      float64
+	Dt        float64
+	Steps     int
+	V         []float64
+	Psi0      []noeVnum_ComplexFloat
+	Tol       float64
+	EnergyTol float64
+}
+
+
+type noeVquantum_CrankNicolsonConfig struct {
+	N         int
+	L         float64
+	Mass      float64
+	HBar      float64
+	Dt        float64
+	Steps     int
+	V         []float64
+	Psi0      []noeVnum_ComplexFloat
+	Tol       float64
+	EnergyTol float64
+}
+
+
+type noeVquantum_SchrodingerResult struct {
+	Status         string
+	Scheme         string
+	Norm           float64
+	InitialNorm    float64
+	NormErr        float64
+	MaxNormErr     float64
+	InitialNormErr float64
+	Energy         float64
+	InitialEnergy  float64
+	EnergyDrift    float64
+	MaxEnergyDrift float64
+	UnitarityErr   float64
+	Wave           []noeVnum_ComplexFloat
+	Prob           []float64
+	Steps          int
+	Dx             float64
+	Dt             float64
+	Reason         string
+}
+
+
+func (s noeVquantum_SchrodingerResult) ToResult() noeVquantum_Result {
+	return noeVquantum_Result{
+		Status:  s.Status,
+		Value:   s.EnergyDrift,
+		NormErr: s.MaxNormErr,
+		Energy:  s.Energy,
+		Wave:    s.Wave,
+	}
+}
+
+
+func noeVquantum_isPow2(n int) bool {
+	return n >= 2 && (n&(n-1)) == 0
+}
+
+
+func noeVquantum_fft1dInPlace(buf []noeVnum_ComplexFloat, inverse bool) error {
+	n := len(buf)
+	if !noeVquantum_isPow2(n) {
+		return noeVquantum_quantumErr("E_FFT_SIZE", noestd_fmt.Sprintf("FFT length must be a power of 2 >= 2, got %d", n))
+	}
+
+	j := 0
+	for i := 1; i < n; i++ {
+		bit := n >> 1
+		for ; j&bit != 0; bit >>= 1 {
+			j ^= bit
+		}
+		j ^= bit
+		if i < j {
+			buf[i], buf[j] = buf[j], buf[i]
+		}
+	}
+	sign := -2.0 * noestd_math.Pi
+	if inverse {
+		sign = 2.0 * noestd_math.Pi
+	}
+	for size := 2; size <= n; size <<= 1 {
+		half := size >> 1
+		angleStep := sign / float64(size)
+		for k := range half {
+			sinA, cosA := noestd_math.Sincos(angleStep * float64(k))
+			w := noeVnum_ComplexFloat{Re: cosA, Im: sinA}
+			for start := 0; start < n; start += size {
+				u := buf[start+k]
+				v := noeVquantum_cF64Mul(w, buf[start+k+half])
+				buf[start+k] = noeVquantum_cF64Add(u, v)
+				buf[start+k+half] = noeVquantum_cF64Sub(u, v)
+			}
+		}
+	}
+	if inverse {
+		invN := 1.0 / float64(n)
+		for i := range buf {
+			buf[i].Re *= invN
+			buf[i].Im *= invN
+		}
+	}
+	return nil
+}
+
+
+func noeVquantum_cF64Div(a, b noeVnum_ComplexFloat) (noeVnum_ComplexFloat, bool) {
+	denom := b.Re*b.Re + b.Im*b.Im
+	if denom == 0 || noestd_math.IsNaN(denom) || noestd_math.IsInf(denom, 0) {
+		return noeVnum_ComplexFloat{}, false
+	}
+	return noeVnum_ComplexFloat{
+		Re: (a.Re*b.Re + a.Im*b.Im) / denom,
+		Im: (a.Im*b.Re - a.Re*b.Im) / denom,
+	}, true
+}
+
+
+func noeVquantum_normL2Sq(psi []noeVnum_ComplexFloat, dx float64) float64 {
+	sum := 0.0
+	for _, z := range psi {
+		sum += noeVquantum_cF64Abs2(z)
+	}
+	return dx * sum
+}
+
+
+func noeVquantum_probDensity(psi []noeVnum_ComplexFloat) []float64 {
+	prob := make([]float64, len(psi))
+	for i, z := range psi {
+		prob[i] = noeVquantum_cF64Abs2(z)
+	}
+	return prob
+}
+
+
+func noeVquantum_isFiniteFloat(x float64) bool {
+	return !noestd_math.IsNaN(x) && !noestd_math.IsInf(x, 0)
+}
+
+
+func noeVquantum_isFiniteWave(psi []noeVnum_ComplexFloat) bool {
+	for _, z := range psi {
+		if !noeVquantum_cF64IsFinite(z) {
+			return false
+		}
+	}
+	return true
+}
+
+
+func noeVquantum_spectralEnergy(psi []noeVnum_ComplexFloat, v []float64, kinetic []float64, dx float64, scratch []noeVnum_ComplexFloat) (float64, error) {
+	n := len(psi)
+	copy(scratch, psi)
+	if err := noeVquantum_fft1dInPlace(scratch, false); err != nil {
+		return 0, err
+	}
+	tSum := 0.0
+	vSum := 0.0
+	for i := range n {
+		tSum += kinetic[i] * noeVquantum_cF64Abs2(scratch[i])
+		vSum += v[i] * noeVquantum_cF64Abs2(psi[i])
+	}
+	return (dx/float64(n))*tSum + dx*vSum, nil
+}
+
+
+func noeVquantum_SplitStep(cfg noeVquantum_SplitStepConfig) (noeVquantum_SchrodingerResult, error) {
+	if !noeVquantum_isPow2(cfg.N) {
+		return noeVquantum_SchrodingerResult{}, noeVquantum_quantumErr("E_FFT_SIZE", noestd_fmt.Sprintf("split-step N must be a power of 2 >= 2, got %d", cfg.N))
+	}
+	if cfg.L <= 0 || !noeVquantum_isFiniteFloat(cfg.L) {
+		return noeVquantum_SchrodingerResult{}, noeVquantum_quantumErr("E_RUNTIME_DOMAIN", "domain length L must be finite and > 0")
+	}
+	if cfg.Mass <= 0 || !noeVquantum_isFiniteFloat(cfg.Mass) {
+		return noeVquantum_SchrodingerResult{}, noeVquantum_quantumErr("E_RUNTIME_DOMAIN", "mass must be finite and > 0")
+	}
+	hbar := cfg.HBar
+	if hbar == 0 {
+		hbar = 1.0
+	}
+	if hbar <= 0 || !noeVquantum_isFiniteFloat(hbar) {
+		return noeVquantum_SchrodingerResult{}, noeVquantum_quantumErr("E_RUNTIME_DOMAIN", "hbar must be finite and > 0")
+	}
+	if cfg.Dt == 0 || !noeVquantum_isFiniteFloat(cfg.Dt) {
+		return noeVquantum_SchrodingerResult{}, noeVquantum_quantumErr("E_RUNTIME_DOMAIN", "time step Dt must be finite and non-zero")
+	}
+	if cfg.Steps < 0 {
+		return noeVquantum_SchrodingerResult{}, noeVquantum_quantumErr("E_RUNTIME_DOMAIN", "Steps must be >= 0")
+	}
+	if len(cfg.Psi0) != cfg.N {
+		return noeVquantum_SchrodingerResult{}, noeVquantum_quantumErr("E_SHAPE_MISMATCH", noestd_fmt.Sprintf("len(Psi0)=%d != N=%d", len(cfg.Psi0), cfg.N))
+	}
+	v := make([]float64, cfg.N)
+	if cfg.V != nil {
+		if len(cfg.V) != cfg.N {
+			return noeVquantum_SchrodingerResult{}, noeVquantum_quantumErr("E_SHAPE_MISMATCH", noestd_fmt.Sprintf("len(V)=%d != N=%d", len(cfg.V), cfg.N))
+		}
+		for i, vi := range cfg.V {
+			if !noeVquantum_isFiniteFloat(vi) {
+				return noeVquantum_SchrodingerResult{}, noeVquantum_quantumErr("E_RUNTIME_DOMAIN", "potential V contains NaN or Inf")
+			}
+			v[i] = vi
+		}
+	}
+
+	tol := cfg.Tol
+	if tol <= 0 || !noeVquantum_isFiniteFloat(tol) {
+		tol = noeVquantum_DefaultSchrodingerTol
+	}
+
+	n := cfg.N
+	dx := cfg.L / float64(n)
+	dt := cfg.Dt
+
+	psi := make([]noeVnum_ComplexFloat, n)
+	copy(psi, cfg.Psi0)
+	if !noeVquantum_isFiniteWave(psi) {
+		return noeVquantum_SchrodingerResult{Status: noeVquantum_StatusUnknown, Scheme: "split_step_strang", Reason: "initial wavefunction contains NaN or Inf"}, nil
+	}
+
+	halfV := make([]noeVnum_ComplexFloat, n)
+	kinetic := make([]float64, n)
+	kinPhase := make([]noeVnum_ComplexFloat, n)
+	dk := 2.0 * noestd_math.Pi / cfg.L
+	halfN := n / 2
+	for j := range n {
+		angV := -v[j] * dt / (2.0 * hbar)
+		halfV[j] = noeVnum_ComplexFloat{Re: noestd_math.Cos(angV), Im: noestd_math.Sin(angV)}
+
+		var kIdx int
+		if j < halfN {
+			kIdx = j
+		} else {
+			kIdx = j - n
+		}
+		k := float64(kIdx) * dk
+		kinetic[j] = (hbar * hbar * k * k) / (2.0 * cfg.Mass)
+		angK := -(hbar * k * k * dt) / (2.0 * cfg.Mass)
+		kinPhase[j] = noeVnum_ComplexFloat{Re: noestd_math.Cos(angK), Im: noestd_math.Sin(angK)}
+	}
+
+	scratch := make([]noeVnum_ComplexFloat, n)
+	initNorm := noeVquantum_normL2Sq(psi, dx)
+	initNormErr := noestd_math.Abs(initNorm - 1.0)
+	initEnergy, err := noeVquantum_spectralEnergy(psi, v, kinetic, dx, scratch)
+	if err != nil {
+		return noeVquantum_SchrodingerResult{}, err
+	}
+
+	maxNormErr := initNormErr
+	maxEnergyDrift := 0.0
+	curNorm := initNorm
+	curEnergy := initEnergy
+	finite := noeVquantum_isFiniteFloat(initNorm) && noeVquantum_isFiniteFloat(initEnergy)
+
+	for range cfg.Steps {
+
+		for j := range n {
+			psi[j] = noeVquantum_cF64Mul(psi[j], halfV[j])
+		}
+
+		if err := noeVquantum_fft1dInPlace(psi, false); err != nil {
+			return noeVquantum_SchrodingerResult{}, err
+		}
+		for j := range n {
+			psi[j] = noeVquantum_cF64Mul(psi[j], kinPhase[j])
+		}
+		if err := noeVquantum_fft1dInPlace(psi, true); err != nil {
+			return noeVquantum_SchrodingerResult{}, err
+		}
+
+		for j := range n {
+			psi[j] = noeVquantum_cF64Mul(psi[j], halfV[j])
+		}
+
+		curNorm = noeVquantum_normL2Sq(psi, dx)
+		if !noeVquantum_isFiniteFloat(curNorm) || !noeVquantum_isFiniteWave(psi) {
+			finite = false
+			break
+		}
+		if ne := noestd_math.Abs(curNorm - 1.0); ne > maxNormErr {
+			maxNormErr = ne
+		}
+		curEnergy, err = noeVquantum_spectralEnergy(psi, v, kinetic, dx, scratch)
+		if err != nil {
+			return noeVquantum_SchrodingerResult{}, err
+		}
+		if !noeVquantum_isFiniteFloat(curEnergy) {
+			finite = false
+			break
+		}
+		if ed := noestd_math.Abs(curEnergy - initEnergy); ed > maxEnergyDrift {
+			maxEnergyDrift = ed
+		}
+	}
+
+	normErr := noestd_math.Abs(curNorm - 1.0)
+	energyDrift := noestd_math.Abs(curEnergy - initEnergy)
+	unitarityErr := noestd_math.Abs(noestd_math.Sqrt(noestd_math.Max(curNorm, 0)) - noestd_math.Sqrt(noestd_math.Max(initNorm, 0)))
+
+	energyTol := cfg.EnergyTol
+	if energyTol <= 0 || !noeVquantum_isFiniteFloat(energyTol) {
+		scale := noestd_math.Max(1.0, noestd_math.Abs(initEnergy))
+		energyTol = noestd_math.Max(tol, 1e-2*scale)
+	}
+
+	res := noeVquantum_SchrodingerResult{
+		Scheme:         "split_step_strang",
+		Norm:           curNorm,
+		InitialNorm:    initNorm,
+		NormErr:        normErr,
+		MaxNormErr:     maxNormErr,
+		InitialNormErr: initNormErr,
+		Energy:         curEnergy,
+		InitialEnergy:  initEnergy,
+		EnergyDrift:    energyDrift,
+		MaxEnergyDrift: maxEnergyDrift,
+		UnitarityErr:   unitarityErr,
+		Wave:           psi,
+		Prob:           noeVquantum_probDensity(psi),
+		Steps:          cfg.Steps,
+		Dx:             dx,
+		Dt:             dt,
+	}
+
+	switch {
+	case !finite:
+		res.Status = noeVquantum_StatusUnknown
+		res.Reason = "non-finite value encountered during propagation"
+	case maxNormErr > tol:
+		res.Status = noeVquantum_StatusUnknown
+		res.Reason = noestd_fmt.Sprintf("max norm error %.3e exceeds tol %.3e", maxNormErr, tol)
+	case unitarityErr > tol:
+		res.Status = noeVquantum_StatusUnknown
+		res.Reason = noestd_fmt.Sprintf("unitarity drift %.3e exceeds tol %.3e", unitarityErr, tol)
+	case maxEnergyDrift > energyTol:
+		res.Status = noeVquantum_StatusUnknown
+		res.Reason = noestd_fmt.Sprintf("max energy drift %.3e exceeds energy tol %.3e", maxEnergyDrift, energyTol)
+	default:
+		res.Status = noeVquantum_StatusChecked
+	}
+	return res, nil
+}
+
+
+func noeVquantum_discreteEnergyCN(psi []noeVnum_ComplexFloat, v []float64, tCoeff, dx float64) float64 {
+	n := len(psi)
+	var acc float64
+	for j := 1; j < n-1; j++ {
+		lap := noeVquantum_cF64Sub(noeVquantum_cF64Add(psi[j-1], psi[j+1]), noeVnum_ComplexFloat{Re: 2 * psi[j].Re, Im: 2 * psi[j].Im})
+		hPsi := noeVnum_ComplexFloat{
+			Re: -tCoeff*lap.Re + v[j]*psi[j].Re,
+			Im: -tCoeff*lap.Im + v[j]*psi[j].Im,
+		}
+		acc += psi[j].Re*hPsi.Re + psi[j].Im*hPsi.Im
+	}
+	return dx * acc
+}
+
+
+func noeVquantum_CrankNicolson(cfg noeVquantum_CrankNicolsonConfig) (noeVquantum_SchrodingerResult, error) {
+	if cfg.N < 3 {
+		return noeVquantum_SchrodingerResult{}, noeVquantum_quantumErr("E_RUNTIME_DOMAIN", noestd_fmt.Sprintf("crank-nicolson N must be >= 3, got %d", cfg.N))
+	}
+	if cfg.L <= 0 || !noeVquantum_isFiniteFloat(cfg.L) {
+		return noeVquantum_SchrodingerResult{}, noeVquantum_quantumErr("E_RUNTIME_DOMAIN", "domain length L must be finite and > 0")
+	}
+	if cfg.Mass <= 0 || !noeVquantum_isFiniteFloat(cfg.Mass) {
+		return noeVquantum_SchrodingerResult{}, noeVquantum_quantumErr("E_RUNTIME_DOMAIN", "mass must be finite and > 0")
+	}
+	hbar := cfg.HBar
+	if hbar == 0 {
+		hbar = 1.0
+	}
+	if hbar <= 0 || !noeVquantum_isFiniteFloat(hbar) {
+		return noeVquantum_SchrodingerResult{}, noeVquantum_quantumErr("E_RUNTIME_DOMAIN", "hbar must be finite and > 0")
+	}
+	if cfg.Dt == 0 || !noeVquantum_isFiniteFloat(cfg.Dt) {
+		return noeVquantum_SchrodingerResult{}, noeVquantum_quantumErr("E_RUNTIME_DOMAIN", "time step Dt must be finite and non-zero")
+	}
+	if cfg.Steps < 0 {
+		return noeVquantum_SchrodingerResult{}, noeVquantum_quantumErr("E_RUNTIME_DOMAIN", "Steps must be >= 0")
+	}
+	if len(cfg.Psi0) != cfg.N {
+		return noeVquantum_SchrodingerResult{}, noeVquantum_quantumErr("E_SHAPE_MISMATCH", noestd_fmt.Sprintf("len(Psi0)=%d != N=%d", len(cfg.Psi0), cfg.N))
+	}
+	v := make([]float64, cfg.N)
+	if cfg.V != nil {
+		if len(cfg.V) != cfg.N {
+			return noeVquantum_SchrodingerResult{}, noeVquantum_quantumErr("E_SHAPE_MISMATCH", noestd_fmt.Sprintf("len(V)=%d != N=%d", len(cfg.V), cfg.N))
+		}
+		for i, vi := range cfg.V {
+			if !noeVquantum_isFiniteFloat(vi) {
+				return noeVquantum_SchrodingerResult{}, noeVquantum_quantumErr("E_RUNTIME_DOMAIN", "potential V contains NaN or Inf")
+			}
+			v[i] = vi
+		}
+	}
+
+	tol := cfg.Tol
+	if tol <= 0 || !noeVquantum_isFiniteFloat(tol) {
+		tol = noeVquantum_DefaultSchrodingerTol
+	}
+	energyTol := cfg.EnergyTol
+	if energyTol <= 0 || !noeVquantum_isFiniteFloat(energyTol) {
+		energyTol = tol
+	}
+
+	n := cfg.N
+	m := n - 2
+	dx := cfg.L / float64(n-1)
+	dt := cfg.Dt
+	tCoeff := (hbar * hbar) / (2.0 * cfg.Mass * dx * dx)
+	c := dt / (2.0 * hbar)
+	r := c * tCoeff
+
+	psi := make([]noeVnum_ComplexFloat, n)
+	copy(psi, cfg.Psi0)
+
+	psi[0] = noeVnum_ComplexFloat{}
+	psi[n-1] = noeVnum_ComplexFloat{}
+	if !noeVquantum_isFiniteWave(psi) {
+		return noeVquantum_SchrodingerResult{Status: noeVquantum_StatusUnknown, Scheme: "crank_nicolson", Reason: "initial wavefunction contains NaN or Inf"}, nil
+	}
+
+	aOff := noeVnum_ComplexFloat{Re: 0, Im: -r}
+	bOff := noeVnum_ComplexFloat{Re: 0, Im: r}
+	bDiag := make([]noeVnum_ComplexFloat, m)
+	denom := make([]noeVnum_ComplexFloat, m)
+	cPrime := make([]noeVnum_ComplexFloat, m)
+
+	for p := range m {
+		diagImag := 2.0*r + c*v[p+1]
+		aDiag := noeVnum_ComplexFloat{Re: 1.0, Im: diagImag}
+		bDiag[p] = noeVnum_ComplexFloat{Re: 1.0, Im: -diagImag}
+
+		if p == 0 {
+			denom[0] = aDiag
+		} else {
+			denom[p] = noeVquantum_cF64Sub(aDiag, noeVquantum_cF64Mul(aOff, cPrime[p-1]))
+		}
+		if noeVquantum_cF64Abs(denom[p]) < 1e-15 {
+			return noeVquantum_SchrodingerResult{}, noeVquantum_quantumErr("E_RUNTIME_DOMAIN", noestd_fmt.Sprintf("singular tridiagonal pivot at interior index %d", p))
+		}
+		if p < m-1 {
+			cp, ok := noeVquantum_cF64Div(aOff, denom[p])
+			if !ok {
+				return noeVquantum_SchrodingerResult{}, noeVquantum_quantumErr("E_RUNTIME_DOMAIN", noestd_fmt.Sprintf("invalid Thomas pivot at interior index %d", p))
+			}
+			cPrime[p] = cp
+		}
+	}
+
+	rhs := make([]noeVnum_ComplexFloat, m)
+	dPrime := make([]noeVnum_ComplexFloat, m)
+
+	initNorm := noeVquantum_normL2Sq(psi, dx)
+	initNormErr := noestd_math.Abs(initNorm - 1.0)
+	initEnergy := noeVquantum_discreteEnergyCN(psi, v, tCoeff, dx)
+	maxNormErr := initNormErr
+	maxEnergyDrift := 0.0
+	curNorm := initNorm
+	curEnergy := initEnergy
+	finite := noeVquantum_isFiniteFloat(initNorm) && noeVquantum_isFiniteFloat(initEnergy)
+
+	for range cfg.Steps {
+
+		for p := range m {
+			j := p + 1
+			acc := noeVquantum_cF64Mul(bDiag[p], psi[j])
+			if p > 0 {
+				acc = noeVquantum_cF64Add(acc, noeVquantum_cF64Mul(bOff, psi[j-1]))
+			}
+			if p < m-1 {
+				acc = noeVquantum_cF64Add(acc, noeVquantum_cF64Mul(bOff, psi[j+1]))
+			}
+			rhs[p] = acc
+		}
+
+		var ok bool
+		dPrime[0], ok = noeVquantum_cF64Div(rhs[0], denom[0])
+		if !ok {
+			finite = false
+			break
+		}
+		for p := 1; p < m; p++ {
+			numVal := noeVquantum_cF64Sub(rhs[p], noeVquantum_cF64Mul(aOff, dPrime[p-1]))
+			dPrime[p], ok = noeVquantum_cF64Div(numVal, denom[p])
+			if !ok {
+				finite = false
+				break
+			}
+		}
+		if !finite {
+			break
+		}
+
+		psi[m] = dPrime[m-1]
+		for p := m - 2; p >= 0; p-- {
+			psi[p+1] = noeVquantum_cF64Sub(dPrime[p], noeVquantum_cF64Mul(cPrime[p], psi[p+2]))
+		}
+		psi[0] = noeVnum_ComplexFloat{}
+		psi[n-1] = noeVnum_ComplexFloat{}
+
+		curNorm = noeVquantum_normL2Sq(psi, dx)
+		if !noeVquantum_isFiniteFloat(curNorm) || !noeVquantum_isFiniteWave(psi) {
+			finite = false
+			break
+		}
+		if ne := noestd_math.Abs(curNorm - 1.0); ne > maxNormErr {
+			maxNormErr = ne
+		}
+		curEnergy = noeVquantum_discreteEnergyCN(psi, v, tCoeff, dx)
+		if !noeVquantum_isFiniteFloat(curEnergy) {
+			finite = false
+			break
+		}
+		if ed := noestd_math.Abs(curEnergy - initEnergy); ed > maxEnergyDrift {
+			maxEnergyDrift = ed
+		}
+	}
+
+	normErr := noestd_math.Abs(curNorm - 1.0)
+	energyDrift := noestd_math.Abs(curEnergy - initEnergy)
+	unitarityErr := noestd_math.Abs(noestd_math.Sqrt(noestd_math.Max(curNorm, 0)) - noestd_math.Sqrt(noestd_math.Max(initNorm, 0)))
+
+	res := noeVquantum_SchrodingerResult{
+		Scheme:         "crank_nicolson",
+		Norm:           curNorm,
+		InitialNorm:    initNorm,
+		NormErr:        normErr,
+		MaxNormErr:     maxNormErr,
+		InitialNormErr: initNormErr,
+		Energy:         curEnergy,
+		InitialEnergy:  initEnergy,
+		EnergyDrift:    energyDrift,
+		MaxEnergyDrift: maxEnergyDrift,
+		UnitarityErr:   unitarityErr,
+		Wave:           psi,
+		Prob:           noeVquantum_probDensity(psi),
+		Steps:          cfg.Steps,
+		Dx:             dx,
+		Dt:             dt,
+	}
+
+	switch {
+	case !finite:
+		res.Status = noeVquantum_StatusUnknown
+		res.Reason = "non-finite value encountered during propagation"
+	case maxNormErr > tol:
+		res.Status = noeVquantum_StatusUnknown
+		res.Reason = noestd_fmt.Sprintf("max norm error %.3e exceeds tol %.3e", maxNormErr, tol)
+	case unitarityErr > tol:
+		res.Status = noeVquantum_StatusUnknown
+		res.Reason = noestd_fmt.Sprintf("unitarity drift %.3e exceeds tol %.3e", unitarityErr, tol)
+	case maxEnergyDrift > energyTol:
+		res.Status = noeVquantum_StatusUnknown
+		res.Reason = noestd_fmt.Sprintf("max energy drift %.3e exceeds energy tol %.3e", maxEnergyDrift, energyTol)
+	default:
+		res.Status = noeVquantum_StatusChecked
+	}
+	return res, nil
+}
+

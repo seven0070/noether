@@ -31,6 +31,7 @@ const (
 	kIv     // outward-rounded interval (noeIv)
 	kTape   // reverse-mode AD tape variable (noeTape)
 	kDual   // forward-mode dual number over Float (noeDual)
+	kCiv    // Complex[Interval]: ComplexIV, Go noeCiv
 	kUnk    // element type of an empty list literal, resolved by its first push
 )
 
@@ -72,6 +73,7 @@ var (
 	tIv     = ty{k: kIv}
 	tTape   = ty{k: kTape}
 	tDual   = ty{k: kDual}
+	tCiv    = ty{k: kCiv}
 )
 
 func listOf(e ty) ty { return ty{k: kList, elem: &e} }
@@ -153,7 +155,7 @@ func (t ty) hasNewDepth(g *gen, depth int) bool {
 		return false
 	}
 	switch t.k {
-	case kRat, kCx, kCf, kQty, kBigInt, kStatus, kCert, kSym, kIv, kTape, kDual:
+	case kRat, kCx, kCf, kQty, kBigInt, kStatus, kCert, kSym, kIv, kTape, kDual, kCiv:
 		return true
 	case kList:
 		return t.elem.hasNewDepth(g, depth+1)
@@ -240,6 +242,8 @@ func (t ty) String() string {
 		return "TapeVar"
 	case kDual:
 		return "Dual"
+	case kCiv:
+		return "Complex[Interval]"
 	case kUnk:
 		if t.unk.res != nil {
 			return t.unk.res.String()
@@ -304,6 +308,8 @@ func (t ty) goType(g *gen) string {
 		return "noeTape"
 	case kDual:
 		return "noeDual"
+	case kCiv:
+		return "noeCiv"
 	case kUnk:
 		if t.unk.res != nil {
 			return t.unk.res.goType(g)
