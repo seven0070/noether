@@ -2,7 +2,7 @@
 
 This note records one repeated, checker-gated search. It does not claim that any value is a first discovery, and it does not replace [`../RESULTS.md`](../RESULTS.md).
 
-The search is [`scripts/autonomous_discover.sh`](../../scripts/autonomous_discover.sh). It proposes an equation, probes bounds with `bin/noether`, and keeps a lesson only after `bin/noether-verify` and `scripts/rado_witness` accept the artifact. Two runs on 2026-12-21 produced the same thresholds. The machine record is [`results.json`](results.json). Stored certificates are listed in [`manifest.json`](manifest.json) and rechecked by [`scripts/check_autonomous_proofs.sh`](../../scripts/check_autonomous_proofs.sh).
+The search is [`scripts/autonomous_discover.sh`](../../scripts/autonomous_discover.sh). It proposes an equation, probes bounds with `bin/noether`, and keeps a lesson only after `bin/noether-verify` and `scripts/rado_witness` accept the artifact. Two runs on 2026-12-21 produced the same thresholds. The machine record is [`results.json`](results.json). Stored certificates are listed in [`manifest.json`](manifest.json) and rechecked by [`scripts/check_autonomous_proofs.sh`](../../scripts/check_autonomous_proofs.sh). The one-command outsider path is [`scripts/outsider_recheck.sh`](../../scripts/outsider_recheck.sh). The literature dossier is [`LITERATURE.md`](LITERATURE.md).
 
 `R(L, r; distinct)` below means the least `N` such that every `r`-coloring of `{1..N}` contains a monochromatic solution of `L` with pairwise distinct variables.
 
@@ -81,11 +81,12 @@ After the exact family values were known, the program proposed that each later e
 
 ## Literature status
 
-A search on 2026-12-21 did not find published 3-color distinct-variable values for `x + 2y = kz` with `k = 1, 2, 3, 5, 6, 7, 8`. That search was not exhaustive. Towell's 2026 note computes 2-color values of this family for odd `k ≥ 13`, and 3-color values for the different family `x + y = kz`. His October 2026 packet, DOI [10.5281/zenodo.23497759](https://doi.org/10.5281/zenodo.23497759), studies the 2-color distinct conjecture for this family and says exact novelty remains unresolved. OEIS [A083074](https://oeis.org/A083074) records the ordinary 3-color values, with variables not required to be distinct: the entry says `x`, `y`, and `z` need not be distinct, and the term for `x + 2y = z` is 43. Khamseh and Safareh, arXiv:[2611.01714](https://arxiv.org/abs/2611.01714), prove that ordinary formula and say it was already known. The ordinary tables above give lower bounds only. No priority claim is made for 58, 85, 88, 183, or 786. The infinite distinct-variable conclusions for `k = 4` and for every integer `k ≥ 9` follow from the published ordinary lemmas.
+A search on 2026-12-21 did not find published 3-color distinct-variable values for `x + 2y = kz` with `k = 1, 2, 3, 5, 6, 7, 8`. That search was not exhaustive. The per-candidate record is [`LITERATURE.md`](LITERATURE.md). Towell's 2026 notes compute 2-color values of this family for odd `k ≥ 13`, and 3-color values for the different family `x + y = kz`. His October 2026 packet, DOI [10.5281/zenodo.23497759](https://doi.org/10.5281/zenodo.23497759), studies the 2-color distinct conjecture for this family and says exact novelty remains unresolved. OEIS [A083074](https://oeis.org/A083074) records the ordinary 3-color values, with variables not required to be distinct: the entry says `x`, `y`, and `z` need not be distinct, and the term for `x + 2y = z` is 43. Khamseh and Safareh, arXiv:[2611.01714](https://arxiv.org/abs/2611.01714), prove that ordinary formula and say it was already known. The ordinary tables above give lower bounds only. No priority claim is made for 58, 24, 29, 85, 88, 183, or 786. The infinite distinct-variable conclusions for `k = 4` and for every integer `k ≥ 9` follow from the published ordinary lemmas. No independent mathematician has confirmed novelty, so Level 3 remains open.
 
 ## How to repeat
 
 ```bash
+./scripts/outsider_recheck.sh
 make build
 ./scripts/autonomous_discover.sh
 ./scripts/check_autonomous_proofs.sh

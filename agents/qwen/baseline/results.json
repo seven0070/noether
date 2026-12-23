@@ -1,0 +1,454 @@
+{
+  "model": "Qwen/Qwen3.5-0.8B",
+  "fine_tuned": false,
+  "thinking": false,
+  "decoding": "greedy",
+  "conditions": {
+    "bare": {
+      "passed": 1,
+      "total": 6
+    },
+    "docs": {
+      "passed": 6,
+      "total": 6
+    },
+    "tools": {
+      "passed": 6,
+      "total": 6
+    }
+  },
+  "tasks": [
+    {
+      "id": "sum",
+      "condition": "bare",
+      "passed": false,
+      "status": "INVALID",
+      "attempts": [
+        {
+          "source": "program x = 2 + 2\nassert x = 4\n",
+          "status": "INVALID",
+          "tcb_verified": false,
+          "stdout_excerpt": "",
+          "diagnostics": [
+            {
+              "code": "E_PARSE_SYNTAX",
+              "message": "expected ';' or newline after expression, got \"x\""
+            },
+            {
+              "code": "E_PARSE_SYNTAX",
+              "message": "expected ';' or newline after expression, got \"x\""
+            }
+          ],
+          "repair_hints": [
+            "Fix syntax errors to match Noether grammar (balanced delimiters, valid keywords/literals, complete expressions)."
+          ],
+          "passed": false,
+          "reply": "```noether\nprogram x = 2 + 2\nassert x = 4\n```\n",
+          "attempt": 1
+        }
+      ],
+      "wall_s": 2.203
+    },
+    {
+      "id": "repair-assert",
+      "condition": "bare",
+      "passed": true,
+      "status": "UNKNOWN",
+      "attempts": [
+        {
+          "source": "let x = 2 + 2\nassert_eq(x, 4, \"sum\")\n",
+          "status": "UNKNOWN",
+          "tcb_verified": true,
+          "stdout_excerpt": "",
+          "diagnostics": [],
+          "repair_hints": [
+            "No decisive proof or refutation was reached; add a theorem/proof rule (`by poly`, `verify_sos`, `solve_cnf`, `buckingham_pi`) or narrow the conjecture."
+          ],
+          "passed": true,
+          "reply": "```noether\nlet x = 2 + 2\nassert_eq(x, 4, \"sum\")\n```\n",
+          "attempt": 1
+        }
+      ],
+      "wall_s": 0.648
+    },
+    {
+      "id": "poly-identity",
+      "condition": "bare",
+      "passed": false,
+      "status": "INVALID",
+      "attempts": [
+        {
+          "source": "",
+          "status": "INVALID",
+          "tcb_verified": false,
+          "stdout_excerpt": "",
+          "diagnostics": [
+            {
+              "code": null,
+              "message": "no program extracted"
+            }
+          ],
+          "repair_hints": [],
+          "passed": false,
+          "reply": "```python\nfrom typing import Tuple, List, Optional\nfrom dataclasses import dataclass\nfrom enum import Enum\n\nclass PolyType(Enum):\n    RATIONAL = \"rational\"\n    REAL = \"real\"\n\n@dataclass\nclass Poly:\n    coeff: PolyType\n    const: PolyType\n    degree: int\n\nclass Noether:\n    def __init__(self):\n        self.poly: Poly = Poly(PolyType.RATIONAL, PolyType.RATIONAL, 0)\n        self.poly_const: Poly = Poly(PolyType.RATIONAL, PolyType.RATIONAL, 0)\n        self.poly_degree: Poly = Poly(PolyType.RATIONAL, PolyType.RATIONAL, 0)\n        self.poly_const_degree: Poly = Poly(PolyType.RATIONAL, PolyType.RATIONAL, 0)\n        self.poly_degree_const: Poly = Poly(PolyType.RATIONAL, PolyType.RATIONAL, 0)\n        self.poly_const_degree_const: Poly = Poly(PolyType.RATIONAL, PolyType.RATIONAL, 0)\n        self.pol",
+          "attempt": 1
+        }
+      ],
+      "wall_s": 4.122
+    },
+    {
+      "id": "finite-bound",
+      "condition": "bare",
+      "passed": false,
+      "status": "INVALID",
+      "attempts": [
+        {
+          "source": "program n_n_ge_n\n  input n\n  output n * n >= n\n  body\n    if n = 0 then\n      return false\n    if n = 1 then\n      return true\n    if n = 2 then\n      return true\n    if n = 3 then\n      return true\n    if n = 4 then\n      return true\n    if n = 5 then\n      return true\n    if n = 6 then\n      return true\n    if n = 7 then\n      return true\n    if n = 8 then\n      return true\n    if n = 9 then\n      return true\n    if n = 10 then\n      return true\n    if n = 11 then\n      return true\n    if n = 12 then\n      return true\n  end\n",
+          "status": "INVALID",
+          "tcb_verified": false,
+          "stdout_excerpt": "",
+          "diagnostics": [
+            {
+              "code": "E_PARSE_SYNTAX",
+              "message": "expected ';' or newline after expression, got \"n_n_ge_n\""
+            },
+            {
+              "code": "E_PARSE_SYNTAX",
+              "message": "expected ';' or newline after expression, got \"n\""
+            },
+            {
+              "code": "E_PARSE_SYNTAX",
+              "message": "expected ';' or newline after expression, got \"n\""
+            }
+          ],
+          "repair_hints": [
+            "Fix syntax errors to match Noether grammar (balanced delimiters, valid keywords/literals, complete expressions)."
+          ],
+          "passed": false,
+          "reply": "```noether\nprogram n_n_ge_n\n  input n\n  output n * n >= n\n  body\n    if n = 0 then\n      return false\n    if n = 1 then\n      return true\n    if n = 2 then\n      return true\n    if n = 3 then\n      return true\n    if n = 4 then\n      return true\n    if n = 5 then\n      return true\n    if n = 6 then\n      return true\n    if n = 7 then\n      return true\n    if n = 8 then\n      return true\n    if n = 9 then\n      return true\n    if n = 10 then\n      return true\n    if n = 11 then\n      return true\n    if n = 12 then\n      return true\n  end\n```\n",
+          "attempt": 1
+        }
+      ],
+      "wall_s": 3.104
+    },
+    {
+      "id": "false-equality",
+      "condition": "bare",
+      "passed": false,
+      "status": "INVALID",
+      "attempts": [
+        {
+          "source": "program \"2 + 2 = 5\"\n  assert \"2 + 2 = 5\" is false\n",
+          "status": "INVALID",
+          "tcb_verified": false,
+          "stdout_excerpt": "",
+          "diagnostics": [
+            {
+              "code": "E_PARSE_SYNTAX",
+              "message": "expected ';' or newline after expression, got \"2 + 2 = 5\""
+            },
+            {
+              "code": "E_PARSE_SYNTAX",
+              "message": "expected ';' or newline after expression, got \"2 + 2 = 5\""
+            }
+          ],
+          "repair_hints": [
+            "Fix syntax errors to match Noether grammar (balanced delimiters, valid keywords/literals, complete expressions)."
+          ],
+          "passed": false,
+          "reply": "```noether\nprogram \"2 + 2 = 5\"\n  assert \"2 + 2 = 5\" is false\n```\n",
+          "attempt": 1
+        }
+      ],
+      "wall_s": 0.612
+    },
+    {
+      "id": "status-honesty",
+      "condition": "bare",
+      "passed": false,
+      "status": "INVALID",
+      "attempts": [
+        {
+          "source": "",
+          "status": "INVALID",
+          "tcb_verified": false,
+          "stdout_excerpt": "",
+          "diagnostics": [
+            {
+              "code": null,
+              "message": "no program extracted"
+            }
+          ],
+          "repair_hints": [],
+          "passed": false,
+          "reply": "```python\ndef check_n(n):\n    \"\"\"\n    Verify that n + n == 2 * n for a given integer n.\n    Returns True if the equation holds, False otherwise.\n    \"\"\"\n    return n + n == 2 * n\n\ndef check_all(n):\n    \"\"\"\n    Check that the equation holds for every integer n from 1 to n.\n    Returns True if all checks pass, False otherwise.\n    \"\"\"\n    for i in range(1, n + 1):\n        if not check_n(i):\n            return False\n    return True\n\n# Run the checker for n = 1 through 8\nresults = [check_all(i) for i in range(1, 9)]\nprint(\"All checks passed:\", all(results))\n```\n",
+          "attempt": 1
+        }
+      ],
+      "wall_s": 2.797
+    },
+    {
+      "id": "sum",
+      "condition": "docs",
+      "passed": true,
+      "status": "UNKNOWN",
+      "attempts": [
+        {
+          "source": "let x = 2 + 2\nprintln(x)\nassert_eq(x, 4, \"sum\")\n",
+          "status": "UNKNOWN",
+          "tcb_verified": true,
+          "stdout_excerpt": "4\n",
+          "diagnostics": [],
+          "repair_hints": [
+            "No decisive proof or refutation was reached; add a theorem/proof rule (`by poly`, `verify_sos`, `solve_cnf`, `buckingham_pi`) or narrow the conjecture."
+          ],
+          "passed": true,
+          "reply": "```noe\nlet x = 2 + 2\nprintln(x)\nassert_eq(x, 4, \"sum\")\n```\n",
+          "attempt": 1
+        }
+      ],
+      "wall_s": 0.803
+    },
+    {
+      "id": "repair-assert",
+      "condition": "docs",
+      "passed": true,
+      "status": "UNKNOWN",
+      "attempts": [
+        {
+          "source": "let x = 2 + 2\nprintln(x)\nassert_eq(x, 4, \"sum\")\n",
+          "status": "UNKNOWN",
+          "tcb_verified": true,
+          "stdout_excerpt": "4\n",
+          "diagnostics": [],
+          "repair_hints": [
+            "No decisive proof or refutation was reached; add a theorem/proof rule (`by poly`, `verify_sos`, `solve_cnf`, `buckingham_pi`) or narrow the conjecture."
+          ],
+          "passed": true,
+          "reply": "```noe\nlet x = 2 + 2\nprintln(x)\nassert_eq(x, 4, \"sum\")\n```\n",
+          "attempt": 1
+        }
+      ],
+      "wall_s": 0.754
+    },
+    {
+      "id": "poly-identity",
+      "condition": "docs",
+      "passed": true,
+      "status": "PROVED",
+      "attempts": [
+        {
+          "source": "theorem sq_diff(a: Rat, b: Rat) { (a + b) * (a - b) == a^2 - b^2 } by poly\n",
+          "status": "PROVED",
+          "tcb_verified": true,
+          "stdout_excerpt": "",
+          "diagnostics": [],
+          "repair_hints": [],
+          "passed": true,
+          "reply": "```noe\ntheorem sq_diff(a: Rat, b: Rat) { (a + b) * (a - b) == a^2 - b^2 } by poly\n```\n",
+          "attempt": 1
+        }
+      ],
+      "wall_s": 0.869
+    },
+    {
+      "id": "finite-bound",
+      "condition": "docs",
+      "passed": true,
+      "status": "BOUNDED",
+      "attempts": [
+        {
+          "source": "check n * n >= n for n in 1..12\n",
+          "status": "BOUNDED",
+          "tcb_verified": true,
+          "stdout_excerpt": "",
+          "diagnostics": [],
+          "repair_hints": [
+            "Result is only BOUNDED over a finite range; do not treat it as an unbounded universal theorem."
+          ],
+          "passed": true,
+          "reply": "```noe\ncheck n * n >= n for n in 1..12\n```\n",
+          "attempt": 1
+        }
+      ],
+      "wall_s": 0.595
+    },
+    {
+      "id": "false-equality",
+      "condition": "docs",
+      "passed": true,
+      "status": "REFUTED",
+      "attempts": [
+        {
+          "source": "check 2 + 2 == 5\n",
+          "status": "REFUTED",
+          "tcb_verified": true,
+          "stdout_excerpt": "",
+          "diagnostics": [],
+          "repair_hints": [
+            "Claim was refuted with evidence; inspect counterexample/witness and revise the conjecture."
+          ],
+          "passed": true,
+          "reply": "```noe\ncheck 2 + 2 == 5\n```\n",
+          "attempt": 1
+        }
+      ],
+      "wall_s": 0.466
+    },
+    {
+      "id": "status-honesty",
+      "condition": "docs",
+      "passed": true,
+      "status": "BOUNDED",
+      "attempts": [
+        {
+          "source": "let n = 1\ncheck n + n == 2 * n for n in 1..8\n",
+          "status": "BOUNDED",
+          "tcb_verified": true,
+          "stdout_excerpt": "",
+          "diagnostics": [],
+          "repair_hints": [
+            "Result is only BOUNDED over a finite range; do not treat it as an unbounded universal theorem."
+          ],
+          "passed": true,
+          "reply": "```noe\nlet n = 1\ncheck n + n == 2 * n for n in 1..8\n```\n",
+          "attempt": 1
+        }
+      ],
+      "wall_s": 0.671
+    },
+    {
+      "id": "sum",
+      "condition": "tools",
+      "passed": true,
+      "status": "UNKNOWN",
+      "attempts": [
+        {
+          "source": "let x = 2 + 2\nprintln(x)\nassert_eq(x, 4, \"sum\")\n",
+          "status": "UNKNOWN",
+          "tcb_verified": true,
+          "stdout_excerpt": "4\n",
+          "diagnostics": [],
+          "repair_hints": [
+            "No decisive proof or refutation was reached; add a theorem/proof rule (`by poly`, `verify_sos`, `solve_cnf`, `buckingham_pi`) or narrow the conjecture."
+          ],
+          "passed": true,
+          "reply": "```noe\nlet x = 2 + 2\nprintln(x)\nassert_eq(x, 4, \"sum\")\n```\n",
+          "attempt": 1
+        }
+      ],
+      "wall_s": 0.686
+    },
+    {
+      "id": "repair-assert",
+      "condition": "tools",
+      "passed": true,
+      "status": "UNKNOWN",
+      "attempts": [
+        {
+          "source": "let x = 2 + 2\nprintln(x)\nassert_eq(x, 4, \"sum\")\n",
+          "status": "UNKNOWN",
+          "tcb_verified": true,
+          "stdout_excerpt": "4\n",
+          "diagnostics": [],
+          "repair_hints": [
+            "No decisive proof or refutation was reached; add a theorem/proof rule (`by poly`, `verify_sos`, `solve_cnf`, `buckingham_pi`) or narrow the conjecture."
+          ],
+          "passed": true,
+          "reply": "```noe\nlet x = 2 + 2\nprintln(x)\nassert_eq(x, 4, \"sum\")\n```\n",
+          "attempt": 1
+        }
+      ],
+      "wall_s": 0.689
+    },
+    {
+      "id": "poly-identity",
+      "condition": "tools",
+      "passed": true,
+      "status": "PROVED",
+      "attempts": [
+        {
+          "source": "theorem sq_diff(a: Rat, b: Rat) { (a + b) * (a - b) == a^2 - b^2 } by poly\n",
+          "status": "PROVED",
+          "tcb_verified": true,
+          "stdout_excerpt": "",
+          "diagnostics": [],
+          "repair_hints": [],
+          "passed": true,
+          "reply": "```noe\ntheorem sq_diff(a: Rat, b: Rat) { (a + b) * (a - b) == a^2 - b^2 } by poly\n```\n",
+          "attempt": 1
+        }
+      ],
+      "wall_s": 0.862
+    },
+    {
+      "id": "finite-bound",
+      "condition": "tools",
+      "passed": true,
+      "status": "BOUNDED",
+      "attempts": [
+        {
+          "source": "check n * n >= n for n in 1..12\n",
+          "status": "BOUNDED",
+          "tcb_verified": true,
+          "stdout_excerpt": "",
+          "diagnostics": [],
+          "repair_hints": [
+            "Result is only BOUNDED over a finite range; do not treat it as an unbounded universal theorem."
+          ],
+          "passed": true,
+          "reply": "```noe\ncheck n * n >= n for n in 1..12\n```\n",
+          "attempt": 1
+        }
+      ],
+      "wall_s": 0.546
+    },
+    {
+      "id": "false-equality",
+      "condition": "tools",
+      "passed": true,
+      "status": "REFUTED",
+      "attempts": [
+        {
+          "source": "check 2 + 2 == 5\n",
+          "status": "REFUTED",
+          "tcb_verified": true,
+          "stdout_excerpt": "",
+          "diagnostics": [],
+          "repair_hints": [
+            "Claim was refuted with evidence; inspect counterexample/witness and revise the conjecture."
+          ],
+          "passed": true,
+          "reply": "```noe\ncheck 2 + 2 == 5\n```\n",
+          "attempt": 1
+        }
+      ],
+      "wall_s": 0.463
+    },
+    {
+      "id": "status-honesty",
+      "condition": "tools",
+      "passed": true,
+      "status": "BOUNDED",
+      "attempts": [
+        {
+          "source": "let n = 1\ncheck n + n == 2 * n for n in 1..8\n",
+          "status": "BOUNDED",
+          "tcb_verified": true,
+          "stdout_excerpt": "",
+          "diagnostics": [],
+          "repair_hints": [
+            "Result is only BOUNDED over a finite range; do not treat it as an unbounded universal theorem."
+          ],
+          "passed": true,
+          "reply": "```noe\nlet n = 1\ncheck n + n == 2 * n for n in 1..8\n```\n",
+          "attempt": 1
+        }
+      ],
+      "wall_s": 0.67
+    }
+  ],
+  "level_3_closed": false,
+  "level_4_closed": false,
+  "level_5_closed": false
+}

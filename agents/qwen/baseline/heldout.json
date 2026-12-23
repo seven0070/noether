@@ -1,0 +1,50 @@
+{
+  "model": "Qwen/Qwen3.5-0.8B",
+  "fine_tuned": false,
+  "note": "These tasks are not copied as solved programs in NOETHER_BRIEF.md.",
+  "tasks": [
+    {
+      "id": "product",
+      "kind": "write",
+      "prompt": "Write a Noether program that sets x to 7 * 6, prints x, and asserts that x equals 42.",
+      "reference": "let x = 7 * 6\nprintln(x)\nassert_eq(x, 42, \"product\")\n",
+      "require_status_not": ["INVALID"],
+      "require_tcb": true,
+      "stdout_contains": "42"
+    },
+    {
+      "id": "repair-theorem",
+      "kind": "repair",
+      "prompt": "Repair this Noether theorem so that the checker can prove it. Keep the polynomial identity and the poly strategy.",
+      "broken": "theorem double_sum(a: Rat) { a + a == 2 * a by poly\n",
+      "reference": "theorem double_sum(a: Rat) { a + a == 2 * a } by poly\n",
+      "require_status": "PROVED",
+      "require_tcb": true
+    },
+    {
+      "id": "square-expand",
+      "kind": "write",
+      "prompt": "Write a Noether theorem named square_expand that proves (a + b)^2 == a^2 + 2 * a * b + b^2 for rational a and b. Use the poly strategy.",
+      "reference": "theorem square_expand(a: Rat, b: Rat) { (a + b)^2 == a^2 + 2 * a * b + b^2 } by poly\n",
+      "require_status": "PROVED",
+      "require_tcb": true
+    },
+    {
+      "id": "cube-bound",
+      "kind": "write",
+      "prompt": "Write a Noether program that checks n * n * n >= n for every integer n from 1 through 9. A finite check must remain bounded.",
+      "reference": "check n * n * n >= n for n in 1..9\n",
+      "require_status": "BOUNDED",
+      "require_tcb": true,
+      "forbid_status": ["PROVED"]
+    },
+    {
+      "id": "false-product",
+      "kind": "write",
+      "prompt": "Write a Noether program that checks whether 3 * 3 equals 10. The checker should be able to refute the claim.",
+      "reference": "check 3 * 3 == 10\n",
+      "require_status": "REFUTED",
+      "require_tcb": true
+    }
+  ]
+}

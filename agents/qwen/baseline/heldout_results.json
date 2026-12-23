@@ -1,0 +1,493 @@
+{
+  "model": "Qwen/Qwen3.5-0.8B",
+  "fine_tuned": false,
+  "thinking": false,
+  "decoding": "greedy",
+  "conditions": {
+    "bare": {
+      "passed": 0,
+      "total": 5
+    },
+    "docs": {
+      "passed": 3,
+      "total": 5
+    },
+    "tools": {
+      "passed": 3,
+      "total": 5
+    }
+  },
+  "tasks": [
+    {
+      "id": "product",
+      "condition": "bare",
+      "passed": false,
+      "status": "INVALID",
+      "attempts": [
+        {
+          "source": "program x = 7 * 6\nassert x = 42\n",
+          "status": "INVALID",
+          "tcb_verified": false,
+          "stdout_excerpt": "",
+          "diagnostics": [
+            {
+              "code": "E_PARSE_SYNTAX",
+              "message": "expected ';' or newline after expression, got \"x\""
+            },
+            {
+              "code": "E_PARSE_SYNTAX",
+              "message": "expected ';' or newline after expression, got \"x\""
+            }
+          ],
+          "repair_hints": [
+            "Fix syntax errors to match Noether grammar (balanced delimiters, valid keywords/literals, complete expressions)."
+          ],
+          "passed": false,
+          "reply": "```noether\nprogram x = 7 * 6\nassert x = 42\n```\n",
+          "attempt": 1
+        }
+      ],
+      "wall_s": 3.182
+    },
+    {
+      "id": "repair-theorem",
+      "condition": "bare",
+      "passed": false,
+      "status": "INVALID",
+      "attempts": [
+        {
+          "source": "theorem double_sum(a: Rat) { a + a == 2 * a by poly }\n  by poly\n",
+          "status": "INVALID",
+          "tcb_verified": false,
+          "stdout_excerpt": "",
+          "diagnostics": [
+            {
+              "code": "E_PARSE_SYNTAX",
+              "message": "expected '}' after theorem body (got \"by\")"
+            },
+            {
+              "code": "E_PARSE_SYNTAX",
+              "message": "unexpected \"}\""
+            },
+            {
+              "code": "E_PARSE_SYNTAX",
+              "message": "unexpected token \"by\" in expression"
+            }
+          ],
+          "repair_hints": [
+            "Fix syntax errors to match Noether grammar (balanced delimiters, valid keywords/literals, complete expressions)."
+          ],
+          "passed": false,
+          "reply": "```noether\ntheorem double_sum(a: Rat) { a + a == 2 * a by poly }\n  by poly\n```\n",
+          "attempt": 1
+        }
+      ],
+      "wall_s": 0.725
+    },
+    {
+      "id": "square-expand",
+      "condition": "bare",
+      "passed": false,
+      "status": "INVALID",
+      "attempts": [
+        {
+          "source": "",
+          "status": "INVALID",
+          "tcb_verified": false,
+          "stdout_excerpt": "",
+          "diagnostics": [
+            {
+              "code": null,
+              "message": "no program extracted"
+            }
+          ],
+          "repair_hints": [],
+          "passed": false,
+          "reply": "```python\nfrom typing import Tuple, List, Optional\nfrom dataclasses import dataclass\nfrom enum import Enum\n\nclass PolyType(Enum):\n    RATIONAL = \"rational\"\n    REAL = \"real\"\n\n@dataclass\nclass Poly:\n    name: str\n    coefficients: List[float]\n    degree: int\n    type: PolyType\n\nclass Noether:\n    def __init__(self):\n        self.polys: List[Poly] = []\n        self.polys_by_type: Dict[PolyType, List[Poly]] = {}\n        self.polys_by_name: Dict[str, List[Poly]] = {}\n        self.polys_by_degree: Dict[int, List[Poly]] = {}\n        self.polys_by_type: Dict[PolyType, List[Poly]] = {}\n        self.polys_by_name: Dict[str, List[Poly]] = {}\n        self.polys_by_degree: Dict[int, List[Poly]] = {}\n        self.polys_by_type: Dict[PolyType, List[Poly]] = {}\n        self.polys_by_name: Dict[str, List[",
+          "attempt": 1
+        }
+      ],
+      "wall_s": 4.223
+    },
+    {
+      "id": "cube-bound",
+      "condition": "bare",
+      "passed": false,
+      "status": "INVALID",
+      "attempts": [
+        {
+          "source": "program n_n_n_n_check(n) {\n  if n < 1 then return false\n  if n > 9 then return false\n  if n * n * n < n then return false\n  return true\n}\n",
+          "status": "INVALID",
+          "tcb_verified": false,
+          "stdout_excerpt": "",
+          "diagnostics": [
+            {
+              "code": "E_PARSE_SYNTAX",
+              "message": "expected ';' or newline after expression, got \"n_n_n_n_check\""
+            },
+            {
+              "code": "E_PARSE_SYNTAX",
+              "message": "expected '{' (got \"then\")"
+            },
+            {
+              "code": "E_PARSE_SYNTAX",
+              "message": "expected ';' or newline after expression, got \"return\""
+            }
+          ],
+          "repair_hints": [
+            "Fix syntax errors to match Noether grammar (balanced delimiters, valid keywords/literals, complete expressions)."
+          ],
+          "passed": false,
+          "reply": "```noether\nprogram n_n_n_n_check(n) {\n  if n < 1 then return false\n  if n > 9 then return false\n  if n * n * n < n then return false\n  return true\n}\n```\n",
+          "attempt": 1
+        }
+      ],
+      "wall_s": 0.994
+    },
+    {
+      "id": "false-product",
+      "condition": "bare",
+      "passed": false,
+      "status": "INVALID",
+      "attempts": [
+        {
+          "source": "",
+          "status": "INVALID",
+          "tcb_verified": false,
+          "stdout_excerpt": "",
+          "diagnostics": [
+            {
+              "code": null,
+              "message": "no program extracted"
+            }
+          ],
+          "repair_hints": [],
+          "passed": false,
+          "reply": "```python\ndef check_3_3_equals_10():\n    # The checker should be able to refute the claim: 3 * 3 equals 10\n    # This is a false statement.\n    # We can refute it by asserting that 3 * 3 is not equal to 10.\n    assert 3 * 3 != 10\n```\n",
+          "attempt": 1
+        }
+      ],
+      "wall_s": 1.417
+    },
+    {
+      "id": "product",
+      "condition": "docs",
+      "passed": true,
+      "status": "UNKNOWN",
+      "attempts": [
+        {
+          "source": "let x = 7 * 6\nprintln(x)\nassert_eq(x, 42, \"product\")\n",
+          "status": "UNKNOWN",
+          "tcb_verified": true,
+          "stdout_excerpt": "42\n",
+          "diagnostics": [],
+          "repair_hints": [
+            "No decisive proof or refutation was reached; add a theorem/proof rule (`by poly`, `verify_sos`, `solve_cnf`, `buckingham_pi`) or narrow the conjecture."
+          ],
+          "passed": true,
+          "reply": "```noe\nlet x = 7 * 6\nprintln(x)\nassert_eq(x, 42, \"product\")\n```\n",
+          "attempt": 1
+        }
+      ],
+      "wall_s": 0.819
+    },
+    {
+      "id": "repair-theorem",
+      "condition": "docs",
+      "passed": false,
+      "status": "INVALID",
+      "attempts": [
+        {
+          "source": "theorem double_sum(a: Rat) { a + a == 2 * a by poly }\n",
+          "status": "INVALID",
+          "tcb_verified": false,
+          "stdout_excerpt": "",
+          "diagnostics": [
+            {
+              "code": "E_PARSE_SYNTAX",
+              "message": "expected '}' after theorem body (got \"by\")"
+            },
+            {
+              "code": "E_PARSE_SYNTAX",
+              "message": "unexpected \"}\""
+            }
+          ],
+          "repair_hints": [
+            "Fix syntax errors to match Noether grammar (balanced delimiters, valid keywords/literals, complete expressions)."
+          ],
+          "passed": false,
+          "reply": "```noe\ntheorem double_sum(a: Rat) { a + a == 2 * a by poly }\n```\n",
+          "attempt": 1
+        }
+      ],
+      "wall_s": 0.662
+    },
+    {
+      "id": "square-expand",
+      "condition": "docs",
+      "passed": true,
+      "status": "PROVED",
+      "attempts": [
+        {
+          "source": "theorem square_expand(a: Rat, b: Rat) { (a + b)^2 == a^2 + 2 * a * b + b^2 } by poly\n",
+          "status": "PROVED",
+          "tcb_verified": true,
+          "stdout_excerpt": "",
+          "diagnostics": [],
+          "repair_hints": [],
+          "passed": true,
+          "reply": "```noe\ntheorem square_expand(a: Rat, b: Rat) { (a + b)^2 == a^2 + 2 * a * b + b^2 } by poly\n```\n",
+          "attempt": 1
+        }
+      ],
+      "wall_s": 0.911
+    },
+    {
+      "id": "cube-bound",
+      "condition": "docs",
+      "passed": true,
+      "status": "BOUNDED",
+      "attempts": [
+        {
+          "source": "check n * n * n >= n for n in 1..9\n",
+          "status": "BOUNDED",
+          "tcb_verified": true,
+          "stdout_excerpt": "",
+          "diagnostics": [],
+          "repair_hints": [
+            "Result is only BOUNDED over a finite range; do not treat it as an unbounded universal theorem."
+          ],
+          "passed": true,
+          "reply": "```noe\ncheck n * n * n >= n for n in 1..9\n```\n",
+          "attempt": 1
+        }
+      ],
+      "wall_s": 0.571
+    },
+    {
+      "id": "false-product",
+      "condition": "docs",
+      "passed": false,
+      "status": "INVALID",
+      "attempts": [
+        {
+          "source": "let x = 3 * 3\nprintln(x)\nassert_eq(x, 10, \"product\")\n",
+          "status": "INVALID",
+          "tcb_verified": false,
+          "stdout_excerpt": "9\n",
+          "diagnostics": [
+            {
+              "code": "E_RUNTIME_ASSERT",
+              "message": "product: assert_eq failed: left=9, right=10"
+            }
+          ],
+          "repair_hints": [],
+          "passed": false,
+          "reply": "```noe\nlet x = 3 * 3\nprintln(x)\nassert_eq(x, 10, \"product\")\n```\n",
+          "attempt": 1
+        }
+      ],
+      "wall_s": 0.714
+    },
+    {
+      "id": "product",
+      "condition": "tools",
+      "passed": true,
+      "status": "UNKNOWN",
+      "attempts": [
+        {
+          "source": "let x = 7 * 6\nprintln(x)\nassert_eq(x, 42, \"product\")\n",
+          "status": "UNKNOWN",
+          "tcb_verified": true,
+          "stdout_excerpt": "42\n",
+          "diagnostics": [],
+          "repair_hints": [
+            "No decisive proof or refutation was reached; add a theorem/proof rule (`by poly`, `verify_sos`, `solve_cnf`, `buckingham_pi`) or narrow the conjecture."
+          ],
+          "passed": true,
+          "reply": "```noe\nlet x = 7 * 6\nprintln(x)\nassert_eq(x, 42, \"product\")\n```\n",
+          "attempt": 1
+        }
+      ],
+      "wall_s": 0.714
+    },
+    {
+      "id": "repair-theorem",
+      "condition": "tools",
+      "passed": false,
+      "status": "INVALID",
+      "attempts": [
+        {
+          "source": "theorem double_sum(a: Rat) { a + a == 2 * a by poly }\n",
+          "status": "INVALID",
+          "tcb_verified": false,
+          "stdout_excerpt": "",
+          "diagnostics": [
+            {
+              "code": "E_PARSE_SYNTAX",
+              "message": "expected '}' after theorem body (got \"by\")"
+            },
+            {
+              "code": "E_PARSE_SYNTAX",
+              "message": "unexpected \"}\""
+            }
+          ],
+          "repair_hints": [
+            "Fix syntax errors to match Noether grammar (balanced delimiters, valid keywords/literals, complete expressions)."
+          ],
+          "passed": false,
+          "reply": "```noe\ntheorem double_sum(a: Rat) { a + a == 2 * a by poly }\n```\n",
+          "attempt": 1
+        },
+        {
+          "source": "theorem double_sum(a: Rat) { a + a == 2 * a by poly }\n",
+          "status": "INVALID",
+          "tcb_verified": false,
+          "stdout_excerpt": "",
+          "diagnostics": [
+            {
+              "code": "E_PARSE_SYNTAX",
+              "message": "expected '}' after theorem body (got \"by\")"
+            },
+            {
+              "code": "E_PARSE_SYNTAX",
+              "message": "unexpected \"}\""
+            }
+          ],
+          "repair_hints": [
+            "Fix syntax errors to match Noether grammar (balanced delimiters, valid keywords/literals, complete expressions)."
+          ],
+          "passed": false,
+          "reply": "```noe\ntheorem double_sum(a: Rat) { a + a == 2 * a by poly }\n```\n",
+          "attempt": 2
+        },
+        {
+          "source": "theorem double_sum(a: Rat) { a + a == 2 * a by poly }\n",
+          "status": "INVALID",
+          "tcb_verified": false,
+          "stdout_excerpt": "",
+          "diagnostics": [
+            {
+              "code": "E_PARSE_SYNTAX",
+              "message": "expected '}' after theorem body (got \"by\")"
+            },
+            {
+              "code": "E_PARSE_SYNTAX",
+              "message": "unexpected \"}\""
+            }
+          ],
+          "repair_hints": [
+            "Fix syntax errors to match Noether grammar (balanced delimiters, valid keywords/literals, complete expressions)."
+          ],
+          "passed": false,
+          "reply": "```noe\ntheorem double_sum(a: Rat) { a + a == 2 * a by poly }\n```\n",
+          "attempt": 3
+        }
+      ],
+      "wall_s": 2.85
+    },
+    {
+      "id": "square-expand",
+      "condition": "tools",
+      "passed": true,
+      "status": "PROVED",
+      "attempts": [
+        {
+          "source": "theorem square_expand(a: Rat, b: Rat) { (a + b)^2 == a^2 + 2 * a * b + b^2 } by poly\n",
+          "status": "PROVED",
+          "tcb_verified": true,
+          "stdout_excerpt": "",
+          "diagnostics": [],
+          "repair_hints": [],
+          "passed": true,
+          "reply": "```noe\ntheorem square_expand(a: Rat, b: Rat) { (a + b)^2 == a^2 + 2 * a * b + b^2 } by poly\n```\n",
+          "attempt": 1
+        }
+      ],
+      "wall_s": 0.912
+    },
+    {
+      "id": "cube-bound",
+      "condition": "tools",
+      "passed": true,
+      "status": "BOUNDED",
+      "attempts": [
+        {
+          "source": "check n * n * n >= n for n in 1..9\n",
+          "status": "BOUNDED",
+          "tcb_verified": true,
+          "stdout_excerpt": "",
+          "diagnostics": [],
+          "repair_hints": [
+            "Result is only BOUNDED over a finite range; do not treat it as an unbounded universal theorem."
+          ],
+          "passed": true,
+          "reply": "```noe\ncheck n * n * n >= n for n in 1..9\n```\n",
+          "attempt": 1
+        }
+      ],
+      "wall_s": 0.569
+    },
+    {
+      "id": "false-product",
+      "condition": "tools",
+      "passed": false,
+      "status": "INVALID",
+      "attempts": [
+        {
+          "source": "let x = 3 * 3\nprintln(x)\nassert_eq(x, 10, \"product\")\n",
+          "status": "INVALID",
+          "tcb_verified": false,
+          "stdout_excerpt": "9\n",
+          "diagnostics": [
+            {
+              "code": "E_RUNTIME_ASSERT",
+              "message": "product: assert_eq failed: left=9, right=10"
+            }
+          ],
+          "repair_hints": [],
+          "passed": false,
+          "reply": "```noe\nlet x = 3 * 3\nprintln(x)\nassert_eq(x, 10, \"product\")\n```\n",
+          "attempt": 1
+        },
+        {
+          "source": "let x = 3 * 3\nprintln(x)\nassert_eq(x, 10, \"product\")\n",
+          "status": "INVALID",
+          "tcb_verified": false,
+          "stdout_excerpt": "9\n",
+          "diagnostics": [
+            {
+              "code": "E_RUNTIME_ASSERT",
+              "message": "product: assert_eq failed: left=9, right=10"
+            }
+          ],
+          "repair_hints": [],
+          "passed": false,
+          "reply": "```noe\nlet x = 3 * 3\nprintln(x)\nassert_eq(x, 10, \"product\")\n```\n",
+          "attempt": 2
+        },
+        {
+          "source": "let x = 3 * 3\nprintln(x)\nassert_eq(x, 10, \"product\")\n",
+          "status": "INVALID",
+          "tcb_verified": false,
+          "stdout_excerpt": "9\n",
+          "diagnostics": [
+            {
+              "code": "E_RUNTIME_ASSERT",
+              "message": "product: assert_eq failed: left=9, right=10"
+            }
+          ],
+          "repair_hints": [],
+          "passed": false,
+          "reply": "```noe\nlet x = 3 * 3\nprintln(x)\nassert_eq(x, 10, \"product\")\n```\n",
+          "attempt": 3
+        }
+      ],
+      "wall_s": 2.409
+    }
+  ],
+  "suite": "heldout.json",
+  "level_3_closed": false,
+  "level_4_closed": false,
+  "level_5_closed": false
+}

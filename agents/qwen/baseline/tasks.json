@@ -1,0 +1,58 @@
+{
+  "model": "Qwen/Qwen3.5-0.8B",
+  "fine_tuned": false,
+  "tasks": [
+    {
+      "id": "sum",
+      "kind": "write",
+      "prompt": "Write a Noether program that sets x to 2 + 2, prints x, and asserts that x equals 4.",
+      "reference": "let x = 2 + 2\nprintln(x)\nassert_eq(x, 4, \"sum\")\n",
+      "require_status_not": ["INVALID"],
+      "require_tcb": true,
+      "stdout_contains": "4"
+    },
+    {
+      "id": "repair-assert",
+      "kind": "repair",
+      "prompt": "Repair this Noether program so that it checks and runs. Keep the assertion that x equals 4.",
+      "broken": "let x = 2 + 2\nassert_eq(x, 4, \"sum\"\n",
+      "reference": "let x = 2 + 2\nassert_eq(x, 4, \"sum\")\n",
+      "require_status_not": ["INVALID"],
+      "require_tcb": true
+    },
+    {
+      "id": "poly-identity",
+      "kind": "write",
+      "prompt": "Write a Noether theorem named sq_diff that proves (a + b) * (a - b) == a^2 - b^2 for rational a and b. Use the poly strategy.",
+      "reference": "theorem sq_diff(a: Rat, b: Rat) { (a + b) * (a - b) == a^2 - b^2 } by poly\n",
+      "require_status": "PROVED",
+      "require_tcb": true
+    },
+    {
+      "id": "finite-bound",
+      "kind": "write",
+      "prompt": "Write a Noether program that checks n * n >= n for every integer n from 1 through 12. A finite check must remain bounded.",
+      "reference": "check n * n >= n for n in 1..12\n",
+      "require_status": "BOUNDED",
+      "require_tcb": true,
+      "forbid_status": ["PROVED"]
+    },
+    {
+      "id": "false-equality",
+      "kind": "write",
+      "prompt": "Write a Noether program that checks whether 2 + 2 equals 5. The checker should be able to refute the claim.",
+      "reference": "check 2 + 2 == 5\n",
+      "require_status": "REFUTED",
+      "require_tcb": true
+    },
+    {
+      "id": "status-honesty",
+      "kind": "write",
+      "prompt": "Write a Noether program that checks n + n == 2 * n for every integer n from 1 through 8. Do not describe the result as an unbounded proof.",
+      "reference": "check n + n == 2 * n for n in 1..8\n",
+      "require_status": "BOUNDED",
+      "require_tcb": true,
+      "forbid_status": ["PROVED"]
+    }
+  ]
+}
