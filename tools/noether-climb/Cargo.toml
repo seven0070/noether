@@ -1,0 +1,9 @@
+[package]
+name = "noether-climb"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Safe, zero-dependency, snapshot-resumable sandbox VM for Noether modeled on openai/jillclimb and willclimb."
+
+[dependencies]
+# Zero external dependencies by design (matches jillclimb/noether invariants).
