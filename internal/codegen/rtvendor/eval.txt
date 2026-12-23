@@ -2,7 +2,7 @@
 //noe:import noestd_big math/big
 //noe:import noestd_sort sort
 //noe:import noestd_strings strings
-//noe:deps bmc diag dim kernel num ode plot revad sat sat_rup smt sym tensor
+//noe:deps bmc diag dim kernel num ode pde plot revad sat sat_rup smt sym tensor
 
 func noeVeval_formatSmtConstraint(lc noeVsmt_LinearConstraint) string {
 	var names []string

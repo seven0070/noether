@@ -1932,6 +1932,32 @@ func noeVnum_expandSym(iv *noeVnum_Interval, errBound *noestd_big.Float) *noeVnu
 }
 
 
+func noeVnum_IVConstE(prec uint) *noeVnum_Interval {
+	p := noeVnum_normPrec(prec)
+	wp := p + 32
+	thresh := noeVnum_pow2Threshold(p+16, wp)
+
+	sum := noeVnum_NewIntervalFromInt(noeVnum_NewInt(1), wp)
+	fact := noestd_big.NewInt(1)
+	for k := int64(1); ; k++ {
+		fact.Mul(fact, noestd_big.NewInt(k))
+		term := noeVnum_oneDivBigInt(fact, wp)
+		sum = sum.Add(term)
+
+		denom := new(noestd_big.Int).Mul(fact, noestd_big.NewInt(k))
+		remHi := noeVnum_newHi(wp).Quo(noeVnum_newHi(wp).SetFloat64(1), noeVnum_newLo(wp).SetInt(denom))
+		if remHi.Cmp(thresh) < 0 {
+			res := &noeVnum_Interval{
+				Lo:   noeVnum_newLo(wp).Set(sum.Lo),
+				Hi:   noeVnum_newHi(wp).Add(sum.Hi, remHi),
+				Prec: wp,
+			}
+			return res.RoundTo(p)
+		}
+	}
+}
+
+
 func noeVnum_oneDivBigInt(d *noestd_big.Int, wp uint) *noeVnum_Interval {
 	l := noeVnum_newLo(wp).Quo(noeVnum_newLo(wp).SetFloat64(1), noeVnum_newHi(wp).SetInt(d))
 	h := noeVnum_newHi(wp).Quo(noeVnum_newHi(wp).SetFloat64(1), noeVnum_newLo(wp).SetInt(d))

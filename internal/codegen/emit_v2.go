@@ -55,6 +55,63 @@ func (g *gen) callV2(x *ast.CallExpr, name string, args func(func(int, []ev) ty)
 		return g.dualCall(x, name, args), true
 	case "sqrt", "sin", "cos", "tan", "exp", "ln", "log", "tanh", "sinh", "cosh", "atan":
 		return g.transCall(x, name, args)
+	case "navier_stokes_2d":
+		if len(x.Args) != 1 {
+			g.fail(x, "navier_stokes_2d() expects 1 argument, got %d", len(x.Args))
+		}
+		rt := g.ensureGenRec("noeNS2DRec", []recField{
+			{name: "status", goName: "status", t: tStatus},
+			{name: "scheme", goName: "scheme", t: tString},
+			{name: "n", goName: "n", t: tInt},
+			{name: "adv_cfl", goName: "adv_cfl", t: tFloat},
+			{name: "diff_cfl", goName: "diff_cfl", t: tFloat},
+			{name: "max_div", goName: "max_div", t: tFloat},
+			{name: "energy0", goName: "energy0", t: tFloat},
+			{name: "energy_end", goName: "energy_end", t: tFloat},
+			{name: "energy_ratio", goName: "energy_ratio", t: tFloat},
+			{name: "enstrophy0", goName: "enstrophy0", t: tFloat},
+			{name: "enstrophy_end", goName: "enstrophy_end", t: tFloat},
+			{name: "dissipation_err", goName: "dissipation_err", t: tFloat},
+			{name: "exact_err", goName: "exact_err", t: tFloat},
+			{name: "omega", goName: "omega", t: listOf(tFloat)},
+			{name: "cert", goName: "cert", t: tCert},
+		})
+		return ev{s: "noeNavierStokes2D(" + g.specAny(x.Args[0]) + ")", t: rt}, true
+	case "pde_heat_1d":
+		if len(x.Args) != 1 {
+			g.fail(x, "pde_heat_1d() expects 1 argument, got %d", len(x.Args))
+		}
+		rt := g.ensureGenRec("noePDE1DRec", []recField{
+			{name: "status", goName: "status", t: tStatus},
+			{name: "scheme", goName: "scheme", t: tString},
+			{name: "cfl", goName: "cfl", t: tFloat},
+			{name: "cfl_limit", goName: "cfl_limit", t: tFloat},
+			{name: "exact_err", goName: "exact_err", t: tFloat},
+			{name: "u", goName: "u", t: listOf(tFloat)},
+			{name: "x", goName: "x", t: listOf(tFloat)},
+			{name: "cert", goName: "cert", t: tCert},
+		})
+		return ev{s: "noePdeHeat1D(" + g.specAny(x.Args[0]) + ")", t: rt}, true
+	case "midpoint":
+		evs := args(nil)
+		if len(evs) != 1 || evs[0].t.k != kIv {
+			g.fail(x, "midpoint() expects Interval")
+		}
+		return ev{s: "noeIvMidpoint(" + evs[0].s + ")", t: tFloat}, true
+	case "iv_pi", "iv_e":
+		evs := args(nil)
+		prec := "128"
+		if len(evs) > 1 {
+			g.fail(x, "%s() expects 0 or 1 argument(s), got %d", name, len(evs))
+		}
+		if len(evs) == 1 {
+			if evs[0].t.k != kInt {
+				g.fail(x, "%s() precision must be Int", name)
+			}
+			prec = "int64(" + evs[0].s + ")"
+		}
+		fn := map[string]string{"iv_pi": "noeIvConst(true, ", "iv_e": "noeIvConst(false, "}[name]
+		return ev{s: fn + prec + ")", t: tIv}, true
 	case "plot_curve_svg", "plot_heatmap_svg":
 		if len(x.Args) != 1 {
 			g.fail(x, "%s() expects 1 argument, got %d", name, len(x.Args))

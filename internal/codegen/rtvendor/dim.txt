@@ -131,6 +131,26 @@ func noeVdim_Dimensionless() noeVdim_Vec {
 }
 
 
+func noeVdim_BaseSI(idx int) noeVdim_Vec {
+	if idx < 0 || idx >= noeVdim_NumSI {
+		panic(noestd_fmt.Sprintf("dim: SI base index out of range: %d", idx))
+	}
+	var v noeVdim_Vec
+	v.SI[idx] = noestd_big.NewRat(1, 1)
+	return v
+}
+
+
+func noeVdim_BaseSIPow(idx int, exp *noestd_big.Rat) noeVdim_Vec {
+	if idx < 0 || idx >= noeVdim_NumSI {
+		panic(noestd_fmt.Sprintf("dim: SI base index out of range: %d", idx))
+	}
+	var v noeVdim_Vec
+	v.SI[idx] = noeVdim_cloneRat(exp)
+	return v
+}
+
+
 func (v noeVdim_Vec) Canonical() noeVdim_Vec {
 	var out noeVdim_Vec
 	for i := 0; i < noeVdim_NumSI; i++ {

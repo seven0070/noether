@@ -1,4 +1,4 @@
-//noe:when noeIvToNum noeIvFromNum noeIvRatPair noeSpecToInterval
+//noe:when noeIvToNum noeIvFromNum noeIvRatPair noeSpecToInterval noeIvMidpoint noeIvConst
 // ---- interval conversions between the runtime's noeIv and the vendored num.Interval ----
 
 func noeIvToNum(iv noeIv) *noeVnum_Interval {
@@ -48,3 +48,21 @@ func noeSpecToInterval(v any, prec uint) *noeVnum_Interval {
 	return nil
 }
 
+
+func noeIvMidpoint(iv noeIv) float64 {
+	f, _ := noeIvToNum(iv).Midpoint().Float64()
+	return f
+}
+
+func noeIvConst(pi bool, prec int64) noeIv {
+	if prec < 53 {
+		if pi {
+			noeFail("E_RUNTIME_DOMAIN", "iv_pi precision must be >= 53")
+		}
+		noeFail("E_RUNTIME_DOMAIN", "iv_e precision must be >= 53")
+	}
+	if pi {
+		return noeIvFromNum(noeVnum_IVConstPi(uint(prec)))
+	}
+	return noeIvFromNum(noeVnum_IVConstE(uint(prec)))
+}

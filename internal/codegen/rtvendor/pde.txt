@@ -1,0 +1,1148 @@
+//noe:import noestd_fmt fmt
+//noe:import noestd_math math
+//noe:import noestd_big math/big
+//noe:deps diag dim num tensor
+
+const (
+	noeVpde_HeatFTCSLimit = 0.5
+	noeVpde_WaveLimit     = 1.0
+	noeVpde_NS2DDiffLimit = 0.25
+)
+
+
+const (
+	noeVpde_DefaultLength   = 1.0
+	noeVpde_DefaultPeriodic = true
+	noeVpde_DefaultGridN    = 32
+
+	noeVpde_DefaultHeatAlpha = 0.1
+	noeVpde_DefaultHeatDt    = 0.001
+	noeVpde_DefaultHeatSteps = 50
+	noeVpde_DefaultWaveC     = 1.0
+	noeVpde_DefaultWaveDt    = 0.005
+	noeVpde_DefaultWaveSteps = 50
+
+	noeVpde_DefaultNS2DNu    = 0.05
+	noeVpde_DefaultNS2DDt    = 0.01
+	noeVpde_DefaultNS2DSteps = 50
+)
+
+
+func noeVpde_GridDx1D(length float64, n int, periodic bool) float64 {
+	if periodic {
+		return length / float64(n)
+	}
+	return length / float64(n-1)
+}
+
+
+func noeVpde_HeatFTCSCFL(alpha, dt, length float64, n int, periodic bool) float64 {
+	dx := noeVpde_GridDx1D(length, n, periodic)
+	return alpha * dt / (dx * dx)
+}
+
+
+func noeVpde_NS2DDx(n int) float64 { return 2.0 * noestd_math.Pi / float64(n) }
+
+
+func noeVpde_NS2DDiffCFL(nu, dt float64, n int) float64 {
+	dx := noeVpde_NS2DDx(n)
+	return nu * dt / (dx * dx)
+}
+
+
+type noeVpde_Monitor struct {
+	Scheme      string
+	CFL         float64
+	CFLLimit    float64
+	MaxDiv      float64
+	Energy0     float64
+	EnergyEnd   float64
+	EnergyRatio float64
+	Enstrophy0  float64
+	Enstrophy   float64
+	ExactErr    float64
+	Violation   bool
+}
+
+
+func noeVpde_isPow2(n int) bool {
+	return n > 0 && (n&(n-1)) == 0
+}
+
+
+func noeVpde_fft1D(buf []complex128, inverse bool) error {
+	n := len(buf)
+	if !noeVpde_isPow2(n) {
+		return &noeVdiag_RuntimeError{
+			Diag: noeVdiag_Diagnostic{
+				Code:        "E_FFT_SIZE",
+				Severity:    "error",
+				Message:     noestd_fmt.Sprintf("FFT length must be a positive power of 2, got %d", n),
+				ProofStatus: "REFUTED",
+			},
+		}
+	}
+	if n == 1 {
+		return nil
+	}
+
+	j := 0
+	for i := 1; i < n; i++ {
+		bit := n >> 1
+		for ; j&bit != 0; bit >>= 1 {
+			j ^= bit
+		}
+		j ^= bit
+		if i < j {
+			buf[i], buf[j] = buf[j], buf[i]
+		}
+	}
+
+	sign := -2.0 * noestd_math.Pi
+	if inverse {
+		sign = 2.0 * noestd_math.Pi
+	}
+
+	for size := 2; size <= n; size <<= 1 {
+		half := size >> 1
+		ang := sign / float64(size)
+		wStep := complex(noestd_math.Cos(ang), noestd_math.Sin(ang))
+		for start := 0; start < n; start += size {
+			w := complex(1.0, 0.0)
+			for k := 0; k < half; k++ {
+				u := buf[start+k]
+				v := buf[start+k+half] * w
+				buf[start+k] = u + v
+				buf[start+k+half] = u - v
+				w *= wStep
+			}
+		}
+	}
+
+	if inverse {
+		invN := 1.0 / float64(n)
+		for i := range buf {
+			buf[i] *= complex(invN, 0)
+		}
+	}
+	return nil
+}
+
+
+func noeVpde_fft2D(data []complex128, n int, inverse bool) error {
+	if !noeVpde_isPow2(n) {
+		return &noeVdiag_RuntimeError{
+			Diag: noeVdiag_Diagnostic{
+				Code:        "E_FFT_SIZE",
+				Severity:    "error",
+				Message:     noestd_fmt.Sprintf("2D FFT grid size must be a positive power of 2, got %d", n),
+				ProofStatus: "REFUTED",
+			},
+		}
+	}
+	if len(data) != n*n {
+		return &noeVdiag_RuntimeError{
+			Diag: noeVdiag_Diagnostic{
+				Code:        "E_FFT_SIZE",
+				Severity:    "error",
+				Message:     noestd_fmt.Sprintf("2D FFT buffer length %d does not match %d*%d", len(data), n, n),
+				ProofStatus: "REFUTED",
+			},
+		}
+	}
+
+	for i := 0; i < n; i++ {
+		if err := noeVpde_fft1D(data[i*n:(i+1)*n], inverse); err != nil {
+			return err
+		}
+	}
+
+	col := make([]complex128, n)
+	for j := 0; j < n; j++ {
+		for i := 0; i < n; i++ {
+			col[i] = data[i*n+j]
+		}
+		if err := noeVpde_fft1D(col, inverse); err != nil {
+			return err
+		}
+		for i := 0; i < n; i++ {
+			data[i*n+j] = col[i]
+		}
+	}
+	return nil
+}
+
+
+type noeVpde_NSScheme string
+
+
+const (
+	noeVpde_NSSchemeRK4   noeVpde_NSScheme = "rk4"
+	noeVpde_NSSchemeAB2CN noeVpde_NSScheme = "ab2_cn"
+)
+
+
+type noeVpde_NS2DConfig struct {
+	N      int
+	Nu     float64
+	Dt     float64
+	Steps  int
+	Omega0 []float64
+	Scheme noeVpde_NSScheme
+	Exact  func(x, y, t float64) float64
+}
+
+
+type noeVpde_NS2DResult struct {
+	Omega            []float64
+	U                []float64
+	V                []float64
+	Psi              []float64
+	N                int
+	T                float64
+	AdvCFL           float64
+	DiffCFL          float64
+	DissipationErr   float64
+	EnergyHistory    []float64
+	EnstrophyHistory []float64
+	Monitor          noeVpde_Monitor
+	Dims             map[string]noeVdim_Vec
+}
+
+
+func noeVpde_NS2DDims() map[string]noeVdim_Vec {
+	return map[string]noeVdim_Vec{
+		"omega": noeVpde_DimVorticity(),
+		"psi":   noeVpde_DimStreamfunc(),
+		"u":     noeVpde_DimVelocity(),
+		"v":     noeVpde_DimVelocity(),
+		"nu":    noeVpde_DimDiffusivity(),
+		"x":     noeVdim_BaseSI(noeVdim_L),
+		"y":     noeVdim_BaseSI(noeVdim_L),
+		"t":     noeVdim_BaseSI(noeVdim_T),
+	}
+}
+
+
+func noeVpde_TaylorGreenInit(n int) []float64 {
+	dx := 2.0 * noestd_math.Pi / float64(n)
+	w := make([]float64, n*n)
+	for i := 0; i < n; i++ {
+		cx := noestd_math.Cos(float64(i) * dx)
+		for j := 0; j < n; j++ {
+			cy := noestd_math.Cos(float64(j) * dx)
+			w[i*n+j] = 2.0 * cx * cy
+		}
+	}
+	return w
+}
+
+
+func noeVpde_TaylorGreenExact(x, y, t, nu float64) float64 {
+	return 2.0 * noestd_math.Cos(x) * noestd_math.Cos(y) * noestd_math.Exp(-2.0*nu*t)
+}
+
+
+func noeVpde_DoubleShearInit(n int) []float64 {
+	const (
+		rho   = noestd_math.Pi / 10.0
+		delta = 0.05
+	)
+	dx := 2.0 * noestd_math.Pi / float64(n)
+	w := make([]float64, n*n)
+	for i := 0; i < n; i++ {
+		x := float64(i) * dx
+		vx := delta * noestd_math.Cos(x)
+		for j := 0; j < n; j++ {
+			y := float64(j) * dx
+			var uy float64
+			if y <= noestd_math.Pi {
+				s := (y - 0.5*noestd_math.Pi) / rho
+				c := noestd_math.Cosh(s)
+				uy = 1.0 / (rho * c * c)
+			} else {
+				s := (1.5*noestd_math.Pi - y) / rho
+				c := noestd_math.Cosh(s)
+				uy = -1.0 / (rho * c * c)
+			}
+			w[i*n+j] = vx - uy
+		}
+	}
+	return w
+}
+
+
+type noeVpde_nsWorkspace struct {
+	n      int
+	nn     int
+	k      []float64
+	k2     []float64
+	invK2  []float64
+	deMask []bool
+
+	uHat  []complex128
+	vHat  []complex128
+	wxHat []complex128
+	wyHat []complex128
+	psiH  []complex128
+	adv   []complex128
+	u     []float64
+	v     []float64
+}
+
+
+func noeVpde_newNSWorkspace(n int) *noeVpde_nsWorkspace {
+	nn := n * n
+	k := make([]float64, n)
+	for i := 0; i < n; i++ {
+		if i < n/2 {
+			k[i] = float64(i)
+		} else if i == n/2 {
+			k[i] = 0
+		} else {
+			k[i] = float64(i - n)
+		}
+	}
+
+	kCut := float64(n) / 3.0
+	k2 := make([]float64, nn)
+	invK2 := make([]float64, nn)
+	deMask := make([]bool, nn)
+	for i := 0; i < n; i++ {
+		kx := k[i]
+		keepX := noestd_math.Abs(kx) < kCut && i != n/2
+		for j := 0; j < n; j++ {
+			ky := k[j]
+			idx := i*n + j
+			kk := kx*kx + ky*ky
+			k2[idx] = kk
+			if kk > 0 {
+				invK2[idx] = 1.0 / kk
+			}
+			keepY := noestd_math.Abs(ky) < kCut && j != n/2
+			deMask[idx] = keepX && keepY
+		}
+	}
+
+	return &noeVpde_nsWorkspace{
+		n:      n,
+		nn:     nn,
+		k:      k,
+		k2:     k2,
+		invK2:  invK2,
+		deMask: deMask,
+		uHat:   make([]complex128, nn),
+		vHat:   make([]complex128, nn),
+		wxHat:  make([]complex128, nn),
+		wyHat:  make([]complex128, nn),
+		psiH:   make([]complex128, nn),
+		adv:    make([]complex128, nn),
+		u:      make([]float64, nn),
+		v:      make([]float64, nn),
+	}
+}
+
+
+func (ws *noeVpde_nsWorkspace) poissonSolve(wHat []complex128) error {
+	n := ws.n
+	for i := 0; i < n; i++ {
+		kx := ws.k[i]
+		row := i * n
+		for j := 0; j < n; j++ {
+			ky := ws.k[j]
+			idx := row + j
+			psi := wHat[idx] * complex(ws.invK2[idx], 0)
+			ws.psiH[idx] = psi
+			ws.uHat[idx] = complex(0, ky) * psi
+			ws.vHat[idx] = complex(0, -kx) * psi
+		}
+	}
+	if err := noeVpde_fft2D(ws.uHat, n, true); err != nil {
+		return err
+	}
+	if err := noeVpde_fft2D(ws.vHat, n, true); err != nil {
+		return err
+	}
+	for idx := 0; idx < ws.nn; idx++ {
+		ws.u[idx] = real(ws.uHat[idx])
+		ws.v[idx] = real(ws.vHat[idx])
+	}
+	return nil
+}
+
+
+func (ws *noeVpde_nsWorkspace) nonlinearHat(wHat, dst []complex128) error {
+	n := ws.n
+	for i := 0; i < n; i++ {
+		kx := ws.k[i]
+		row := i * n
+		for j := 0; j < n; j++ {
+			ky := ws.k[j]
+			idx := row + j
+			if !ws.deMask[idx] {
+				ws.uHat[idx] = 0
+				ws.vHat[idx] = 0
+				ws.wxHat[idx] = 0
+				ws.wyHat[idx] = 0
+				continue
+			}
+			w := wHat[idx]
+			psi := w * complex(ws.invK2[idx], 0)
+			ws.uHat[idx] = complex(0, ky) * psi
+			ws.vHat[idx] = complex(0, -kx) * psi
+			ws.wxHat[idx] = complex(0, kx) * w
+			ws.wyHat[idx] = complex(0, ky) * w
+		}
+	}
+	if err := noeVpde_fft2D(ws.uHat, n, true); err != nil {
+		return err
+	}
+	if err := noeVpde_fft2D(ws.vHat, n, true); err != nil {
+		return err
+	}
+	if err := noeVpde_fft2D(ws.wxHat, n, true); err != nil {
+		return err
+	}
+	if err := noeVpde_fft2D(ws.wyHat, n, true); err != nil {
+		return err
+	}
+	for idx := 0; idx < ws.nn; idx++ {
+		u := real(ws.uHat[idx])
+		v := real(ws.vHat[idx])
+		wx := real(ws.wxHat[idx])
+		wy := real(ws.wyHat[idx])
+		ws.adv[idx] = complex(-(u*wx + v*wy), 0)
+	}
+	if err := noeVpde_fft2D(ws.adv, n, false); err != nil {
+		return err
+	}
+	for idx := 0; idx < ws.nn; idx++ {
+		if ws.deMask[idx] {
+			dst[idx] = ws.adv[idx]
+		} else {
+			dst[idx] = 0
+		}
+	}
+	return nil
+}
+
+
+func (ws *noeVpde_nsWorkspace) rhsHat(wHat, dst []complex128, nu float64) error {
+	if err := ws.nonlinearHat(wHat, dst); err != nil {
+		return err
+	}
+	for idx := 0; idx < ws.nn; idx++ {
+		dst[idx] -= complex(nu*ws.k2[idx], 0) * wHat[idx]
+	}
+	return nil
+}
+
+
+func (ws *noeVpde_nsWorkspace) diagnostics(wHat []complex128, dt, dx float64) (energy, enstrophy, maxDiv, advCFL float64, err error) {
+	if err = ws.poissonSolve(wHat); err != nil {
+		return 0, 0, 0, 0, err
+	}
+
+	n := ws.n
+	for i := 0; i < n; i++ {
+		kx := ws.k[i]
+		row := i * n
+		for j := 0; j < n; j++ {
+			ky := ws.k[j]
+			idx := row + j
+			psi := wHat[idx] * complex(ws.invK2[idx], 0)
+			uH := complex(0, ky) * psi
+			vH := complex(0, -kx) * psi
+			ws.adv[idx] = complex(0, kx)*uH + complex(0, ky)*vH
+		}
+	}
+	if err = noeVpde_fft2D(ws.adv, n, true); err != nil {
+		return 0, 0, 0, 0, err
+	}
+	for idx := 0; idx < ws.nn; idx++ {
+		d := noestd_math.Abs(real(ws.adv[idx]))
+		if d > maxDiv {
+			maxDiv = d
+		}
+	}
+
+	copy(ws.adv, wHat)
+	if err = noeVpde_fft2D(ws.adv, n, true); err != nil {
+		return 0, 0, 0, 0, err
+	}
+
+	area := dx * dx
+	sumU2 := 0.0
+	sumW2 := 0.0
+	maxU := 0.0
+	maxV := 0.0
+	for idx := 0; idx < ws.nn; idx++ {
+		u := ws.u[idx]
+		v := ws.v[idx]
+		w := real(ws.adv[idx])
+		sumU2 += u*u + v*v
+		sumW2 += w * w
+		if au := noestd_math.Abs(u); au > maxU {
+			maxU = au
+		}
+		if av := noestd_math.Abs(v); av > maxV {
+			maxV = av
+		}
+	}
+	energy = 0.5 * sumU2 * area
+	enstrophy = 0.5 * sumW2 * area
+	advCFL = dt * (maxU/dx + maxV/dx)
+	return energy, enstrophy, maxDiv, advCFL, nil
+}
+
+
+func noeVpde_NavierStokes2D(cfg noeVpde_NS2DConfig) (noeVpde_NS2DResult, error) {
+	if !noeVpde_isPow2(cfg.N) || cfg.N < 4 {
+		return noeVpde_NS2DResult{}, noeVpde_domainErr(noestd_fmt.Sprintf("grid size N must be a power of 2 >= 4, got %d", cfg.N))
+	}
+	if !noeVpde_isFinite(cfg.Nu) || cfg.Nu < 0 {
+		return noeVpde_NS2DResult{}, noeVpde_domainErr(noestd_fmt.Sprintf("viscosity nu must be finite and >= 0, got %g", cfg.Nu))
+	}
+	if !noeVpde_isFinite(cfg.Dt) || cfg.Dt <= 0 {
+		return noeVpde_NS2DResult{}, noeVpde_domainErr(noestd_fmt.Sprintf("time step dt must be finite and > 0, got %g", cfg.Dt))
+	}
+	if cfg.Steps < 0 {
+		return noeVpde_NS2DResult{}, noeVpde_domainErr(noestd_fmt.Sprintf("steps must be >= 0, got %d", cfg.Steps))
+	}
+	nn := cfg.N * cfg.N
+	if len(cfg.Omega0) != nn {
+		return noeVpde_NS2DResult{}, noeVpde_domainErr(noestd_fmt.Sprintf("Omega0 length %d does not match %d*%d", len(cfg.Omega0), cfg.N, cfg.N))
+	}
+	for i, w := range cfg.Omega0 {
+		if !noeVpde_isFinite(w) {
+			return noeVpde_NS2DResult{}, noeVpde_domainErr(noestd_fmt.Sprintf("non-finite initial vorticity at index %d: %g", i, w))
+		}
+	}
+
+	scheme := cfg.Scheme
+	if scheme == "" {
+		scheme = noeVpde_NSSchemeRK4
+	}
+	if scheme != noeVpde_NSSchemeRK4 && scheme != noeVpde_NSSchemeAB2CN {
+		return noeVpde_NS2DResult{}, noeVpde_domainErr(noestd_fmt.Sprintf("unknown NavierStokes2D scheme: %q", scheme))
+	}
+
+	dx := noeVpde_NS2DDx(cfg.N)
+	const (
+		advLimit  = 0.5
+		diffLimit = noeVpde_NS2DDiffLimit
+	)
+	diffCFL := noeVpde_NS2DDiffCFL(cfg.Nu, cfg.Dt, cfg.N)
+	if diffCFL >= diffLimit {
+		return noeVpde_NS2DResult{}, noeVpde_cflViolation("ns2d_"+string(scheme), diffCFL, diffLimit, "nu*dt/dx^2 must be < 0.25")
+	}
+
+	ws := noeVpde_newNSWorkspace(cfg.N)
+	wHat := make([]complex128, nn)
+	for i := 0; i < nn; i++ {
+		wHat[i] = complex(cfg.Omega0[i], 0)
+	}
+	if err := noeVpde_fft2D(wHat, cfg.N, false); err != nil {
+		return noeVpde_NS2DResult{}, err
+	}
+
+	wHat[0] = 0
+
+	e0, om0, maxDiv, advCFL, err := ws.diagnostics(wHat, cfg.Dt, dx)
+	if err != nil {
+		return noeVpde_NS2DResult{}, err
+	}
+	if advCFL >= advLimit {
+		return noeVpde_NS2DResult{}, noeVpde_cflViolation("ns2d_"+string(scheme), advCFL, advLimit, "initial dt*(max|u|/dx + max|v|/dy) must be < 0.5")
+	}
+	maxAdvCFL := advCFL
+	maxDivAll := maxDiv
+	maxDissErr := 0.0
+
+	eHist := make([]float64, 0, cfg.Steps+1)
+	omHist := make([]float64, 0, cfg.Steps+1)
+	eHist = append(eHist, e0)
+	omHist = append(omHist, om0)
+	ePrev, omPrev := e0, om0
+
+	switch scheme {
+	case noeVpde_NSSchemeRK4:
+		k1 := make([]complex128, nn)
+		k2 := make([]complex128, nn)
+		k3 := make([]complex128, nn)
+		k4 := make([]complex128, nn)
+		tmp := make([]complex128, nn)
+		halfDt := complex(0.5*cfg.Dt, 0)
+		dtC := complex(cfg.Dt, 0)
+		sixthDt := complex(cfg.Dt/6.0, 0)
+
+		for step := 0; step < cfg.Steps; step++ {
+			if err := ws.rhsHat(wHat, k1, cfg.Nu); err != nil {
+				return noeVpde_NS2DResult{}, err
+			}
+			for i := 0; i < nn; i++ {
+				tmp[i] = wHat[i] + halfDt*k1[i]
+			}
+			if err := ws.rhsHat(tmp, k2, cfg.Nu); err != nil {
+				return noeVpde_NS2DResult{}, err
+			}
+			for i := 0; i < nn; i++ {
+				tmp[i] = wHat[i] + halfDt*k2[i]
+			}
+			if err := ws.rhsHat(tmp, k3, cfg.Nu); err != nil {
+				return noeVpde_NS2DResult{}, err
+			}
+			for i := 0; i < nn; i++ {
+				tmp[i] = wHat[i] + dtC*k3[i]
+			}
+			if err := ws.rhsHat(tmp, k4, cfg.Nu); err != nil {
+				return noeVpde_NS2DResult{}, err
+			}
+			for i := 0; i < nn; i++ {
+				wHat[i] += sixthDt * (k1[i] + 2*k2[i] + 2*k3[i] + k4[i])
+			}
+			wHat[0] = 0
+
+			e, om, d, cfl, err := ws.diagnostics(wHat, cfg.Dt, dx)
+			if err != nil {
+				return noeVpde_NS2DResult{}, err
+			}
+			if !noeVpde_isFinite(e) || !noeVpde_isFinite(om) {
+				return noeVpde_NS2DResult{}, noeVpde_cflViolation("ns2d_rk4", noestd_math.Inf(1), advLimit, noestd_fmt.Sprintf("non-finite state at step %d", step+1))
+			}
+			if cfl > maxAdvCFL {
+				maxAdvCFL = cfl
+			}
+			if cfl >= advLimit {
+				return noeVpde_NS2DResult{}, noeVpde_cflViolation("ns2d_rk4", cfl, advLimit, noestd_fmt.Sprintf("step %d: dt*(max|u|/dx + max|v|/dy) must be < 0.5", step+1))
+			}
+			if d > maxDivAll {
+				maxDivAll = d
+			}
+			dEdt := (e - ePrev) / cfg.Dt
+			diss := noestd_math.Abs(dEdt + 2.0*cfg.Nu*0.5*(om+omPrev))
+			if diss > maxDissErr {
+				maxDissErr = diss
+			}
+			ePrev, omPrev = e, om
+			eHist = append(eHist, e)
+			omHist = append(omHist, om)
+		}
+
+	case noeVpde_NSSchemeAB2CN:
+		nlCur := make([]complex128, nn)
+		nlPrev := make([]complex128, nn)
+		halfNuDt := 0.5 * cfg.Nu * cfg.Dt
+
+		for step := 0; step < cfg.Steps; step++ {
+			if err := ws.nonlinearHat(wHat, nlCur); err != nil {
+				return noeVpde_NS2DResult{}, err
+			}
+			if step == 0 {
+
+				for i := 0; i < nn; i++ {
+					num := (1.0-halfNuDt*ws.k2[i])*real(wHat[i]) + cfg.Dt*real(nlCur[i])
+					numI := (1.0-halfNuDt*ws.k2[i])*imag(wHat[i]) + cfg.Dt*imag(nlCur[i])
+					den := 1.0 + halfNuDt*ws.k2[i]
+					wHat[i] = complex(num/den, numI/den)
+				}
+			} else {
+
+				for i := 0; i < nn; i++ {
+					advR := 1.5*real(nlCur[i]) - 0.5*real(nlPrev[i])
+					advI := 1.5*imag(nlCur[i]) - 0.5*imag(nlPrev[i])
+					numR := (1.0-halfNuDt*ws.k2[i])*real(wHat[i]) + cfg.Dt*advR
+					numI := (1.0-halfNuDt*ws.k2[i])*imag(wHat[i]) + cfg.Dt*advI
+					den := 1.0 + halfNuDt*ws.k2[i]
+					wHat[i] = complex(numR/den, numI/den)
+				}
+			}
+			wHat[0] = 0
+			nlPrev, nlCur = nlCur, nlPrev
+
+			e, om, d, cfl, err := ws.diagnostics(wHat, cfg.Dt, dx)
+			if err != nil {
+				return noeVpde_NS2DResult{}, err
+			}
+			if !noeVpde_isFinite(e) || !noeVpde_isFinite(om) {
+				return noeVpde_NS2DResult{}, noeVpde_cflViolation("ns2d_ab2_cn", noestd_math.Inf(1), advLimit, noestd_fmt.Sprintf("non-finite state at step %d", step+1))
+			}
+			if cfl > maxAdvCFL {
+				maxAdvCFL = cfl
+			}
+			if cfl >= advLimit {
+				return noeVpde_NS2DResult{}, noeVpde_cflViolation("ns2d_ab2_cn", cfl, advLimit, noestd_fmt.Sprintf("step %d: dt*(max|u|/dx + max|v|/dy) must be < 0.5", step+1))
+			}
+			if d > maxDivAll {
+				maxDivAll = d
+			}
+			dEdt := (e - ePrev) / cfg.Dt
+			diss := noestd_math.Abs(dEdt + 2.0*cfg.Nu*0.5*(om+omPrev))
+			if diss > maxDissErr {
+				maxDissErr = diss
+			}
+			ePrev, omPrev = e, om
+			eHist = append(eHist, e)
+			omHist = append(omHist, om)
+		}
+	}
+
+	if err := ws.poissonSolve(wHat); err != nil {
+		return noeVpde_NS2DResult{}, err
+	}
+	uOut := make([]float64, nn)
+	vOut := make([]float64, nn)
+	copy(uOut, ws.u)
+	copy(vOut, ws.v)
+
+	psiBuf := make([]complex128, nn)
+	copy(psiBuf, ws.psiH)
+	if err := noeVpde_fft2D(psiBuf, cfg.N, true); err != nil {
+		return noeVpde_NS2DResult{}, err
+	}
+	psiOut := make([]float64, nn)
+	for i := 0; i < nn; i++ {
+		psiOut[i] = real(psiBuf[i])
+	}
+
+	wBuf := make([]complex128, nn)
+	copy(wBuf, wHat)
+	if err := noeVpde_fft2D(wBuf, cfg.N, true); err != nil {
+		return noeVpde_NS2DResult{}, err
+	}
+	omegaOut := make([]float64, nn)
+	for i := 0; i < nn; i++ {
+		omegaOut[i] = real(wBuf[i])
+	}
+
+	tEnd := float64(cfg.Steps) * cfg.Dt
+	exactErr := 0.0
+	if cfg.Exact != nil {
+		for i := 0; i < cfg.N; i++ {
+			x := float64(i) * dx
+			for j := 0; j < cfg.N; j++ {
+				y := float64(j) * dx
+				errVal := noestd_math.Abs(omegaOut[i*cfg.N+j] - cfg.Exact(x, y, tEnd))
+				if errVal > exactErr {
+					exactErr = errVal
+				}
+			}
+		}
+	}
+
+	ratio := 0.0
+	if e0 > 0 {
+		ratio = ePrev / e0
+	}
+	mon := noeVpde_Monitor{
+		Scheme:      "ns2d_" + string(scheme),
+		CFL:         maxAdvCFL,
+		CFLLimit:    advLimit,
+		MaxDiv:      maxDivAll,
+		Energy0:     e0,
+		EnergyEnd:   ePrev,
+		EnergyRatio: ratio,
+		Enstrophy0:  om0,
+		Enstrophy:   omPrev,
+		ExactErr:    exactErr,
+		Violation:   false,
+	}
+	return noeVpde_NS2DResult{
+		Omega:            omegaOut,
+		U:                uOut,
+		V:                vOut,
+		Psi:              psiOut,
+		N:                cfg.N,
+		T:                tEnd,
+		AdvCFL:           maxAdvCFL,
+		DiffCFL:          diffCFL,
+		DissipationErr:   maxDissErr,
+		EnergyHistory:    eHist,
+		EnstrophyHistory: omHist,
+		Monitor:          mon,
+		Dims:             noeVpde_NS2DDims(),
+	}, nil
+}
+
+
+type noeVpde_Heat1DScheme string
+
+
+const (
+	noeVpde_HeatFTCS noeVpde_Heat1DScheme = "ftcs"
+	noeVpde_HeatCN   noeVpde_Heat1DScheme = "cn"
+)
+
+
+type noeVpde_PDE1DResult struct {
+	U       []float64
+	X       []float64
+	T       float64
+	Monitor noeVpde_Monitor
+	Dims    map[string]noeVdim_Vec
+}
+
+
+type noeVpde_Heat1DConfig struct {
+	U0       []float64
+	L        float64
+	Alpha    float64
+	Dt       float64
+	Steps    int
+	Scheme   noeVpde_Heat1DScheme
+	BCLeft   float64
+	BCRight  float64
+	Periodic bool
+	Exact    func(x, t float64) float64
+}
+
+
+func noeVpde_DimDiffusivity() noeVdim_Vec {
+	return noeVdim_BaseSIPow(noeVdim_L, noestd_big.NewRat(2, 1)).Add(noeVdim_BaseSIPow(noeVdim_T, noestd_big.NewRat(-1, 1)))
+}
+
+
+func noeVpde_DimVelocity() noeVdim_Vec {
+	return noeVdim_BaseSI(noeVdim_L).Sub(noeVdim_BaseSI(noeVdim_T))
+}
+
+
+func noeVpde_DimVorticity() noeVdim_Vec {
+	return noeVdim_BaseSIPow(noeVdim_T, noestd_big.NewRat(-1, 1))
+}
+
+
+func noeVpde_DimStreamfunc() noeVdim_Vec {
+	return noeVpde_DimDiffusivity()
+}
+
+
+func noeVpde_Heat1DDims(uDim noeVdim_Vec) map[string]noeVdim_Vec {
+	return map[string]noeVdim_Vec{
+		"u":     uDim.Canonical(),
+		"alpha": noeVpde_DimDiffusivity(),
+		"x":     noeVdim_BaseSI(noeVdim_L),
+		"t":     noeVdim_BaseSI(noeVdim_T),
+	}
+}
+
+
+func noeVpde_cflViolation(scheme string, cfl, limit float64, detail string) error {
+	msg := noestd_fmt.Sprintf("CFL violation in %s: cfl=%.6g exceeds limit=%.6g", scheme, cfl, limit)
+	if detail != "" {
+		msg += " (" + detail + ")"
+	}
+	return &noeVdiag_RuntimeError{
+		Diag: noeVdiag_Diagnostic{
+			Code:        "E_CFL_VIOLATION",
+			Severity:    "error",
+			Message:     msg,
+			Expected:    noestd_fmt.Sprintf("cfl <= %.6g", limit),
+			Actual:      noestd_fmt.Sprintf("%.6g", cfl),
+			ProofStatus: "REFUTED",
+		},
+	}
+}
+
+
+func noeVpde_domainErr(msg string) error {
+	return &noeVdiag_RuntimeError{
+		Diag: noeVdiag_Diagnostic{
+			Code:        "E_RUNTIME_DOMAIN",
+			Severity:    "error",
+			Message:     msg,
+			ProofStatus: "REFUTED",
+		},
+	}
+}
+
+
+func noeVpde_isFinite(x float64) bool {
+	return !noestd_math.IsNaN(x) && !noestd_math.IsInf(x, 0)
+}
+
+
+func noeVpde_validateGrid1D(u0 []float64, length, dt float64, steps int, periodic bool) ([]float64, float64, error) {
+	n := len(u0)
+	if n < 3 {
+		return nil, 0, noeVpde_domainErr(noestd_fmt.Sprintf("grid size must be >= 3, got %d", n))
+	}
+	if !noeVpde_isFinite(length) || length <= 0 {
+		return nil, 0, noeVpde_domainErr(noestd_fmt.Sprintf("domain length must be finite and > 0, got %g", length))
+	}
+	if !noeVpde_isFinite(dt) || dt <= 0 {
+		return nil, 0, noeVpde_domainErr(noestd_fmt.Sprintf("time step dt must be finite and > 0, got %g", dt))
+	}
+	if steps < 0 {
+		return nil, 0, noeVpde_domainErr(noestd_fmt.Sprintf("steps must be >= 0, got %d", steps))
+	}
+	for i, v := range u0 {
+		if !noeVpde_isFinite(v) {
+			return nil, 0, noeVpde_domainErr(noestd_fmt.Sprintf("non-finite initial value at index %d: %g", i, v))
+		}
+	}
+
+	x := make([]float64, n)
+	dx := noeVpde_GridDx1D(length, n, periodic)
+	for i := 0; i < n; i++ {
+		x[i] = float64(i) * dx
+	}
+	return x, dx, nil
+}
+
+
+func noeVpde_energy1D(u []float64, dx float64, periodic bool) float64 {
+	sum := 0.0
+	n := len(u)
+	if periodic {
+		for _, v := range u {
+			sum += v * v
+		}
+		return 0.5 * sum * dx
+	}
+	for i, v := range u {
+		w := 1.0
+		if i == 0 || i == n-1 {
+			w = 0.5
+		}
+		sum += w * v * v
+	}
+	return 0.5 * sum * dx
+}
+
+
+func noeVpde_maxAbsErr1D(u, x []float64, t float64, exact func(x, t float64) float64) float64 {
+	if exact == nil {
+		return 0
+	}
+	maxErr := 0.0
+	for i := range u {
+		e := noestd_math.Abs(u[i] - exact(x[i], t))
+		if e > maxErr {
+			maxErr = e
+		}
+	}
+	return maxErr
+}
+
+
+func noeVpde_solveThomas(sub, main, sup, rhs []float64) ([]float64, error) {
+	n := len(rhs)
+	if n == 0 {
+		return nil, noeVpde_domainErr("empty tridiagonal system")
+	}
+	if len(sub) != n || len(main) != n || len(sup) != n {
+		return nil, noeVpde_domainErr("tridiagonal vector length mismatch")
+	}
+
+	c := make([]float64, n)
+	d := make([]float64, n)
+	if main[0] == 0 {
+		return nil, noeVpde_domainErr("zero pivot in Thomas solver at index 0")
+	}
+	c[0] = sup[0] / main[0]
+	d[0] = rhs[0] / main[0]
+	for i := 1; i < n; i++ {
+		denom := main[i] - sub[i]*c[i-1]
+		if denom == 0 {
+			return nil, noeVpde_domainErr(noestd_fmt.Sprintf("zero pivot in Thomas solver at index %d", i))
+		}
+		c[i] = sup[i] / denom
+		d[i] = (rhs[i] - sub[i]*d[i-1]) / denom
+	}
+	x := make([]float64, n)
+	x[n-1] = d[n-1]
+	for i := n - 2; i >= 0; i-- {
+		x[i] = d[i] - c[i]*x[i+1]
+	}
+	return x, nil
+}
+
+
+func noeVpde_solveCyclicThomas(sub0, supLast float64, sub, main, sup, rhs []float64) ([]float64, error) {
+	n := len(rhs)
+	if n < 3 {
+		return nil, noeVpde_domainErr("cyclic Thomas solver requires n >= 3")
+	}
+	gamma := -main[0]
+	if gamma == 0 {
+		gamma = 1.0
+	}
+
+	mMod := make([]float64, n)
+	copy(mMod, main)
+	mMod[0] -= gamma
+	mMod[n-1] -= (supLast * sub0) / gamma
+
+	sMod := make([]float64, n)
+	copy(sMod, sub)
+	sMod[0] = 0
+	pMod := make([]float64, n)
+	copy(pMod, sup)
+	pMod[n-1] = 0
+
+	y, err := noeVpde_solveThomas(sMod, mMod, pMod, rhs)
+	if err != nil {
+		return nil, err
+	}
+	u := make([]float64, n)
+	u[0] = gamma
+	u[n-1] = supLast
+	z, err := noeVpde_solveThomas(sMod, mMod, pMod, u)
+	if err != nil {
+		return nil, err
+	}
+
+	vDotY := y[0] + (sub0/gamma)*y[n-1]
+	vDotZ := z[0] + (sub0/gamma)*z[n-1]
+	denom := 1.0 + vDotZ
+	if denom == 0 {
+		return nil, noeVpde_domainErr("singular cyclic tridiagonal system")
+	}
+	fact := vDotY / denom
+	x := make([]float64, n)
+	for i := 0; i < n; i++ {
+		x[i] = y[i] - fact*z[i]
+	}
+	return x, nil
+}
+
+
+func noeVpde_Heat1D(cfg noeVpde_Heat1DConfig) (noeVpde_PDE1DResult, error) {
+	if !noeVpde_isFinite(cfg.Alpha) || cfg.Alpha < 0 {
+		return noeVpde_PDE1DResult{}, noeVpde_domainErr(noestd_fmt.Sprintf("diffusivity alpha must be finite and >= 0, got %g", cfg.Alpha))
+	}
+	x, dx, err := noeVpde_validateGrid1D(cfg.U0, cfg.L, cfg.Dt, cfg.Steps, cfg.Periodic)
+	if err != nil {
+		return noeVpde_PDE1DResult{}, err
+	}
+	scheme := cfg.Scheme
+	if scheme == "" {
+		scheme = noeVpde_HeatFTCS
+	}
+	if scheme != noeVpde_HeatFTCS && scheme != noeVpde_HeatCN {
+		return noeVpde_PDE1DResult{}, noeVpde_domainErr(noestd_fmt.Sprintf("unknown Heat1D scheme: %q", scheme))
+	}
+
+	r := noeVpde_HeatFTCSCFL(cfg.Alpha, cfg.Dt, cfg.L, len(cfg.U0), cfg.Periodic)
+	cflLimit := noeVpde_HeatFTCSLimit
+	if scheme == noeVpde_HeatFTCS && r > cflLimit {
+		return noeVpde_PDE1DResult{}, noeVpde_cflViolation("heat1d_ftcs", r, cflLimit, "alpha*dt/dx^2 must be <= 0.5")
+	}
+	if scheme == noeVpde_HeatCN {
+
+		cflLimit = noestd_math.Max(0.5, r)
+	}
+
+	n := len(cfg.U0)
+	u := make([]float64, n)
+	copy(u, cfg.U0)
+	if !cfg.Periodic {
+		u[0] = cfg.BCLeft
+		u[n-1] = cfg.BCRight
+	}
+	e0 := noeVpde_energy1D(u, dx, cfg.Periodic)
+
+	switch scheme {
+	case noeVpde_HeatFTCS:
+		next := make([]float64, n)
+		for step := 0; step < cfg.Steps; step++ {
+			if cfg.Periodic {
+				for i := 0; i < n; i++ {
+					im := (i - 1 + n) % n
+					ip := (i + 1) % n
+					next[i] = u[i] + r*(u[ip]-2*u[i]+u[im])
+				}
+			} else {
+				next[0] = cfg.BCLeft
+				next[n-1] = cfg.BCRight
+				for i := 1; i < n-1; i++ {
+					next[i] = u[i] + r*(u[i+1]-2*u[i]+u[i-1])
+				}
+			}
+			u, next = next, u
+		}
+
+	case noeVpde_HeatCN:
+		halfR := 0.5 * r
+		if cfg.Periodic {
+			sub := make([]float64, n)
+			main := make([]float64, n)
+			sup := make([]float64, n)
+			rhs := make([]float64, n)
+			for i := 0; i < n; i++ {
+				sub[i] = -halfR
+				main[i] = 1.0 + r
+				sup[i] = -halfR
+			}
+			for step := 0; step < cfg.Steps; step++ {
+				for i := 0; i < n; i++ {
+					im := (i - 1 + n) % n
+					ip := (i + 1) % n
+					rhs[i] = halfR*u[im] + (1.0-r)*u[i] + halfR*u[ip]
+				}
+				sol, err := noeVpde_solveCyclicThomas(-halfR, -halfR, sub, main, sup, rhs)
+				if err != nil {
+					return noeVpde_PDE1DResult{}, err
+				}
+				u = sol
+			}
+		} else {
+			m := n - 2
+			sub := make([]float64, m)
+			main := make([]float64, m)
+			sup := make([]float64, m)
+			rhs := make([]float64, m)
+			for i := 0; i < m; i++ {
+				if i > 0 {
+					sub[i] = -halfR
+				}
+				main[i] = 1.0 + r
+				if i < m-1 {
+					sup[i] = -halfR
+				}
+			}
+			for step := 0; step < cfg.Steps; step++ {
+				for i := 0; i < m; i++ {
+					gi := i + 1
+					rhs[i] = halfR*u[gi-1] + (1.0-r)*u[gi] + halfR*u[gi+1]
+				}
+				rhs[0] += halfR * cfg.BCLeft
+				rhs[m-1] += halfR * cfg.BCRight
+				sol, err := noeVpde_solveThomas(sub, main, sup, rhs)
+				if err != nil {
+					return noeVpde_PDE1DResult{}, err
+				}
+				u[0] = cfg.BCLeft
+				u[n-1] = cfg.BCRight
+				copy(u[1:n-1], sol)
+			}
+		}
+	}
+
+	tEnd := float64(cfg.Steps) * cfg.Dt
+	eEnd := noeVpde_energy1D(u, dx, cfg.Periodic)
+	ratio := 0.0
+	if e0 > 0 {
+		ratio = eEnd / e0
+	}
+	mon := noeVpde_Monitor{
+		Scheme:      "heat1d_" + string(scheme),
+		CFL:         r,
+		CFLLimit:    cflLimit,
+		Energy0:     e0,
+		EnergyEnd:   eEnd,
+		EnergyRatio: ratio,
+		ExactErr:    noeVpde_maxAbsErr1D(u, x, tEnd, cfg.Exact),
+		Violation:   false,
+	}
+	return noeVpde_PDE1DResult{
+		U:       u,
+		X:       x,
+		T:       tEnd,
+		Monitor: mon,
+		Dims:    noeVpde_Heat1DDims(noeVdim_Dimensionless()),
+	}, nil
+}
+

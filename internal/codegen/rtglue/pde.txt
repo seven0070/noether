@@ -1,0 +1,155 @@
+//noe:when noeNavierStokes2D noePdeHeat1D
+// ---- continuum PDE builtins (ports of navier_stokes_2d / pde_heat_1d from internal/eval/builtins_v2_phys.go) ----
+
+func noePdeCert(id, goal string, ev noeVkernel_PdeMonitorEvidence) (noeVkernel_Status, noeCert) {
+	st := noeVkernel_StatusChecked
+	obl := noeKNewObl(id, st, noeVkernel_RulePdeMonitor, goal, ev)
+	if noeVkernel_VerifyObligation(&obl) != nil {
+		st = noeVkernel_StatusUnknown
+		obl.Status = noeVkernel_StatusUnknown
+		obl.Rule = noeVkernel_RuleRuntimeCheck
+	}
+	return st, noeKCertOf(obl)
+}
+
+func noeNavierStokes2D(spec noeSpec) noeNS2DRec {
+	const fn = "navier_stokes_2d"
+	n := noeVpde_DefaultGridN
+	if v, ok := spec["n"]; ok {
+		n = int(noeSpecInt(v, fn))
+	}
+	nu := noeVpde_DefaultNS2DNu
+	if v, ok := spec["nu"]; ok {
+		nu = noeSpecFloat(v, fn)
+	}
+	dt := noeVpde_DefaultNS2DDt
+	if v, ok := spec["dt"]; ok {
+		dt = noeSpecFloat(v, fn)
+	}
+	steps := noeVpde_DefaultNS2DSteps
+	if v, ok := spec["steps"]; ok {
+		steps = int(noeSpecInt(v, fn))
+	}
+	scheme := noeVpde_NSSchemeRK4
+	if v, ok := spec["scheme"]; ok {
+		scheme = noeVpde_NSScheme(noeDispX(v))
+	}
+	initName := "taylor_green"
+	if v, ok := spec["init"]; ok {
+		initName = noeDispX(v)
+	}
+	var omega0 []float64
+	var exactFn func(x, y, t float64) float64
+	if v, ok := spec["omega0"]; ok {
+		omega0 = noeSpecFloats(v, fn)
+	} else if initName == "double_shear" {
+		omega0 = noeVpde_DoubleShearInit(n)
+	} else {
+		omega0 = noeVpde_TaylorGreenInit(n)
+		nuCopy := nu
+		exactFn = func(x, y, t float64) float64 { return noeVpde_TaylorGreenExact(x, y, t, nuCopy) }
+	}
+	cfg := noeVpde_NS2DConfig{N: n, Nu: nu, Dt: dt, Steps: steps, Omega0: omega0, Scheme: scheme, Exact: exactFn}
+	res, err := noeVpde_NavierStokes2D(cfg)
+	if err != nil {
+		noeFail("E_RUNTIME_DOMAIN", err.Error())
+	}
+	tol := 1e-3
+	if res.Monitor.MaxDiv > tol {
+		tol = res.Monitor.MaxDiv * 2
+	}
+	ev := noeVkernel_PdeMonitorEvidence{
+		Scheme: res.Monitor.Scheme, CFL: res.Monitor.CFL, CFLLimit: res.Monitor.CFLLimit,
+		MaxDiv: res.Monitor.MaxDiv, EnergyRatio: res.Monitor.EnergyRatio, NormErr: 0, Tol: tol,
+	}
+	st, cert := noePdeCert("ns2d", "2D Navier-Stokes CFL & conservation monitor", ev)
+	return noeNS2DRec{
+		status:          noeStatus(st),
+		scheme:          res.Monitor.Scheme,
+		n:               int64(res.N),
+		adv_cfl:         res.AdvCFL,
+		diff_cfl:        res.DiffCFL,
+		max_div:         res.Monitor.MaxDiv,
+		energy0:         res.Monitor.Energy0,
+		energy_end:      res.Monitor.EnergyEnd,
+		energy_ratio:    res.Monitor.EnergyRatio,
+		enstrophy0:      res.Monitor.Enstrophy0,
+		enstrophy_end:   res.Monitor.Enstrophy,
+		dissipation_err: res.DissipationErr,
+		exact_err:       res.Monitor.ExactErr,
+		omega:           res.Omega,
+		cert:            cert,
+	}
+}
+
+func noePdeHeat1D(spec noeSpec) noePDE1DRec {
+	const fn = "pde_heat_1d"
+	cfg := noeVpde_Heat1DConfig{
+		L:        noeVpde_DefaultLength,
+		Alpha:    noeVpde_DefaultHeatAlpha,
+		Dt:       noeVpde_DefaultHeatDt,
+		Steps:    noeVpde_DefaultHeatSteps,
+		Scheme:   noeVpde_HeatFTCS,
+		Periodic: noeVpde_DefaultPeriodic,
+	}
+	if v, ok := spec["l"]; ok {
+		cfg.L = noeSpecFloat(v, fn)
+	} else if v, ok := spec["length"]; ok {
+		cfg.L = noeSpecFloat(v, fn)
+	}
+	if v, ok := spec["bc_left"]; ok {
+		cfg.BCLeft = noeSpecFloat(v, fn)
+	}
+	if v, ok := spec["bc_right"]; ok {
+		cfg.BCRight = noeSpecFloat(v, fn)
+	}
+	if v, ok := spec["alpha"]; ok {
+		cfg.Alpha = noeSpecFloat(v, fn)
+	}
+	if v, ok := spec["dt"]; ok {
+		cfg.Dt = noeSpecFloat(v, fn)
+	}
+	if v, ok := spec["steps"]; ok {
+		cfg.Steps = int(noeSpecInt(v, fn))
+	}
+	if v, ok := spec["scheme"]; ok {
+		cfg.Scheme = noeVpde_Heat1DScheme(noeDispX(v))
+	}
+	if v, ok := spec["periodic"]; ok {
+		if bv, ok := v.(bool); ok {
+			cfg.Periodic = bv
+		}
+	}
+	if v, ok := spec["u0"]; ok {
+		cfg.U0 = noeSpecFloats(v, fn)
+	} else {
+		n := noeVpde_DefaultGridN
+		if nv, ok := spec["n"]; ok {
+			n = int(noeSpecInt(nv, fn))
+		}
+		cfg.U0 = make([]float64, n)
+		for i := 0; i < n; i++ {
+			x := cfg.L * float64(i) / float64(n)
+			cfg.U0[i] = math.Sin(2.0 * math.Pi * x / cfg.L)
+		}
+	}
+	res, err := noeVpde_Heat1D(cfg)
+	if err != nil {
+		noeFail("E_RUNTIME_DOMAIN", err.Error())
+	}
+	ev := noeVkernel_PdeMonitorEvidence{
+		Scheme: res.Monitor.Scheme, CFL: res.Monitor.CFL, CFLLimit: res.Monitor.CFLLimit, MaxDiv: 0,
+		EnergyRatio: math.Min(1.0, math.Max(0.0, res.Monitor.EnergyRatio)), NormErr: 0, Tol: 1e-3,
+	}
+	st, cert := noePdeCert("pde", res.Monitor.Scheme+" CFL monitor", ev)
+	return noePDE1DRec{
+		status:    noeStatus(st),
+		scheme:    res.Monitor.Scheme,
+		cfl:       res.Monitor.CFL,
+		cfl_limit: res.Monitor.CFLLimit,
+		exact_err: res.Monitor.ExactErr,
+		u:         res.U,
+		x:         res.X,
+		cert:      cert,
+	}
+}
