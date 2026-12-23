@@ -1,0 +1,105 @@
+//noe:when noeSpec noeSpec(
+// ---- spec decoding helpers shared by the engine builtins ----
+
+type noeSpec = map[string]any
+
+func noeSpecInt(v any, fn string) int64 {
+	switch x := v.(type) {
+	case int64:
+		return x
+	case int:
+		return int64(x)
+	case *noebig.Int:
+		if x.IsInt64() {
+			return x.Int64()
+		}
+	}
+	noeFail("E_TYPE_MISMATCH", fn+"() expects Int")
+	return 0
+}
+
+func noeSpecList(v any, fn string) []any {
+	if l, ok := v.([]any); ok {
+		return l
+	}
+	rv := reflect.ValueOf(v)
+	if v == nil || rv.Kind() != reflect.Slice {
+		noeFail("E_TYPE_MISMATCH", fn+"() expects a list")
+	}
+	out := make([]any, rv.Len())
+	for i := range out {
+		out[i] = rv.Index(i).Interface()
+	}
+	return out
+}
+
+func noeSpecInts(v any, fn string) []int64 {
+	items := noeSpecList(v, fn)
+	out := make([]int64, len(items))
+	for i, it := range items {
+		out[i] = noeSpecInt(it, fn)
+	}
+	return out
+}
+
+func noeSpecRat(v any) (*noebig.Rat, bool) {
+	switch x := v.(type) {
+	case int64:
+		return noebig.NewRat(x, 1), true
+	case *noebig.Int:
+		return new(noebig.Rat).SetInt(x), true
+	case *noebig.Rat:
+		return x, true
+	}
+	return nil, false
+}
+
+func noeSpecFloat(v any, fn string) float64 {
+	switch x := v.(type) {
+	case float64:
+		return x
+	case int64:
+		return float64(x)
+	case *noebig.Rat:
+		f, _ := x.Float64()
+		return f
+	}
+	noeFail("E_TYPE_MISMATCH", fn+"() expects a number")
+	return 0
+}
+
+func noeSpecFloats(v any, fn string) []float64 {
+	if fs, ok := v.([]float64); ok {
+		return fs
+	}
+	items := noeSpecList(v, fn)
+	out := make([]float64, len(items))
+	for i, it := range items {
+		out[i] = noeSpecFloat(it, fn)
+	}
+	return out
+}
+
+func noeSpecStr(v any) string { return noeDispX(v) }
+
+func noeSpecVars(v any, fn string) []string {
+	items := noeSpecList(v, fn)
+	out := make([]string, len(items))
+	for i, it := range items {
+		switch x := it.(type) {
+		case string:
+			out[i] = x
+		default:
+			out[i] = noeDispX(it)
+		}
+	}
+	return out
+}
+
+func noeSpecMap(v any, fn string) noeSpec {
+	if m, ok := v.(noeSpec); ok {
+		return m
+	}
+	noeFail("E_TYPE_MISMATCH", fn+"() expects Map or Record spec")
+	return nil
+}

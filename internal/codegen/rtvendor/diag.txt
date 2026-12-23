@@ -1,0 +1,34 @@
+//noe:import noestd_fmt fmt
+//noe:deps 
+
+type noeVdiag_Span struct {
+	File   string `json:"file"`
+	Line   int    `json:"line"`
+	Col    int    `json:"col"`
+	EndCol int    `json:"end_col"`
+}
+
+
+func (s noeVdiag_Span) String() string {
+	return noestd_fmt.Sprintf("%s:%d:%d", s.File, s.Line, s.Col)
+}
+
+
+type noeVdiag_Diagnostic struct {
+	Code           string            `json:"code"`
+	Severity       string            `json:"severity"`
+	Span           noeVdiag_Span     `json:"span"`
+	Message        string            `json:"message"`
+	Expected       string            `json:"expected,omitempty"`
+	Actual         string            `json:"actual,omitempty"`
+	DimDiff        map[string]string `json:"dim_diff,omitempty"`
+	Counterexample map[string]string `json:"counterexample,omitempty"`
+	ProofStatus    string            `json:"proof_status,omitempty"`
+	Hint           string            `json:"hint,omitempty"`
+}
+
+
+func (d noeVdiag_Diagnostic) Error() string {
+	return noestd_fmt.Sprintf("%s[%s]: %s (%s)", d.Severity, d.Code, d.Message, d.Span)
+}
+

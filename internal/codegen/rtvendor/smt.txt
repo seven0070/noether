@@ -1,0 +1,2962 @@
+//noe:import noestd_errors errors
+//noe:import noestd_fmt fmt
+//noe:import noestd_big math/big
+//noe:import noestd_slices slices
+//noe:import noestd_sort sort
+//noe:import noestd_strconv strconv
+//noe:import noestd_strings strings
+//noe:deps sat sat_rup
+
+type noeVsmt_ArrayHelper struct {
+	EUF *noeVsmt_EUFSolver
+
+	selects []noeVsmt_selectTerm
+	stores  []noeVsmt_storeTerm
+	sorted  map[noeVsmt_TermID]bool
+	byArray map[noeVsmt_TermID][]noeVsmt_selectTerm
+}
+
+
+type noeVsmt_selectTerm struct {
+	id  noeVsmt_TermID
+	arr noeVsmt_TermID
+	idx noeVsmt_TermID
+}
+
+
+type noeVsmt_storeTerm struct {
+	id  noeVsmt_TermID
+	arr noeVsmt_TermID
+	idx noeVsmt_TermID
+	val noeVsmt_TermID
+}
+
+
+func noeVsmt_NewArrayHelper(euf *noeVsmt_EUFSolver) *noeVsmt_ArrayHelper {
+	return &noeVsmt_ArrayHelper{
+		EUF:     euf,
+		sorted:  make(map[noeVsmt_TermID]bool),
+		byArray: make(map[noeVsmt_TermID][]noeVsmt_selectTerm),
+	}
+}
+
+
+func (a *noeVsmt_ArrayHelper) Select(arr, idx noeVsmt_TermID) noeVsmt_TermID {
+	id := a.EUF.Intern("select", arr, idx)
+	for _, s := range a.selects {
+		if s.id == id {
+			return id
+		}
+	}
+	st := noeVsmt_selectTerm{id: id, arr: arr, idx: idx}
+	a.selects = append(a.selects, st)
+	a.byArray[arr] = append(a.byArray[arr], st)
+	return id
+}
+
+
+func (a *noeVsmt_ArrayHelper) Store(arr, idx, val noeVsmt_TermID) noeVsmt_TermID {
+	id := a.EUF.Intern("store", arr, idx, val)
+	for _, st := range a.stores {
+		if st.id == id {
+			return id
+		}
+	}
+	a.stores = append(a.stores, noeVsmt_storeTerm{id: id, arr: arr, idx: idx, val: val})
+	return id
+}
+
+
+func (a *noeVsmt_ArrayHelper) MarkSorted(arr noeVsmt_TermID) {
+	a.sorted[arr] = true
+}
+
+
+func (a *noeVsmt_ArrayHelper) IsSorted(arr noeVsmt_TermID) bool {
+	return a.sorted[arr]
+}
+
+
+func (a *noeVsmt_ArrayHelper) InstantiateROWAxioms(s *noeVsmt_Solver) {
+	type pair struct{ st, sel noeVsmt_TermID }
+	seen := make(map[pair]bool)
+	for {
+		added := false
+		for _, st := range a.stores {
+
+			nSel := len(a.selects)
+			for idx := 0; idx < nSel; idx++ {
+				sel := a.selects[idx]
+				if sel.arr != st.id {
+					continue
+				}
+				p := pair{st: st.id, sel: sel.id}
+				if seen[p] {
+					continue
+				}
+				seen[p] = true
+				added = true
+				if sel.idx == st.idx {
+					eqLit := s.Eq(sel.id, st.val)
+					s.AddClause(eqLit)
+					s.recordAxiomLemma("array_axiom", []int32{eqLit}, "row_eq_same_index")
+					continue
+				}
+
+				eqIdx := s.Eq(sel.idx, st.idx)
+				eqVal := s.Eq(sel.id, st.val)
+				origSel := a.Select(st.arr, sel.idx)
+				eqOrig := s.Eq(sel.id, origSel)
+
+				c1 := []int32{eqIdx ^ 1, eqVal}
+				c2 := []int32{eqIdx, eqOrig}
+				s.AddClause(c1...)
+				s.AddClause(c2...)
+				s.recordAxiomLemma("array_axiom", c1, "row_eq")
+				s.recordAxiomLemma("array_axiom", c2, "row_neq")
+			}
+		}
+		if !added {
+			break
+		}
+	}
+}
+
+
+func (a *noeVsmt_ArrayHelper) InstantiateSortedAxioms(s *noeVsmt_Solver) {
+	for arr := range a.sorted {
+		sels := a.byArray[arr]
+		for p := 0; p < len(sels); p++ {
+			for q := 0; q < len(sels); q++ {
+				if p == q {
+					continue
+				}
+				si, sj := sels[p], sels[q]
+				idxI, okI := s.termExpr[si.idx]
+				idxJ, okJ := s.termExpr[sj.idx]
+				valI, okVI := s.termExpr[si.id]
+				valJ, okVJ := s.termExpr[sj.id]
+				if !okI || !okJ || !okVI || !okVJ {
+					continue
+				}
+
+				leIdx := s.Arith(noeVsmt_LinearConstraint{
+					Coeffs: idxI.Sub(idxJ),
+					Op:     noeVsmt_OpLE,
+					RHS:    new(noestd_big.Rat),
+				})
+				leVal := s.Arith(noeVsmt_LinearConstraint{
+					Coeffs: valI.Sub(valJ),
+					Op:     noeVsmt_OpLE,
+					RHS:    new(noestd_big.Rat),
+				})
+				clause := []int32{leIdx ^ 1, leVal}
+				s.AddClause(clause...)
+				s.recordAxiomLemma("sorted_axiom", clause, "sorted_ground_ematch")
+			}
+		}
+	}
+}
+
+
+type noeVsmt_Status string
+
+
+const (
+	noeVsmt_SAT     noeVsmt_Status = "SAT"
+	noeVsmt_UNSAT   noeVsmt_Status = "UNSAT"
+	noeVsmt_UNKNOWN noeVsmt_Status = "UNKNOWN"
+)
+
+
+type noeVsmt_TLemma struct {
+	Kind    string               `json:"kind"`
+	Clause  noeVsat_rup_Clause   `json:"clause"`
+	Farkas  *noeVsmt_FarkasCert  `json:"farkas,omitempty"`
+	EUF     *noeVsmt_EUFCert     `json:"euf,omitempty"`
+	BBSplit *noeVsmt_BBProofNode `json:"bb_split,omitempty"`
+	CGCut   *noeVsmt_CGCutCert   `json:"cg_cut,omitempty"`
+	Note    string               `json:"note,omitempty"`
+}
+
+
+type noeVsmt_EUFStep struct {
+	Kind  string      `json:"kind"`
+	From  string      `json:"from"`
+	To    string      `json:"to"`
+	Lit   int32       `json:"lit,omitempty"`
+	Pairs [][2]string `json:"pairs,omitempty"`
+}
+
+
+type noeVsmt_EUFCert struct {
+	LHS      string            `json:"lhs"`
+	RHS      string            `json:"rhs"`
+	Premises []int32           `json:"premises,omitempty"`
+	Steps    []noeVsmt_EUFStep `json:"steps,omitempty"`
+}
+
+
+type noeVsmt_FarkasRow struct {
+	Lit    int32             `json:"lit"`
+	Weight string            `json:"weight"`
+	Coeffs map[string]string `json:"coeffs"`
+	RHS    string            `json:"rhs"`
+	Strict bool              `json:"strict,omitempty"`
+}
+
+
+type noeVsmt_FarkasCert struct {
+	Rows   []noeVsmt_FarkasRow `json:"rows"`
+	SumRHS string              `json:"sum_rhs"`
+	Strict bool                `json:"strict,omitempty"`
+}
+
+
+type noeVsmt_CGCutCert struct {
+	Rows   []noeVsmt_FarkasRow `json:"rows"`
+	Coeffs map[string]string   `json:"coeffs"`
+	RawRHS string              `json:"raw_rhs"`
+	RHS    string              `json:"rhs"`
+	Note   string              `json:"note,omitempty"`
+}
+
+
+type noeVsmt_BBProofNode struct {
+	Kind   string               `json:"kind"`
+	Farkas *noeVsmt_FarkasCert  `json:"farkas,omitempty"`
+	Cut    *noeVsmt_CGCutCert   `json:"cut,omitempty"`
+	Var    string               `json:"var,omitempty"`
+	Floor  string               `json:"floor,omitempty"`
+	Ceil   string               `json:"ceil,omitempty"`
+	Left   *noeVsmt_BBProofNode `json:"left,omitempty"`
+	Right  *noeVsmt_BBProofNode `json:"right,omitempty"`
+}
+
+
+type noeVsmt_Stats struct {
+	Decisions  int64 `json:"decisions"`
+	Conflicts  int64 `json:"conflicts"`
+	Propagates int64 `json:"propagates"`
+	Lemmas     int   `json:"lemmas"`
+	BBNodes    int   `json:"bb_nodes,omitempty"`
+	Cuts       int   `json:"cuts,omitempty"`
+}
+
+
+type noeVsmt_Result struct {
+	Status     noeVsmt_Status             `json:"status"`
+	BoolModel  []bool                     `json:"bool_model,omitempty"`
+	RatEnv     map[string]*noestd_big.Rat `json:"-"`
+	RatEnvStr  map[string]string          `json:"rat_env,omitempty"`
+	IntVars    []string                   `json:"int_vars,omitempty"`
+	EUFClasses [][]string                 `json:"euf_classes,omitempty"`
+	Lemmas     []noeVsmt_TLemma           `json:"lemmas,omitempty"`
+	RUPTrace   []noeVsat_rup_Clause       `json:"rup_trace,omitempty"`
+	NumVars    int                        `json:"num_vars"`
+	OrigCNF    []noeVsat_rup_Clause       `json:"orig_cnf,omitempty"`
+	BBTree     *noeVsmt_BBProofNode       `json:"bb_tree,omitempty"`
+	Stats      noeVsmt_Stats              `json:"stats"`
+}
+
+
+func (r noeVsmt_Result) AllClauses() []noeVsat_rup_Clause {
+	out := make([]noeVsat_rup_Clause, 0, len(r.OrigCNF)+len(r.Lemmas))
+	out = append(out, r.OrigCNF...)
+	for _, lem := range r.Lemmas {
+		out = append(out, lem.Clause)
+	}
+	return out
+}
+
+
+type noeVsmt_TermID int32
+
+
+type noeVsmt_Term struct {
+	ID   noeVsmt_TermID
+	Sym  string
+	Args []noeVsmt_TermID
+}
+
+
+type noeVsmt_proofEdge struct {
+	valid  bool
+	lit    int32
+	u      noeVsmt_TermID
+	v      noeVsmt_TermID
+	isCong bool
+	aArgs  []noeVsmt_TermID
+	bArgs  []noeVsmt_TermID
+}
+
+
+type noeVsmt_diseqEntry struct {
+	u   noeVsmt_TermID
+	v   noeVsmt_TermID
+	lit int32
+}
+
+
+type noeVsmt_ufUndo struct {
+	node      noeVsmt_TermID
+	oldParent noeVsmt_TermID
+	oldRank   int
+}
+
+
+type noeVsmt_proofUndo struct {
+	node      noeVsmt_TermID
+	oldParent noeVsmt_TermID
+	oldEdge   noeVsmt_proofEdge
+}
+
+
+type noeVsmt_sigUndo struct {
+	key     string
+	oldTerm noeVsmt_TermID
+	hadPrev bool
+}
+
+
+type noeVsmt_useUndo struct {
+	root   noeVsmt_TermID
+	oldLen int
+}
+
+
+type noeVsmt_eufFrame struct {
+	ufLen    int
+	proofLen int
+	sigLen   int
+	useLen   int
+	diseqLen int
+	termLen  int
+}
+
+
+type noeVsmt_EUFSolver struct {
+	terms  []noeVsmt_Term
+	intern map[string]noeVsmt_TermID
+
+	ufParent []noeVsmt_TermID
+	ufRank   []int
+	useList  [][]noeVsmt_TermID
+
+	sigTable map[string]noeVsmt_TermID
+
+	proofParent []noeVsmt_TermID
+	proofEdge   []noeVsmt_proofEdge
+
+	diseqs []noeVsmt_diseqEntry
+
+	ufTrail    []noeVsmt_ufUndo
+	proofTrail []noeVsmt_proofUndo
+	sigTrail   []noeVsmt_sigUndo
+	useTrail   []noeVsmt_useUndo
+	frames     []noeVsmt_eufFrame
+
+	OnMerge func(u, v noeVsmt_TermID)
+}
+
+
+func noeVsmt_NewEUFSolver() *noeVsmt_EUFSolver {
+	return &noeVsmt_EUFSolver{
+		intern:   make(map[string]noeVsmt_TermID),
+		sigTable: make(map[string]noeVsmt_TermID),
+	}
+}
+
+
+func noeVsmt_termKey(sym string, args []noeVsmt_TermID) string {
+	if len(args) == 0 {
+		return sym
+	}
+	var b noestd_strings.Builder
+	b.WriteString(sym)
+	b.WriteByte('(')
+	for i, a := range args {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(noestd_strconv.Itoa(int(a)))
+	}
+	b.WriteByte(')')
+	return b.String()
+}
+
+
+func (e *noeVsmt_EUFSolver) Intern(sym string, args ...noeVsmt_TermID) noeVsmt_TermID {
+	key := noeVsmt_termKey(sym, args)
+	if id, ok := e.intern[key]; ok {
+		return id
+	}
+	id := noeVsmt_TermID(len(e.terms))
+	copied := noestd_slices.Clone(args)
+	e.terms = append(e.terms, noeVsmt_Term{ID: id, Sym: sym, Args: copied})
+	e.intern[key] = id
+	e.ufParent = append(e.ufParent, id)
+	e.ufRank = append(e.ufRank, 0)
+	e.useList = append(e.useList, nil)
+	e.proofParent = append(e.proofParent, -1)
+	e.proofEdge = append(e.proofEdge, noeVsmt_proofEdge{})
+
+	if len(copied) > 0 {
+
+		sk := e.sigKey(sym, copied)
+		if _, exists := e.sigTable[sk]; !exists {
+			e.recordSig(sk, id)
+		}
+		seenRoots := make(map[noeVsmt_TermID]bool, len(copied))
+		for _, a := range copied {
+			r := e.Find(a)
+			if !seenRoots[r] {
+				seenRoots[r] = true
+				e.useTrail = append(e.useTrail, noeVsmt_useUndo{root: r, oldLen: len(e.useList[r])})
+				e.useList[r] = append(e.useList[r], id)
+			}
+		}
+	}
+	return id
+}
+
+
+func (e *noeVsmt_EUFSolver) NumTerms() int { return len(e.terms) }
+
+
+func (e *noeVsmt_EUFSolver) Term(id noeVsmt_TermID) noeVsmt_Term { return e.terms[id] }
+
+
+func (e *noeVsmt_EUFSolver) TermString(id noeVsmt_TermID) string {
+	t := e.terms[id]
+	if len(t.Args) == 0 {
+		return t.Sym
+	}
+	var b noestd_strings.Builder
+	b.WriteString(t.Sym)
+	b.WriteByte('(')
+	for i, a := range t.Args {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(e.TermString(a))
+	}
+	b.WriteByte(')')
+	return b.String()
+}
+
+
+func (e *noeVsmt_EUFSolver) Find(id noeVsmt_TermID) noeVsmt_TermID {
+	for e.ufParent[id] != id {
+		id = e.ufParent[id]
+	}
+	return id
+}
+
+
+func (e *noeVsmt_EUFSolver) sigKey(sym string, args []noeVsmt_TermID) string {
+	var b noestd_strings.Builder
+	b.WriteString(sym)
+	b.WriteByte('(')
+	for i, a := range args {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(noestd_strconv.Itoa(int(e.Find(a))))
+	}
+	b.WriteByte(')')
+	return b.String()
+}
+
+
+func (e *noeVsmt_EUFSolver) recordSig(key string, tid noeVsmt_TermID) {
+	old, had := e.sigTable[key]
+	e.sigTrail = append(e.sigTrail, noeVsmt_sigUndo{key: key, oldTerm: old, hadPrev: had})
+	e.sigTable[key] = tid
+}
+
+
+func (e *noeVsmt_EUFSolver) Push() {
+	e.frames = append(e.frames, noeVsmt_eufFrame{
+		ufLen:    len(e.ufTrail),
+		proofLen: len(e.proofTrail),
+		sigLen:   len(e.sigTrail),
+		useLen:   len(e.useTrail),
+		diseqLen: len(e.diseqs),
+		termLen:  len(e.terms),
+	})
+}
+
+
+func (e *noeVsmt_EUFSolver) Pop(level int) {
+	if level < 0 {
+		level = 0
+	}
+	if level >= len(e.frames) {
+		return
+	}
+	fr := e.frames[level]
+	e.frames = e.frames[:level]
+
+	for i := len(e.ufTrail) - 1; i >= fr.ufLen; i-- {
+		u := e.ufTrail[i]
+		e.ufParent[u.node] = u.oldParent
+		e.ufRank[u.node] = u.oldRank
+	}
+	e.ufTrail = e.ufTrail[:fr.ufLen]
+
+	for i := len(e.proofTrail) - 1; i >= fr.proofLen; i-- {
+		p := e.proofTrail[i]
+		e.proofParent[p.node] = p.oldParent
+		e.proofEdge[p.node] = p.oldEdge
+	}
+	e.proofTrail = e.proofTrail[:fr.proofLen]
+
+	for i := len(e.sigTrail) - 1; i >= fr.sigLen; i-- {
+		s := e.sigTrail[i]
+		if s.hadPrev {
+			e.sigTable[s.key] = s.oldTerm
+		} else {
+			delete(e.sigTable, s.key)
+		}
+	}
+	e.sigTrail = e.sigTrail[:fr.sigLen]
+
+	for i := len(e.useTrail) - 1; i >= fr.useLen; i-- {
+		u := e.useTrail[i]
+		e.useList[u.root] = e.useList[u.root][:u.oldLen]
+	}
+	e.useTrail = e.useTrail[:fr.useLen]
+
+	e.diseqs = e.diseqs[:fr.diseqLen]
+
+	for i := len(e.terms) - 1; i >= fr.termLen; i-- {
+		t := e.terms[i]
+		delete(e.intern, noeVsmt_termKey(t.Sym, t.Args))
+	}
+	e.terms = e.terms[:fr.termLen]
+	e.ufParent = e.ufParent[:fr.termLen]
+	e.ufRank = e.ufRank[:fr.termLen]
+	e.useList = e.useList[:fr.termLen]
+	e.proofParent = e.proofParent[:fr.termLen]
+	e.proofEdge = e.proofEdge[:fr.termLen]
+}
+
+
+func (e *noeVsmt_EUFSolver) setProofLink(node, parent noeVsmt_TermID, edge noeVsmt_proofEdge) {
+	e.proofTrail = append(e.proofTrail, noeVsmt_proofUndo{
+		node:      node,
+		oldParent: e.proofParent[node],
+		oldEdge:   e.proofEdge[node],
+	})
+	e.proofParent[node] = parent
+	e.proofEdge[node] = edge
+}
+
+
+func (e *noeVsmt_EUFSolver) rerootProofTree(x noeVsmt_TermID) {
+	var path []noeVsmt_TermID
+	cur := x
+	for cur != -1 {
+		path = append(path, cur)
+		cur = e.proofParent[cur]
+	}
+
+	edges := make([]noeVsmt_proofEdge, len(path)-1)
+	for i := 0; i < len(path)-1; i++ {
+		edges[i] = e.proofEdge[path[i]]
+	}
+	e.setProofLink(path[0], -1, noeVsmt_proofEdge{})
+	for i := 1; i < len(path); i++ {
+
+		e.setProofLink(path[i], path[i-1], edges[i-1])
+	}
+}
+
+
+type noeVsmt_pendingMerge struct {
+	u, v   noeVsmt_TermID
+	lit    int32
+	isCong bool
+}
+
+
+func (e *noeVsmt_EUFSolver) AssertEq(u, v noeVsmt_TermID, lit int32) ([]int32, *noeVsmt_EUFCert) {
+	queue := []noeVsmt_pendingMerge{{u: u, v: v, lit: lit, isCong: false}}
+	for len(queue) > 0 {
+		pm := queue[0]
+		queue = queue[1:]
+
+		ru, rv := e.Find(pm.u), e.Find(pm.v)
+		if ru == rv {
+			continue
+		}
+
+		e.rerootProofTree(pm.u)
+		edge := noeVsmt_proofEdge{
+			valid:  true,
+			lit:    pm.lit,
+			u:      pm.u,
+			v:      pm.v,
+			isCong: pm.isCong,
+		}
+		if pm.isCong {
+			edge.aArgs = e.terms[pm.u].Args
+			edge.bArgs = e.terms[pm.v].Args
+		}
+		e.setProofLink(pm.u, pm.v, edge)
+
+		winner, loser := ru, rv
+		if e.ufRank[ru] < e.ufRank[rv] {
+			winner, loser = rv, ru
+		}
+		e.ufTrail = append(e.ufTrail, noeVsmt_ufUndo{node: loser, oldParent: e.ufParent[loser], oldRank: e.ufRank[loser]})
+		e.ufParent[loser] = winner
+		if e.ufRank[ru] == e.ufRank[rv] {
+			e.ufTrail = append(e.ufTrail, noeVsmt_ufUndo{node: winner, oldParent: e.ufParent[winner], oldRank: e.ufRank[winner]})
+			e.ufRank[winner]++
+		}
+
+		if e.OnMerge != nil {
+			e.OnMerge(pm.u, pm.v)
+		}
+
+		parents := e.useList[loser]
+		for _, p := range parents {
+			tp := e.terms[p]
+			sk := e.sigKey(tp.Sym, tp.Args)
+			if existing, ok := e.sigTable[sk]; ok {
+				if e.Find(existing) != e.Find(p) {
+					queue = append(queue, noeVsmt_pendingMerge{u: p, v: existing, isCong: true})
+				}
+			} else {
+				e.recordSig(sk, p)
+			}
+
+			e.useTrail = append(e.useTrail, noeVsmt_useUndo{root: winner, oldLen: len(e.useList[winner])})
+			e.useList[winner] = append(e.useList[winner], p)
+		}
+
+		for _, p := range e.useList[winner] {
+			tp := e.terms[p]
+			sk := e.sigKey(tp.Sym, tp.Args)
+			if existing, ok := e.sigTable[sk]; ok {
+				if e.Find(existing) != e.Find(p) {
+					queue = append(queue, noeVsmt_pendingMerge{u: p, v: existing, isCong: true})
+				}
+			} else {
+				e.recordSig(sk, p)
+			}
+		}
+	}
+	return e.Check()
+}
+
+
+func (e *noeVsmt_EUFSolver) AssertNeq(u, v noeVsmt_TermID, lit int32) ([]int32, *noeVsmt_EUFCert) {
+	e.diseqs = append(e.diseqs, noeVsmt_diseqEntry{u: u, v: v, lit: lit})
+	if e.Find(u) == e.Find(v) {
+		return e.conflictForDiseq(noeVsmt_diseqEntry{u: u, v: v, lit: lit})
+	}
+	return nil, nil
+}
+
+
+func (e *noeVsmt_EUFSolver) Check() ([]int32, *noeVsmt_EUFCert) {
+	for _, d := range e.diseqs {
+		if e.Find(d.u) == e.Find(d.v) {
+			return e.conflictForDiseq(d)
+		}
+	}
+	return nil, nil
+}
+
+
+func (e *noeVsmt_EUFSolver) conflictForDiseq(d noeVsmt_diseqEntry) ([]int32, *noeVsmt_EUFCert) {
+	premises, cert := e.Explain(d.u, d.v)
+	clause := make([]int32, 0, len(premises)+1)
+	for _, l := range premises {
+		clause = append(clause, l^1)
+	}
+	clause = append(clause, d.lit^1)
+	return clause, cert
+}
+
+
+func (e *noeVsmt_EUFSolver) Explain(u, v noeVsmt_TermID) ([]int32, *noeVsmt_EUFCert) {
+	seenLit := make(map[int32]bool)
+	var premises []int32
+	var steps []noeVsmt_EUFStep
+	visitedEdge := make(map[[2]noeVsmt_TermID]bool)
+
+	var explain func(a, b noeVsmt_TermID)
+	explain = func(a, b noeVsmt_TermID) {
+		if a == b {
+			return
+		}
+
+		anc := make(map[noeVsmt_TermID]bool)
+		cur := a
+		for cur != -1 {
+			anc[cur] = true
+			cur = e.proofParent[cur]
+		}
+
+		lca := b
+		for lca != -1 && !anc[lca] {
+			lca = e.proofParent[lca]
+		}
+		if lca == -1 {
+			return
+		}
+
+		collectEdge := func(node noeVsmt_TermID) {
+			ed := e.proofEdge[node]
+			if !ed.valid {
+				return
+			}
+			key := [2]noeVsmt_TermID{ed.u, ed.v}
+			if key[0] > key[1] {
+				key[0], key[1] = key[1], key[0]
+			}
+			if visitedEdge[key] {
+				return
+			}
+			visitedEdge[key] = true
+			if !ed.isCong {
+				if !seenLit[ed.lit] {
+					seenLit[ed.lit] = true
+					premises = append(premises, ed.lit)
+				}
+				steps = append(steps, noeVsmt_EUFStep{
+					Kind: "assert",
+					From: e.TermString(ed.u),
+					To:   e.TermString(ed.v),
+					Lit:  ed.lit,
+				})
+				return
+			}
+			pairs := make([][2]string, len(ed.aArgs))
+			for i := range ed.aArgs {
+				pairs[i] = [2]string{e.TermString(ed.aArgs[i]), e.TermString(ed.bArgs[i])}
+			}
+			steps = append(steps, noeVsmt_EUFStep{
+				Kind:  "congruence",
+				From:  e.TermString(ed.u),
+				To:    e.TermString(ed.v),
+				Pairs: pairs,
+			})
+			for i := range ed.aArgs {
+				explain(ed.aArgs[i], ed.bArgs[i])
+			}
+		}
+
+		for cur = a; cur != lca; cur = e.proofParent[cur] {
+			collectEdge(cur)
+		}
+		for cur = b; cur != lca; cur = e.proofParent[cur] {
+			collectEdge(cur)
+		}
+	}
+
+	explain(u, v)
+	return premises, &noeVsmt_EUFCert{
+		LHS:      e.TermString(u),
+		RHS:      e.TermString(v),
+		Premises: premises,
+		Steps:    steps,
+	}
+}
+
+
+func (e *noeVsmt_EUFSolver) ExplainLemma(u, v noeVsmt_TermID, conclusionLit int32) noeVsmt_TLemma {
+	premises, cert := e.Explain(u, v)
+	clause := make([]int32, 0, len(premises)+1)
+	for _, l := range premises {
+		clause = append(clause, l^1)
+	}
+	clause = append(clause, conclusionLit)
+	return noeVsmt_TLemma{
+		Kind:   "euf",
+		Clause: clause,
+		EUF:    cert,
+	}
+}
+
+
+func (e *noeVsmt_EUFSolver) Classes() [][]noeVsmt_TermID {
+	groups := make(map[noeVsmt_TermID][]noeVsmt_TermID)
+	var order []noeVsmt_TermID
+	for i := range e.terms {
+		id := noeVsmt_TermID(i)
+		r := e.Find(id)
+		if _, ok := groups[r]; !ok {
+			order = append(order, r)
+		}
+		groups[r] = append(groups[r], id)
+	}
+	out := make([][]noeVsmt_TermID, 0, len(order))
+	for _, r := range order {
+		out = append(out, groups[r])
+	}
+	return out
+}
+
+
+func (e *noeVsmt_EUFSolver) ClassesStr() [][]string {
+	cls := e.Classes()
+	out := make([][]string, len(cls))
+	for i, c := range cls {
+		row := make([]string, len(c))
+		for j, id := range c {
+			row[j] = e.TermString(id)
+		}
+		out[i] = row
+	}
+	return out
+}
+
+
+type noeVsmt_LIAConfig struct {
+	MaxNodes       int
+	MaxCutsPerNode int
+}
+
+
+type noeVsmt_LIAResult struct {
+	Status noeVsmt_Status
+	Model  map[string]*noestd_big.Rat
+	Proof  *noeVsmt_BBProofNode
+	Core   []int32
+	Nodes  int
+	Cuts   int
+}
+
+
+func noeVsmt_defaultLIAConfig(cfg noeVsmt_LIAConfig) noeVsmt_LIAConfig {
+	if cfg.MaxNodes <= 0 {
+		cfg.MaxNodes = 10000
+	}
+	if cfg.MaxCutsPerNode <= 0 {
+		cfg.MaxCutsPerNode = 64
+	}
+	return cfg
+}
+
+
+func noeVsmt_floorRat(q *noestd_big.Rat) *noestd_big.Int {
+	if q.IsInt() {
+		return new(noestd_big.Int).Set(q.Num())
+	}
+	quo, rem := new(noestd_big.Int).QuoRem(q.Num(), q.Denom(), new(noestd_big.Int))
+	if rem.Sign() < 0 {
+		quo.Sub(quo, noestd_big.NewInt(1))
+	}
+	return quo
+}
+
+
+func noeVsmt_ceilRat(q *noestd_big.Rat) *noestd_big.Int {
+	if q.IsInt() {
+		return new(noestd_big.Int).Set(q.Num())
+	}
+	fl := noeVsmt_floorRat(q)
+	return fl.Add(fl, noestd_big.NewInt(1))
+}
+
+
+func noeVsmt_bigGCD(a, b *noestd_big.Int) *noestd_big.Int {
+	return new(noestd_big.Int).GCD(nil, nil, new(noestd_big.Int).Abs(a), new(noestd_big.Int).Abs(b))
+}
+
+
+func noeVsmt_bigLCM(a, b *noestd_big.Int) *noestd_big.Int {
+	if a.Sign() == 0 || b.Sign() == 0 {
+		return noestd_big.NewInt(1)
+	}
+	g := noeVsmt_bigGCD(a, b)
+	q := new(noestd_big.Int).Quo(new(noestd_big.Int).Abs(a), g)
+	return q.Mul(q, new(noestd_big.Int).Abs(b))
+}
+
+
+func noeVsmt_gcdCGCut(ac noeVsmt_activeConstraint, intVars map[string]bool) (*noeVsmt_CGCutCert, noeVsmt_LinearConstraint, bool) {
+	if len(ac.normCoeffs) == 0 {
+		return nil, noeVsmt_LinearConstraint{}, false
+	}
+	for v := range ac.normCoeffs {
+		if !intVars[v] {
+			return nil, noeVsmt_LinearConstraint{}, false
+		}
+	}
+
+	lcm := noestd_big.NewInt(1)
+	for _, c := range ac.normCoeffs {
+		lcm = noeVsmt_bigLCM(lcm, c.Denom())
+	}
+
+	g := noestd_big.NewInt(0)
+	scaledInt := make(map[string]*noestd_big.Int, len(ac.normCoeffs))
+	for v, c := range ac.normCoeffs {
+		num := new(noestd_big.Int).Mul(c.Num(), new(noestd_big.Int).Quo(lcm, c.Denom()))
+		scaledInt[v] = num
+		if g.Sign() == 0 {
+			g.Abs(num)
+		} else {
+			g = noeVsmt_bigGCD(g, num)
+		}
+	}
+	if g.Sign() <= 0 {
+		return nil, noeVsmt_LinearConstraint{}, false
+	}
+
+	weight := new(noestd_big.Rat).SetFrac(lcm, g)
+	rawRHS := new(noestd_big.Rat).Mul(ac.normRHS, weight)
+
+	cutRHSInt := noeVsmt_floorRat(rawRHS)
+	if ac.strict && rawRHS.IsInt() {
+		cutRHSInt.Sub(cutRHSInt, noestd_big.NewInt(1))
+	}
+	cutRHS := new(noestd_big.Rat).SetInt(cutRHSInt)
+
+	if cutRHS.Cmp(rawRHS) == 0 && !ac.strict {
+		return nil, noeVsmt_LinearConstraint{}, false
+	}
+
+	if weight.Cmp(noestd_big.NewRat(1, 1)) == 0 && !ac.strict && ac.normRHS.IsInt() {
+		return nil, noeVsmt_LinearConstraint{}, false
+	}
+
+	origCoeffsStr := make(map[string]string, len(ac.normCoeffs))
+	cutCoeffs := make(noeVsmt_LinearExpr, len(scaledInt))
+	cutCoeffsStr := make(map[string]string, len(scaledInt))
+	for v, num := range scaledInt {
+		origCoeffsStr[v] = ac.normCoeffs[v].RatString()
+		q := new(noestd_big.Int).Quo(num, g)
+		r := new(noestd_big.Rat).SetInt(q)
+		cutCoeffs[v] = r
+		cutCoeffsStr[v] = r.RatString()
+	}
+
+	cert := &noeVsmt_CGCutCert{
+		Rows: []noeVsmt_FarkasRow{{
+			Lit:    ac.lit,
+			Weight: weight.RatString(),
+			Coeffs: origCoeffsStr,
+			RHS:    ac.normRHS.RatString(),
+			Strict: ac.strict,
+		}},
+		Coeffs: cutCoeffsStr,
+		RawRHS: rawRHS.RatString(),
+		RHS:    cutRHS.RatString(),
+		Note:   "gcd_cg",
+	}
+	if err := noeVsmt_VerifyCGCut(cert, intVars); err != nil {
+		return nil, noeVsmt_LinearConstraint{}, false
+	}
+	return cert, noeVsmt_LinearConstraint{Coeffs: cutCoeffs, Op: noeVsmt_OpLE, RHS: cutRHS}, true
+}
+
+
+func noeVsmt_gomoryCut(lra *noeVsmt_LRASolver, basicVar int, intVars map[string]bool) (*noeVsmt_CGCutCert, noeVsmt_LinearConstraint, bool) {
+	rIdx := lra.basicRow[basicVar]
+	if rIdx < 0 {
+		return nil, noeVsmt_LinearConstraint{}, false
+	}
+	row := lra.rows[rIdx]
+	if lra.val[basicVar].d.Sign() != 0 || lra.val[basicVar].r.IsInt() {
+		return nil, noeVsmt_LinearConstraint{}, false
+	}
+	if !lra.isSlack[basicVar] && !intVars[lra.varNames[basicVar]] {
+		return nil, noeVsmt_LinearConstraint{}, false
+	}
+
+	if lra.isSlack[basicVar] {
+		def := lra.slackDefs[basicVar]
+		for v, c := range def {
+			if !intVars[v] || !c.IsInt() {
+				return nil, noeVsmt_LinearConstraint{}, false
+			}
+		}
+	}
+
+	b0 := lra.val[basicVar].r
+	fb0 := new(noestd_big.Rat).Sub(b0, new(noestd_big.Rat).SetInt(noeVsmt_floorRat(b0)))
+	if fb0.Sign() <= 0 {
+		return nil, noeVsmt_LinearConstraint{}, false
+	}
+
+	var terms []noeVsmt_weightedBound
+	for nb, a := range row.coeffs {
+		if a.Sign() == 0 {
+			continue
+		}
+		if !lra.isSlack[nb] && !intVars[lra.varNames[nb]] {
+			return nil, noeVsmt_LinearConstraint{}, false
+		}
+		if lra.isSlack[nb] {
+			for v, c := range lra.slackDefs[nb] {
+				if !intVars[v] || !c.IsInt() {
+					return nil, noeVsmt_LinearConstraint{}, false
+				}
+			}
+		}
+
+		if lo := lra.lo[nb]; lo != nil && lo.val.cmp(lra.val[nb]) == 0 && !lo.strict && lo.val.r.IsInt() {
+
+			d := new(noestd_big.Rat).Neg(a)
+			fd := new(noestd_big.Rat).Sub(d, new(noestd_big.Rat).SetInt(noeVsmt_floorRat(d)))
+			if fd.Sign() > 0 {
+
+				terms = append(terms, noeVsmt_weightedBound{b: lo, mult: fd})
+			}
+		} else if hi := lra.hi[nb]; hi != nil && hi.val.cmp(lra.val[nb]) == 0 && !hi.strict && hi.val.r.IsInt() {
+
+			d := new(noestd_big.Rat).Set(a)
+			fd := new(noestd_big.Rat).Sub(d, new(noestd_big.Rat).SetInt(noeVsmt_floorRat(d)))
+			if fd.Sign() > 0 {
+
+				terms = append(terms, noeVsmt_weightedBound{b: hi, mult: fd})
+			}
+		} else {
+			return nil, noeVsmt_LinearConstraint{}, false
+		}
+	}
+	if len(terms) == 0 {
+		return nil, noeVsmt_LinearConstraint{}, false
+	}
+
+	cutExpr := make(noeVsmt_LinearExpr)
+	cutRHS := new(noestd_big.Rat).Neg(fb0)
+	sumWB := new(noestd_big.Rat)
+	anyStrict := false
+	var rows []noeVsmt_FarkasRow
+	for _, t := range terms {
+		w := new(noestd_big.Rat).Mul(t.mult, t.b.scale)
+		if w.Sign() <= 0 {
+			continue
+		}
+		cutExpr = cutExpr.Add(t.b.normCoeffs.Scale(w))
+		wb := new(noestd_big.Rat).Mul(w, t.b.normRHS)
+		cutRHS.Add(cutRHS, wb)
+		sumWB.Add(sumWB, wb)
+		if t.b.strict {
+			anyStrict = true
+		}
+		cStr := make(map[string]string, len(t.b.normCoeffs))
+		for k, v := range t.b.normCoeffs {
+			cStr[k] = v.RatString()
+		}
+		rows = append(rows, noeVsmt_FarkasRow{
+			Lit:    t.b.lit,
+			Weight: w.RatString(),
+			Coeffs: cStr,
+			RHS:    t.b.normRHS.RatString(),
+			Strict: t.b.strict,
+		})
+	}
+
+	if len(cutExpr) == 0 {
+		return nil, noeVsmt_LinearConstraint{}, false
+	}
+	cutRHSInt := noeVsmt_floorRat(sumWB)
+	if anyStrict && sumWB.IsInt() {
+		cutRHSInt.Sub(cutRHSInt, noestd_big.NewInt(1))
+	}
+	rhsRat := new(noestd_big.Rat).SetInt(cutRHSInt)
+
+	curVal := cutExpr.Eval(lra.Model())
+	if curVal.Cmp(cutRHS) <= 0 || curVal.Cmp(rhsRat) <= 0 {
+		return nil, noeVsmt_LinearConstraint{}, false
+	}
+
+	coeffsStr := make(map[string]string, len(cutExpr))
+	for k, v := range cutExpr {
+		coeffsStr[k] = v.RatString()
+	}
+	cert := &noeVsmt_CGCutCert{
+		Rows:   rows,
+		Coeffs: coeffsStr,
+		RawRHS: sumWB.RatString(),
+		RHS:    rhsRat.RatString(),
+		Note:   "gomory",
+	}
+	if err := noeVsmt_VerifyCGCut(cert, intVars); err != nil {
+		return nil, noeVsmt_LinearConstraint{}, false
+	}
+	return cert, noeVsmt_LinearConstraint{Coeffs: cutExpr, Op: noeVsmt_OpLE, RHS: rhsRat}, true
+}
+
+
+func noeVsmt_VerifyCGCut(cert *noeVsmt_CGCutCert, intVars map[string]bool) error {
+	if cert == nil || len(cert.Rows) == 0 {
+		return noestd_fmt.Errorf("cg_cut: empty certificate")
+	}
+	colSum := make(map[string]*noestd_big.Rat)
+	rawRHS := new(noestd_big.Rat)
+	anyStrict := false
+
+	for i, r := range cert.Rows {
+		w, ok := new(noestd_big.Rat).SetString(r.Weight)
+		if !ok || w.Sign() <= 0 {
+			return noestd_fmt.Errorf("cg_cut: row %d non-positive weight %q", i, r.Weight)
+		}
+		rhs, ok := new(noestd_big.Rat).SetString(r.RHS)
+		if !ok {
+			return noestd_fmt.Errorf("cg_cut: row %d invalid rhs %q", i, r.RHS)
+		}
+		for v, cs := range r.Coeffs {
+			c, ok := new(noestd_big.Rat).SetString(cs)
+			if !ok {
+				return noestd_fmt.Errorf("cg_cut: row %d var %s invalid coeff %q", i, v, cs)
+			}
+			if cur, ok := colSum[v]; ok {
+				cur.Add(cur, new(noestd_big.Rat).Mul(w, c))
+			} else {
+				colSum[v] = new(noestd_big.Rat).Mul(w, c)
+			}
+		}
+		rawRHS.Add(rawRHS, new(noestd_big.Rat).Mul(w, rhs))
+		if r.Strict {
+			anyStrict = true
+		}
+	}
+
+	for v, s := range colSum {
+		if s.Sign() == 0 {
+			continue
+		}
+		if !intVars[v] {
+			return noestd_fmt.Errorf("cg_cut: non-integer variable %s has non-zero coefficient %s", v, s.RatString())
+		}
+		if !s.IsInt() {
+			return noestd_fmt.Errorf("cg_cut: variable %s has non-integer combined coeff %s", v, s.RatString())
+		}
+		declaredStr, ok := cert.Coeffs[v]
+		if !ok {
+			return noestd_fmt.Errorf("cg_cut: missing declared coeff for %s", v)
+		}
+		declared, ok := new(noestd_big.Rat).SetString(declaredStr)
+		if !ok || declared.Cmp(s) != 0 {
+			return noestd_fmt.Errorf("cg_cut: declared coeff %q for %s != %s", declaredStr, v, s.RatString())
+		}
+	}
+	for v, ds := range cert.Coeffs {
+		d, ok := new(noestd_big.Rat).SetString(ds)
+		if !ok {
+			return noestd_fmt.Errorf("cg_cut: invalid declared coeff %q for %s", ds, v)
+		}
+		if d.Sign() == 0 {
+			continue
+		}
+		if s, ok := colSum[v]; !ok || s.Cmp(d) != 0 {
+			return noestd_fmt.Errorf("cg_cut: extra declared coeff %s=%q", v, ds)
+		}
+	}
+
+	expectedRHS := noeVsmt_floorRat(rawRHS)
+	if anyStrict && rawRHS.IsInt() {
+		expectedRHS.Sub(expectedRHS, noestd_big.NewInt(1))
+	}
+	declaredRHS, ok := new(noestd_big.Rat).SetString(cert.RHS)
+	if !ok || !declaredRHS.IsInt() || declaredRHS.Num().Cmp(expectedRHS) != 0 {
+		return noestd_fmt.Errorf("cg_cut: declared rhs %q != expected %s", cert.RHS, expectedRHS.String())
+	}
+	if cert.RawRHS != "" {
+		declaredRaw, ok := new(noestd_big.Rat).SetString(cert.RawRHS)
+		if !ok || declaredRaw.Cmp(rawRHS) != 0 {
+			return noestd_fmt.Errorf("cg_cut: declared raw_rhs %q != expected %s", cert.RawRHS, rawRHS.RatString())
+		}
+	}
+	return nil
+}
+
+
+func noeVsmt_SolveLIA(constraints []noeVsmt_LinearConstraint, lits []int32, intVars map[string]bool, cfg noeVsmt_LIAConfig) noeVsmt_LIAResult {
+	cfg = noeVsmt_defaultLIAConfig(cfg)
+	lra := noeVsmt_NewLRASolver()
+	coreSet := make(map[int32]bool)
+	for _, lit := range lits {
+		if lit >= 0 {
+			coreSet[lit] = true
+		}
+	}
+
+	expanded := make([]noeVsmt_LinearConstraint, 0, len(constraints))
+	expandedLits := make([]int32, 0, len(constraints))
+	for i, c := range constraints {
+		var lit int32 = -1
+		if i < len(lits) {
+			lit = lits[i]
+		}
+		if c.Op == noeVsmt_OpEQ {
+			expanded = append(expanded,
+				noeVsmt_LinearConstraint{Coeffs: c.Coeffs.Clone(), Op: noeVsmt_OpLE, RHS: new(noestd_big.Rat).Set(c.RHS)},
+				noeVsmt_LinearConstraint{Coeffs: c.Coeffs.Clone(), Op: noeVsmt_OpGE, RHS: new(noestd_big.Rat).Set(c.RHS)},
+			)
+			expandedLits = append(expandedLits, lit, lit)
+		} else {
+			expanded = append(expanded, c)
+			expandedLits = append(expandedLits, lit)
+		}
+	}
+
+	var preCuts []*noeVsmt_CGCutCert
+	for i, c := range expanded {
+		confl, cert := lra.Assert(c, expandedLits[i])
+		if confl != nil {
+			return noeVsmt_LIAResult{
+				Status: noeVsmt_UNSAT,
+				Proof:  &noeVsmt_BBProofNode{Kind: "farkas", Farkas: cert},
+				Core:   noeVsmt_collectCoreFromProof(&noeVsmt_BBProofNode{Kind: "farkas", Farkas: cert}, coreSet),
+				Nodes:  1,
+			}
+		}
+	}
+
+	origActive := make([]noeVsmt_activeConstraint, len(lra.active))
+	copy(origActive, lra.active)
+	for _, ac := range origActive {
+		cutCert, cutC, ok := noeVsmt_gcdCGCut(ac, intVars)
+		if !ok {
+			continue
+		}
+		preCuts = append(preCuts, cutCert)
+		confl, farkas := lra.Assert(cutC, -2)
+		if confl != nil {
+			node := noeVsmt_wrapCuts(preCuts, &noeVsmt_BBProofNode{Kind: "farkas", Farkas: farkas})
+			return noeVsmt_LIAResult{
+				Status: noeVsmt_UNSAT,
+				Proof:  node,
+				Core:   noeVsmt_collectCoreFromProof(node, coreSet),
+				Nodes:  1,
+				Cuts:   len(preCuts),
+			}
+		}
+	}
+
+	intNames := make([]string, 0, len(intVars))
+	for name, isInt := range intVars {
+		if isInt {
+			intNames = append(intNames, name)
+		}
+	}
+	noestd_sort.Strings(intNames)
+
+	nodes := 0
+	cuts := len(preCuts)
+
+	var bnb func(depth int) (noeVsmt_Status, map[string]*noestd_big.Rat, *noeVsmt_BBProofNode)
+	bnb = func(depth int) (noeVsmt_Status, map[string]*noestd_big.Rat, *noeVsmt_BBProofNode) {
+		nodes++
+		if nodes > cfg.MaxNodes {
+			return noeVsmt_UNKNOWN, nil, nil
+		}
+
+		confl, farkas, err := lra.CheckWithErr()
+		if err != nil {
+			return noeVsmt_UNKNOWN, nil, nil
+		}
+		if confl != nil {
+			return noeVsmt_UNSAT, nil, &noeVsmt_BBProofNode{Kind: "farkas", Farkas: farkas}
+		}
+
+		var nodeCuts []*noeVsmt_CGCutCert
+		for cutIter := 0; cutIter < cfg.MaxCutsPerNode; cutIter++ {
+			model := lra.Model()
+			added := false
+			for _, name := range intNames {
+				id, ok := lra.varIndex[name]
+				if !ok {
+					continue
+				}
+				v, exists := model[name]
+				if !exists || v.IsInt() {
+					continue
+				}
+				cutCert, cutC, ok := noeVsmt_gomoryCut(lra, id, intVars)
+				if !ok {
+					continue
+				}
+				nodeCuts = append(nodeCuts, cutCert)
+				cuts++
+				if confl, farkas := lra.Assert(cutC, -2); confl != nil {
+					return noeVsmt_UNSAT, nil, noeVsmt_wrapCuts(nodeCuts, &noeVsmt_BBProofNode{Kind: "farkas", Farkas: farkas})
+				}
+				confl, farkas, err := lra.CheckWithErr()
+				if err != nil {
+					return noeVsmt_UNKNOWN, nil, nil
+				}
+				if confl != nil {
+					return noeVsmt_UNSAT, nil, noeVsmt_wrapCuts(nodeCuts, &noeVsmt_BBProofNode{Kind: "farkas", Farkas: farkas})
+				}
+				added = true
+				break
+			}
+			if !added {
+				break
+			}
+		}
+
+		model := lra.Model()
+
+		branchVar := ""
+		var branchVal *noestd_big.Rat
+		bestDist := noestd_big.NewRat(1, 1)
+		half := noestd_big.NewRat(1, 2)
+
+		for _, name := range intNames {
+			v, ok := model[name]
+			if !ok {
+				v = new(noestd_big.Rat)
+				model[name] = v
+			}
+			if v.IsInt() {
+				continue
+			}
+			frac := new(noestd_big.Rat).Sub(v, new(noestd_big.Rat).SetInt(noeVsmt_floorRat(v)))
+			dist := new(noestd_big.Rat).Sub(frac, half)
+			dist.Abs(dist)
+			if branchVar == "" || dist.Cmp(bestDist) < 0 {
+				branchVar = name
+				branchVal = new(noestd_big.Rat).Set(v)
+				bestDist = dist
+			}
+		}
+
+		if branchVar == "" {
+
+			for _, c := range constraints {
+				if !c.Eval(model) {
+					return noeVsmt_UNKNOWN, nil, nil
+				}
+			}
+			return noeVsmt_SAT, model, nil
+		}
+
+		fl := noeVsmt_floorRat(branchVal)
+		cl := noeVsmt_ceilRat(branchVal)
+
+		lra.Push()
+		leftLvl := len(lra.frames) - 1
+		var leftNode *noeVsmt_BBProofNode
+		var leftStatus noeVsmt_Status
+		var leftModel map[string]*noestd_big.Rat
+		leftC := noeVsmt_LinearConstraint{
+			Coeffs: noeVsmt_LinearExpr{branchVar: noestd_big.NewRat(1, 1)},
+			Op:     noeVsmt_OpLE,
+			RHS:    new(noestd_big.Rat).SetInt(fl),
+		}
+		if confl, farkas := lra.Assert(leftC, -1); confl != nil {
+			leftStatus = noeVsmt_UNSAT
+			leftNode = &noeVsmt_BBProofNode{Kind: "farkas", Farkas: farkas}
+		} else {
+			leftStatus, leftModel, leftNode = bnb(depth + 1)
+		}
+		lra.Pop(leftLvl)
+
+		if leftStatus == noeVsmt_SAT {
+			return noeVsmt_SAT, leftModel, nil
+		}
+		if leftStatus == noeVsmt_UNKNOWN {
+			return noeVsmt_UNKNOWN, nil, nil
+		}
+
+		lra.Push()
+		rightLvl := len(lra.frames) - 1
+		var rightNode *noeVsmt_BBProofNode
+		var rightStatus noeVsmt_Status
+		var rightModel map[string]*noestd_big.Rat
+		rightC := noeVsmt_LinearConstraint{
+			Coeffs: noeVsmt_LinearExpr{branchVar: noestd_big.NewRat(1, 1)},
+			Op:     noeVsmt_OpGE,
+			RHS:    new(noestd_big.Rat).SetInt(cl),
+		}
+		if confl, farkas := lra.Assert(rightC, -1); confl != nil {
+			rightStatus = noeVsmt_UNSAT
+			rightNode = &noeVsmt_BBProofNode{Kind: "farkas", Farkas: farkas}
+		} else {
+			rightStatus, rightModel, rightNode = bnb(depth + 1)
+		}
+		lra.Pop(rightLvl)
+
+		if rightStatus == noeVsmt_SAT {
+			return noeVsmt_SAT, rightModel, nil
+		}
+		if rightStatus == noeVsmt_UNKNOWN {
+			return noeVsmt_UNKNOWN, nil, nil
+		}
+
+		split := &noeVsmt_BBProofNode{
+			Kind:  "split",
+			Var:   branchVar,
+			Floor: fl.String(),
+			Ceil:  cl.String(),
+			Left:  leftNode,
+			Right: rightNode,
+		}
+		return noeVsmt_UNSAT, nil, noeVsmt_wrapCuts(nodeCuts, split)
+	}
+
+	st, model, proof := bnb(0)
+	if st == noeVsmt_UNSAT {
+		proof = noeVsmt_wrapCuts(preCuts, proof)
+		return noeVsmt_LIAResult{
+			Status: noeVsmt_UNSAT,
+			Proof:  proof,
+			Core:   noeVsmt_collectCoreFromProof(proof, coreSet),
+			Nodes:  nodes,
+			Cuts:   cuts,
+		}
+	}
+	return noeVsmt_LIAResult{
+		Status: st,
+		Model:  model,
+		Nodes:  nodes,
+		Cuts:   cuts,
+	}
+}
+
+
+func noeVsmt_wrapCuts(cuts []*noeVsmt_CGCutCert, inner *noeVsmt_BBProofNode) *noeVsmt_BBProofNode {
+	cur := inner
+	for i := len(cuts) - 1; i >= 0; i-- {
+		cur = &noeVsmt_BBProofNode{
+			Kind: "cg_cut",
+			Cut:  cuts[i],
+			Left: cur,
+		}
+	}
+	return cur
+}
+
+
+func noeVsmt_collectCoreFromProof(node *noeVsmt_BBProofNode, validLits map[int32]bool) []int32 {
+	seen := make(map[int32]bool)
+	var out []int32
+	var walk func(n *noeVsmt_BBProofNode)
+	walk = func(n *noeVsmt_BBProofNode) {
+		if n == nil {
+			return
+		}
+		if n.Farkas != nil {
+			for _, r := range n.Farkas.Rows {
+				if r.Lit >= 0 && validLits[r.Lit] && !seen[r.Lit] {
+					seen[r.Lit] = true
+					out = append(out, r.Lit)
+				}
+			}
+		}
+		if n.Cut != nil {
+			for _, r := range n.Cut.Rows {
+				if r.Lit >= 0 && validLits[r.Lit] && !seen[r.Lit] {
+					seen[r.Lit] = true
+					out = append(out, r.Lit)
+				}
+			}
+		}
+		walk(n.Left)
+		walk(n.Right)
+	}
+	walk(node)
+	noestd_sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+
+var noeVsmt_ErrPivotBudgetExhausted = noestd_errors.New("smt: LRA dual simplex pivot budget exhausted")
+
+
+type noeVsmt_CmpOp uint8
+
+
+const (
+	noeVsmt_OpLE noeVsmt_CmpOp = iota
+	noeVsmt_OpLT
+	noeVsmt_OpGE
+	noeVsmt_OpGT
+	noeVsmt_OpEQ
+)
+
+
+func (op noeVsmt_CmpOp) String() string {
+	switch op {
+	case noeVsmt_OpLE:
+		return "<="
+	case noeVsmt_OpLT:
+		return "<"
+	case noeVsmt_OpGE:
+		return ">="
+	case noeVsmt_OpGT:
+		return ">"
+	case noeVsmt_OpEQ:
+		return "=="
+	default:
+		return "?"
+	}
+}
+
+
+func (op noeVsmt_CmpOp) Negate() noeVsmt_CmpOp {
+	switch op {
+	case noeVsmt_OpLE:
+		return noeVsmt_OpGT
+	case noeVsmt_OpLT:
+		return noeVsmt_OpGE
+	case noeVsmt_OpGE:
+		return noeVsmt_OpLT
+	case noeVsmt_OpGT:
+		return noeVsmt_OpLE
+	default:
+		return op
+	}
+}
+
+
+type noeVsmt_LinearExpr map[string]*noestd_big.Rat
+
+
+func (e noeVsmt_LinearExpr) Clone() noeVsmt_LinearExpr {
+	out := make(noeVsmt_LinearExpr, len(e))
+	for k, v := range e {
+		if v != nil && v.Sign() != 0 {
+			out[k] = new(noestd_big.Rat).Set(v)
+		}
+	}
+	return out
+}
+
+
+func (e noeVsmt_LinearExpr) Scale(c *noestd_big.Rat) noeVsmt_LinearExpr {
+	if c == nil || c.Sign() == 0 {
+		return noeVsmt_LinearExpr{}
+	}
+	out := make(noeVsmt_LinearExpr, len(e))
+	for k, v := range e {
+		if v != nil && v.Sign() != 0 {
+			out[k] = new(noestd_big.Rat).Mul(v, c)
+		}
+	}
+	return out
+}
+
+
+func (e noeVsmt_LinearExpr) Add(other noeVsmt_LinearExpr) noeVsmt_LinearExpr {
+	out := e.Clone()
+	for k, v := range other {
+		if v == nil || v.Sign() == 0 {
+			continue
+		}
+		if cur, ok := out[k]; ok {
+			cur.Add(cur, v)
+			if cur.Sign() == 0 {
+				delete(out, k)
+			}
+		} else {
+			out[k] = new(noestd_big.Rat).Set(v)
+		}
+	}
+	return out
+}
+
+
+func (e noeVsmt_LinearExpr) Sub(other noeVsmt_LinearExpr) noeVsmt_LinearExpr {
+	out := e.Clone()
+	for k, v := range other {
+		if v == nil || v.Sign() == 0 {
+			continue
+		}
+		if cur, ok := out[k]; ok {
+			cur.Sub(cur, v)
+			if cur.Sign() == 0 {
+				delete(out, k)
+			}
+		} else {
+			out[k] = new(noestd_big.Rat).Neg(v)
+		}
+	}
+	return out
+}
+
+
+func (e noeVsmt_LinearExpr) Eval(env map[string]*noestd_big.Rat) *noestd_big.Rat {
+	sum := new(noestd_big.Rat)
+	for k, c := range e {
+		if v, ok := env[k]; ok && v != nil {
+			sum.Add(sum, new(noestd_big.Rat).Mul(c, v))
+		}
+	}
+	return sum
+}
+
+
+type noeVsmt_LinearConstraint struct {
+	Coeffs noeVsmt_LinearExpr
+	Op     noeVsmt_CmpOp
+	RHS    *noestd_big.Rat
+}
+
+
+func (c noeVsmt_LinearConstraint) NormalizeLE() (normCoeffs noeVsmt_LinearExpr, normRHS *noestd_big.Rat, strict bool, err error) {
+	rhs := new(noestd_big.Rat)
+	if c.RHS != nil {
+		rhs.Set(c.RHS)
+	}
+	switch c.Op {
+	case noeVsmt_OpLE:
+		return c.Coeffs.Clone(), rhs, false, nil
+	case noeVsmt_OpLT:
+		return c.Coeffs.Clone(), rhs, true, nil
+	case noeVsmt_OpGE:
+		return c.Coeffs.Scale(noestd_big.NewRat(-1, 1)), rhs.Neg(rhs), false, nil
+	case noeVsmt_OpGT:
+		return c.Coeffs.Scale(noestd_big.NewRat(-1, 1)), rhs.Neg(rhs), true, nil
+	default:
+		return nil, nil, false, noestd_fmt.Errorf("smt: cannot normalize op %s as single <=", c.Op)
+	}
+}
+
+
+func (c noeVsmt_LinearConstraint) Eval(env map[string]*noestd_big.Rat) bool {
+	lhs := c.Coeffs.Eval(env)
+	rhs := new(noestd_big.Rat)
+	if c.RHS != nil {
+		rhs.Set(c.RHS)
+	}
+	cmp := lhs.Cmp(rhs)
+	switch c.Op {
+	case noeVsmt_OpLE:
+		return cmp <= 0
+	case noeVsmt_OpLT:
+		return cmp < 0
+	case noeVsmt_OpGE:
+		return cmp >= 0
+	case noeVsmt_OpGT:
+		return cmp > 0
+	case noeVsmt_OpEQ:
+		return cmp == 0
+	default:
+		return false
+	}
+}
+
+
+type noeVsmt_infRat struct {
+	r *noestd_big.Rat
+	d *noestd_big.Rat
+}
+
+
+func noeVsmt_zeroInf() noeVsmt_infRat {
+	return noeVsmt_infRat{r: new(noestd_big.Rat), d: new(noestd_big.Rat)}
+}
+
+
+func (a noeVsmt_infRat) clone() noeVsmt_infRat {
+	return noeVsmt_infRat{r: new(noestd_big.Rat).Set(a.r), d: new(noestd_big.Rat).Set(a.d)}
+}
+
+
+func (a noeVsmt_infRat) cmp(b noeVsmt_infRat) int {
+	if c := a.r.Cmp(b.r); c != 0 {
+		return c
+	}
+	return a.d.Cmp(b.d)
+}
+
+
+func (a noeVsmt_infRat) add(b noeVsmt_infRat) noeVsmt_infRat {
+	return noeVsmt_infRat{
+		r: new(noestd_big.Rat).Add(a.r, b.r),
+		d: new(noestd_big.Rat).Add(a.d, b.d),
+	}
+}
+
+
+func (a noeVsmt_infRat) sub(b noeVsmt_infRat) noeVsmt_infRat {
+	return noeVsmt_infRat{
+		r: new(noestd_big.Rat).Sub(a.r, b.r),
+		d: new(noestd_big.Rat).Sub(a.d, b.d),
+	}
+}
+
+
+func (a noeVsmt_infRat) mulRat(c *noestd_big.Rat) noeVsmt_infRat {
+	return noeVsmt_infRat{
+		r: new(noestd_big.Rat).Mul(a.r, c),
+		d: new(noestd_big.Rat).Mul(a.d, c),
+	}
+}
+
+
+type noeVsmt_boundRec struct {
+	val        noeVsmt_infRat
+	lit        int32
+	strict     bool
+	isUpper    bool
+	normCoeffs noeVsmt_LinearExpr
+	normRHS    *noestd_big.Rat
+	scale      *noestd_big.Rat
+}
+
+
+type noeVsmt_boundUndo struct {
+	varID   int
+	isUpper bool
+	prev    *noeVsmt_boundRec
+}
+
+
+type noeVsmt_lraRow struct {
+	basicVar int
+	coeffs   map[int]*noestd_big.Rat
+}
+
+
+type noeVsmt_LRASolver struct {
+	varNames []string
+	varIndex map[string]int
+	isSlack  []bool
+	numOrig  int
+
+	slackIndex map[string]int
+	slackDefs  map[int]noeVsmt_LinearExpr
+
+	rows     []*noeVsmt_lraRow
+	basicRow []int
+
+	colRows []map[int]bool
+
+	val []noeVsmt_infRat
+	lo  []*noeVsmt_boundRec
+	hi  []*noeVsmt_boundRec
+
+	boundTrail []noeVsmt_boundUndo
+	frames     []int
+
+	active    []noeVsmt_activeConstraint
+	actFrames []int
+
+	trivialConfl    []int32
+	trivialCert     *noeVsmt_FarkasCert
+	trivialConflLvl int
+
+	maxPivots int
+	lastErr   error
+}
+
+
+func (s *noeVsmt_LRASolver) SetMaxPivots(n int) {
+	s.maxPivots = n
+}
+
+
+func (s *noeVsmt_LRASolver) Err() error {
+	return s.lastErr
+}
+
+
+type noeVsmt_activeConstraint struct {
+	lit        int32
+	normCoeffs noeVsmt_LinearExpr
+	normRHS    *noestd_big.Rat
+	strict     bool
+}
+
+
+func noeVsmt_NewLRASolver() *noeVsmt_LRASolver {
+	return &noeVsmt_LRASolver{
+		varIndex:        make(map[string]int),
+		slackIndex:      make(map[string]int),
+		slackDefs:       make(map[int]noeVsmt_LinearExpr),
+		trivialConflLvl: -1,
+	}
+}
+
+
+func (s *noeVsmt_LRASolver) addVar(name string, slack bool) int {
+	id := len(s.varNames)
+	s.varNames = append(s.varNames, name)
+	s.isSlack = append(s.isSlack, slack)
+	s.basicRow = append(s.basicRow, -1)
+	s.colRows = append(s.colRows, make(map[int]bool))
+	s.val = append(s.val, noeVsmt_zeroInf())
+	s.lo = append(s.lo, nil)
+	s.hi = append(s.hi, nil)
+	if !slack {
+		s.varIndex[name] = id
+		s.numOrig++
+	}
+	return id
+}
+
+
+func (s *noeVsmt_LRASolver) EnsureVar(name string) int {
+	if id, ok := s.varIndex[name]; ok {
+		return id
+	}
+	return s.addVar(name, false)
+}
+
+
+func (s *noeVsmt_LRASolver) VarNames() []string {
+	out := make([]string, 0, s.numOrig)
+	for i, name := range s.varNames {
+		if !s.isSlack[i] {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+
+func noeVsmt_canonicalExprKey(e noeVsmt_LinearExpr) string {
+	keys := make([]string, 0, len(e))
+	for k := range e {
+		keys = append(keys, k)
+	}
+	noestd_sort.Strings(keys)
+	var b noestd_strings.Builder
+	for i, k := range keys {
+		if i > 0 {
+			b.WriteByte('+')
+		}
+		b.WriteString(e[k].RatString())
+		b.WriteByte('*')
+		b.WriteString(k)
+	}
+	return b.String()
+}
+
+
+func (s *noeVsmt_LRASolver) getOrCreateSlack(expr noeVsmt_LinearExpr) (varID int, scale *noestd_big.Rat) {
+	if len(expr) == 1 {
+		for name, coeff := range expr {
+			id := s.EnsureVar(name)
+
+			absC := new(noestd_big.Rat).Abs(coeff)
+			sc := new(noestd_big.Rat).Inv(absC)
+			return id, sc
+		}
+	}
+	key := noeVsmt_canonicalExprKey(expr)
+	if id, ok := s.slackIndex[key]; ok {
+		return id, noestd_big.NewRat(1, 1)
+	}
+
+	for name := range expr {
+		s.EnsureVar(name)
+	}
+	id := s.addVar(noestd_fmt.Sprintf("__s%d", len(s.slackIndex)), true)
+	s.slackIndex[key] = id
+	s.slackDefs[id] = expr.Clone()
+
+	coeffs := make(map[int]*noestd_big.Rat)
+	addTerm := func(v int, c *noestd_big.Rat) {
+		if c.Sign() == 0 {
+			return
+		}
+		if cur, ok := coeffs[v]; ok {
+			cur.Add(cur, c)
+			if cur.Sign() == 0 {
+				delete(coeffs, v)
+			}
+		} else {
+			coeffs[v] = new(noestd_big.Rat).Set(c)
+		}
+	}
+	for name, c := range expr {
+		v := s.varIndex[name]
+		if rIdx := s.basicRow[v]; rIdx >= 0 {
+			row := s.rows[rIdx]
+			for nb, a := range row.coeffs {
+				addTerm(nb, new(noestd_big.Rat).Mul(c, a))
+			}
+		} else {
+			addTerm(v, c)
+		}
+	}
+
+	rIdx := len(s.rows)
+	row := &noeVsmt_lraRow{basicVar: id, coeffs: coeffs}
+	s.rows = append(s.rows, row)
+	s.basicRow[id] = rIdx
+	for nb := range coeffs {
+		s.colRows[nb][rIdx] = true
+	}
+
+	v0 := noeVsmt_zeroInf()
+	for nb, a := range coeffs {
+		v0 = v0.add(s.val[nb].mulRat(a))
+	}
+	s.val[id] = v0
+	return id, noestd_big.NewRat(1, 1)
+}
+
+
+func (s *noeVsmt_LRASolver) Push() {
+	s.frames = append(s.frames, len(s.boundTrail))
+	s.actFrames = append(s.actFrames, len(s.active))
+}
+
+
+func (s *noeVsmt_LRASolver) Pop(level int) {
+	if level < 0 {
+		level = 0
+	}
+	if level >= len(s.frames) {
+		return
+	}
+	mark := s.frames[level]
+	s.frames = s.frames[:level]
+	for i := len(s.boundTrail) - 1; i >= mark; i-- {
+		u := s.boundTrail[i]
+		if u.isUpper {
+			s.hi[u.varID] = u.prev
+		} else {
+			s.lo[u.varID] = u.prev
+		}
+	}
+	s.boundTrail = s.boundTrail[:mark]
+
+	actMark := s.actFrames[level]
+	s.actFrames = s.actFrames[:level]
+	s.active = s.active[:actMark]
+
+	if s.trivialConflLvl > level {
+		s.trivialConfl = nil
+		s.trivialCert = nil
+		s.trivialConflLvl = -1
+	}
+	s.lastErr = nil
+}
+
+
+func (s *noeVsmt_LRASolver) Assert(c noeVsmt_LinearConstraint, lit int32) ([]int32, *noeVsmt_FarkasCert) {
+	if c.Op == noeVsmt_OpEQ {
+		if confl, cert := s.Assert(noeVsmt_LinearConstraint{Coeffs: c.Coeffs, Op: noeVsmt_OpLE, RHS: c.RHS}, lit); confl != nil {
+			return confl, cert
+		}
+		return s.Assert(noeVsmt_LinearConstraint{Coeffs: c.Coeffs, Op: noeVsmt_OpGE, RHS: c.RHS}, lit)
+	}
+	normCoeffs, normRHS, strict, err := c.NormalizeLE()
+	if err != nil {
+		panic(err)
+	}
+	s.active = append(s.active, noeVsmt_activeConstraint{
+		lit:        lit,
+		normCoeffs: normCoeffs.Clone(),
+		normRHS:    new(noestd_big.Rat).Set(normRHS),
+		strict:     strict,
+	})
+
+	if len(normCoeffs) == 0 {
+		sgn := normRHS.Sign()
+		if sgn < 0 || (sgn == 0 && strict) {
+			cert := &noeVsmt_FarkasCert{
+				Rows: []noeVsmt_FarkasRow{{
+					Lit:    lit,
+					Weight: "1",
+					Coeffs: map[string]string{},
+					RHS:    normRHS.RatString(),
+					Strict: strict,
+				}},
+				SumRHS: normRHS.RatString(),
+				Strict: strict,
+			}
+			confl := []int32{lit ^ 1}
+			if s.trivialConflLvl < 0 {
+				s.trivialConfl = confl
+				s.trivialCert = cert
+				s.trivialConflLvl = len(s.frames)
+			}
+			return confl, cert
+		}
+		return nil, nil
+	}
+
+	if len(normCoeffs) == 1 {
+		for name, coeff := range normCoeffs {
+			id := s.EnsureVar(name)
+			absC := new(noestd_big.Rat).Abs(coeff)
+			sc := new(noestd_big.Rat).Inv(absC)
+			rhsScaled := new(noestd_big.Rat).Mul(normRHS, sc)
+			if coeff.Sign() > 0 {
+				b := noeVsmt_infRat{r: rhsScaled, d: new(noestd_big.Rat)}
+				if strict {
+					b.d = noestd_big.NewRat(-1, 1)
+				}
+				return s.setBound(id, true, &noeVsmt_boundRec{
+					val: b, lit: lit, strict: strict, isUpper: true,
+					normCoeffs: normCoeffs, normRHS: normRHS, scale: sc,
+				})
+			}
+
+			loRHS := new(noestd_big.Rat).Neg(rhsScaled)
+			b := noeVsmt_infRat{r: loRHS, d: new(noestd_big.Rat)}
+			if strict {
+				b.d = noestd_big.NewRat(1, 1)
+			}
+			return s.setBound(id, false, &noeVsmt_boundRec{
+				val: b, lit: lit, strict: strict, isUpper: false,
+				normCoeffs: normCoeffs, normRHS: normRHS, scale: sc,
+			})
+		}
+	}
+
+	id, sc := s.getOrCreateSlack(normCoeffs)
+	b := noeVsmt_infRat{r: new(noestd_big.Rat).Set(normRHS), d: new(noestd_big.Rat)}
+	if strict {
+		b.d = noestd_big.NewRat(-1, 1)
+	}
+	return s.setBound(id, true, &noeVsmt_boundRec{
+		val: b, lit: lit, strict: strict, isUpper: true,
+		normCoeffs: normCoeffs, normRHS: normRHS, scale: sc,
+	})
+}
+
+
+func (s *noeVsmt_LRASolver) setBound(v int, isUpper bool, rec *noeVsmt_boundRec) ([]int32, *noeVsmt_FarkasCert) {
+	if isUpper {
+		if cur := s.hi[v]; cur != nil && rec.val.cmp(cur.val) >= 0 {
+			return nil, nil
+		}
+
+		if lo := s.lo[v]; lo != nil && lo.val.cmp(rec.val) > 0 {
+			cert := s.buildFarkas([]noeVsmt_weightedBound{
+				{b: lo, mult: noestd_big.NewRat(1, 1)},
+				{b: rec, mult: noestd_big.NewRat(1, 1)},
+			})
+			confl := noeVsmt_farkasConflictClause(cert)
+			if s.trivialConflLvl < 0 {
+				s.trivialConfl = confl
+				s.trivialCert = cert
+				s.trivialConflLvl = len(s.frames)
+			}
+			return confl, cert
+		}
+		s.boundTrail = append(s.boundTrail, noeVsmt_boundUndo{varID: v, isUpper: true, prev: s.hi[v]})
+		s.hi[v] = rec
+		if s.basicRow[v] < 0 && s.val[v].cmp(rec.val) > 0 {
+			s.updateNonBasic(v, rec.val)
+		}
+		return nil, nil
+	}
+
+	if cur := s.lo[v]; cur != nil && rec.val.cmp(cur.val) <= 0 {
+		return nil, nil
+	}
+	if hi := s.hi[v]; hi != nil && rec.val.cmp(hi.val) > 0 {
+		cert := s.buildFarkas([]noeVsmt_weightedBound{
+			{b: rec, mult: noestd_big.NewRat(1, 1)},
+			{b: hi, mult: noestd_big.NewRat(1, 1)},
+		})
+		confl := noeVsmt_farkasConflictClause(cert)
+		if s.trivialConflLvl < 0 {
+			s.trivialConfl = confl
+			s.trivialCert = cert
+			s.trivialConflLvl = len(s.frames)
+		}
+		return confl, cert
+	}
+	s.boundTrail = append(s.boundTrail, noeVsmt_boundUndo{varID: v, isUpper: false, prev: s.lo[v]})
+	s.lo[v] = rec
+	if s.basicRow[v] < 0 && s.val[v].cmp(rec.val) < 0 {
+		s.updateNonBasic(v, rec.val)
+	}
+	return nil, nil
+}
+
+
+func (s *noeVsmt_LRASolver) updateNonBasic(nb int, newVal noeVsmt_infRat) {
+	diff := newVal.sub(s.val[nb])
+	if diff.r.Sign() == 0 && diff.d.Sign() == 0 {
+		return
+	}
+	s.val[nb] = newVal.clone()
+	for rIdx := range s.colRows[nb] {
+		row := s.rows[rIdx]
+		a := row.coeffs[nb]
+		s.val[row.basicVar] = s.val[row.basicVar].add(diff.mulRat(a))
+	}
+}
+
+
+func (s *noeVsmt_LRASolver) pivot(rIdx, nb int) {
+	row := s.rows[rIdx]
+	oldBasic := row.basicVar
+	aPivot := new(noestd_big.Rat).Set(row.coeffs[nb])
+
+	delete(row.coeffs, nb)
+	delete(s.colRows[nb], rIdx)
+
+	invP := new(noestd_big.Rat).Inv(aPivot)
+	newCoeffs := make(map[int]*noestd_big.Rat, len(row.coeffs)+1)
+	newCoeffs[oldBasic] = invP
+	for k, ak := range row.coeffs {
+		neg := new(noestd_big.Rat).Mul(ak, invP)
+		neg.Neg(neg)
+		newCoeffs[k] = neg
+	}
+	row.basicVar = nb
+	row.coeffs = newCoeffs
+
+	s.basicRow[oldBasic] = -1
+	s.basicRow[nb] = rIdx
+	s.colRows[oldBasic][rIdx] = true
+
+	var otherRows []int
+	for r2 := range s.colRows[nb] {
+		otherRows = append(otherRows, r2)
+	}
+	for _, r2 := range otherRows {
+		row2 := s.rows[r2]
+		coeff := row2.coeffs[nb]
+		delete(row2.coeffs, nb)
+		delete(s.colRows[nb], r2)
+		for k, ak := range newCoeffs {
+			add := new(noestd_big.Rat).Mul(coeff, ak)
+			if cur, ok := row2.coeffs[k]; ok {
+				cur.Add(cur, add)
+				if cur.Sign() == 0 {
+					delete(row2.coeffs, k)
+					delete(s.colRows[k], r2)
+				}
+			} else if add.Sign() != 0 {
+				row2.coeffs[k] = add
+				s.colRows[k][r2] = true
+			}
+		}
+	}
+}
+
+
+func (s *noeVsmt_LRASolver) pivotAndUpdate(rIdx, nb int, target noeVsmt_infRat) {
+	bVar := s.rows[rIdx].basicVar
+	aPivot := new(noestd_big.Rat).Set(s.rows[rIdx].coeffs[nb])
+	theta := target.sub(s.val[bVar]).mulRat(new(noestd_big.Rat).Inv(aPivot))
+	s.val[bVar] = target.clone()
+	s.val[nb] = s.val[nb].add(theta)
+	s.pivot(rIdx, nb)
+
+	for r2 := range s.colRows[bVar] {
+		if r2 == rIdx {
+			continue
+		}
+		row2 := s.rows[r2]
+
+		nv := noeVsmt_zeroInf()
+		for k, ak := range row2.coeffs {
+			nv = nv.add(s.val[k].mulRat(ak))
+		}
+		s.val[row2.basicVar] = nv
+	}
+}
+
+
+func (s *noeVsmt_LRASolver) Check() ([]int32, *noeVsmt_FarkasCert) {
+	confl, cert, err := s.CheckWithErr()
+	if err != nil {
+		panic(err)
+	}
+	return confl, cert
+}
+
+
+func (s *noeVsmt_LRASolver) CheckWithErr() ([]int32, *noeVsmt_FarkasCert, error) {
+	s.lastErr = nil
+	if s.trivialConflLvl >= 0 {
+		return noestd_slices.Clone(s.trivialConfl), s.trivialCert, nil
+	}
+
+	maxPivots := s.maxPivots
+	if maxPivots <= 0 {
+		maxPivots = 100000
+	}
+	for iter := 0; iter < maxPivots; iter++ {
+
+		bestVar := -1
+		bestRow := -1
+		violateLo := false
+		for v := 0; v < len(s.varNames); v++ {
+			rIdx := s.basicRow[v]
+			if rIdx < 0 {
+				continue
+			}
+			if lo := s.lo[v]; lo != nil && s.val[v].cmp(lo.val) < 0 {
+				bestVar = v
+				bestRow = rIdx
+				violateLo = true
+				break
+			}
+			if hi := s.hi[v]; hi != nil && s.val[v].cmp(hi.val) > 0 {
+				bestVar = v
+				bestRow = rIdx
+				violateLo = false
+				break
+			}
+		}
+		if bestVar < 0 {
+			return nil, nil, nil
+		}
+
+		row := s.rows[bestRow]
+
+		nbs := make([]int, 0, len(row.coeffs))
+		for nb := range row.coeffs {
+			nbs = append(nbs, nb)
+		}
+		noestd_sort.Ints(nbs)
+
+		if violateLo {
+			target := s.lo[bestVar].val
+			chosen := -1
+			for _, nb := range nbs {
+				a := row.coeffs[nb]
+				if a.Sign() > 0 && (s.hi[nb] == nil || s.val[nb].cmp(s.hi[nb].val) < 0) {
+					chosen = nb
+					break
+				}
+				if a.Sign() < 0 && (s.lo[nb] == nil || s.val[nb].cmp(s.lo[nb].val) > 0) {
+					chosen = nb
+					break
+				}
+			}
+			if chosen < 0 {
+
+				terms := make([]noeVsmt_weightedBound, 0, len(nbs)+1)
+				terms = append(terms, noeVsmt_weightedBound{b: s.lo[bestVar], mult: noestd_big.NewRat(1, 1)})
+				for _, nb := range nbs {
+					a := row.coeffs[nb]
+					if a.Sign() > 0 {
+						terms = append(terms, noeVsmt_weightedBound{b: s.hi[nb], mult: new(noestd_big.Rat).Set(a)})
+					} else {
+						terms = append(terms, noeVsmt_weightedBound{b: s.lo[nb], mult: new(noestd_big.Rat).Neg(a)})
+					}
+				}
+				cert := s.buildFarkas(terms)
+				return noeVsmt_farkasConflictClause(cert), cert, nil
+			}
+			s.pivotAndUpdate(bestRow, chosen, target)
+		} else {
+			target := s.hi[bestVar].val
+			chosen := -1
+			for _, nb := range nbs {
+				a := row.coeffs[nb]
+				if a.Sign() < 0 && (s.hi[nb] == nil || s.val[nb].cmp(s.hi[nb].val) < 0) {
+					chosen = nb
+					break
+				}
+				if a.Sign() > 0 && (s.lo[nb] == nil || s.val[nb].cmp(s.lo[nb].val) > 0) {
+					chosen = nb
+					break
+				}
+			}
+			if chosen < 0 {
+
+				terms := make([]noeVsmt_weightedBound, 0, len(nbs)+1)
+				terms = append(terms, noeVsmt_weightedBound{b: s.hi[bestVar], mult: noestd_big.NewRat(1, 1)})
+				for _, nb := range nbs {
+					a := row.coeffs[nb]
+					if a.Sign() < 0 {
+						terms = append(terms, noeVsmt_weightedBound{b: s.hi[nb], mult: new(noestd_big.Rat).Neg(a)})
+					} else {
+						terms = append(terms, noeVsmt_weightedBound{b: s.lo[nb], mult: new(noestd_big.Rat).Set(a)})
+					}
+				}
+				cert := s.buildFarkas(terms)
+				return noeVsmt_farkasConflictClause(cert), cert, nil
+			}
+			s.pivotAndUpdate(bestRow, chosen, target)
+		}
+	}
+	s.lastErr = noeVsmt_ErrPivotBudgetExhausted
+	return nil, nil, noeVsmt_ErrPivotBudgetExhausted
+}
+
+
+type noeVsmt_weightedBound struct {
+	b    *noeVsmt_boundRec
+	mult *noestd_big.Rat
+}
+
+
+func (s *noeVsmt_LRASolver) buildFarkas(terms []noeVsmt_weightedBound) *noeVsmt_FarkasCert {
+	rows := make([]noeVsmt_FarkasRow, 0, len(terms))
+	sumRHS := new(noestd_big.Rat)
+	anyStrict := false
+
+	type keyT struct {
+		lit    int32
+		strict bool
+		rhs    string
+		coeffs string
+	}
+	mergedIdx := make(map[keyT]int)
+	mergedW := make([]*noestd_big.Rat, 0, len(terms))
+
+	for _, t := range terms {
+		if t.b == nil || t.mult == nil || t.mult.Sign() <= 0 {
+			continue
+		}
+		w := new(noestd_big.Rat).Mul(t.mult, t.b.scale)
+		if w.Sign() <= 0 {
+			continue
+		}
+		key := keyT{
+			lit:    t.b.lit,
+			strict: t.b.strict,
+			rhs:    t.b.normRHS.RatString(),
+			coeffs: noeVsmt_canonicalExprKey(t.b.normCoeffs),
+		}
+		if idx, ok := mergedIdx[key]; ok {
+			mergedW[idx].Add(mergedW[idx], w)
+			continue
+		}
+		cMap := make(map[string]string, len(t.b.normCoeffs))
+		for k, v := range t.b.normCoeffs {
+			cMap[k] = v.RatString()
+		}
+		mergedIdx[key] = len(rows)
+		mergedW = append(mergedW, w)
+		rows = append(rows, noeVsmt_FarkasRow{
+			Lit:    t.b.lit,
+			Coeffs: cMap,
+			RHS:    t.b.normRHS.RatString(),
+			Strict: t.b.strict,
+		})
+	}
+
+	for i := range rows {
+		rows[i].Weight = mergedW[i].RatString()
+		rhs, _ := new(noestd_big.Rat).SetString(rows[i].RHS)
+		sumRHS.Add(sumRHS, new(noestd_big.Rat).Mul(mergedW[i], rhs))
+		if rows[i].Strict {
+			anyStrict = true
+		}
+	}
+
+	cert := &noeVsmt_FarkasCert{
+		Rows:   rows,
+		SumRHS: sumRHS.RatString(),
+		Strict: anyStrict,
+	}
+	if err := noeVsmt_VerifyFarkas(cert); err != nil {
+		panic(noestd_fmt.Sprintf("smt: internal Farkas verification failure: %v", err))
+	}
+	return cert
+}
+
+
+func noeVsmt_farkasConflictClause(cert *noeVsmt_FarkasCert) []int32 {
+	seen := make(map[int32]bool, len(cert.Rows))
+	out := make([]int32, 0, len(cert.Rows))
+	for _, r := range cert.Rows {
+		if r.Lit < 0 {
+			continue
+		}
+		neg := r.Lit ^ 1
+		if !seen[neg] {
+			seen[neg] = true
+			out = append(out, neg)
+		}
+	}
+	return out
+}
+
+
+func noeVsmt_VerifyFarkas(cert *noeVsmt_FarkasCert) error {
+	if cert == nil || len(cert.Rows) == 0 {
+		return noestd_fmt.Errorf("farkas: empty certificate")
+	}
+	colSum := make(map[string]*noestd_big.Rat)
+	rhsSum := new(noestd_big.Rat)
+	anyStrict := false
+
+	for i, r := range cert.Rows {
+		w, ok := new(noestd_big.Rat).SetString(r.Weight)
+		if !ok || w.Sign() <= 0 {
+			return noestd_fmt.Errorf("farkas: row %d invalid non-positive weight %q", i, r.Weight)
+		}
+		rhs, ok := new(noestd_big.Rat).SetString(r.RHS)
+		if !ok {
+			return noestd_fmt.Errorf("farkas: row %d invalid rhs %q", i, r.RHS)
+		}
+		for v, cs := range r.Coeffs {
+			c, ok := new(noestd_big.Rat).SetString(cs)
+			if !ok {
+				return noestd_fmt.Errorf("farkas: row %d var %s invalid coeff %q", i, v, cs)
+			}
+			if cur, exists := colSum[v]; exists {
+				cur.Add(cur, new(noestd_big.Rat).Mul(w, c))
+			} else {
+				colSum[v] = new(noestd_big.Rat).Mul(w, c)
+			}
+		}
+		rhsSum.Add(rhsSum, new(noestd_big.Rat).Mul(w, rhs))
+		if r.Strict {
+			anyStrict = true
+		}
+	}
+	for v, s := range colSum {
+		if s.Sign() != 0 {
+			return noestd_fmt.Errorf("farkas: non-zero combined coefficient %s for var %s", s.RatString(), v)
+		}
+	}
+	if rhsSum.Sign() > 0 || (rhsSum.Sign() == 0 && !anyStrict) {
+		return noestd_fmt.Errorf("farkas: combined rhs %s is not contradictory (strict=%v)", rhsSum.RatString(), anyStrict)
+	}
+	if cert.SumRHS != "" {
+		declared, ok := new(noestd_big.Rat).SetString(cert.SumRHS)
+		if !ok || declared.Cmp(rhsSum) != 0 {
+			return noestd_fmt.Errorf("farkas: declared sum_rhs %q does not match %s", cert.SumRHS, rhsSum.RatString())
+		}
+	}
+	return nil
+}
+
+
+func (s *noeVsmt_LRASolver) Model() map[string]*noestd_big.Rat {
+
+	delta := noestd_big.NewRat(1, 1)
+	hasPos := false
+	tighten := func(cand *noestd_big.Rat) {
+		if cand.Sign() <= 0 {
+			return
+		}
+		if !hasPos || cand.Cmp(delta) < 0 {
+			delta.Set(cand)
+			hasPos = true
+		}
+	}
+
+	for v := 0; v < len(s.varNames); v++ {
+		if lo := s.lo[v]; lo != nil {
+			dr := new(noestd_big.Rat).Sub(s.val[v].r, lo.val.r)
+			dd := new(noestd_big.Rat).Sub(lo.val.d, s.val[v].d)
+			if dr.Sign() > 0 && dd.Sign() > 0 {
+				tighten(new(noestd_big.Rat).Quo(dr, dd))
+			}
+		}
+		if hi := s.hi[v]; hi != nil {
+			dr := new(noestd_big.Rat).Sub(hi.val.r, s.val[v].r)
+			dd := new(noestd_big.Rat).Sub(s.val[v].d, hi.val.d)
+			if dr.Sign() > 0 && dd.Sign() > 0 {
+				tighten(new(noestd_big.Rat).Quo(dr, dd))
+			}
+		}
+	}
+	if hasPos {
+
+		delta.Mul(delta, noestd_big.NewRat(1, 2))
+	}
+
+	env := make(map[string]*noestd_big.Rat, s.numOrig)
+	for i, name := range s.varNames {
+		if s.isSlack[i] {
+			continue
+		}
+		val := new(noestd_big.Rat).Set(s.val[i].r)
+		if s.val[i].d.Sign() != 0 {
+			val.Add(val, new(noestd_big.Rat).Mul(delta, s.val[i].d))
+		}
+		env[name] = val
+	}
+	return env
+}
+
+
+type noeVsmt_atomKind uint8
+
+
+const (
+	noeVsmt_atomEUFEq noeVsmt_atomKind = iota + 1
+	noeVsmt_atomEUFNeq
+	noeVsmt_atomArith
+)
+
+
+type noeVsmt_atomBinding struct {
+	kind  noeVsmt_atomKind
+	u, v  noeVsmt_TermID
+	arith noeVsmt_LinearConstraint
+}
+
+
+type noeVsmt_Solver struct {
+	EUF    *noeVsmt_EUFSolver
+	Arrays *noeVsmt_ArrayHelper
+
+	numVars int
+	clauses []noeVsat_rup_Clause
+
+	atoms      map[int32]noeVsmt_atomBinding
+	boolNames  map[string]int32
+	eufAtomKey map[string]int32
+	ariAtomKey map[string]int32
+
+	intVars  map[string]bool
+	termExpr map[noeVsmt_TermID]noeVsmt_LinearExpr
+
+	axiomLemmas []noeVsmt_TLemma
+
+	MaxConflicts int64
+	MaxDecisions int64
+	LIAConfig    noeVsmt_LIAConfig
+}
+
+
+func noeVsmt_NewSolver() *noeVsmt_Solver {
+	euf := noeVsmt_NewEUFSolver()
+	return &noeVsmt_Solver{
+		EUF:        euf,
+		Arrays:     noeVsmt_NewArrayHelper(euf),
+		atoms:      make(map[int32]noeVsmt_atomBinding),
+		boolNames:  make(map[string]int32),
+		eufAtomKey: make(map[string]int32),
+		ariAtomKey: make(map[string]int32),
+		intVars:    make(map[string]bool),
+		termExpr:   make(map[noeVsmt_TermID]noeVsmt_LinearExpr),
+	}
+}
+
+
+func (s *noeVsmt_Solver) NewBoolVar() int32 {
+	v := s.numVars
+	s.numVars++
+	return noeVsat_rup_Lit(v, false)
+}
+
+
+func (s *noeVsmt_Solver) BoolVar(name string) int32 {
+	if l, ok := s.boolNames[name]; ok {
+		return l
+	}
+	l := s.NewBoolVar()
+	s.boolNames[name] = l
+	return l
+}
+
+
+func (s *noeVsmt_Solver) AddClause(lits ...int32) {
+	s.clauses = append(s.clauses, noeVsat_rup_Clause(noestd_slices.Clone(lits)))
+}
+
+
+func (s *noeVsmt_Solver) DeclareInt(name string) {
+	s.intVars[name] = true
+}
+
+
+func (s *noeVsmt_Solver) Term(sym string, args ...noeVsmt_TermID) noeVsmt_TermID {
+	return s.EUF.Intern(sym, args...)
+}
+
+
+func (s *noeVsmt_Solver) BindTermExpr(t noeVsmt_TermID, expr noeVsmt_LinearExpr) {
+	s.termExpr[t] = expr.Clone()
+}
+
+
+func (s *noeVsmt_Solver) SelectTerm(arr, idx noeVsmt_TermID, idxExpr noeVsmt_LinearExpr) (noeVsmt_TermID, string) {
+	sel := s.Arrays.Select(arr, idx)
+	s.BindTermExpr(idx, idxExpr)
+	name := noestd_fmt.Sprintf("__sel_%d", sel)
+	if _, ok := s.termExpr[sel]; !ok {
+		s.termExpr[sel] = noeVsmt_LinearExpr{name: noestd_big.NewRat(1, 1)}
+	} else {
+		for k := range s.termExpr[sel] {
+			name = k
+			break
+		}
+	}
+	return sel, name
+}
+
+
+func (s *noeVsmt_Solver) AssertSorted(arr noeVsmt_TermID) {
+	s.Arrays.MarkSorted(arr)
+}
+
+
+func (s *noeVsmt_Solver) Eq(u, v noeVsmt_TermID) int32 {
+	if u > v {
+		u, v = v, u
+	}
+	key := noestd_fmt.Sprintf("%d=%d", u, v)
+	if l, ok := s.eufAtomKey[key]; ok {
+		return l
+	}
+	l := s.NewBoolVar()
+	s.eufAtomKey[key] = l
+	s.atoms[l] = noeVsmt_atomBinding{kind: noeVsmt_atomEUFEq, u: u, v: v}
+	s.atoms[l^1] = noeVsmt_atomBinding{kind: noeVsmt_atomEUFNeq, u: u, v: v}
+	return l
+}
+
+
+func (s *noeVsmt_Solver) Neq(u, v noeVsmt_TermID) int32 {
+	return s.Eq(u, v) ^ 1
+}
+
+
+func (s *noeVsmt_Solver) Arith(c noeVsmt_LinearConstraint) int32 {
+	rhs := new(noestd_big.Rat)
+	if c.RHS != nil {
+		rhs.Set(c.RHS)
+	}
+	norm := noeVsmt_LinearConstraint{
+		Coeffs: c.Coeffs.Clone(),
+		Op:     c.Op,
+		RHS:    rhs,
+	}
+	if norm.Op == noeVsmt_OpEQ {
+		key := "==" + noeVsmt_canonicalExprKey(norm.Coeffs) + ":" + norm.RHS.RatString()
+		if l, ok := s.ariAtomKey[key]; ok {
+			return l
+		}
+		le := s.Arith(noeVsmt_LinearConstraint{Coeffs: norm.Coeffs, Op: noeVsmt_OpLE, RHS: norm.RHS})
+		ge := s.Arith(noeVsmt_LinearConstraint{Coeffs: norm.Coeffs, Op: noeVsmt_OpGE, RHS: norm.RHS})
+		eq := s.NewBoolVar()
+		s.ariAtomKey[key] = eq
+		s.AddClause(eq^1, le)
+		s.AddClause(eq^1, ge)
+		s.AddClause(eq, le^1, ge^1)
+		return eq
+	}
+
+	key := norm.Op.String() + ":" + noeVsmt_canonicalExprKey(norm.Coeffs) + ":" + norm.RHS.RatString()
+	if l, ok := s.ariAtomKey[key]; ok {
+		return l
+	}
+	l := s.NewBoolVar()
+	s.ariAtomKey[key] = l
+	s.atoms[l] = noeVsmt_atomBinding{kind: noeVsmt_atomArith, arith: norm}
+	s.atoms[l^1] = noeVsmt_atomBinding{
+		kind: noeVsmt_atomArith,
+		arith: noeVsmt_LinearConstraint{
+			Coeffs: norm.Coeffs.Clone(),
+			Op:     norm.Op.Negate(),
+			RHS:    new(noestd_big.Rat).Set(norm.RHS),
+		},
+	}
+	return l
+}
+
+
+func (s *noeVsmt_Solver) AssertEq(u, v noeVsmt_TermID) {
+	s.AddClause(s.Eq(u, v))
+}
+
+
+func (s *noeVsmt_Solver) AssertNeq(u, v noeVsmt_TermID) {
+	s.AddClause(s.Neq(u, v))
+}
+
+
+func (s *noeVsmt_Solver) AssertArith(c noeVsmt_LinearConstraint) {
+	s.AddClause(s.Arith(c))
+}
+
+
+func (s *noeVsmt_Solver) recordAxiomLemma(kind string, clause []int32, note string) {
+	s.axiomLemmas = append(s.axiomLemmas, noeVsmt_TLemma{
+		Kind:   kind,
+		Clause: noeVsat_rup_Clause(noestd_slices.Clone(clause)),
+		Note:   note,
+	})
+}
+
+
+type noeVsmt_activeArithEntry struct {
+	lit int32
+	c   noeVsmt_LinearConstraint
+}
+
+
+type noeVsmt_cdclTheory struct {
+	s          *noeVsmt_Solver
+	lra        *noeVsmt_LRASolver
+	lemmas     []noeVsmt_TLemma
+	lastRatEnv map[string]*noestd_big.Rat
+	lastBBTree *noeVsmt_BBProofNode
+	hitUnknown bool
+
+	arithTrail  []noeVsmt_activeArithEntry
+	arithFrames []int
+
+	emitted map[string]bool
+	cuts    int
+	bbNodes int
+}
+
+
+func noeVsmt_newCDCLTheory(s *noeVsmt_Solver) *noeVsmt_cdclTheory {
+	return &noeVsmt_cdclTheory{
+		s:       s,
+		lra:     noeVsmt_NewLRASolver(),
+		emitted: make(map[string]bool),
+	}
+}
+
+
+func noeVsmt_clauseKey(c []int32) string {
+	cp := noestd_slices.Clone(c)
+	noestd_sort.Slice(cp, func(i, j int) bool { return cp[i] < cp[j] })
+	return noestd_fmt.Sprint(cp)
+}
+
+
+func (t *noeVsmt_cdclTheory) recordLemma(lem noeVsmt_TLemma) {
+	k := noeVsmt_clauseKey(lem.Clause)
+	if !t.emitted[k] {
+		t.emitted[k] = true
+		t.lemmas = append(t.lemmas, lem)
+	}
+}
+
+
+func (t *noeVsmt_cdclTheory) Push() {
+	t.s.EUF.Push()
+	t.lra.Push()
+	t.arithFrames = append(t.arithFrames, len(t.arithTrail))
+}
+
+
+func (t *noeVsmt_cdclTheory) Pop(level int) {
+	t.s.EUF.Pop(level)
+	t.lra.Pop(level)
+	if level < 0 {
+		level = 0
+	}
+	if level < len(t.arithFrames) {
+		mark := t.arithFrames[level]
+		t.arithFrames = t.arithFrames[:level]
+		t.arithTrail = t.arithTrail[:mark]
+	}
+}
+
+
+func (t *noeVsmt_cdclTheory) Assert(lit int32) (confl, prop []int32) {
+	b, ok := t.s.atoms[lit]
+	if !ok {
+		return nil, nil
+	}
+	switch b.kind {
+	case noeVsmt_atomEUFEq:
+		c, cert := t.s.EUF.AssertEq(b.u, b.v, lit)
+		if len(c) > 0 {
+			t.recordLemma(noeVsmt_TLemma{Kind: "euf", Clause: noeVsat_rup_Clause(noestd_slices.Clone(c)), EUF: cert})
+			return c, nil
+		}
+	case noeVsmt_atomEUFNeq:
+		c, cert := t.s.EUF.AssertNeq(b.u, b.v, lit)
+		if len(c) > 0 {
+			t.recordLemma(noeVsmt_TLemma{Kind: "euf", Clause: noeVsat_rup_Clause(noestd_slices.Clone(c)), EUF: cert})
+			return c, nil
+		}
+	case noeVsmt_atomArith:
+		t.arithTrail = append(t.arithTrail, noeVsmt_activeArithEntry{lit: lit, c: b.arith})
+		c, cert := t.lra.Assert(b.arith, lit)
+		if len(c) > 0 {
+			t.recordLemma(noeVsmt_TLemma{Kind: "farkas", Clause: noeVsat_rup_Clause(noestd_slices.Clone(c)), Farkas: cert})
+			return c, nil
+		}
+	}
+	return nil, nil
+}
+
+
+func (t *noeVsmt_cdclTheory) Check() (confl []int32) {
+
+	if c, cert := t.s.EUF.Check(); len(c) > 0 {
+		t.recordLemma(noeVsmt_TLemma{Kind: "euf", Clause: noeVsat_rup_Clause(noestd_slices.Clone(c)), EUF: cert})
+		return c
+	}
+
+	c, cert, err := t.lra.CheckWithErr()
+	if err != nil {
+		t.hitUnknown = true
+		return nil
+	}
+	if len(c) > 0 {
+		t.recordLemma(noeVsmt_TLemma{Kind: "farkas", Clause: noeVsat_rup_Clause(noestd_slices.Clone(c)), Farkas: cert})
+		return c
+	}
+
+	model := t.lra.Model()
+
+	if len(t.s.intVars) == 0 {
+		t.lastRatEnv = model
+		return nil
+	}
+
+	allInt := true
+	for name, isInt := range t.s.intVars {
+		if !isInt {
+			continue
+		}
+		if v, ok := model[name]; ok && !v.IsInt() {
+			allInt = false
+			break
+		}
+	}
+	if allInt {
+		t.lastRatEnv = model
+		return nil
+	}
+
+	cs := make([]noeVsmt_LinearConstraint, len(t.arithTrail))
+	lits := make([]int32, len(t.arithTrail))
+	for i, e := range t.arithTrail {
+		cs[i] = e.c
+		lits[i] = e.lit
+	}
+	liaRes := noeVsmt_SolveLIA(cs, lits, t.s.intVars, t.s.LIAConfig)
+	t.cuts += liaRes.Cuts
+	t.bbNodes += liaRes.Nodes
+
+	switch liaRes.Status {
+	case noeVsmt_SAT:
+		t.lastRatEnv = liaRes.Model
+		return nil
+	case noeVsmt_UNSAT:
+		clause := make([]int32, 0, len(liaRes.Core))
+		for _, lit := range liaRes.Core {
+			clause = append(clause, lit^1)
+		}
+		kind := "bb_split"
+		var cgCut *noeVsmt_CGCutCert
+		if liaRes.Proof != nil && liaRes.Proof.Kind == "cg_cut" {
+			kind = "cg_cut"
+			cgCut = liaRes.Proof.Cut
+		}
+		t.lastBBTree = liaRes.Proof
+		t.recordLemma(noeVsmt_TLemma{
+			Kind:    kind,
+			Clause:  noeVsat_rup_Clause(noestd_slices.Clone(clause)),
+			BBSplit: liaRes.Proof,
+			CGCut:   cgCut,
+		})
+		return clause
+	default:
+		t.hitUnknown = true
+		return nil
+	}
+}
+
+
+func (s *noeVsmt_Solver) Solve(emitProof bool) noeVsmt_Result {
+
+	origCount := len(s.clauses)
+	origCNF := make([]noeVsat_rup_Clause, origCount)
+	for i := 0; i < origCount; i++ {
+		origCNF[i] = noestd_slices.Clone(s.clauses[i])
+	}
+
+	s.axiomLemmas = nil
+	s.Arrays.InstantiateROWAxioms(s)
+	s.Arrays.InstantiateSortedAxioms(s)
+
+	cnf := noeVsat_CNF{
+		NumVars: s.numVars,
+		Clauses: s.clauses,
+	}
+
+	th := noeVsmt_newCDCLTheory(s)
+	satRes := noeVsat_SolveWithTheory(cnf, th, emitProof, s.MaxConflicts, s.MaxDecisions)
+
+	s.clauses = origCNF
+
+	lemmas := make([]noeVsmt_TLemma, 0, len(s.axiomLemmas)+len(th.lemmas))
+	lemmas = append(lemmas, s.axiomLemmas...)
+	lemmas = append(lemmas, th.lemmas...)
+
+	intNames := make([]string, 0, len(s.intVars))
+	for name, isInt := range s.intVars {
+		if isInt {
+			intNames = append(intNames, name)
+		}
+	}
+	noestd_sort.Strings(intNames)
+
+	if satRes.Status == "SAT" && th.hitUnknown {
+		return noeVsmt_Result{
+			Status:  noeVsmt_UNKNOWN,
+			NumVars: s.numVars,
+			OrigCNF: origCNF,
+			Lemmas:  lemmas,
+			IntVars: intNames,
+			Stats: noeVsmt_Stats{
+				Decisions:  satRes.Decisions,
+				Conflicts:  satRes.Conflicts,
+				Propagates: satRes.Propagates,
+				Lemmas:     len(lemmas),
+				BBNodes:    th.bbNodes,
+				Cuts:       th.cuts,
+			},
+		}
+	}
+
+	switch satRes.Status {
+	case "SAT":
+		ratEnvStr := make(map[string]string, len(th.lastRatEnv))
+		for k, v := range th.lastRatEnv {
+			ratEnvStr[k] = v.RatString()
+		}
+		return noeVsmt_Result{
+			Status:     noeVsmt_SAT,
+			BoolModel:  satRes.Model,
+			RatEnv:     th.lastRatEnv,
+			RatEnvStr:  ratEnvStr,
+			IntVars:    intNames,
+			EUFClasses: s.EUF.ClassesStr(),
+			Lemmas:     lemmas,
+			NumVars:    len(satRes.Model),
+			OrigCNF:    origCNF,
+			Stats: noeVsmt_Stats{
+				Decisions:  satRes.Decisions,
+				Conflicts:  satRes.Conflicts,
+				Propagates: satRes.Propagates,
+				Lemmas:     len(lemmas),
+				BBNodes:    th.bbNodes,
+				Cuts:       th.cuts,
+			},
+		}
+	case "UNSAT":
+		return noeVsmt_Result{
+			Status:   noeVsmt_UNSAT,
+			IntVars:  intNames,
+			Lemmas:   lemmas,
+			RUPTrace: satRes.RUPTrace,
+			NumVars:  s.numVars,
+			OrigCNF:  origCNF,
+			BBTree:   th.lastBBTree,
+			Stats: noeVsmt_Stats{
+				Decisions:  satRes.Decisions,
+				Conflicts:  satRes.Conflicts,
+				Propagates: satRes.Propagates,
+				Lemmas:     len(lemmas),
+				BBNodes:    th.bbNodes,
+				Cuts:       th.cuts,
+			},
+		}
+	default:
+		return noeVsmt_Result{
+			Status:  noeVsmt_UNKNOWN,
+			IntVars: intNames,
+			Lemmas:  lemmas,
+			NumVars: s.numVars,
+			OrigCNF: origCNF,
+			Stats: noeVsmt_Stats{
+				Decisions:  satRes.Decisions,
+				Conflicts:  satRes.Conflicts,
+				Propagates: satRes.Propagates,
+				Lemmas:     len(lemmas),
+				BBNodes:    th.bbNodes,
+				Cuts:       th.cuts,
+			},
+		}
+	}
+}
+

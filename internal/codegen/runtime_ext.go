@@ -25,7 +25,12 @@ func emitDomainRuntime(body string) string {
 		b.WriteString(runtimeHOFSource)
 	}
 	if has("noeNewMap", "noeMapVal", "noeSolveCNF", "noeSimulate") {
-		b.WriteString(runtimeMapSource)
+		if usesExtendedRuntime(body) || usesDomainExtendedBig(body) {
+			// maps holding exact values (Rat, Complex, ...) print them through the extended repr
+			b.WriteString(strings.ReplaceAll(runtimeMapSource, "noeRepr(e.", "noeReprX(e."))
+		} else {
+			b.WriteString(runtimeMapSource)
+		}
 	}
 	if has("noeIlog2(") {
 		b.WriteString(runtimeIlog2Source)

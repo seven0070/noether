@@ -1,0 +1,554 @@
+//noe:import noestd_fmt fmt
+//noe:import noestd_big math/big
+//noe:import noestd_sort sort
+//noe:import noestd_strings strings
+//noe:deps bmc diag kernel num sat sat_rup smt
+
+func noeVeval_formatSmtConstraint(lc noeVsmt_LinearConstraint) string {
+	var names []string
+	for k, v := range lc.Coeffs {
+		if v != nil && v.Sign() != 0 {
+			names = append(names, k)
+		}
+	}
+	noestd_sort.Strings(names)
+	var terms []string
+	for _, k := range names {
+		c := lc.Coeffs[k]
+		terms = append(terms, noestd_fmt.Sprintf("(%s)*%s", c.RatString(), k))
+	}
+	lhs := "0"
+	if len(terms) > 0 {
+		lhs = noestd_strings.Join(terms, " + ")
+	}
+	rhs := "0"
+	if lc.RHS != nil {
+		rhs = lc.RHS.RatString()
+	}
+	return noestd_fmt.Sprintf("%s %s %s", lhs, lc.Op.String(), rhs)
+}
+
+
+func noeVeval_collectVarsFromFarkas(fc *noeVsmt_FarkasCert, set map[string]bool) {
+	if fc == nil {
+		return
+	}
+	for _, row := range fc.Rows {
+		for k := range row.Coeffs {
+			set[k] = true
+		}
+	}
+}
+
+
+func noeVeval_collectVarsFromBB(node *noeVsmt_BBProofNode, set map[string]bool) {
+	if node == nil {
+		return
+	}
+	if node.Var != "" {
+		set[node.Var] = true
+	}
+	noeVeval_collectVarsFromFarkas(node.Farkas, set)
+	if node.Cut != nil {
+		for _, row := range node.Cut.Rows {
+			for k := range row.Coeffs {
+				set[k] = true
+			}
+		}
+		for k := range node.Cut.Coeffs {
+			set[k] = true
+		}
+	}
+	noeVeval_collectVarsFromBB(node.Left, set)
+	noeVeval_collectVarsFromBB(node.Right, set)
+}
+
+
+func noeVeval_alignRowLit(lit int32, clauseSet map[int32]bool) int32 {
+	if clauseSet[lit] {
+		return lit
+	}
+	if clauseSet[lit^1] {
+		return lit ^ 1
+	}
+	return lit
+}
+
+
+func noeVeval_convertFarkasToKernel(fc *noeVsmt_FarkasCert, vars []string, clauseSet map[int32]bool) (*noeVkernel_LinArithEvidence, []int32, bool) {
+	if fc == nil || len(fc.Rows) == 0 || len(vars) == 0 {
+		return nil, nil, false
+	}
+	A := make([][]string, len(fc.Rows))
+	B := make([]string, len(fc.Rows))
+	strict := make([]bool, len(fc.Rows))
+	Y := make([]string, len(fc.Rows))
+	rowLits := make([]int32, len(fc.Rows))
+	for i, row := range fc.Rows {
+		ar := make([]string, len(vars))
+		for j, v := range vars {
+			if cs, ok := row.Coeffs[v]; ok && cs != "" {
+				ar[j] = cs
+			} else {
+				ar[j] = "0"
+			}
+		}
+		A[i] = ar
+		B[i] = row.RHS
+		strict[i] = row.Strict
+		Y[i] = row.Weight
+		rowLits[i] = noeVeval_alignRowLit(row.Lit, clauseSet)
+	}
+	return &noeVkernel_LinArithEvidence{
+		A:       A,
+		B:       B,
+		Strict:  strict,
+		FarkasY: Y,
+	}, rowLits, true
+}
+
+
+func noeVeval_matchSyntheticRowLits(fc *noeVsmt_FarkasCert, lits []int32, fClauseSet map[int32]bool, outAtoms []noeVkernel_SmtAtom) {
+	if fc == nil {
+		return
+	}
+	for i, row := range fc.Rows {
+		if i >= len(lits) || fClauseSet[lits[i]] {
+			continue
+		}
+
+		rc := make(map[string]*noestd_big.Rat, len(row.Coeffs))
+		for k, cs := range row.Coeffs {
+			if r, rok := new(noestd_big.Rat).SetString(cs); rok {
+				rc[k] = r
+			}
+		}
+		rr, _ := new(noestd_big.Rat).SetString(row.RHS)
+		op := noeVsmt_OpLE
+		if row.Strict {
+			op = noeVsmt_OpLT
+		}
+		wantExpr := noeVeval_formatSmtConstraint(noeVsmt_LinearConstraint{Coeffs: rc, Op: op, RHS: rr})
+		for _, a := range outAtoms {
+			negLit := noeVsat_rup_Lit(a.Var, true)
+			if a.Expr == wantExpr && fClauseSet[negLit] {
+				lits[i] = negLit
+				break
+			}
+		}
+	}
+}
+
+
+func noeVeval_convertBBNodeToKernel(node *noeVsmt_BBProofNode, vars []string, clauseSet map[int32]bool) (*noeVkernel_BBSplitNode, bool) {
+	return noeVeval_convertBBNodeToKernelWithAtoms(node, vars, clauseSet, nil)
+}
+
+
+func noeVeval_convertBBNodeToKernelWithAtoms(node *noeVsmt_BBProofNode, vars []string, clauseSet map[int32]bool, outAtoms []noeVkernel_SmtAtom) (*noeVkernel_BBSplitNode, bool) {
+	if node == nil {
+		return nil, false
+	}
+	switch node.Kind {
+	case "farkas":
+		fk, lits, ok := noeVeval_convertFarkasToKernel(node.Farkas, vars, clauseSet)
+		if !ok {
+			return nil, false
+		}
+		if len(outAtoms) > 0 {
+			noeVeval_matchSyntheticRowLits(node.Farkas, lits, clauseSet, outAtoms)
+		}
+		return &noeVkernel_BBSplitNode{Farkas: fk, RowLits: lits}, true
+	case "split":
+		l, lok := noeVeval_convertBBNodeToKernelWithAtoms(node.Left, vars, clauseSet, outAtoms)
+		r, rok := noeVeval_convertBBNodeToKernelWithAtoms(node.Right, vars, clauseSet, outAtoms)
+		if !lok || !rok {
+			return nil, false
+		}
+		return &noeVkernel_BBSplitNode{
+			Var:   node.Var,
+			Floor: node.Floor,
+			Left:  l,
+			Right: r,
+		}, true
+	default:
+		return nil, false
+	}
+}
+
+
+func noeVeval_convertCGCutToKernel(cg *noeVsmt_CGCutCert, vars, intVars []string, clauseSet map[int32]bool) (*noeVkernel_CGCutProof, bool) {
+	if cg == nil || len(cg.Rows) == 0 || len(vars) == 0 {
+		return nil, false
+	}
+	A := make([][]string, len(cg.Rows))
+	B := make([]string, len(cg.Rows))
+	strict := make([]bool, len(cg.Rows))
+	Y := make([]string, len(cg.Rows))
+	rowLits := make([]int32, len(cg.Rows))
+	for i, row := range cg.Rows {
+		ar := make([]string, len(vars))
+		for j, v := range vars {
+			if cs, ok := row.Coeffs[v]; ok && cs != "" {
+				ar[j] = cs
+			} else {
+				ar[j] = "0"
+			}
+		}
+		A[i] = ar
+		B[i] = row.RHS
+		strict[i] = row.Strict
+		Y[i] = row.Weight
+		rowLits[i] = noeVeval_alignRowLit(row.Lit, clauseSet)
+	}
+	cutCoeffs := make([]string, len(vars))
+	for j, v := range vars {
+		if cs, ok := cg.Coeffs[v]; ok && cs != "" {
+			cutCoeffs[j] = cs
+		} else {
+			cutCoeffs[j] = "0"
+		}
+	}
+	return &noeVkernel_CGCutProof{
+		A:         A,
+		B:         B,
+		Strict:    strict,
+		Y:         Y,
+		Vars:      vars,
+		IntVars:   intVars,
+		CutCoeffs: cutCoeffs,
+		CutRHS:    cg.RHS,
+		RowLits:   rowLits,
+	}, true
+}
+
+
+func noeVeval_parseEufFuncName(term string) string {
+	idx := noestd_strings.IndexByte(term, '(')
+	if idx <= 0 {
+		return ""
+	}
+	return noestd_strings.TrimSpace(term[:idx])
+}
+
+
+func noeVeval_convertEufCertToKernel(cert *noeVsmt_EUFCert, clause noeVsat_rup_Clause) (*noeVkernel_EufProof, bool) {
+	if cert == nil || len(clause) == 0 {
+		return nil, false
+	}
+	seenPrem := make(map[int32]bool, len(clause))
+	premises := make([]int32, 0, len(clause))
+	for _, lit := range clause {
+		p := noeVsat_rup_Neg(lit)
+		if !seenPrem[p] {
+			seenPrem[p] = true
+			premises = append(premises, p)
+		}
+	}
+	for _, p := range cert.Premises {
+		if !seenPrem[p] {
+			seenPrem[p] = true
+			premises = append(premises, p)
+		}
+	}
+
+	type adjEdge struct {
+		to   string
+		step int
+	}
+	adj := make(map[string][]adjEdge)
+	var steps []noeVkernel_EufStep
+	addStep := func(st noeVkernel_EufStep) int {
+		idx := len(steps)
+		steps = append(steps, st)
+		if st.LHS != st.RHS {
+			adj[st.LHS] = append(adj[st.LHS], adjEdge{to: st.RHS, step: idx})
+			adj[st.RHS] = append(adj[st.RHS], adjEdge{to: st.LHS, step: idx})
+		}
+		return idx
+	}
+	findPath := func(src, dst string) ([]int, bool) {
+		if src == dst {
+			return nil, true
+		}
+		type prevInfo struct {
+			node string
+			step int
+		}
+		prev := map[string]prevInfo{src: {}}
+		q := []string{src}
+		for len(q) > 0 {
+			cur := q[0]
+			q = q[1:]
+			for _, ed := range adj[cur] {
+				if _, seen := prev[ed.to]; seen {
+					continue
+				}
+				prev[ed.to] = prevInfo{node: cur, step: ed.step}
+				if ed.to == dst {
+					var path []int
+					for n := dst; n != src; {
+						pi := prev[n]
+						path = append(path, pi.step)
+						n = pi.node
+					}
+					for i, j := 0, len(path)-1; i < j; i, j = i+1, j-1 {
+						path[i], path[j] = path[j], path[i]
+					}
+					return path, true
+				}
+				q = append(q, ed.to)
+			}
+		}
+		return nil, false
+	}
+
+	var pendingCong []noeVsmt_EUFStep
+	for _, st := range cert.Steps {
+		if st.Kind == "assert" {
+			addStep(noeVkernel_EufStep{
+				Kind: "premise",
+				LHS:  st.From,
+				RHS:  st.To,
+			})
+		} else if st.Kind == "congruence" {
+			pendingCong = append(pendingCong, st)
+		}
+	}
+
+	for len(pendingCong) > 0 {
+		progressed := false
+		var next []noeVsmt_EUFStep
+		for _, st := range pendingCong {
+			fn := noeVeval_parseEufFuncName(st.From)
+			if fn == "" || fn != noeVeval_parseEufFuncName(st.To) {
+				return nil, false
+			}
+			paths := make([][]int, len(st.Pairs))
+			ready := true
+			for i, pr := range st.Pairs {
+				p, ok := findPath(pr[0], pr[1])
+				if !ok {
+					ready = false
+					break
+				}
+				paths[i] = p
+			}
+			if !ready {
+				next = append(next, st)
+				continue
+			}
+			for i, pr := range st.Pairs {
+				if len(paths[i]) >= 2 {
+					addStep(noeVkernel_EufStep{
+						Kind: "trans",
+						LHS:  pr[0],
+						RHS:  pr[1],
+						From: paths[i],
+					})
+				}
+			}
+			addStep(noeVkernel_EufStep{
+				Kind: "cong",
+				LHS:  st.From,
+				RHS:  st.To,
+				Func: fn,
+			})
+			progressed = true
+		}
+		if !progressed {
+			return nil, false
+		}
+		pendingCong = next
+	}
+
+	if cert.LHS != "" && cert.RHS != "" && cert.LHS != cert.RHS {
+		if path, ok := findPath(cert.LHS, cert.RHS); ok && len(path) >= 2 {
+			addStep(noeVkernel_EufStep{
+				Kind: "trans",
+				LHS:  cert.LHS,
+				RHS:  cert.RHS,
+				From: path,
+			})
+		}
+	}
+
+	return &noeVkernel_EufProof{
+		Premises: premises,
+		Steps:    steps,
+		ConclLit: -1,
+	}, true
+}
+
+
+func noeVeval_convertSmtLemmasToKernel(lemmas []noeVsmt_TLemma, atoms []noeVkernel_SmtAtom, numVars int, intVars []string) ([]noeVkernel_TLemma, []noeVkernel_SmtAtom, int, bool) {
+	if len(lemmas) == 0 {
+		return nil, atoms, numVars, true
+	}
+	outAtoms := append([]noeVkernel_SmtAtom(nil), atoms...)
+	curVars := numVars
+	out := make([]noeVkernel_TLemma, 0, len(lemmas))
+	for _, lem := range lemmas {
+		clauseSet := make(map[int32]bool, len(lem.Clause))
+		for _, lit := range lem.Clause {
+			clauseSet[lit] = true
+		}
+		vset := map[string]bool{}
+		switch lem.Kind {
+		case "farkas":
+			noeVeval_collectVarsFromFarkas(lem.Farkas, vset)
+			vars := noeVeval_sortedStrings(vset)
+			fk, lits, ok := noeVeval_convertFarkasToKernel(lem.Farkas, vars, clauseSet)
+			if !ok {
+				return nil, nil, 0, false
+			}
+			out = append(out, noeVkernel_TLemma{
+				Theory:  "farkas",
+				Clause:  lem.Clause,
+				Vars:    vars,
+				RowLits: lits,
+				Farkas:  fk,
+			})
+		case "euf":
+			ep, ok := noeVeval_convertEufCertToKernel(lem.EUF, lem.Clause)
+			if !ok {
+				return nil, nil, 0, false
+			}
+			out = append(out, noeVkernel_TLemma{
+				Theory: "euf",
+				Clause: lem.Clause,
+				Euf:    ep,
+			})
+		case "bv_blast":
+
+			return nil, nil, 0, false
+		case "bb_split":
+			noeVeval_collectVarsFromBB(lem.BBSplit, vset)
+			vars := noeVeval_sortedStrings(vset)
+			bb, ok := noeVeval_convertBBNodeToKernel(lem.BBSplit, vars, clauseSet)
+			if !ok {
+				return nil, nil, 0, false
+			}
+			out = append(out, noeVkernel_TLemma{
+				Theory:  "bb_split",
+				Clause:  lem.Clause,
+				Vars:    vars,
+				BBSplit: bb,
+			})
+		case "cg_cut":
+			cgSrc := lem.CGCut
+			if lem.BBSplit != nil && lem.BBSplit.Kind == "cg_cut" && lem.BBSplit.Cut != nil {
+				noeVeval_collectVarsFromBB(lem.BBSplit, vset)
+				vars := noeVeval_sortedStrings(vset)
+				curClause := append(noeVsat_rup_Clause(nil), lem.Clause...)
+				cur := lem.BBSplit
+				for cur != nil && cur.Kind == "cg_cut" && cur.Cut != nil {
+					stepCut := cur.Cut
+					cutCoeffsRat := make(map[string]*noestd_big.Rat, len(stepCut.Coeffs))
+					for k, cs := range stepCut.Coeffs {
+						if r, ok := new(noestd_big.Rat).SetString(cs); ok {
+							cutCoeffsRat[k] = r
+						}
+					}
+					cutRHSRat, _ := new(noestd_big.Rat).SetString(stepCut.RHS)
+					cutVar := curVars
+					curVars++
+					cutPos := noeVsat_rup_Lit(cutVar, false)
+					cutNeg := noeVsat_rup_Lit(cutVar, true)
+					outAtoms = append(outAtoms, noeVkernel_SmtAtom{
+						Var:  cutVar,
+						Kind: "lia",
+						Expr: noeVeval_formatSmtConstraint(noeVsmt_LinearConstraint{Coeffs: cutCoeffsRat, Op: noeVsmt_OpLE, RHS: cutRHSRat}),
+					})
+					cgClause := append(noeVsat_rup_Clause(nil), curClause...)
+					cgClause = append(cgClause, cutPos)
+					cgClauseSet := make(map[int32]bool, len(cgClause))
+					for _, lit := range cgClause {
+						cgClauseSet[lit] = true
+					}
+					cg, ok := noeVeval_convertCGCutToKernel(stepCut, vars, intVars, cgClauseSet)
+					if !ok {
+						return nil, nil, 0, false
+					}
+					out = append(out, noeVkernel_TLemma{
+						Theory: "cg_cut",
+						Clause: cgClause,
+						Vars:   vars,
+						CGCut:  cg,
+					})
+					curClause = append(curClause, cutNeg)
+					cur = cur.Left
+				}
+				if cur != nil && cur.Kind == "farkas" && cur.Farkas != nil {
+					fClauseSet := make(map[int32]bool, len(curClause))
+					for _, lit := range curClause {
+						fClauseSet[lit] = true
+					}
+					fk, lits, ok := noeVeval_convertFarkasToKernel(cur.Farkas, vars, fClauseSet)
+					if !ok {
+						return nil, nil, 0, false
+					}
+					noeVeval_matchSyntheticRowLits(cur.Farkas, lits, fClauseSet, outAtoms)
+					out = append(out, noeVkernel_TLemma{
+						Theory:  "farkas",
+						Clause:  curClause,
+						Vars:    vars,
+						RowLits: lits,
+						Farkas:  fk,
+					})
+				} else if cur != nil && cur.Kind == "split" {
+					fClauseSet := make(map[int32]bool, len(curClause))
+					for _, lit := range curClause {
+						fClauseSet[lit] = true
+					}
+					bb, ok := noeVeval_convertBBNodeToKernelWithAtoms(cur, vars, fClauseSet, outAtoms)
+					if !ok {
+						return nil, nil, 0, false
+					}
+					out = append(out, noeVkernel_TLemma{
+						Theory:  "bb_split",
+						Clause:  curClause,
+						Vars:    vars,
+						BBSplit: bb,
+					})
+				}
+				continue
+			}
+			if cgSrc != nil {
+				for _, row := range cgSrc.Rows {
+					for k := range row.Coeffs {
+						vset[k] = true
+					}
+				}
+				for k := range cgSrc.Coeffs {
+					vset[k] = true
+				}
+			}
+			vars := noeVeval_sortedStrings(vset)
+			cg, ok := noeVeval_convertCGCutToKernel(cgSrc, vars, intVars, clauseSet)
+			if !ok {
+				return nil, nil, 0, false
+			}
+			out = append(out, noeVkernel_TLemma{
+				Theory: "cg_cut",
+				Clause: lem.Clause,
+				Vars:   vars,
+				CGCut:  cg,
+			})
+		default:
+			return nil, nil, 0, false
+		}
+	}
+	return out, outAtoms, curVars, true
+}
+
+
+func noeVeval_sortedStrings(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	noestd_sort.Strings(out)
+	return out
+}
+

@@ -822,7 +822,15 @@ func (e *Evaluator) installSmtOdeBmcBuiltins(reg func(string, value.BuiltinFunc)
 		}
 		ratEnvMap := value.NewMapVal()
 		ratEnvStr := make(map[string]string, len(res.RatEnv))
-		for k, r := range res.RatEnv {
+		// Insert in sorted name order: ranging over the Go map would make the printed rat_env order
+		// nondeterministic from run to run.
+		envKeys := make([]string, 0, len(res.RatEnv))
+		for k := range res.RatEnv {
+			envKeys = append(envKeys, k)
+		}
+		sort.Strings(envKeys)
+		for _, k := range envKeys {
+			r := res.RatEnv[k]
 			ratEnvMap.SetString(k, value.RatBig(r))
 			ratEnvStr[k] = r.RatString()
 		}

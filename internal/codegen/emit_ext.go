@@ -593,6 +593,9 @@ func (g *gen) ensureBuiltinRec(name string, fields []recField) ty {
 // ---- Extended builtins (HOFs, ilog2, Collatz, Prime, verify_cert) ----
 
 func (g *gen) callExt(x *ast.CallExpr, name string, args func(func(int, []ev) ty) []ev, hint ty) (ev, bool) {
+	if v, ok := g.callV2(x, name); ok {
+		return v, true
+	}
 	if v, ok := g.callSym(x, name, args); ok {
 		return v, true
 	}

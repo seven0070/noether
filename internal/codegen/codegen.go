@@ -484,11 +484,18 @@ func generate(name string, src []byte, f *ast.File) (res Result, err error) {
 	// The extended runtime (Rat / Complex / Qty) is linked in only when the program uses it, so
 	// programs outside those features keep byte-identical generated Go.
 	bodyStr := body.String()
-	domRt := emitDomainRuntime(bodyStr)
-	useExt := usesExtendedRuntime(bodyStr) || usesDomainExtendedBig(bodyStr)
+	gImports, gSrc := glueRuntime(bodyStr)
+	scanStr := bodyStr + gSrc
+	domRt := emitDomainRuntime(scanStr)
+	useExt := usesExtendedRuntime(scanStr) || usesDomainExtendedBig(scanStr)
+	vImports, vSrc := vendorRuntime(scanStr + domRt)
+	if vSrc != "" || gSrc != "" {
+		useExt = true
+	}
+	vImports = append(gImports, vImports...)
 	out.WriteString("package main\n\n")
 	if useExt {
-		out.WriteString(runtimeFeatureImports)
+		out.WriteString(mergeImports(runtimeFeatureImports, vImports))
 	} else {
 		out.WriteString(runtimeImports)
 	}
@@ -500,6 +507,12 @@ func generate(name string, src []byte, f *ast.File) (res Result, err error) {
 	}
 	if domRt != "" {
 		out.WriteString(domRt)
+	}
+	if gSrc != "" {
+		out.WriteString(gSrc)
+	}
+	if vSrc != "" {
+		out.WriteString(vSrc)
 	}
 
 	formatted, ferr := format.Source([]byte(out.String()))

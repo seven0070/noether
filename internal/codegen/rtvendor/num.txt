@@ -1,0 +1,1208 @@
+//noe:import noestd_errors errors
+//noe:import noestd_fmt fmt
+//noe:import noestd_math math
+//noe:import noestd_big math/big
+//noe:import noestd_strconv strconv
+//noe:deps 
+
+const (
+	noeVnum_maxCollatzU64 uint64 = (noestd_math.MaxUint64 - 1) / 3
+	noeVnum_maxSieveK            = 20
+)
+
+
+var noeVnum_errCollatzDomain = noestd_errors.New("num: collatz requires integer >= 1")
+
+
+var noeVnum_errRuleInvalid = noestd_errors.New("num: invalid collatz contraction rule")
+
+
+func noeVnum_CollatzSteps(n *noeVnum_Int) (steps int, peak *noeVnum_Int, err error) {
+	nv := n.bigVal()
+	if nv.Sign() <= 0 {
+		return 0, nil, noestd_fmt.Errorf("%w: got %s", noeVnum_errCollatzDomain, nv.String())
+	}
+	if nv.IsUint64() {
+		s, pU64, overflowed, remBig, peakBig := noeVnum_collatzU64(nv.Uint64())
+		if !overflowed {
+			return s, noeVnum_NewIntFromUint64(pU64), nil
+		}
+		sRem, pFinal := noeVnum_collatzBig(remBig, peakBig)
+		return s + sRem, noeVnum_NewIntFromBig(pFinal), nil
+	}
+	cur := new(noestd_big.Int).Set(nv)
+	pk := new(noestd_big.Int).Set(nv)
+	s, pFinal := noeVnum_collatzBig(cur, pk)
+	return s, noeVnum_NewIntFromBig(pFinal), nil
+}
+
+
+func noeVnum_collatzU64(x uint64) (steps int, peak uint64, overflowed bool, remBig, peakBig *noestd_big.Int) {
+	peak = x
+	for x != 1 {
+		if x&1 == 0 {
+			x >>= 1
+		} else {
+			if x > noeVnum_maxCollatzU64 {
+				return steps, peak, true, new(noestd_big.Int).SetUint64(x), new(noestd_big.Int).SetUint64(peak)
+			}
+			x = 3*x + 1
+			if x > peak {
+				peak = x
+			}
+		}
+		steps++
+	}
+	return steps, peak, false, nil, nil
+}
+
+
+func noeVnum_collatzBig(cur, peak *noestd_big.Int) (int, *noestd_big.Int) {
+	steps := 0
+	for cur.Cmp(noeVnum_bigOne) != 0 {
+		if cur.Bit(0) == 0 {
+			cur.Rsh(cur, 1)
+		} else {
+			cur.Mul(cur, noeVnum_bigThree)
+			cur.Add(cur, noeVnum_bigOne)
+			if cur.Cmp(peak) > 0 {
+				peak.Set(cur)
+			}
+		}
+		steps++
+
+		if cur.IsUint64() && cur.Uint64() <= noeVnum_maxCollatzU64 && peak.IsUint64() {
+			s2, p2, ov, rb, pb := noeVnum_collatzU64(cur.Uint64())
+			if !ov {
+				if p2 > peak.Uint64() {
+					peak.SetUint64(p2)
+				}
+				return steps + s2, peak
+			}
+			cur = rb
+			if pb.Cmp(peak) > 0 {
+				peak.Set(pb)
+			}
+			steps += s2
+		}
+	}
+	return steps, peak
+}
+
+
+func noeVnum_isContraction(a, b, mod, r *noestd_big.Int) bool {
+	if a.Cmp(mod) >= 0 {
+		return false
+	}
+
+	if r.Cmp(noeVnum_bigTwo) >= 0 {
+		return b.Cmp(r) < 0
+	}
+
+	lhs := new(noestd_big.Int).Add(a, b)
+	rhs := new(noestd_big.Int).Add(mod, r)
+	return lhs.Cmp(rhs) < 0
+}
+
+
+func noeVnum_VerifyCollatzRule(rule noeVnum_CollatzRule) error {
+	if rule.K < 1 || rule.K > noeVnum_maxSieveK {
+		return noestd_fmt.Errorf("%w: k=%d out of range", noeVnum_errRuleInvalid, rule.K)
+	}
+	if rule.Steps < 1 {
+		return noestd_fmt.Errorf("%w: steps=%d must be >= 1", noeVnum_errRuleInvalid, rule.Steps)
+	}
+	mod := new(noestd_big.Int).Lsh(noeVnum_bigOne, uint(rule.K))
+	r := rule.Residue.bigVal()
+	if r.Sign() < 0 || r.Cmp(mod) >= 0 {
+		return noestd_fmt.Errorf("%w: residue %s out of [0, 2^%d)", noeVnum_errRuleInvalid, r.String(), rule.K)
+	}
+	a := new(noestd_big.Int).Set(mod)
+	b := new(noestd_big.Int).Set(r)
+	for s := 0; s < rule.Steps; s++ {
+		if a.Bit(0) != 0 {
+			return noestd_fmt.Errorf("%w: parity becomes ambiguous before step %d", noeVnum_errRuleInvalid, s+1)
+		}
+		if b.Bit(0) == 0 {
+			a.Rsh(a, 1)
+			b.Rsh(b, 1)
+		} else {
+			a.Mul(a, noeVnum_bigThree)
+			b.Mul(b, noeVnum_bigThree)
+			b.Add(b, noeVnum_bigOne)
+		}
+	}
+	if a.Cmp(rule.A.bigVal()) != 0 || b.Cmp(rule.B.bigVal()) != 0 {
+		return noestd_fmt.Errorf("%w: simulated (%s*t+%s) != claimed (%s*t+%s)", noeVnum_errRuleInvalid,
+			a.String(), b.String(), rule.A.String(), rule.B.String())
+	}
+	if !noeVnum_isContraction(a, b, mod, r) {
+		return noestd_fmt.Errorf("%w: rule (%s*t+%s) does not strictly contract mod 2^%d + %s",
+			noeVnum_errRuleInvalid, a.String(), b.String(), rule.K, r.String())
+	}
+	return nil
+}
+
+
+func noeVnum_CollatzRange(lo, hi *noeVnum_Int) (*noeVnum_CollatzResult, error) {
+	lv, hv := lo.bigVal(), hi.bigVal()
+	if lv.Sign() <= 0 || hv.Sign() <= 0 {
+		return nil, noeVnum_errCollatzDomain
+	}
+	if lv.Cmp(hv) > 0 {
+		return nil, noestd_fmt.Errorf("num: collatz_range requires lo <= hi (got %s > %s)", lv.String(), hv.String())
+	}
+
+	res := &noeVnum_CollatzResult{
+		Lo:       noeVnum_NewIntFromBig(lv),
+		Hi:       noeVnum_NewIntFromBig(hv),
+		MaxSteps: -1,
+		MaxStepN: noeVnum_NewIntFromBig(lv),
+		MaxPeak:  noeVnum_NewInt(0),
+		MaxPeakN: noeVnum_NewIntFromBig(lv),
+	}
+
+	if hv.IsUint64() {
+		loU := lv.Uint64()
+		hiU := hv.Uint64()
+		var maxPeakU uint64
+		maxPeakBig := new(noestd_big.Int)
+		useBigPeak := false
+		for n := loU; ; n++ {
+			s, pU, ov, rb, pb := noeVnum_collatzU64(n)
+			var pBig *noestd_big.Int
+			if ov {
+				sRem, pFinal := noeVnum_collatzBig(rb, pb)
+				s += sRem
+				pBig = pFinal
+			}
+			if s > res.MaxSteps {
+				res.MaxSteps = s
+				res.MaxStepN = noeVnum_NewIntFromUint64(n)
+			}
+			if ov {
+				if !useBigPeak {
+					useBigPeak = true
+					maxPeakBig.SetUint64(maxPeakU)
+				}
+				if pBig.Cmp(maxPeakBig) > 0 {
+					maxPeakBig.Set(pBig)
+					res.MaxPeakN = noeVnum_NewIntFromUint64(n)
+				}
+			} else if useBigPeak {
+				if new(noestd_big.Int).SetUint64(pU).Cmp(maxPeakBig) > 0 {
+					maxPeakBig.SetUint64(pU)
+					res.MaxPeakN = noeVnum_NewIntFromUint64(n)
+				}
+			} else if pU > maxPeakU {
+				maxPeakU = pU
+				res.MaxPeakN = noeVnum_NewIntFromUint64(n)
+			}
+			if n == hiU {
+				break
+			}
+		}
+		if useBigPeak {
+			res.MaxPeak = noeVnum_NewIntFromBig(maxPeakBig)
+		} else {
+			res.MaxPeak = noeVnum_NewIntFromUint64(maxPeakU)
+		}
+		return res, nil
+	}
+
+	cur := new(noestd_big.Int).Set(lv)
+	for cur.Cmp(hv) <= 0 {
+		s, pk, err := noeVnum_CollatzSteps(&noeVnum_Int{V: cur})
+		if err != nil {
+			return nil, err
+		}
+		if s > res.MaxSteps {
+			res.MaxSteps = s
+			res.MaxStepN = noeVnum_NewIntFromBig(cur)
+		}
+		if pk.Cmp(res.MaxPeak) > 0 {
+			res.MaxPeak = pk
+			res.MaxPeakN = noeVnum_NewIntFromBig(cur)
+		}
+		cur.Add(cur, noeVnum_bigOne)
+	}
+	return res, nil
+}
+
+
+type noeVnum_Int struct{ V *noestd_big.Int }
+
+
+func noeVnum_NewInt(n int64) *noeVnum_Int { return &noeVnum_Int{V: noestd_big.NewInt(n)} }
+
+
+func (a *noeVnum_Int) String() string {
+	if a == nil || a.V == nil {
+		return "0"
+	}
+	return a.V.String()
+}
+
+
+type noeVnum_Rat struct{ V *noestd_big.Rat }
+
+
+func noeVnum_NewRat(p, q int64) *noeVnum_Rat { return &noeVnum_Rat{V: noestd_big.NewRat(p, q)} }
+
+
+func (a *noeVnum_Rat) String() string {
+	if a == nil || a.V == nil {
+		return "0"
+	}
+	return a.V.RatString()
+}
+
+
+type noeVnum_PrimeStatus string
+
+
+const (
+	noeVnum_ProvedPrime        noeVnum_PrimeStatus = "PROVED_PRIME"
+	noeVnum_ProbabilisticPrime noeVnum_PrimeStatus = "PROBABILISTIC_PRIME"
+	noeVnum_Composite          noeVnum_PrimeStatus = "COMPOSITE"
+)
+
+
+type noeVnum_PrimeFactorCert struct {
+	Prime string             `json:"prime"`
+	Exp   int                `json:"exp"`
+	Cert  *noeVnum_PrimeCert `json:"cert,omitempty"`
+}
+
+
+type noeVnum_PrimeCert struct {
+	N       string                    `json:"n"`
+	Kind    string                    `json:"kind"`
+	Status  noeVnum_PrimeStatus       `json:"status"`
+	Base    string                    `json:"base,omitempty"`
+	Bases   []uint64                  `json:"bases,omitempty"`
+	Factors []noeVnum_PrimeFactorCert `json:"factors,omitempty"`
+}
+
+
+type noeVnum_CollatzRule struct {
+	K       int
+	Residue *noeVnum_Int
+	Steps   int
+	A       *noeVnum_Int
+	B       *noeVnum_Int
+}
+
+
+type noeVnum_CollatzResult struct {
+	Lo       *noeVnum_Int
+	Hi       *noeVnum_Int
+	MaxSteps int
+	MaxStepN *noeVnum_Int
+	MaxPeak  *noeVnum_Int
+	MaxPeakN *noeVnum_Int
+}
+
+
+var noeVnum_errDivByZero = noestd_errors.New("num: division by zero")
+
+
+var noeVnum_errNegExp = noestd_errors.New("num: negative exponent for integer power")
+
+
+var noeVnum_errNonPosMod = noestd_errors.New("num: modulus must be positive")
+
+
+var noeVnum_errNoModInv = noestd_errors.New("num: modular inverse does not exist")
+
+
+var noeVnum_errIntOverflow = noestd_errors.New("num: integer overflows int64")
+
+
+var noeVnum_errInvalidInt = noestd_errors.New("num: invalid integer literal")
+
+
+var noeVnum_errInvalidRat = noestd_errors.New("num: invalid rational literal")
+
+
+var noeVnum_errInvalidDec = noestd_errors.New("num: invalid decimal literal")
+
+
+var noeVnum_errNonPosILog2 = noestd_errors.New("num: ilog2 requires positive integer")
+
+
+var noeVnum_errNonFiniteF = noestd_errors.New("num: float64 is not finite")
+
+
+var noeVnum_errExpLimit = noestd_errors.New("num: exponent exceeds safe limit")
+
+
+const (
+	noeVnum_maxPowExp   int64 = 1_000_000
+	noeVnum_maxDecPow10 int64 = 100_000
+	noeVnum_maxPowBits  int64 = 16_000_000
+)
+
+
+var noeVnum_bigZero = noestd_big.NewInt(0)
+
+
+var noeVnum_bigOne = noestd_big.NewInt(1)
+
+
+var noeVnum_bigNegOne = noestd_big.NewInt(-1)
+
+
+var noeVnum_bigTwo = noestd_big.NewInt(2)
+
+
+var noeVnum_bigThree = noestd_big.NewInt(3)
+
+
+func (a *noeVnum_Int) bigVal() *noestd_big.Int {
+	if a == nil || a.V == nil {
+		return noeVnum_bigZero
+	}
+	return a.V
+}
+
+
+func noeVnum_NewIntFromBig(v *noestd_big.Int) *noeVnum_Int {
+	if v == nil {
+		return noeVnum_NewInt(0)
+	}
+	return &noeVnum_Int{V: new(noestd_big.Int).Set(v)}
+}
+
+
+func noeVnum_NewIntFromUint64(u uint64) *noeVnum_Int {
+	return &noeVnum_Int{V: new(noestd_big.Int).SetUint64(u)}
+}
+
+
+func noeVnum_IntFromString(s string) (*noeVnum_Int, error) {
+	cleaned := noeVnum_stripSpacesAndUnderscores(s)
+	if cleaned == "" {
+		return nil, noestd_fmt.Errorf("%w: %q", noeVnum_errInvalidInt, s)
+	}
+
+	i := 0
+	if cleaned[i] == '+' || cleaned[i] == '-' {
+		i++
+	}
+	if i >= len(cleaned) {
+		return nil, noestd_fmt.Errorf("%w: %q", noeVnum_errInvalidInt, s)
+	}
+	base := 10
+	digitsStart := i
+	if len(cleaned)-i >= 2 && cleaned[i] == '0' {
+		switch cleaned[i+1] {
+		case 'x', 'X':
+			base = 16
+			digitsStart = i + 2
+		case 'b', 'B':
+			base = 2
+			digitsStart = i + 2
+		case 'o', 'O':
+			base = 8
+			digitsStart = i + 2
+		}
+	}
+	if digitsStart >= len(cleaned) {
+		return nil, noestd_fmt.Errorf("%w: %q", noeVnum_errInvalidInt, s)
+	}
+	var raw []byte
+	if cleaned[0] == '-' {
+		raw = append(raw, '-')
+	}
+	raw = append(raw, cleaned[digitsStart:]...)
+	v, ok := new(noestd_big.Int).SetString(string(raw), base)
+	if !ok {
+		return nil, noestd_fmt.Errorf("%w: %q", noeVnum_errInvalidInt, s)
+	}
+	return &noeVnum_Int{V: v}, nil
+}
+
+
+func (*noeVnum_Int) FromString(s string) (*noeVnum_Int, error) {
+	return noeVnum_IntFromString(s)
+}
+
+
+func (a *noeVnum_Int) ToBigInt() *noestd_big.Int {
+	return new(noestd_big.Int).Set(a.bigVal())
+}
+
+
+func (a *noeVnum_Int) ToInt64() (int64, error) {
+	v := a.bigVal()
+	if !v.IsInt64() {
+		return 0, noestd_fmt.Errorf("%w: %s", noeVnum_errIntOverflow, v.String())
+	}
+	return v.Int64(), nil
+}
+
+
+func (a *noeVnum_Int) Add(b *noeVnum_Int) *noeVnum_Int {
+	return &noeVnum_Int{V: new(noestd_big.Int).Add(a.bigVal(), b.bigVal())}
+}
+
+
+func (a *noeVnum_Int) Sub(b *noeVnum_Int) *noeVnum_Int {
+	return &noeVnum_Int{V: new(noestd_big.Int).Sub(a.bigVal(), b.bigVal())}
+}
+
+
+func (a *noeVnum_Int) Mul(b *noeVnum_Int) *noeVnum_Int {
+	return &noeVnum_Int{V: new(noestd_big.Int).Mul(a.bigVal(), b.bigVal())}
+}
+
+
+func (a *noeVnum_Int) Quo(b *noeVnum_Int) (*noeVnum_Int, error) {
+	bv := b.bigVal()
+	if bv.Sign() == 0 {
+		return nil, noeVnum_errDivByZero
+	}
+	return &noeVnum_Int{V: new(noestd_big.Int).Quo(a.bigVal(), bv)}, nil
+}
+
+
+func (a *noeVnum_Int) Rem(b *noeVnum_Int) (*noeVnum_Int, error) {
+	bv := b.bigVal()
+	if bv.Sign() == 0 {
+		return nil, noeVnum_errDivByZero
+	}
+	return &noeVnum_Int{V: new(noestd_big.Int).Rem(a.bigVal(), bv)}, nil
+}
+
+
+func (a *noeVnum_Int) FloorDiv(b *noeVnum_Int) (*noeVnum_Int, error) {
+	av, bv := a.bigVal(), b.bigVal()
+	if bv.Sign() == 0 {
+		return nil, noeVnum_errDivByZero
+	}
+	q, r := new(noestd_big.Int).QuoRem(av, bv, new(noestd_big.Int))
+	if r.Sign() != 0 && (av.Sign() < 0) != (bv.Sign() < 0) {
+		q.Sub(q, noeVnum_bigOne)
+	}
+	return &noeVnum_Int{V: q}, nil
+}
+
+
+func (a *noeVnum_Int) Mod(b *noeVnum_Int) (*noeVnum_Int, error) {
+	av, bv := a.bigVal(), b.bigVal()
+	if bv.Sign() == 0 {
+		return nil, noeVnum_errDivByZero
+	}
+	_, r := new(noestd_big.Int).QuoRem(av, bv, new(noestd_big.Int))
+	if r.Sign() != 0 && (av.Sign() < 0) != (bv.Sign() < 0) {
+		r.Add(r, bv)
+	}
+	return &noeVnum_Int{V: r}, nil
+}
+
+
+func (a *noeVnum_Int) Pow(e *noeVnum_Int) (*noeVnum_Int, error) {
+	ev := e.bigVal()
+	if ev.Sign() < 0 {
+		return nil, noestd_fmt.Errorf("%w: %s", noeVnum_errNegExp, ev.String())
+	}
+	if ev.Sign() == 0 {
+		return noeVnum_NewInt(1), nil
+	}
+	av := a.bigVal()
+	if av.Sign() == 0 {
+		return noeVnum_NewInt(0), nil
+	}
+	if av.Cmp(noeVnum_bigOne) == 0 {
+		return noeVnum_NewInt(1), nil
+	}
+	if av.Cmp(noeVnum_bigNegOne) == 0 {
+		if ev.Bit(0) == 0 {
+			return noeVnum_NewInt(1), nil
+		}
+		return noeVnum_NewInt(-1), nil
+	}
+	if !ev.IsInt64() || ev.Int64() > noeVnum_maxPowExp {
+		return nil, noestd_fmt.Errorf("%w: %s exceeds %d", noeVnum_errExpLimit, ev.String(), noeVnum_maxPowExp)
+	}
+	e64 := ev.Int64()
+	if av.BitLen() > 1 && int64(av.BitLen()-1) > noeVnum_maxPowBits/e64 {
+		return nil, noestd_fmt.Errorf("%w: result bit length exceeds %d", noeVnum_errExpLimit, noeVnum_maxPowBits)
+	}
+	return &noeVnum_Int{V: new(noestd_big.Int).Exp(av, ev, nil)}, nil
+}
+
+
+func (a *noeVnum_Int) Neg() *noeVnum_Int {
+	return &noeVnum_Int{V: new(noestd_big.Int).Neg(a.bigVal())}
+}
+
+
+func (a *noeVnum_Int) Abs() *noeVnum_Int {
+	return &noeVnum_Int{V: new(noestd_big.Int).Abs(a.bigVal())}
+}
+
+
+func (a *noeVnum_Int) Cmp(b *noeVnum_Int) int {
+	return a.bigVal().Cmp(b.bigVal())
+}
+
+
+func (a *noeVnum_Int) Equal(b *noeVnum_Int) bool {
+	return a.bigVal().Cmp(b.bigVal()) == 0
+}
+
+
+func (a *noeVnum_Int) Sign() int {
+	return a.bigVal().Sign()
+}
+
+
+func (a *noeVnum_Int) IsZero() bool {
+	return a.bigVal().Sign() == 0
+}
+
+
+func (a *noeVnum_Int) GCD(b *noeVnum_Int) *noeVnum_Int {
+	av := new(noestd_big.Int).Abs(a.bigVal())
+	bv := new(noestd_big.Int).Abs(b.bigVal())
+	if av.Sign() == 0 {
+		return &noeVnum_Int{V: bv}
+	}
+	if bv.Sign() == 0 {
+		return &noeVnum_Int{V: av}
+	}
+	return &noeVnum_Int{V: new(noestd_big.Int).GCD(nil, nil, av, bv)}
+}
+
+
+func (a *noeVnum_Int) XGCD(b *noeVnum_Int) (g, x, y *noeVnum_Int) {
+	av, bv := a.bigVal(), b.bigVal()
+	if av.Sign() == 0 && bv.Sign() == 0 {
+		return noeVnum_NewInt(0), noeVnum_NewInt(0), noeVnum_NewInt(0)
+	}
+	absA := new(noestd_big.Int).Abs(av)
+	absB := new(noestd_big.Int).Abs(bv)
+	gv := new(noestd_big.Int)
+	xv := new(noestd_big.Int)
+	yv := new(noestd_big.Int)
+	gv.GCD(xv, yv, absA, absB)
+	if av.Sign() < 0 {
+		xv.Neg(xv)
+	}
+	if bv.Sign() < 0 {
+		yv.Neg(yv)
+	}
+	return &noeVnum_Int{V: gv}, &noeVnum_Int{V: xv}, &noeVnum_Int{V: yv}
+}
+
+
+func (a *noeVnum_Int) ModInv(m *noeVnum_Int) (*noeVnum_Int, error) {
+	mv := m.bigVal()
+	if mv.Sign() <= 0 {
+		return nil, noeVnum_errNonPosMod
+	}
+	if mv.Cmp(noeVnum_bigOne) == 0 {
+		return noeVnum_NewInt(0), nil
+	}
+	inv := new(noestd_big.Int).ModInverse(a.bigVal(), mv)
+	if inv == nil {
+		return nil, noestd_fmt.Errorf("%w: gcd(%s, %s) != 1", noeVnum_errNoModInv, a.bigVal().String(), mv.String())
+	}
+	return &noeVnum_Int{V: inv}, nil
+}
+
+
+func (a *noeVnum_Int) PowMod(e, m *noeVnum_Int) (*noeVnum_Int, error) {
+	mv := m.bigVal()
+	if mv.Sign() <= 0 {
+		return nil, noeVnum_errNonPosMod
+	}
+	if mv.Cmp(noeVnum_bigOne) == 0 {
+		return noeVnum_NewInt(0), nil
+	}
+	av := new(noestd_big.Int).Mod(a.bigVal(), mv)
+	ev := e.bigVal()
+	if ev.Sign() < 0 {
+		inv := new(noestd_big.Int).ModInverse(av, mv)
+		if inv == nil {
+			return nil, noestd_fmt.Errorf("%w: cannot raise non-invertible %s to negative power mod %s", noeVnum_errNoModInv, a.bigVal().String(), mv.String())
+		}
+		absE := new(noestd_big.Int).Neg(ev)
+		return &noeVnum_Int{V: new(noestd_big.Int).Exp(inv, absE, mv)}, nil
+	}
+	return &noeVnum_Int{V: new(noestd_big.Int).Exp(av, ev, mv)}, nil
+}
+
+
+func (a *noeVnum_Int) ILog2() (int, error) {
+	av := a.bigVal()
+	if av.Sign() <= 0 {
+		return 0, noestd_fmt.Errorf("%w: got %s", noeVnum_errNonPosILog2, av.String())
+	}
+	return av.BitLen() - 1, nil
+}
+
+
+func (a *noeVnum_Int) Rat() *noeVnum_Rat {
+	return &noeVnum_Rat{V: new(noestd_big.Rat).SetInt(a.bigVal())}
+}
+
+
+func (a *noeVnum_Rat) bigVal() *noestd_big.Rat {
+	if a == nil || a.V == nil {
+		return new(noestd_big.Rat)
+	}
+	return a.V
+}
+
+
+func noeVnum_NewRatFromInts(p, q *noeVnum_Int) (*noeVnum_Rat, error) {
+	qv := q.bigVal()
+	if qv.Sign() == 0 {
+		return nil, noeVnum_errDivByZero
+	}
+	return &noeVnum_Rat{V: new(noestd_big.Rat).SetFrac(p.bigVal(), qv)}, nil
+}
+
+
+func noeVnum_RatFromString(s string) (*noeVnum_Rat, error) {
+	cleaned := noeVnum_stripSpacesAndUnderscores(s)
+	if cleaned == "" {
+		return nil, noestd_fmt.Errorf("%w: %q", noeVnum_errInvalidRat, s)
+	}
+	slash := -1
+	for i := 0; i < len(cleaned); i++ {
+		if cleaned[i] == '/' {
+			if slash != -1 {
+				return nil, noestd_fmt.Errorf("%w: %q", noeVnum_errInvalidRat, s)
+			}
+			slash = i
+		}
+	}
+	if slash != -1 {
+		numStr := cleaned[:slash]
+		denStr := cleaned[slash+1:]
+		n, err := noeVnum_IntFromString(numStr)
+		if err != nil {
+			return nil, noestd_fmt.Errorf("%w: %q", noeVnum_errInvalidRat, s)
+		}
+		d, err := noeVnum_IntFromString(denStr)
+		if err != nil {
+			return nil, noestd_fmt.Errorf("%w: %q", noeVnum_errInvalidRat, s)
+		}
+		if d.IsZero() {
+			return nil, noeVnum_errDivByZero
+		}
+		return noeVnum_NewRatFromInts(n, d)
+	}
+	return noeVnum_ParseDec(cleaned)
+}
+
+
+func (*noeVnum_Rat) FromString(s string) (*noeVnum_Rat, error) {
+	return noeVnum_RatFromString(s)
+}
+
+
+func noeVnum_ParseDec(s string) (*noeVnum_Rat, error) {
+	cleaned := noeVnum_stripSpacesAndUnderscores(s)
+	if cleaned == "" {
+		return nil, noestd_fmt.Errorf("%w: %q", noeVnum_errInvalidDec, s)
+	}
+	i := 0
+	neg := false
+	if cleaned[i] == '+' || cleaned[i] == '-' {
+		neg = cleaned[i] == '-'
+		i++
+	}
+	if i >= len(cleaned) {
+		return nil, noestd_fmt.Errorf("%w: %q", noeVnum_errInvalidDec, s)
+	}
+	digits := make([]byte, 0, len(cleaned))
+	seenDot := false
+	fracDigits := int64(0)
+	for i < len(cleaned) {
+		c := cleaned[i]
+		if c >= '0' && c <= '9' {
+			digits = append(digits, c)
+			if seenDot {
+				fracDigits++
+			}
+			i++
+		} else if c == '.' && !seenDot {
+			seenDot = true
+			i++
+		} else if c == 'e' || c == 'E' {
+			break
+		} else {
+			return nil, noestd_fmt.Errorf("%w: %q", noeVnum_errInvalidDec, s)
+		}
+	}
+	if len(digits) == 0 {
+		return nil, noestd_fmt.Errorf("%w: %q", noeVnum_errInvalidDec, s)
+	}
+	var exp int64
+	if i < len(cleaned) && (cleaned[i] == 'e' || cleaned[i] == 'E') {
+		i++
+		if i >= len(cleaned) {
+			return nil, noestd_fmt.Errorf("%w: %q", noeVnum_errInvalidDec, s)
+		}
+		eVal, err := noestd_strconv.ParseInt(cleaned[i:], 10, 64)
+		if err != nil {
+			return nil, noestd_fmt.Errorf("%w: exponent in %q", noeVnum_errInvalidDec, s)
+		}
+		exp = eVal
+	}
+
+	mant, ok := new(noestd_big.Int).SetString(string(digits), 10)
+	if !ok {
+		return nil, noestd_fmt.Errorf("%w: %q", noeVnum_errInvalidDec, s)
+	}
+	if neg {
+		mant.Neg(mant)
+	}
+	if mant.Sign() == 0 {
+		return noeVnum_NewRat(0, 1), nil
+	}
+	pow10 := new(noestd_big.Int).Sub(noestd_big.NewInt(exp), noestd_big.NewInt(fracDigits))
+	if pow10.Cmp(noestd_big.NewInt(noeVnum_maxDecPow10)) > 0 || pow10.Cmp(noestd_big.NewInt(-noeVnum_maxDecPow10)) < 0 {
+		return nil, noestd_fmt.Errorf("%w: decimal exponent %s exceeds %d", noeVnum_errExpLimit, pow10.String(), noeVnum_maxDecPow10)
+	}
+	ten := noestd_big.NewInt(10)
+	if pow10.Sign() >= 0 {
+		scale := new(noestd_big.Int).Exp(ten, pow10, nil)
+		mant.Mul(mant, scale)
+		return &noeVnum_Rat{V: new(noestd_big.Rat).SetInt(mant)}, nil
+	}
+	scale := new(noestd_big.Int).Exp(ten, new(noestd_big.Int).Abs(pow10), nil)
+	return &noeVnum_Rat{V: new(noestd_big.Rat).SetFrac(mant, scale)}, nil
+}
+
+
+func noeVnum_FromFloat64Exact(f float64) (*noeVnum_Rat, error) {
+	if noestd_math.IsNaN(f) || noestd_math.IsInf(f, 0) {
+		return nil, noestd_fmt.Errorf("%w: %v", noeVnum_errNonFiniteF, f)
+	}
+	r := new(noestd_big.Rat).SetFloat64(f)
+	if r == nil {
+		return nil, noestd_fmt.Errorf("%w: %v", noeVnum_errNonFiniteF, f)
+	}
+	return &noeVnum_Rat{V: r}, nil
+}
+
+
+func (*noeVnum_Rat) FromFloat64Exact(f float64) (*noeVnum_Rat, error) {
+	return noeVnum_FromFloat64Exact(f)
+}
+
+
+func (a *noeVnum_Rat) ToBigRat() *noestd_big.Rat {
+	return new(noestd_big.Rat).Set(a.bigVal())
+}
+
+
+func (a *noeVnum_Rat) Add(b *noeVnum_Rat) *noeVnum_Rat {
+	return &noeVnum_Rat{V: new(noestd_big.Rat).Add(a.bigVal(), b.bigVal())}
+}
+
+
+func (a *noeVnum_Rat) Sub(b *noeVnum_Rat) *noeVnum_Rat {
+	return &noeVnum_Rat{V: new(noestd_big.Rat).Sub(a.bigVal(), b.bigVal())}
+}
+
+
+func (a *noeVnum_Rat) Mul(b *noeVnum_Rat) *noeVnum_Rat {
+	return &noeVnum_Rat{V: new(noestd_big.Rat).Mul(a.bigVal(), b.bigVal())}
+}
+
+
+func (a *noeVnum_Rat) Quo(b *noeVnum_Rat) (*noeVnum_Rat, error) {
+	bv := b.bigVal()
+	if bv.Sign() == 0 {
+		return nil, noeVnum_errDivByZero
+	}
+	return &noeVnum_Rat{V: new(noestd_big.Rat).Quo(a.bigVal(), bv)}, nil
+}
+
+
+func (a *noeVnum_Rat) PowInt(n int64) (*noeVnum_Rat, error) {
+	if n == 0 {
+		return noeVnum_NewRat(1, 1), nil
+	}
+	av := a.bigVal()
+	if av.Sign() == 0 {
+		if n < 0 {
+			return nil, noeVnum_errDivByZero
+		}
+		return noeVnum_NewRat(0, 1), nil
+	}
+	num, den := av.Num(), av.Denom()
+	if den.Cmp(noeVnum_bigOne) == 0 {
+		if num.Cmp(noeVnum_bigOne) == 0 {
+			return noeVnum_NewRat(1, 1), nil
+		}
+		if num.Cmp(noeVnum_bigNegOne) == 0 {
+			if n&1 == 0 {
+				return noeVnum_NewRat(1, 1), nil
+			}
+			return noeVnum_NewRat(-1, 1), nil
+		}
+	}
+	if n > noeVnum_maxPowExp || n < -noeVnum_maxPowExp {
+		return nil, noestd_fmt.Errorf("%w: %d exceeds %d", noeVnum_errExpLimit, n, noeVnum_maxPowExp)
+	}
+	absN := n
+	if absN < 0 {
+		absN = -absN
+	}
+	if num.BitLen() > 1 && int64(num.BitLen()-1) > noeVnum_maxPowBits/absN {
+		return nil, noestd_fmt.Errorf("%w: numerator bit length exceeds %d", noeVnum_errExpLimit, noeVnum_maxPowBits)
+	}
+	if den.BitLen() > 1 && int64(den.BitLen()-1) > noeVnum_maxPowBits/absN {
+		return nil, noestd_fmt.Errorf("%w: denominator bit length exceeds %d", noeVnum_errExpLimit, noeVnum_maxPowBits)
+	}
+	bigN := noestd_big.NewInt(absN)
+	if n < 0 {
+		resNum := new(noestd_big.Int).Exp(den, bigN, nil)
+		resDen := new(noestd_big.Int).Exp(num, bigN, nil)
+		return &noeVnum_Rat{V: new(noestd_big.Rat).SetFrac(resNum, resDen)}, nil
+	}
+	resNum := new(noestd_big.Int).Exp(num, bigN, nil)
+	resDen := new(noestd_big.Int).Exp(den, bigN, nil)
+	return &noeVnum_Rat{V: new(noestd_big.Rat).SetFrac(resNum, resDen)}, nil
+}
+
+
+func (a *noeVnum_Rat) Neg() *noeVnum_Rat {
+	return &noeVnum_Rat{V: new(noestd_big.Rat).Neg(a.bigVal())}
+}
+
+
+func (a *noeVnum_Rat) Abs() *noeVnum_Rat {
+	return &noeVnum_Rat{V: new(noestd_big.Rat).Abs(a.bigVal())}
+}
+
+
+func (a *noeVnum_Rat) Cmp(b *noeVnum_Rat) int {
+	return a.bigVal().Cmp(b.bigVal())
+}
+
+
+func (a *noeVnum_Rat) Equal(b *noeVnum_Rat) bool {
+	return a.bigVal().Cmp(b.bigVal()) == 0
+}
+
+
+func (a *noeVnum_Rat) Sign() int {
+	return a.bigVal().Sign()
+}
+
+
+func (a *noeVnum_Rat) IsZero() bool {
+	return a.bigVal().Sign() == 0
+}
+
+
+func (a *noeVnum_Rat) Num() *noeVnum_Int {
+	return &noeVnum_Int{V: new(noestd_big.Int).Set(a.bigVal().Num())}
+}
+
+
+func (a *noeVnum_Rat) Den() *noeVnum_Int {
+	return &noeVnum_Int{V: new(noestd_big.Int).Set(a.bigVal().Denom())}
+}
+
+
+func (a *noeVnum_Rat) Floor() *noeVnum_Int {
+	av := a.bigVal()
+	q, r := new(noestd_big.Int).QuoRem(av.Num(), av.Denom(), new(noestd_big.Int))
+	if r.Sign() < 0 {
+		q.Sub(q, noeVnum_bigOne)
+	}
+	return &noeVnum_Int{V: q}
+}
+
+
+func (a *noeVnum_Rat) Ceil() *noeVnum_Int {
+	av := a.bigVal()
+	q, r := new(noestd_big.Int).QuoRem(av.Num(), av.Denom(), new(noestd_big.Int))
+	if r.Sign() > 0 {
+		q.Add(q, noeVnum_bigOne)
+	}
+	return &noeVnum_Int{V: q}
+}
+
+
+func (a *noeVnum_Rat) Float64() (float64, bool) {
+	return a.bigVal().Float64()
+}
+
+
+func noeVnum_stripSpacesAndUnderscores(s string) string {
+	out := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '_' {
+			continue
+		}
+		out = append(out, c)
+	}
+	return string(out)
+}
+
+
+var noeVnum_detMRBases = []uint64{2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37}
+
+
+var noeVnum_smallPrimes = []uint64{
+	2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71,
+	73, 79, 83, 89, 97, 101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173,
+	179, 181, 191, 193, 197, 199, 211, 223, 227, 229, 233, 239, 241, 251, 257, 263, 269, 271, 277, 281,
+	283, 293, 307, 311, 313, 317, 331, 337, 347, 349, 353, 359, 367, 373, 379, 383, 389, 397, 401, 409,
+	419, 421, 431, 433, 439, 443, 449, 457, 461, 463, 467, 479, 487, 491, 499, 503, 509, 521, 523, 541,
+	547, 557, 563, 569, 571, 577, 587, 593, 599, 601, 607, 613, 617, 619, 631, 641, 643, 647, 653, 659,
+	661, 673, 677, 683, 691, 701, 709, 719, 727, 733, 739, 743, 751, 757, 761, 769, 773, 787, 797, 809,
+	811, 821, 823, 827, 829, 839, 853, 857, 859, 863, 877, 881, 883, 887, 907, 911, 919, 929, 937, 941,
+	947, 953, 967, 971, 977, 983, 991, 997,
+}
+
+
+var noeVnum_twoTo64 = new(noestd_big.Int).Lsh(noeVnum_bigOne, 64)
+
+
+func noeVnum_IsPrime(n *noeVnum_Int) (noeVnum_PrimeStatus, noeVnum_PrimeCert) {
+	nv := n.bigVal()
+	nStr := nv.String()
+	if nv.Cmp(noeVnum_bigTwo) < 0 {
+		return noeVnum_Composite, noeVnum_PrimeCert{N: nStr, Kind: "small", Status: noeVnum_Composite}
+	}
+	if nv.Cmp(noeVnum_twoTo64) < 0 {
+		if noeVnum_detMillerRabin(nv) {
+			bases := make([]uint64, len(noeVnum_detMRBases))
+			copy(bases, noeVnum_detMRBases)
+			return noeVnum_ProvedPrime, noeVnum_PrimeCert{
+				N:      nStr,
+				Kind:   "det_mr",
+				Status: noeVnum_ProvedPrime,
+				Bases:  bases,
+			}
+		}
+		return noeVnum_Composite, noeVnum_PrimeCert{
+			N:      nStr,
+			Kind:   "det_mr",
+			Status: noeVnum_Composite,
+		}
+	}
+	ok, err := noeVnum_isBPSW(nv)
+	if err != nil {
+
+		return noeVnum_ProbabilisticPrime, noeVnum_PrimeCert{
+			N:      nStr,
+			Kind:   "sprp2",
+			Status: noeVnum_ProbabilisticPrime,
+		}
+	}
+	if ok {
+		return noeVnum_ProbabilisticPrime, noeVnum_PrimeCert{
+			N:      nStr,
+			Kind:   "bpsw",
+			Status: noeVnum_ProbabilisticPrime,
+		}
+	}
+	return noeVnum_Composite, noeVnum_PrimeCert{
+		N:      nStr,
+		Kind:   "bpsw",
+		Status: noeVnum_Composite,
+	}
+}
+
+
+func noeVnum_detMillerRabin(n *noestd_big.Int) bool {
+	if n.Cmp(noeVnum_bigTwo) < 0 {
+		return false
+	}
+	for _, p := range noeVnum_detMRBases {
+		bp := new(noestd_big.Int).SetUint64(p)
+		c := n.Cmp(bp)
+		if c == 0 {
+			return true
+		}
+		if new(noestd_big.Int).Rem(n, bp).Sign() == 0 {
+			return false
+		}
+	}
+	nMinus1 := new(noestd_big.Int).Sub(n, noeVnum_bigOne)
+	d := new(noestd_big.Int).Set(nMinus1)
+	s := d.TrailingZeroBits()
+	d.Rsh(d, s)
+	for _, base := range noeVnum_detMRBases {
+		b := new(noestd_big.Int).SetUint64(base)
+		if b.Cmp(n) >= 0 {
+			continue
+		}
+		if !noeVnum_millerRabinBasePrepared(n, nMinus1, d, s, b) {
+			return false
+		}
+	}
+	return true
+}
+
+
+func noeVnum_millerRabinBasePrepared(n, nMinus1, d *noestd_big.Int, s uint, a *noestd_big.Int) bool {
+	x := new(noestd_big.Int).Exp(a, d, n)
+	if x.Cmp(noeVnum_bigOne) == 0 || x.Cmp(nMinus1) == 0 {
+		return true
+	}
+	for i := uint(1); i < s; i++ {
+		x.Mul(x, x)
+		x.Mod(x, n)
+		if x.Cmp(nMinus1) == 0 {
+			return true
+		}
+		if x.Cmp(noeVnum_bigOne) == 0 {
+			return false
+		}
+	}
+	return false
+}
+
+
+func noeVnum_isBPSW(n *noestd_big.Int) (bool, error) {
+	if n.Cmp(noeVnum_bigTwo) < 0 {
+		return false, nil
+	}
+	for _, p := range noeVnum_smallPrimes {
+		bp := new(noestd_big.Int).SetUint64(p)
+		if n.Cmp(bp) == 0 {
+			return true, nil
+		}
+		if new(noestd_big.Int).Rem(n, bp).Sign() == 0 {
+			return false, nil
+		}
+	}
+	if n.Bit(0) == 0 {
+		return false, nil
+	}
+
+	nMinus1 := new(noestd_big.Int).Sub(n, noeVnum_bigOne)
+	d := new(noestd_big.Int).Set(nMinus1)
+	s := d.TrailingZeroBits()
+	d.Rsh(d, s)
+	if !noeVnum_millerRabinBasePrepared(n, nMinus1, d, s, noeVnum_bigTwo) {
+		return false, nil
+	}
+
+	sq := new(noestd_big.Int).Sqrt(n)
+	if new(noestd_big.Int).Mul(sq, sq).Cmp(n) == 0 {
+		return false, nil
+	}
+
+	D, foundFactor, err := noeVnum_selfridgeD(n, 10000)
+	if err != nil {
+		return false, err
+	}
+	if foundFactor {
+		return false, nil
+	}
+	return noeVnum_isStrongLucasPRP(n, D), nil
+}
+
+
+var noeVnum_errSelfridgeLimit = noestd_errors.New("num: Selfridge parameter search exceeded iteration limit")
+
+
+func noeVnum_selfridgeD(n *noestd_big.Int, maxSteps int) (D int64, foundFactor bool, err error) {
+	D = 5
+	for i := 0; i < maxSteps; i++ {
+		j := noestd_big.Jacobi(noestd_big.NewInt(D), n)
+		if j == 0 {
+			return 0, true, nil
+		}
+		if j == -1 {
+			return D, false, nil
+		}
+		if D > 0 {
+			D = -(D + 2)
+		} else {
+			D = -D + 2
+		}
+	}
+	return 0, false, noestd_fmt.Errorf("%w after %d iterations", noeVnum_errSelfridgeLimit, maxSteps)
+}
+
+
+func noeVnum_isStrongLucasPRP(n *noestd_big.Int, D int64) bool {
+	bigD := noestd_big.NewInt(D)
+	bigP := noeVnum_bigOne
+	bigQ := noestd_big.NewInt((1 - D) / 4)
+	inv2 := new(noestd_big.Int).ModInverse(noeVnum_bigTwo, n)
+	if inv2 == nil {
+		return false
+	}
+
+	nPlus1 := new(noestd_big.Int).Add(n, noeVnum_bigOne)
+	d := new(noestd_big.Int).Set(nPlus1)
+	s := d.TrailingZeroBits()
+	d.Rsh(d, s)
+
+	u := noestd_big.NewInt(1)
+	v := noestd_big.NewInt(1)
+	qk := new(noestd_big.Int).Mod(bigQ, n)
+
+	tmp1 := new(noestd_big.Int)
+	tmp2 := new(noestd_big.Int)
+	double := func() {
+		u.Mul(u, v)
+		u.Mod(u, n)
+		v.Mul(v, v)
+		tmp1.Lsh(qk, 1)
+		v.Sub(v, tmp1)
+		v.Mod(v, n)
+		qk.Mul(qk, qk)
+		qk.Mod(qk, n)
+	}
+
+	stepOne := func() {
+
+		tmp1.Add(u, v)
+		tmp1.Mul(tmp1, inv2)
+		tmp1.Mod(tmp1, n)
+
+		tmp2.Mul(bigD, u)
+		tmp2.Add(tmp2, v)
+		tmp2.Mul(tmp2, inv2)
+		tmp2.Mod(tmp2, n)
+		u.Set(tmp1)
+		v.Set(tmp2)
+		qk.Mul(qk, bigQ)
+		qk.Mod(qk, n)
+	}
+
+	for i := d.BitLen() - 2; i >= 0; i-- {
+		double()
+		if d.Bit(i) == 1 {
+			stepOne()
+		}
+	}
+
+	if u.Sign() == 0 || v.Sign() == 0 {
+		return true
+	}
+
+	for r := uint(1); r < s; r++ {
+		v.Mul(v, v)
+		tmp1.Lsh(qk, 1)
+		v.Sub(v, tmp1)
+		v.Mod(v, n)
+		if v.Sign() == 0 {
+			return true
+		}
+		qk.Mul(qk, qk)
+		qk.Mod(qk, n)
+	}
+	_ = bigP
+	return false
+}
+

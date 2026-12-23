@@ -1,0 +1,7 @@
+//noe:deps 
+
+type noeVdrat_Step struct {
+	Delete bool
+	Clause []int32
+}
+

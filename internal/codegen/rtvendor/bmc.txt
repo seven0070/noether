@@ -1,0 +1,1230 @@
+//noe:import noestd_fmt fmt
+//noe:import noestd_big math/big
+//noe:import noestd_slices slices
+//noe:import noestd_strconv strconv
+//noe:import noestd_strings strings
+//noe:deps diag kernel num sat sat_rup smt
+
+type noeVbmc_System struct {
+	Name      string
+	StateVars []string
+	Init      noeVsat_BoolExpr
+	Trans     func(curr, next map[string]noeVsat_BoolExpr) noeVsat_BoolExpr
+	Safe      func(s map[string]noeVsat_BoolExpr) noeVsat_BoolExpr
+}
+
+
+type noeVbmc_ProofArtifact struct {
+	CNF      noeVsat_CNF
+	RUPTrace []noeVsat_rup_Clause
+	Verified bool
+}
+
+
+type noeVbmc_CheckResult struct {
+	Status      string
+	Mode        string
+	Bound       int
+	Trace       []map[string]bool
+	FailingStep int
+	NumVars     int
+	NumClauses  int
+	RUPModel    []bool
+	RUPTrace    []noeVsat_rup_Clause
+	BaseProof   *noeVbmc_ProofArtifact
+	StepProof   *noeVbmc_ProofArtifact
+	Reason      string
+}
+
+
+func noeVbmc_Check(sys noeVbmc_System, k int) (*noeVbmc_CheckResult, error) {
+	return noeVbmc_CheckWithBudget(sys, k, 0, 0)
+}
+
+
+func noeVbmc_CheckWithBudget(sys noeVbmc_System, k int, maxConflicts, maxDecisions int64) (*noeVbmc_CheckResult, error) {
+	if err := noeVbmc_validateSystem(sys, k); err != nil {
+		return nil, err
+	}
+
+	stepNames, stepExprs := noeVbmc_allocSteps(sys.StateVars, k+1)
+
+	initExpr, err := noeVbmc_substBoolExpr(sys.Init, stepExprs[0], sys.StateVars)
+	if err != nil {
+		return nil, noestd_fmt.Errorf("bmc: init: %w", err)
+	}
+
+	conjs := make([]noeVsat_BoolExpr, 0, k+2)
+	conjs = append(conjs, initExpr)
+
+	for t := 0; t < k; t++ {
+		tr := sys.Trans(stepExprs[t], stepExprs[t+1])
+		if tr == nil {
+			return nil, noestd_fmt.Errorf("bmc: trans returned nil at step %d", t)
+		}
+		conjs = append(conjs, tr)
+	}
+
+	badDisjs := make([]noeVsat_BoolExpr, 0, k+1)
+	for t := 0; t <= k; t++ {
+		sf := sys.Safe(stepExprs[t])
+		if sf == nil {
+			return nil, noestd_fmt.Errorf("bmc: safe returned nil at step %d", t)
+		}
+		badDisjs = append(badDisjs, noeVsat_BNot{X: sf})
+	}
+	conjs = append(conjs, noeVbmc_buildOr(badDisjs))
+
+	formula := noeVbmc_buildAnd(conjs)
+	cnf, varMap := noeVsat_EncodeTseitin(formula)
+	res := noeVsat_SolveWithBudget(cnf, true, maxConflicts, maxDecisions)
+
+	switch res.Status {
+	case "SAT":
+		if err := noeVsat_rup_VerifyModel(cnf.NumVars, cnf.Clauses, res.Model); err != nil {
+			return nil, noestd_fmt.Errorf("bmc: SAT model verification failed: %w", err)
+		}
+		trace := noeVbmc_extractTrace(sys.StateVars, stepNames, varMap, res.Model)
+		failStep, err := noeVbmc_verifyCounterexampleTrace(sys, trace)
+		if err != nil {
+			return nil, noestd_fmt.Errorf("bmc: counterexample trace validation failed: %w", err)
+		}
+		return &noeVbmc_CheckResult{
+			Status:      "REFUTED",
+			Mode:        "bmc",
+			Bound:       k,
+			Trace:       trace,
+			FailingStep: failStep,
+			NumVars:     cnf.NumVars,
+			NumClauses:  len(cnf.Clauses),
+			RUPModel:    noestd_slices.Clone(res.Model),
+			Reason:      noestd_fmt.Sprintf("safety violated at step %d within bound k=%d (model RUP-verified)", failStep, k),
+		}, nil
+
+	case "UNSAT":
+		if err := noeVsat_rup_VerifyUNSAT(cnf.NumVars, cnf.Clauses, res.RUPTrace); err != nil {
+			return nil, noestd_fmt.Errorf("bmc: UNSAT RUP verification failed: %w", err)
+		}
+		art := &noeVbmc_ProofArtifact{
+			CNF:      cnf,
+			RUPTrace: noestd_slices.Clone(res.RUPTrace),
+			Verified: true,
+		}
+		return &noeVbmc_CheckResult{
+			Status:      "BOUNDED",
+			Mode:        "bmc",
+			Bound:       k,
+			FailingStep: -1,
+			NumVars:     cnf.NumVars,
+			NumClauses:  len(cnf.Clauses),
+			RUPTrace:    noestd_slices.Clone(res.RUPTrace),
+			BaseProof:   art,
+			Reason:      noestd_fmt.Sprintf("no safety violation within k=%d steps (RUP-verified; unbounded safety not yet proved)", k),
+		}, nil
+
+	default:
+		return &noeVbmc_CheckResult{
+			Status:      "UNKNOWN",
+			Mode:        "bmc",
+			Bound:       k,
+			FailingStep: -1,
+			NumVars:     cnf.NumVars,
+			NumClauses:  len(cnf.Clauses),
+			Reason:      noestd_fmt.Sprintf("SAT solver returned UNKNOWN at bound k=%d", k),
+		}, nil
+	}
+}
+
+
+func noeVbmc_CheckKInduction(sys noeVbmc_System, k int) (*noeVbmc_CheckResult, error) {
+	return noeVbmc_CheckKInductionWithBudget(sys, k, 0, 0)
+}
+
+
+func noeVbmc_CheckKInductionWithBudget(sys noeVbmc_System, k int, maxConflicts, maxDecisions int64) (*noeVbmc_CheckResult, error) {
+	base, err := noeVbmc_CheckWithBudget(sys, k, maxConflicts, maxDecisions)
+	if err != nil {
+		return nil, err
+	}
+	base.Mode = "k_induction"
+	if base.Status != "BOUNDED" {
+		return base, nil
+	}
+
+	_, stepExprs := noeVbmc_allocSteps(sys.StateVars, k+1)
+
+	conjs := make([]noeVsat_BoolExpr, 0, 2*k+1)
+	for t := 0; t < k; t++ {
+		sf := sys.Safe(stepExprs[t])
+		if sf == nil {
+			return nil, noestd_fmt.Errorf("bmc: safe returned nil at inductive step %d", t)
+		}
+		tr := sys.Trans(stepExprs[t], stepExprs[t+1])
+		if tr == nil {
+			return nil, noestd_fmt.Errorf("bmc: trans returned nil at inductive step %d", t)
+		}
+		conjs = append(conjs, sf, tr)
+	}
+	lastSafe := sys.Safe(stepExprs[k])
+	if lastSafe == nil {
+		return nil, noestd_fmt.Errorf("bmc: safe returned nil at inductive step %d", k)
+	}
+	conjs = append(conjs, noeVsat_BNot{X: lastSafe})
+
+	stepFormula := noeVbmc_buildAnd(conjs)
+	stepCNF, _ := noeVsat_EncodeTseitin(stepFormula)
+	stepRes := noeVsat_SolveWithBudget(stepCNF, true, maxConflicts, maxDecisions)
+
+	switch stepRes.Status {
+	case "UNSAT":
+		if err := noeVsat_rup_VerifyUNSAT(stepCNF.NumVars, stepCNF.Clauses, stepRes.RUPTrace); err != nil {
+			return nil, noestd_fmt.Errorf("bmc: inductive step RUP verification failed: %w", err)
+		}
+		stepArt := &noeVbmc_ProofArtifact{
+			CNF:      stepCNF,
+			RUPTrace: noestd_slices.Clone(stepRes.RUPTrace),
+			Verified: true,
+		}
+		if base.BaseProof == nil || !base.BaseProof.Verified {
+			return nil, noestd_fmt.Errorf("bmc: refusing PROVED status without verified base-case proof")
+		}
+		return &noeVbmc_CheckResult{
+			Status:      "PROVED",
+			Mode:        "k_induction",
+			Bound:       k,
+			FailingStep: -1,
+			NumVars:     stepCNF.NumVars,
+			NumClauses:  len(stepCNF.Clauses),
+			RUPTrace:    noestd_slices.Clone(stepRes.RUPTrace),
+			BaseProof:   base.BaseProof,
+			StepProof:   stepArt,
+			Reason:      noestd_fmt.Sprintf("base case (0..%d) and %d-inductive step both UNSAT (RUP-verified)", k, k),
+		}, nil
+
+	case "SAT":
+		if err := noeVsat_rup_VerifyModel(stepCNF.NumVars, stepCNF.Clauses, stepRes.Model); err != nil {
+			return nil, noestd_fmt.Errorf("bmc: inductive step model verification failed: %w", err)
+		}
+		base.Reason = noestd_fmt.Sprintf("base case holds through k=%d (RUP-verified), but %d-inductive step is SAT (may be spurious/unreachable)", k, k)
+		return base, nil
+
+	default:
+		base.Status = "UNKNOWN"
+		base.Reason = noestd_fmt.Sprintf("base case holds through k=%d, but %d-inductive step returned UNKNOWN", k, k)
+		return base, nil
+	}
+}
+
+
+func noeVbmc_MutexBuggy() noeVbmc_System {
+	return noeVbmc_System{
+		Name:      "mutex_buggy",
+		StateVars: []string{"cs0", "cs1"},
+		Init:      noeVbmc_And(noeVsat_BNot{X: noeVsat_BVar{Name: "cs0"}}, noeVsat_BNot{X: noeVsat_BVar{Name: "cs1"}}),
+		Trans: func(curr, next map[string]noeVsat_BoolExpr) noeVsat_BoolExpr {
+
+			p0Guard := noeVsat_BImp{
+				L: next["cs0"],
+				R: noeVsat_BOr{L: curr["cs0"], R: noeVsat_BNot{X: curr["cs1"]}},
+			}
+
+			p1Guard := noeVsat_BImp{
+				L: next["cs1"],
+				R: noeVsat_BOr{L: curr["cs1"], R: noeVsat_BNot{X: curr["cs0"]}},
+			}
+			return noeVbmc_And(p0Guard, p1Guard)
+		},
+		Safe: func(s map[string]noeVsat_BoolExpr) noeVsat_BoolExpr {
+			return noeVsat_BNot{X: noeVsat_BAnd{L: s["cs0"], R: s["cs1"]}}
+		},
+	}
+}
+
+
+func noeVbmc_MutexFixed() noeVbmc_System {
+	return noeVbmc_System{
+		Name:      "mutex_fixed",
+		StateVars: []string{"cs0", "cs1", "turn"},
+		Init: noeVbmc_And(
+			noeVsat_BNot{X: noeVsat_BVar{Name: "cs0"}},
+			noeVsat_BNot{X: noeVsat_BVar{Name: "cs1"}},
+			noeVsat_BNot{X: noeVsat_BVar{Name: "turn"}},
+		),
+		Trans: func(curr, next map[string]noeVsat_BoolExpr) noeVsat_BoolExpr {
+
+			p0Guard := noeVsat_BImp{L: next["cs0"], R: noeVsat_BNot{X: curr["turn"]}}
+			p1Guard := noeVsat_BImp{L: next["cs1"], R: curr["turn"]}
+			turnStep := noeVsat_BIff{L: next["turn"], R: noeVsat_BNot{X: curr["turn"]}}
+			return noeVbmc_And(p0Guard, p1Guard, turnStep)
+		},
+		Safe: func(s map[string]noeVsat_BoolExpr) noeVsat_BoolExpr {
+			return noeVsat_BNot{X: noeVsat_BAnd{L: s["cs0"], R: s["cs1"]}}
+		},
+	}
+}
+
+
+func noeVbmc_And(exprs ...noeVsat_BoolExpr) noeVsat_BoolExpr {
+	return noeVbmc_buildAnd(exprs)
+}
+
+
+func noeVbmc_EvalBoolExpr(e noeVsat_BoolExpr, env map[string]bool) (bool, error) {
+	switch n := e.(type) {
+	case noeVsat_BVar:
+		v, ok := env[n.Name]
+		if !ok {
+			return false, noestd_fmt.Errorf("unbound boolean variable %q", n.Name)
+		}
+		return v, nil
+	case noeVsat_BConst:
+		return n.Val, nil
+	case noeVsat_BNot:
+		x, err := noeVbmc_EvalBoolExpr(n.X, env)
+		return !x, err
+	case noeVsat_BAnd:
+		l, err := noeVbmc_EvalBoolExpr(n.L, env)
+		if err != nil {
+			return false, err
+		}
+		r, err := noeVbmc_EvalBoolExpr(n.R, env)
+		return l && r, err
+	case noeVsat_BOr:
+		l, err := noeVbmc_EvalBoolExpr(n.L, env)
+		if err != nil {
+			return false, err
+		}
+		r, err := noeVbmc_EvalBoolExpr(n.R, env)
+		return l || r, err
+	case noeVsat_BImp:
+		l, err := noeVbmc_EvalBoolExpr(n.L, env)
+		if err != nil {
+			return false, err
+		}
+		r, err := noeVbmc_EvalBoolExpr(n.R, env)
+		return !l || r, err
+	case noeVsat_BIff:
+		l, err := noeVbmc_EvalBoolExpr(n.L, env)
+		if err != nil {
+			return false, err
+		}
+		r, err := noeVbmc_EvalBoolExpr(n.R, env)
+		return l == r, err
+	case noeVsat_BXor:
+		l, err := noeVbmc_EvalBoolExpr(n.L, env)
+		if err != nil {
+			return false, err
+		}
+		r, err := noeVbmc_EvalBoolExpr(n.R, env)
+		return l != r, err
+	default:
+		return false, noestd_fmt.Errorf("unknown BoolExpr node %T", e)
+	}
+}
+
+
+func noeVbmc_validateSystem(sys noeVbmc_System, k int) error {
+	if k < 0 {
+		return noestd_fmt.Errorf("bmc: bound k must be >= 0, got %d", k)
+	}
+	if len(sys.StateVars) == 0 {
+		return noestd_fmt.Errorf("bmc: system %q must declare at least one state variable", sys.Name)
+	}
+	seen := make(map[string]bool, len(sys.StateVars))
+	for _, v := range sys.StateVars {
+		if v == "" {
+			return noestd_fmt.Errorf("bmc: system %q contains empty state variable name", sys.Name)
+		}
+		if seen[v] {
+			return noestd_fmt.Errorf("bmc: system %q contains duplicate state variable %q", sys.Name, v)
+		}
+		seen[v] = true
+	}
+	if sys.Init == nil {
+		return noestd_fmt.Errorf("bmc: system %q has nil Init", sys.Name)
+	}
+	if sys.Trans == nil {
+		return noestd_fmt.Errorf("bmc: system %q has nil Trans", sys.Name)
+	}
+	if sys.Safe == nil {
+		return noestd_fmt.Errorf("bmc: system %q has nil Safe", sys.Name)
+	}
+	return nil
+}
+
+
+func noeVbmc_allocSteps(vars []string, numSteps int) ([]map[string]string, []map[string]noeVsat_BoolExpr) {
+	names := make([]map[string]string, numSteps)
+	exprs := make([]map[string]noeVsat_BoolExpr, numSteps)
+	for t := 0; t < numSteps; t++ {
+		nm := make(map[string]string, len(vars))
+		ex := make(map[string]noeVsat_BoolExpr, len(vars))
+		for idx, v := range vars {
+			encoded := noestd_fmt.Sprintf("bmc_t%d_v%d_%s", t, idx, v)
+			nm[v] = encoded
+			ex[v] = noeVsat_BVar{Name: encoded}
+		}
+		names[t] = nm
+		exprs[t] = ex
+	}
+	return names, exprs
+}
+
+
+func noeVbmc_substBoolExpr(e noeVsat_BoolExpr, mapping map[string]noeVsat_BoolExpr, allowed []string) (noeVsat_BoolExpr, error) {
+	switch n := e.(type) {
+	case noeVsat_BVar:
+		rep, ok := mapping[n.Name]
+		if !ok {
+			return nil, noestd_fmt.Errorf("variable %q is not in StateVars %v", n.Name, allowed)
+		}
+		return rep, nil
+	case noeVsat_BConst:
+		return n, nil
+	case noeVsat_BNot:
+		x, err := noeVbmc_substBoolExpr(n.X, mapping, allowed)
+		return noeVsat_BNot{X: x}, err
+	case noeVsat_BAnd:
+		l, err := noeVbmc_substBoolExpr(n.L, mapping, allowed)
+		if err != nil {
+			return nil, err
+		}
+		r, err := noeVbmc_substBoolExpr(n.R, mapping, allowed)
+		return noeVsat_BAnd{L: l, R: r}, err
+	case noeVsat_BOr:
+		l, err := noeVbmc_substBoolExpr(n.L, mapping, allowed)
+		if err != nil {
+			return nil, err
+		}
+		r, err := noeVbmc_substBoolExpr(n.R, mapping, allowed)
+		return noeVsat_BOr{L: l, R: r}, err
+	case noeVsat_BImp:
+		l, err := noeVbmc_substBoolExpr(n.L, mapping, allowed)
+		if err != nil {
+			return nil, err
+		}
+		r, err := noeVbmc_substBoolExpr(n.R, mapping, allowed)
+		return noeVsat_BImp{L: l, R: r}, err
+	case noeVsat_BIff:
+		l, err := noeVbmc_substBoolExpr(n.L, mapping, allowed)
+		if err != nil {
+			return nil, err
+		}
+		r, err := noeVbmc_substBoolExpr(n.R, mapping, allowed)
+		return noeVsat_BIff{L: l, R: r}, err
+	case noeVsat_BXor:
+		l, err := noeVbmc_substBoolExpr(n.L, mapping, allowed)
+		if err != nil {
+			return nil, err
+		}
+		r, err := noeVbmc_substBoolExpr(n.R, mapping, allowed)
+		return noeVsat_BXor{L: l, R: r}, err
+	default:
+		return nil, noestd_fmt.Errorf("unknown BoolExpr node %T", e)
+	}
+}
+
+
+func noeVbmc_extractTrace(vars []string, stepNames []map[string]string, varMap map[string]int, model []bool) []map[string]bool {
+	trace := make([]map[string]bool, len(stepNames))
+	for t, nm := range stepNames {
+		state := make(map[string]bool, len(vars))
+		for _, v := range vars {
+			if idx, ok := varMap[nm[v]]; ok && idx >= 0 && idx < len(model) {
+				state[v] = model[idx]
+			}
+		}
+		trace[t] = state
+	}
+	return trace
+}
+
+
+func noeVbmc_verifyCounterexampleTrace(sys noeVbmc_System, trace []map[string]bool) (int, error) {
+	if len(trace) == 0 {
+		return -1, noestd_fmt.Errorf("empty trace")
+	}
+	initOK, err := noeVbmc_EvalBoolExpr(sys.Init, trace[0])
+	if err != nil {
+		return -1, noestd_fmt.Errorf("eval Init: %w", err)
+	}
+	if !initOK {
+		return -1, noestd_fmt.Errorf("trace[0] does not satisfy Init")
+	}
+	for t := 0; t+1 < len(trace); t++ {
+		env := make(map[string]bool, 2*len(sys.StateVars))
+		curr := make(map[string]noeVsat_BoolExpr, len(sys.StateVars))
+		next := make(map[string]noeVsat_BoolExpr, len(sys.StateVars))
+		for idx, v := range sys.StateVars {
+			cn := noestd_fmt.Sprintf("curr_%d_%s", idx, v)
+			nn := noestd_fmt.Sprintf("next_%d_%s", idx, v)
+			curr[v] = noeVsat_BVar{Name: cn}
+			next[v] = noeVsat_BVar{Name: nn}
+			env[cn] = trace[t][v]
+			env[nn] = trace[t+1][v]
+		}
+		trOK, err := noeVbmc_EvalBoolExpr(sys.Trans(curr, next), env)
+		if err != nil {
+			return -1, noestd_fmt.Errorf("eval Trans at step %d: %w", t, err)
+		}
+		if !trOK {
+			return -1, noestd_fmt.Errorf("trace[%d]->trace[%d] violates Trans", t, t+1)
+		}
+	}
+
+	failStep := -1
+	for t, st := range trace {
+		sExpr := make(map[string]noeVsat_BoolExpr, len(sys.StateVars))
+		for _, v := range sys.StateVars {
+			sExpr[v] = noeVsat_BVar{Name: v}
+		}
+		safeOK, err := noeVbmc_EvalBoolExpr(sys.Safe(sExpr), st)
+		if err != nil {
+			return -1, noestd_fmt.Errorf("eval Safe at step %d: %w", t, err)
+		}
+		if !safeOK {
+			failStep = t
+			break
+		}
+	}
+	if failStep < 0 {
+		return -1, noestd_fmt.Errorf("trace satisfies Safe at every step")
+	}
+	return failStep, nil
+}
+
+
+func noeVbmc_buildAnd(exprs []noeVsat_BoolExpr) noeVsat_BoolExpr {
+	if len(exprs) == 0 {
+		return noeVsat_BConst{Val: true}
+	}
+	acc := exprs[0]
+	for i := 1; i < len(exprs); i++ {
+		acc = noeVsat_BAnd{L: acc, R: exprs[i]}
+	}
+	return acc
+}
+
+
+func noeVbmc_buildOr(exprs []noeVsat_BoolExpr) noeVsat_BoolExpr {
+	if len(exprs) == 0 {
+		return noeVsat_BConst{Val: false}
+	}
+	acc := exprs[0]
+	for i := 1; i < len(exprs); i++ {
+		acc = noeVsat_BOr{L: acc, R: exprs[i]}
+	}
+	return acc
+}
+
+
+const (
+	noeVbmc_defaultMaxCEGISIterations = 1024
+	noeVbmc_defaultMaxDomainChecks    = 1_000_000
+	noeVbmc_maxBoolExhaustiveVars     = 20
+)
+
+
+type noeVbmc_SynthSpec struct {
+	Name   string
+	Linear *noeVbmc_LinearSpec
+	Bool   *noeVbmc_BoolSpec
+}
+
+
+type noeVbmc_LinearSpec struct {
+	InputVars  []string
+	ParamNames []string
+	ParamMin   int64
+	ParamMax   int64
+	InputMin   int64
+	InputMax   int64
+
+	Check func(params []int64, inputs []int64) bool
+
+	SymbolicVerify func(params []int64) (status string, counterexample []int64, err error)
+
+	DomainIsExact bool
+
+	SeedInputs     [][]int64
+	MaxIterations  int
+	MaxDomainCheck int
+}
+
+
+type noeVbmc_BoolSpec struct {
+	InputVars     []string
+	ParamVars     []string
+	Template      func(params, inputs map[string]noeVsat_BoolExpr) noeVsat_BoolExpr
+	Target        noeVsat_BoolExpr
+	Oracle        func(inputs map[string]bool) bool
+	MaxIterations int
+}
+
+
+type noeVbmc_SynthResult struct {
+	Status          string
+	Mode            string
+	Candidate       string
+	Params          []int64
+	ParamMap        map[string]bool
+	Iterations      int
+	Counterexamples []map[string]string
+	LinearCexs      [][]int64
+	BoolCexs        []map[string]bool
+	RUPTrace        []noeVsat_rup_Clause
+	Proof           *noeVbmc_ProofArtifact
+	Reason          string
+}
+
+
+func noeVbmc_LinearEval(params []int64, inputs []int64) (*noestd_big.Int, error) {
+	if len(params) != len(inputs)+1 {
+		return nil, noestd_fmt.Errorf("bmc: LinearEval expects %d params for %d inputs, got %d", len(inputs)+1, len(inputs), len(params))
+	}
+	acc := noestd_big.NewInt(params[len(inputs)])
+	term := new(noestd_big.Int)
+	for i, x := range inputs {
+		term.Mul(noestd_big.NewInt(params[i]), noestd_big.NewInt(x))
+		acc.Add(acc, term)
+	}
+	return acc, nil
+}
+
+
+func noeVbmc_FormatLinearExpr(params []int64, inputVars []string) string {
+	var parts []string
+	for i, v := range inputVars {
+		if i >= len(params) {
+			break
+		}
+		w := params[i]
+		if w == 0 {
+			continue
+		}
+		switch {
+		case len(parts) == 0 && w == 1:
+			parts = append(parts, v)
+		case len(parts) == 0 && w == -1:
+			parts = append(parts, "-"+v)
+		case len(parts) == 0:
+			parts = append(parts, noestd_fmt.Sprintf("%d*%s", w, v))
+		case w == 1:
+			parts = append(parts, "+ "+v)
+		case w == -1:
+			parts = append(parts, "- "+v)
+		case w > 0:
+			parts = append(parts, noestd_fmt.Sprintf("+ %d*%s", w, v))
+		default:
+			parts = append(parts, noestd_fmt.Sprintf("- %d*%s", -w, v))
+		}
+	}
+	if len(params) > len(inputVars) {
+		b := params[len(inputVars)]
+		switch {
+		case len(parts) == 0:
+			return noestd_strconv.FormatInt(b, 10)
+		case b > 0:
+			parts = append(parts, noestd_fmt.Sprintf("+ %d", b))
+		case b < 0:
+			parts = append(parts, noestd_fmt.Sprintf("- %d", -b))
+		}
+	}
+	if len(parts) == 0 {
+		return "0"
+	}
+	return noestd_strings.Join(parts, " ")
+}
+
+
+func noeVbmc_Synthesize(spec noeVbmc_SynthSpec) (*noeVbmc_SynthResult, error) {
+	if (spec.Linear == nil) == (spec.Bool == nil) {
+		return nil, noestd_fmt.Errorf("bmc: SynthSpec %q must specify exactly one of Linear or Bool", spec.Name)
+	}
+	if spec.Linear != nil {
+		return noeVbmc_synthesizeLinear(*spec.Linear)
+	}
+	return noeVbmc_synthesizeBool(*spec.Bool)
+}
+
+
+func noeVbmc_synthesizeLinear(spec noeVbmc_LinearSpec) (*noeVbmc_SynthResult, error) {
+	if len(spec.InputVars) == 0 {
+		return nil, noestd_fmt.Errorf("bmc: linear spec requires at least one input variable")
+	}
+	if spec.Check == nil {
+		return nil, noestd_fmt.Errorf("bmc: linear spec requires a Check function")
+	}
+	if spec.ParamMin > spec.ParamMax {
+		return nil, noestd_fmt.Errorf("bmc: invalid param bounds [%d, %d]", spec.ParamMin, spec.ParamMax)
+	}
+	if spec.InputMin > spec.InputMax {
+		return nil, noestd_fmt.Errorf("bmc: invalid input bounds [%d, %d]", spec.InputMin, spec.InputMax)
+	}
+
+	maxIter := spec.MaxIterations
+	if maxIter <= 0 {
+		maxIter = noeVbmc_defaultMaxCEGISIterations
+	}
+	maxDomain := spec.MaxDomainCheck
+	if maxDomain <= 0 {
+		maxDomain = noeVbmc_defaultMaxDomainChecks
+	}
+
+	numParams := len(spec.InputVars) + 1
+	cexs := make([][]int64, 0, len(spec.SeedInputs))
+	cexKeys := make(map[string]bool, len(spec.SeedInputs))
+	addCex := func(in []int64) bool {
+		key := noeVbmc_formatIntVecKey(in)
+		if cexKeys[key] {
+			return false
+		}
+		cexKeys[key] = true
+		cexs = append(cexs, noestd_slices.Clone(in))
+		return true
+	}
+	for _, seed := range spec.SeedInputs {
+		if len(seed) != len(spec.InputVars) {
+			return nil, noestd_fmt.Errorf("bmc: seed input length %d != %d", len(seed), len(spec.InputVars))
+		}
+		addCex(seed)
+	}
+
+	formatAllCexs := func() []map[string]string {
+		out := make([]map[string]string, len(cexs))
+		for i, c := range cexs {
+			m := make(map[string]string, len(spec.InputVars))
+			for j, v := range spec.InputVars {
+				m[v] = noestd_strconv.FormatInt(c[j], 10)
+			}
+			out[i] = m
+		}
+		return out
+	}
+
+	for iter := 1; iter <= maxIter; iter++ {
+		params, found := noeVbmc_findLinearCandidate(numParams, spec.ParamMin, spec.ParamMax, cexs, spec.Check)
+		if !found {
+			return &noeVbmc_SynthResult{
+				Status:          "REFUTED",
+				Mode:            "linear_cegis",
+				Iterations:      iter,
+				Counterexamples: formatAllCexs(),
+				LinearCexs:      cexs,
+				Reason:          noestd_fmt.Sprintf("no parameter vector in [%d,%d]^%d satisfies all %d counterexample(s)", spec.ParamMin, spec.ParamMax, numParams, len(cexs)),
+			}, nil
+		}
+
+		candStr := noeVbmc_FormatLinearExpr(params, spec.InputVars)
+
+		symbolicInconclusive := false
+		if spec.SymbolicVerify != nil {
+			symStatus, symCex, err := spec.SymbolicVerify(noestd_slices.Clone(params))
+			if err != nil {
+				return nil, noestd_fmt.Errorf("bmc: symbolic verify failed: %w", err)
+			}
+			switch symStatus {
+			case "PROVED":
+				return &noeVbmc_SynthResult{
+					Status:          "PROVED",
+					Mode:            "linear_cegis",
+					Candidate:       candStr,
+					Params:          params,
+					Iterations:      iter,
+					Counterexamples: formatAllCexs(),
+					LinearCexs:      cexs,
+					Reason:          "candidate symbolically verified over full specification domain",
+				}, nil
+			case "REFUTED":
+				if len(symCex) == len(spec.InputVars) && addCex(symCex) {
+					continue
+				}
+				return &noeVbmc_SynthResult{
+					Status:          "UNKNOWN",
+					Mode:            "linear_cegis",
+					Candidate:       candStr,
+					Params:          params,
+					Iterations:      iter,
+					Counterexamples: formatAllCexs(),
+					LinearCexs:      cexs,
+					Reason:          "symbolic verifier refuted candidate without supplying a new counterexample",
+				}, nil
+			default:
+				symbolicInconclusive = true
+			}
+		}
+
+		cex, exhausted, checkedAll := noeVbmc_findLinearCounterexample(len(spec.InputVars), spec.InputMin, spec.InputMax, maxDomain, params, spec.Check)
+		if cex != nil {
+			if !addCex(cex) {
+				return &noeVbmc_SynthResult{
+					Status:          "UNKNOWN",
+					Mode:            "linear_cegis",
+					Candidate:       candStr,
+					Params:          params,
+					Iterations:      iter,
+					Counterexamples: formatAllCexs(),
+					LinearCexs:      cexs,
+					Reason:          "spec Check function behaved inconsistently on repeated counterexample",
+				}, nil
+			}
+			continue
+		}
+
+		if exhausted && checkedAll {
+			status := "BOUNDED"
+			reason := noestd_fmt.Sprintf("verified on finite box [%d,%d]^%d only (unbounded domain not proved)", spec.InputMin, spec.InputMax, len(spec.InputVars))
+			if spec.DomainIsExact && !symbolicInconclusive {
+				status = "PROVED"
+				reason = noestd_fmt.Sprintf("exhaustively verified over exact finite domain [%d,%d]^%d", spec.InputMin, spec.InputMax, len(spec.InputVars))
+			}
+			return &noeVbmc_SynthResult{
+				Status:          status,
+				Mode:            "linear_cegis",
+				Candidate:       candStr,
+				Params:          params,
+				Iterations:      iter,
+				Counterexamples: formatAllCexs(),
+				LinearCexs:      cexs,
+				Reason:          reason,
+			}, nil
+		}
+
+		return &noeVbmc_SynthResult{
+			Status:          "UNKNOWN",
+			Mode:            "linear_cegis",
+			Candidate:       candStr,
+			Params:          params,
+			Iterations:      iter,
+			Counterexamples: formatAllCexs(),
+			LinearCexs:      cexs,
+			Reason:          noestd_fmt.Sprintf("finite domain check budget (%d) exhausted without finding a counterexample", maxDomain),
+		}, nil
+	}
+
+	return &noeVbmc_SynthResult{
+		Status:          "UNKNOWN",
+		Mode:            "linear_cegis",
+		Iterations:      maxIter,
+		Counterexamples: formatAllCexs(),
+		LinearCexs:      cexs,
+		Reason:          noestd_fmt.Sprintf("CEGIS reached max iterations (%d) without converging", maxIter),
+	}, nil
+}
+
+
+func noeVbmc_findLinearCandidate(numParams int, pMin, pMax int64, cexs [][]int64, check func([]int64, []int64) bool) ([]int64, bool) {
+	cur := make([]int64, numParams)
+	var rec func(idx int) ([]int64, bool)
+	rec = func(idx int) ([]int64, bool) {
+		if idx == numParams {
+			for _, cx := range cexs {
+				if !check(cur, cx) {
+					return nil, false
+				}
+			}
+			return noestd_slices.Clone(cur), true
+		}
+		for v := pMin; v <= pMax; v++ {
+			cur[idx] = v
+			if sol, ok := rec(idx + 1); ok {
+				return sol, true
+			}
+		}
+		return nil, false
+	}
+	return rec(0)
+}
+
+
+func noeVbmc_findLinearCounterexample(numInputs int, inMin, inMax int64, maxChecks int, params []int64, check func([]int64, []int64) bool) (cex []int64, exhausted bool, checkedAll bool) {
+	cur := make([]int64, numInputs)
+	checked := 0
+	var rec func(idx int) ([]int64, bool)
+	rec = func(idx int) ([]int64, bool) {
+		if idx == numInputs {
+			if checked >= maxChecks {
+				return nil, false
+			}
+			checked++
+			if !check(params, cur) {
+				return noestd_slices.Clone(cur), true
+			}
+			return nil, true
+		}
+		for v := inMin; v <= inMax; v++ {
+			cur[idx] = v
+			found, ok := rec(idx + 1)
+			if found != nil {
+				return found, true
+			}
+			if !ok {
+				return nil, false
+			}
+		}
+		return nil, true
+	}
+	found, complete := rec(0)
+	if found != nil {
+		return found, false, false
+	}
+	return nil, true, complete
+}
+
+
+func noeVbmc_formatIntVecKey(xs []int64) string {
+	var sb noestd_strings.Builder
+	for i, x := range xs {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteString(noestd_strconv.FormatInt(x, 10))
+	}
+	return sb.String()
+}
+
+
+func noeVbmc_synthesizeBool(spec noeVbmc_BoolSpec) (*noeVbmc_SynthResult, error) {
+	if len(spec.ParamVars) == 0 {
+		return nil, noestd_fmt.Errorf("bmc: bool spec requires at least one parameter variable")
+	}
+	if spec.Template == nil {
+		return nil, noestd_fmt.Errorf("bmc: bool spec requires a Template function")
+	}
+	if spec.Target == nil && spec.Oracle == nil {
+		return nil, noestd_fmt.Errorf("bmc: bool spec requires either Target or Oracle")
+	}
+	if err := noeVbmc_checkUniqueNames(spec.InputVars, "input"); err != nil {
+		return nil, err
+	}
+	if err := noeVbmc_checkUniqueNames(spec.ParamVars, "param"); err != nil {
+		return nil, err
+	}
+
+	maxIter := spec.MaxIterations
+	if maxIter <= 0 {
+		maxIter = noeVbmc_defaultMaxCEGISIterations
+	}
+
+	var cexs []map[string]bool
+	cexKeys := make(map[string]bool)
+	addCex := func(m map[string]bool) bool {
+		key := noeVbmc_formatBoolMapKey(spec.InputVars, m)
+		if cexKeys[key] {
+			return false
+		}
+		cexKeys[key] = true
+		cp := make(map[string]bool, len(spec.InputVars))
+		for _, v := range spec.InputVars {
+			cp[v] = m[v]
+		}
+		cexs = append(cexs, cp)
+		return true
+	}
+
+	formatAllCexs := func() []map[string]string {
+		out := make([]map[string]string, len(cexs))
+		for i, c := range cexs {
+			m := make(map[string]string, len(spec.InputVars))
+			for _, v := range spec.InputVars {
+				m[v] = noestd_strconv.FormatBool(c[v])
+			}
+			out[i] = m
+		}
+		return out
+	}
+
+	paramExprs := make(map[string]noeVsat_BoolExpr, len(spec.ParamVars))
+	for i, p := range spec.ParamVars {
+		paramExprs[p] = noeVsat_BVar{Name: noestd_fmt.Sprintf("cegis_p%d_%s", i, p)}
+	}
+
+	for iter := 1; iter <= maxIter; iter++ {
+
+		conjs := make([]noeVsat_BoolExpr, 0, len(cexs))
+		for _, cx := range cexs {
+			inConsts := make(map[string]noeVsat_BoolExpr, len(spec.InputVars))
+			for _, v := range spec.InputVars {
+				inConsts[v] = noeVsat_BConst{Val: cx[v]}
+			}
+			var want bool
+			if spec.Target != nil {
+				var err error
+				want, err = noeVbmc_EvalBoolExpr(spec.Target, cx)
+				if err != nil {
+					return nil, noestd_fmt.Errorf("bmc: eval target on counterexample: %w", err)
+				}
+			} else {
+				want = spec.Oracle(cx)
+			}
+			tmpl := spec.Template(paramExprs, inConsts)
+			if tmpl == nil {
+				return nil, noestd_fmt.Errorf("bmc: template returned nil")
+			}
+			conjs = append(conjs, noeVsat_BIff{L: tmpl, R: noeVsat_BConst{Val: want}})
+		}
+
+		synthCNF, synthVarMap := noeVsat_EncodeTseitin(noeVbmc_buildAnd(conjs))
+		synthRes := noeVsat_Solve(synthCNF, true)
+
+		if synthRes.Status == "UNSAT" {
+			if err := noeVsat_rup_VerifyUNSAT(synthCNF.NumVars, synthCNF.Clauses, synthRes.RUPTrace); err != nil {
+				return nil, noestd_fmt.Errorf("bmc: bool CEGIS infeasibility RUP verification failed: %w", err)
+			}
+			return &noeVbmc_SynthResult{
+				Status:          "REFUTED",
+				Mode:            "bool_cegis",
+				Iterations:      iter,
+				Counterexamples: formatAllCexs(),
+				BoolCexs:        cexs,
+				RUPTrace:        noestd_slices.Clone(synthRes.RUPTrace),
+				Proof: &noeVbmc_ProofArtifact{
+					CNF:      synthCNF,
+					RUPTrace: noestd_slices.Clone(synthRes.RUPTrace),
+					Verified: true,
+				},
+				Reason: noestd_fmt.Sprintf("no parameter assignment matches the %d counterexample(s) (RUP-verified)", len(cexs)),
+			}, nil
+		}
+		if synthRes.Status != "SAT" {
+			return &noeVbmc_SynthResult{
+				Status:          "UNKNOWN",
+				Mode:            "bool_cegis",
+				Iterations:      iter,
+				Counterexamples: formatAllCexs(),
+				BoolCexs:        cexs,
+				Reason:          "SAT solver returned UNKNOWN during candidate synthesis",
+			}, nil
+		}
+		if err := noeVsat_rup_VerifyModel(synthCNF.NumVars, synthCNF.Clauses, synthRes.Model); err != nil {
+			return nil, noestd_fmt.Errorf("bmc: bool CEGIS model verification failed: %w", err)
+		}
+
+		paramVals := make(map[string]bool, len(spec.ParamVars))
+		paramConsts := make(map[string]noeVsat_BoolExpr, len(spec.ParamVars))
+		for i, p := range spec.ParamVars {
+			enc := noestd_fmt.Sprintf("cegis_p%d_%s", i, p)
+			val := false
+			if idx, ok := synthVarMap[enc]; ok && idx >= 0 && idx < len(synthRes.Model) {
+				val = synthRes.Model[idx]
+			}
+			paramVals[p] = val
+			paramConsts[p] = noeVsat_BConst{Val: val}
+		}
+
+		candStr := noeVbmc_formatBoolMap(spec.ParamVars, paramVals)
+
+		if spec.Target != nil {
+			inExprs := make(map[string]noeVsat_BoolExpr, len(spec.InputVars))
+			for i, v := range spec.InputVars {
+				inExprs[v] = noeVsat_BVar{Name: noestd_fmt.Sprintf("cegis_x%d_%s", i, v)}
+			}
+			targetSub, err := noeVbmc_substBoolExpr(spec.Target, inExprs, spec.InputVars)
+			if err != nil {
+				return nil, noestd_fmt.Errorf("bmc: target subst: %w", err)
+			}
+			tmpl := spec.Template(paramConsts, inExprs)
+			if tmpl == nil {
+				return nil, noestd_fmt.Errorf("bmc: template returned nil during verification")
+			}
+			mismatch := noeVsat_BXor{L: tmpl, R: targetSub}
+			verifCNF, verifVarMap := noeVsat_EncodeTseitin(mismatch)
+			verifRes := noeVsat_Solve(verifCNF, true)
+
+			switch verifRes.Status {
+			case "UNSAT":
+				if err := noeVsat_rup_VerifyUNSAT(verifCNF.NumVars, verifCNF.Clauses, verifRes.RUPTrace); err != nil {
+					return nil, noestd_fmt.Errorf("bmc: bool CEGIS equivalence RUP verification failed: %w", err)
+				}
+				return &noeVbmc_SynthResult{
+					Status:          "PROVED",
+					Mode:            "bool_cegis",
+					Candidate:       candStr,
+					ParamMap:        paramVals,
+					Iterations:      iter,
+					Counterexamples: formatAllCexs(),
+					BoolCexs:        cexs,
+					RUPTrace:        noestd_slices.Clone(verifRes.RUPTrace),
+					Proof: &noeVbmc_ProofArtifact{
+						CNF:      verifCNF,
+						RUPTrace: noestd_slices.Clone(verifRes.RUPTrace),
+						Verified: true,
+					},
+					Reason: "synthesized parameters match target on all Boolean inputs (RUP-verified)",
+				}, nil
+
+			case "SAT":
+				if err := noeVsat_rup_VerifyModel(verifCNF.NumVars, verifCNF.Clauses, verifRes.Model); err != nil {
+					return nil, noestd_fmt.Errorf("bmc: bool CEGIS counterexample verification failed: %w", err)
+				}
+				cx := make(map[string]bool, len(spec.InputVars))
+				for i, v := range spec.InputVars {
+					enc := noestd_fmt.Sprintf("cegis_x%d_%s", i, v)
+					if idx, ok := verifVarMap[enc]; ok && idx >= 0 && idx < len(verifRes.Model) {
+						cx[v] = verifRes.Model[idx]
+					}
+				}
+				if !addCex(cx) {
+					return &noeVbmc_SynthResult{
+						Status:          "UNKNOWN",
+						Mode:            "bool_cegis",
+						Candidate:       candStr,
+						ParamMap:        paramVals,
+						Iterations:      iter,
+						Counterexamples: formatAllCexs(),
+						BoolCexs:        cexs,
+						Reason:          "verification repeated an existing counterexample",
+					}, nil
+				}
+				continue
+
+			default:
+				return &noeVbmc_SynthResult{
+					Status:          "UNKNOWN",
+					Mode:            "bool_cegis",
+					Candidate:       candStr,
+					ParamMap:        paramVals,
+					Iterations:      iter,
+					Counterexamples: formatAllCexs(),
+					BoolCexs:        cexs,
+					Reason:          "SAT solver returned UNKNOWN during candidate verification",
+				}, nil
+			}
+		}
+
+		if len(spec.InputVars) > noeVbmc_maxBoolExhaustiveVars {
+			return &noeVbmc_SynthResult{
+				Status:          "BOUNDED",
+				Mode:            "bool_cegis",
+				Candidate:       candStr,
+				ParamMap:        paramVals,
+				Iterations:      iter,
+				Counterexamples: formatAllCexs(),
+				BoolCexs:        cexs,
+				Reason:          noestd_fmt.Sprintf("oracle input space 2^%d exceeds exhaustive verification limit 2^%d", len(spec.InputVars), noeVbmc_maxBoolExhaustiveVars),
+			}, nil
+		}
+
+		cx, err := noeVbmc_findBoolOracleCounterexample(spec, paramVals)
+		if err != nil {
+			return nil, err
+		}
+		if cx != nil {
+			if !addCex(cx) {
+				return &noeVbmc_SynthResult{
+					Status:          "UNKNOWN",
+					Mode:            "bool_cegis",
+					Candidate:       candStr,
+					ParamMap:        paramVals,
+					Iterations:      iter,
+					Counterexamples: formatAllCexs(),
+					BoolCexs:        cexs,
+					Reason:          "oracle behaved inconsistently on repeated counterexample",
+				}, nil
+			}
+			continue
+		}
+
+		return &noeVbmc_SynthResult{
+			Status:          "PROVED",
+			Mode:            "bool_cegis",
+			Candidate:       candStr,
+			ParamMap:        paramVals,
+			Iterations:      iter,
+			Counterexamples: formatAllCexs(),
+			BoolCexs:        cexs,
+			Reason:          noestd_fmt.Sprintf("exhaustively verified against oracle on all 2^%d Boolean inputs", len(spec.InputVars)),
+		}, nil
+	}
+
+	return &noeVbmc_SynthResult{
+		Status:          "UNKNOWN",
+		Mode:            "bool_cegis",
+		Iterations:      maxIter,
+		Counterexamples: formatAllCexs(),
+		BoolCexs:        cexs,
+		Reason:          noestd_fmt.Sprintf("CEGIS reached max iterations (%d) without converging", maxIter),
+	}, nil
+}
+
+
+func noeVbmc_findBoolOracleCounterexample(spec noeVbmc_BoolSpec, paramVals map[string]bool) (map[string]bool, error) {
+	n := len(spec.InputVars)
+	total := 1 << n
+	env := make(map[string]bool, len(spec.ParamVars)+n)
+	pExpr := make(map[string]noeVsat_BoolExpr, len(spec.ParamVars))
+	iExpr := make(map[string]noeVsat_BoolExpr, n)
+	for i, p := range spec.ParamVars {
+		enc := noestd_fmt.Sprintf("p_%d_%s", i, p)
+		pExpr[p] = noeVsat_BVar{Name: enc}
+		env[enc] = paramVals[p]
+	}
+	for i, v := range spec.InputVars {
+		enc := noestd_fmt.Sprintf("x_%d_%s", i, v)
+		iExpr[v] = noeVsat_BVar{Name: enc}
+	}
+	tmpl := spec.Template(pExpr, iExpr)
+	if tmpl == nil {
+		return nil, noestd_fmt.Errorf("bmc: template returned nil during oracle verification")
+	}
+
+	inputs := make(map[string]bool, n)
+	for mask := 0; mask < total; mask++ {
+		for i, v := range spec.InputVars {
+			bit := (mask>>i)&1 == 1
+			inputs[v] = bit
+			env[noestd_fmt.Sprintf("x_%d_%s", i, v)] = bit
+		}
+		got, err := noeVbmc_EvalBoolExpr(tmpl, env)
+		if err != nil {
+			return nil, noestd_fmt.Errorf("bmc: eval template on oracle input: %w", err)
+		}
+		want := spec.Oracle(inputs)
+		if got != want {
+			cp := make(map[string]bool, n)
+			for k, val := range inputs {
+				cp[k] = val
+			}
+			return cp, nil
+		}
+	}
+	return nil, nil
+}
+
+
+func noeVbmc_checkUniqueNames(names []string, kind string) error {
+	seen := make(map[string]bool, len(names))
+	for _, n := range names {
+		if n == "" {
+			return noestd_fmt.Errorf("bmc: empty %s variable name", kind)
+		}
+		if seen[n] {
+			return noestd_fmt.Errorf("bmc: duplicate %s variable %q", kind, n)
+		}
+		seen[n] = true
+	}
+	return nil
+}
+
+
+func noeVbmc_formatBoolMapKey(vars []string, m map[string]bool) string {
+	var sb noestd_strings.Builder
+	for _, v := range vars {
+		if m[v] {
+			sb.WriteByte('1')
+		} else {
+			sb.WriteByte('0')
+		}
+	}
+	return sb.String()
+}
+
+
+func noeVbmc_formatBoolMap(vars []string, m map[string]bool) string {
+	parts := make([]string, len(vars))
+	for i, v := range vars {
+		parts[i] = noestd_fmt.Sprintf("%s=%t", v, m[v])
+	}
+	return "{" + noestd_strings.Join(parts, ", ") + "}"
+}
+

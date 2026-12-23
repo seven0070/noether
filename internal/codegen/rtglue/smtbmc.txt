@@ -1,0 +1,525 @@
+//noe:when noeSmtSolve noeBmcCheck noeSynthesize
+// ---- smt_solve / bmc_check / synthesize (ports of the interpreter builtins over the vendored engines) ----
+
+func noeKCertOf(obl noeVkernel_Obligation) noeCert {
+	if noeVkernel_IsV2Rule(obl.Rule) {
+		c := noeVkernel_FinalizeCertV2("", []noeVkernel_Obligation{obl})
+		return noeCert{kind: "kernel", verify: func() bool { return noeVkernel_Verify(c) == nil }}
+	}
+	o := obl
+	return noeCert{kind: "kernel", verify: func() bool { return noeVkernel_VerifyObligation(&o) == nil }}
+}
+
+func noeKNewObl(id string, status noeVkernel_Status, rule noeVkernel_Rule, goal string, ev any, subs ...noeVkernel_Obligation) noeVkernel_Obligation {
+	o, _ := noeVkernel_NewObligation(id, noeVdiag_Span{}, status, rule, goal, ev, subs...)
+	return o
+}
+
+func noeSmtSolve(spec noeSpec) noeSmtSolveRec {
+	const fn = "smt_solve"
+	s := noeVsmt_NewSolver()
+	var numVars int
+	var clauses []noeVsat_rup_Clause
+	var atoms []noeVkernel_SmtAtom
+	seenAtomVar := make(map[int]bool)
+	if v, ok := spec["num_vars"]; ok {
+		numVars = int(noeSpecInt(v, fn))
+		for i := 0; i < numVars; i++ {
+			s.BoolVar(noestd_fmt.Sprintf("b%d", i+1))
+		}
+	}
+	if v, ok := spec["clauses"]; ok {
+		clList := noeSpecList(v, fn)
+		clauses = make([]noeVsat_rup_Clause, len(clList))
+		for i, item := range clList {
+			ll := noeSpecList(item, fn)
+			cl := make(noeVsat_rup_Clause, len(ll))
+			for j, lv := range ll {
+				d := noeSpecInt(lv, fn)
+				if d == 0 {
+					noeFail("E_RUNTIME_DOMAIN", "smt_solve() DIMACS literal cannot be 0")
+				}
+				if d > 0 {
+					cl[j] = noeVsat_rup_Lit(int(d-1), false)
+				} else {
+					cl[j] = noeVsat_rup_Lit(int(-d-1), true)
+				}
+			}
+			clauses[i] = cl
+			s.AddClause(cl...)
+		}
+	}
+	var intVars []string
+	intVarSet := make(map[string]bool)
+	if v, ok := spec["int_vars"]; ok {
+		intVars = noeSpecVars(v, fn)
+		for _, name := range intVars {
+			intVarSet[name] = true
+			s.DeclareInt(name)
+		}
+	}
+	for _, kind := range []string{"equalities", "disequalities"} {
+		v, ok := spec[kind]
+		if !ok {
+			continue
+		}
+		for _, p := range noeSpecList(v, fn) {
+			pl, ok := p.([]any)
+			if !ok || len(pl) != 2 {
+				continue
+			}
+			aStr := noeDispX(pl[0])
+			bStr := noeDispX(pl[1])
+			a := s.Term(aStr)
+			b := s.Term(bStr)
+			var lit int32
+			if kind == "equalities" {
+				lit = s.Eq(a, b)
+			} else {
+				lit = s.Neq(a, b)
+			}
+			s.AddClause(lit)
+			vID := noeVsat_rup_LitVar(lit)
+			if !seenAtomVar[vID] {
+				seenAtomVar[vID] = true
+				atoms = append(atoms, noeVkernel_SmtAtom{Var: vID, Kind: "eq", Expr: noestd_fmt.Sprintf("%s == %s", aStr, bStr)})
+			}
+		}
+	}
+	if v, ok := spec["constraints"]; ok {
+		for _, item := range noeSpecList(v, fn) {
+			cm := noeSpecMap(item, fn)
+			coeffs := make(map[string]*noebig.Rat)
+			if lv, ok := cm["lhs"]; ok {
+				lm := noeSpecMap(lv, fn)
+				for k, cv := range lm {
+					cr, ok := noeSpecRat(cv)
+					if !ok {
+						noeFail("E_TYPE_MISMATCH", "smt_solve() constraint lhs coeff must be Int or Rat")
+					}
+					coeffs[k] = cr
+				}
+			}
+			opStr := "<="
+			if ov, ok := cm["op"]; ok {
+				opStr = noeDispX(ov)
+			}
+			rhsRat := noebig.NewRat(0, 1)
+			if rv, ok := cm["rhs"]; ok {
+				rr, ok := noeSpecRat(rv)
+				if !ok {
+					noeFail("E_TYPE_MISMATCH", "smt_solve() constraint rhs must be Int or Rat")
+				}
+				rhsRat = rr
+			}
+			var op noeVsmt_CmpOp
+			switch noestd_strings.TrimSpace(opStr) {
+			case "<=":
+				op = noeVsmt_OpLE
+			case "<":
+				op = noeVsmt_OpLT
+			case ">=":
+				op = noeVsmt_OpGE
+			case ">":
+				op = noeVsmt_OpGT
+			case "==", "=":
+				op = noeVsmt_OpEQ
+			default:
+				noeFail("E_RUNTIME_DOMAIN", noestd_fmt.Sprintf("smt_solve() unknown constraint op %q", opStr))
+			}
+			addAtom := func(lc noeVsmt_LinearConstraint) {
+				lit := s.Arith(lc)
+				s.AddClause(lit)
+				vID := noeVsat_rup_LitVar(lit)
+				if seenAtomVar[vID] {
+					return
+				}
+				seenAtomVar[vID] = true
+				atomKind := "lra"
+				for vname := range lc.Coeffs {
+					if intVarSet[vname] {
+						atomKind = "lia"
+						break
+					}
+				}
+				if !noeVsat_rup_LitNeg(lit) {
+					atoms = append(atoms, noeVkernel_SmtAtom{Var: vID, Kind: atomKind, Expr: noeVeval_formatSmtConstraint(lc)})
+				} else {
+					atoms = append(atoms, noeVkernel_SmtAtom{Var: vID, Kind: atomKind, Expr: noeVeval_formatSmtConstraint(noeVsmt_LinearConstraint{Coeffs: lc.Coeffs, Op: lc.Op.Negate(), RHS: lc.RHS})})
+				}
+			}
+			if op == noeVsmt_OpEQ {
+				addAtom(noeVsmt_LinearConstraint{Coeffs: coeffs, Op: noeVsmt_OpLE, RHS: rhsRat})
+				addAtom(noeVsmt_LinearConstraint{Coeffs: coeffs, Op: noeVsmt_OpGE, RHS: rhsRat})
+			} else {
+				addAtom(noeVsmt_LinearConstraint{Coeffs: coeffs, Op: op, RHS: rhsRat})
+			}
+		}
+	}
+
+	res := s.Solve(true)
+	boolModel := noeNewMap[string, bool]()
+	for i, b := range res.BoolModel {
+		boolModel.Set(noestd_fmt.Sprintf("b%d", i+1), b)
+	}
+	ratEnvMap := noeNewMap[string, *noebig.Rat]()
+	ratEnvStr := make(map[string]string, len(res.RatEnv))
+	envKeys := make([]string, 0, len(res.RatEnv))
+	for k := range res.RatEnv {
+		envKeys = append(envKeys, k)
+	}
+	noestd_sort.Strings(envKeys)
+	for _, k := range envKeys {
+		r := res.RatEnv[k]
+		ratEnvMap.Set(k, r)
+		ratEnvStr[k] = r.RatString()
+	}
+
+	var status noeVkernel_Status
+	var satFlag bool
+	var cert noeCert
+	switch res.Status {
+	case noeVsmt_SAT:
+		satFlag = true
+		status = noeVkernel_StatusProved
+		ev := noeVkernel_SmtModelEvidence{
+			NumVars:    res.NumVars,
+			Clauses:    res.OrigCNF,
+			Atoms:      atoms,
+			Model:      res.BoolModel,
+			RatEnv:     ratEnvStr,
+			IntVars:    intVars,
+			EufClasses: res.EUFClasses,
+		}
+		if len(ev.Clauses) == 0 {
+			ev.Clauses = clauses
+		}
+		obl := noeKNewObl("smt_sat", status, noeVkernel_RuleSmtModel, "SMT SAT model", ev)
+		if verr := noeVkernel_VerifyObligation(&obl); verr != nil {
+			status = noeVkernel_StatusChecked
+			obl.Status = noeVkernel_StatusChecked
+			obl.Rule = noeVkernel_RuleRuntimeCheck
+			cert = noeKCertOf(obl)
+		} else {
+			cert = noeKCertOf(obl)
+		}
+	case noeVsmt_UNSAT:
+		satFlag = false
+		status = noeVkernel_StatusRefuted
+		if len(res.Lemmas) == 0 && len(res.RUPTrace) > 0 && len(clauses) > 0 {
+			ev := noeVkernel_SatUnsatRupEvidence{NumVars: res.NumVars, Clauses: clauses, Trace: res.RUPTrace}
+			obl := noeKNewObl("smt_unsat", noeVkernel_StatusRefuted, noeVkernel_RuleSatUnsatRup, "SMT/SAT UNSAT", ev)
+			if verr := noeVkernel_VerifyObligation(&obl); verr == nil {
+				cert = noeKCertOf(obl)
+			} else {
+				obl.Status = noeVkernel_StatusUnknown
+				obl.Rule = noeVkernel_RuleRuntimeCheck
+				status = noeVkernel_StatusUnknown
+				cert = noeKCertOf(obl)
+			}
+		} else if kLemmas, kAtoms, kNumVars, ok := noeVeval_convertSmtLemmasToKernel(res.Lemmas, atoms, res.NumVars, intVars); ok && len(res.RUPTrace) > 0 {
+			ev := noeVkernel_SmtUnsatEvidence{NumVars: kNumVars, Clauses: res.OrigCNF, Atoms: kAtoms, IntVars: intVars, Lemmas: kLemmas, Trace: res.RUPTrace}
+			obl := noeKNewObl("smt_unsat", noeVkernel_StatusRefuted, noeVkernel_RuleSmtUnsat, "SMT UNSAT", ev)
+			if verr := noeVkernel_VerifyObligation(&obl); verr == nil {
+				cert = noeKCertOf(obl)
+			} else {
+				obl.Status = noeVkernel_StatusRefuted
+				obl.Rule = noeVkernel_RuleRuntimeCheck
+				cert = noeKCertOf(obl)
+			}
+		} else {
+			obl := noeKNewObl("smt_unsat", status, noeVkernel_RuleRuntimeCheck, "SMT UNSAT", nil)
+			cert = noeKCertOf(obl)
+		}
+	default:
+		status = noeVkernel_StatusUnknown
+		obl := noeKNewObl("smt", status, noeVkernel_RuleRuntimeCheck, "SMT UNKNOWN", nil)
+		cert = noeKCertOf(obl)
+	}
+	return noeSmtSolveRec{
+		status:      noeStatus(status),
+		sat:         satFlag,
+		model:       boolModel,
+		rat_env:     ratEnvMap,
+		lemmas:      int64(len(res.Lemmas)),
+		rup_clauses: int64(len(res.RUPTrace)),
+		cert:        cert,
+	}
+}
+
+func noeBmcCheck(spec noeSpec) noeBmcRec {
+	const fn = "bmc_check"
+	model := "mutex_fixed"
+	if mv, ok := spec["model"]; ok {
+		model = noeDispX(mv)
+	}
+	mode := "bmc"
+	if mv, ok := spec["mode"]; ok {
+		mode = noeDispX(mv)
+	}
+	k := 3
+	if kv, ok := spec["k"]; ok {
+		k = int(noeSpecInt(kv, fn))
+	}
+	var sys noeVbmc_System
+	switch model {
+	case "mutex_buggy":
+		sys = noeVbmc_MutexBuggy()
+	case "mutex_fixed":
+		sys = noeVbmc_MutexFixed()
+	default:
+		noeFail("E_RUNTIME_DOMAIN", noestd_fmt.Sprintf("bmc_check() unknown model %q (expected \"mutex_buggy\" or \"mutex_fixed\")", model))
+	}
+	var res *noeVbmc_CheckResult
+	var err error
+	switch mode {
+	case "bmc":
+		res, err = noeVbmc_Check(sys, k)
+	case "k_induction":
+		res, err = noeVbmc_CheckKInduction(sys, k)
+	default:
+		noeFail("E_RUNTIME_DOMAIN", noestd_fmt.Sprintf("bmc_check() unknown mode %q (expected \"bmc\" or \"k_induction\")", mode))
+	}
+	if err != nil {
+		noeFail("E_RUNTIME_DOMAIN", err.Error())
+	}
+	traceVals := make([]*noeMapVal[string, bool], len(res.Trace))
+	for i, st := range res.Trace {
+		m := noeNewMap[string, bool]()
+		names := make([]string, 0, len(st))
+		for name := range st {
+			names = append(names, name)
+		}
+		noestd_sort.Strings(names)
+		for _, name := range names {
+			m.Set(name, st[name])
+		}
+		traceVals[i] = m
+	}
+	initExpr, transExpr, safeExpr := "cs0 == 0 && cs1 == 0", "(cs0_next == 0 || cs0 == 1 || cs1 == 0) && (cs1_next == 0 || cs1 == 1 || cs0 == 0)", "cs0 + cs1 <= 1"
+	if model == "mutex_fixed" {
+		initExpr = "cs0 == 0 && cs1 == 0 && turn == 0"
+		transExpr = "(cs0_next == 0 || turn == 0) && (cs1_next == 0 || turn == 1) && (turn_next == 1 - turn)"
+		safeExpr = "cs0 + cs1 <= 1"
+	}
+	status := noeVkernel_Status(res.Status)
+	obl := noeKNewObl("bmc", status, noeVkernel_RuleRuntimeCheck, noestd_fmt.Sprintf("bmc_check(%s, %s, k=%d)", model, mode, k), nil)
+	switch res.Status {
+	case "REFUTED":
+		if len(res.Trace) > 0 {
+			end := len(res.Trace)
+			if res.FailingStep >= 0 && res.FailingStep+1 < end {
+				end = res.FailingStep + 1
+			}
+			steps := make([]noeVkernel_BmcStep, end)
+			for i := 0; i < end; i++ {
+				st := res.Trace[i]
+				sm := make(map[string]string, len(st))
+				for name, bv := range st {
+					if bv {
+						sm[name] = "1"
+					} else {
+						sm[name] = "0"
+					}
+				}
+				steps[i] = noeVkernel_BmcStep{Step: i, State: sm}
+			}
+			bmcEv := noeVkernel_BmcCertEvidence{Mode: "refuted", K: k, Init: initExpr, Trans: transExpr, Safe: safeExpr, Trace: steps}
+			o2 := noeKNewObl("bmc", noeVkernel_StatusRefuted, noeVkernel_RuleBmcCert, noestd_fmt.Sprintf("BMC refuted(%d) %s", k, model), bmcEv)
+			if noeVkernel_VerifyObligation(&o2) == nil {
+				obl = o2
+			}
+		}
+	case "BOUNDED":
+		if res.BaseProof != nil && res.BaseProof.Verified && len(res.BaseProof.RUPTrace) > 0 {
+			ev := noeVkernel_SatUnsatRupEvidence{NumVars: res.BaseProof.CNF.NumVars, Clauses: res.BaseProof.CNF.Clauses, Trace: res.BaseProof.RUPTrace}
+			sp := noeKNewObl("bmc_base", noeVkernel_StatusRefuted, noeVkernel_RuleSatUnsatRup, "BMC k-unrolling UNSAT", ev)
+			if noeVkernel_VerifyObligation(&sp) == nil {
+				bmcEv := noeVkernel_BmcCertEvidence{Mode: "bounded", K: k, Init: initExpr, Trans: transExpr, Safe: safeExpr}
+				o2 := noeKNewObl("bmc", noeVkernel_StatusBounded, noeVkernel_RuleBmcCert, noestd_fmt.Sprintf("BMC bounded(%d) %s", k, model), bmcEv, sp)
+				if noeVkernel_VerifyObligation(&o2) == nil {
+					obl = o2
+				}
+			}
+		}
+	case "PROVED":
+		if res.BaseProof != nil && res.BaseProof.Verified && len(res.BaseProof.RUPTrace) > 0 &&
+			res.StepProof != nil && res.StepProof.Verified && len(res.StepProof.RUPTrace) > 0 {
+			baseEv := noeVkernel_SatUnsatRupEvidence{NumVars: res.BaseProof.CNF.NumVars, Clauses: res.BaseProof.CNF.Clauses, Trace: res.BaseProof.RUPTrace}
+			stepEv := noeVkernel_SatUnsatRupEvidence{NumVars: res.StepProof.CNF.NumVars, Clauses: res.StepProof.CNF.Clauses, Trace: res.StepProof.RUPTrace}
+			spBase := noeKNewObl("bmc_base", noeVkernel_StatusProved, noeVkernel_RuleSatUnsatRup, "NOT(base_unsafe)", baseEv)
+			spStep := noeKNewObl("bmc_step", noeVkernel_StatusProved, noeVkernel_RuleSatUnsatRup, "NOT(ind_step_unsafe)", stepEv)
+			spSafe := noeKNewObl("bmc_safe", noeVkernel_StatusProved, noeVkernel_RuleSatUnsatRup, "NOT(safety_violated_inductive)", stepEv)
+			bmcEv := noeVkernel_BmcCertEvidence{Mode: "k_induction", K: k, Init: initExpr, Trans: transExpr, Safe: safeExpr}
+			o2 := noeKNewObl("bmc", noeVkernel_StatusProved, noeVkernel_RuleBmcCert, noestd_fmt.Sprintf("BMC k-induction(%d) %s", k, model), bmcEv, spBase, spStep, spSafe)
+			if noeVkernel_VerifyObligation(&o2) == nil {
+				obl = o2
+			}
+		}
+	}
+	return noeBmcRec{
+		status:       noeStatus(status),
+		mode:         res.Mode,
+		bound:        int64(res.Bound),
+		trace:        traceVals,
+		failing_step: int64(res.FailingStep),
+		cert:         noeKCertOf(obl),
+	}
+}
+
+func noeSynthesize(spec noeSpec) noeSynthRec {
+	const fn = "synthesize"
+	mode := "linear"
+	if mv, ok := spec["mode"]; ok {
+		mode = noeDispX(mv)
+	}
+	var sSpec noeVbmc_SynthSpec
+	if nm, ok := spec["name"]; ok {
+		sSpec.Name = noeDispX(nm)
+	} else {
+		sSpec.Name = "synth"
+	}
+	if mode != "linear" {
+		noeFail("E_RUNTIME_DOMAIN", noestd_fmt.Sprintf("synthesize() unsupported mode %q", mode))
+	}
+	inputVars := []string{"x"}
+	if iv, ok := spec["input_vars"]; ok {
+		inputVars = noeSpecVars(iv, fn)
+	}
+	pMin, pMax := int64(-4), int64(4)
+	if v, ok := spec["param_min"]; ok {
+		pMin = noeSpecInt(v, fn)
+	}
+	if v, ok := spec["param_max"]; ok {
+		pMax = noeSpecInt(v, fn)
+	}
+	inMin, inMax := int64(-3), int64(3)
+	if v, ok := spec["input_min"]; ok {
+		inMin = noeSpecInt(v, fn)
+	}
+	if v, ok := spec["input_max"]; ok {
+		inMax = noeSpecInt(v, fn)
+	}
+	exactDom := false
+	if v, ok := spec["exact_domain"]; ok {
+		if bv, ok := v.(bool); ok {
+			exactDom = bv
+		}
+	}
+	var targetParams []int64
+	if v, ok := spec["target_params"]; ok {
+		targetParams = noeSpecInts(v, fn)
+	}
+	var exInputs [][]int64
+	var exOutputs []*noebig.Int
+	if v, ok := spec["examples"]; ok {
+		for _, it := range noeSpecList(v, fn) {
+			em := noeSpecMap(it, fn)
+			exInputs = append(exInputs, noeSpecInts(em["inputs"], fn))
+			exOutputs = append(exOutputs, noeSpecBigInt(em["output"], fn))
+		}
+	}
+	ls := &noeVbmc_LinearSpec{
+		InputVars:     inputVars,
+		ParamMin:      pMin,
+		ParamMax:      pMax,
+		InputMin:      inMin,
+		InputMax:      inMax,
+		DomainIsExact: exactDom,
+	}
+	if len(targetParams) > 0 {
+		ls.Check = func(params, inputs []int64) bool {
+			got, err := noeVbmc_LinearEval(params, inputs)
+			want, err2 := noeVbmc_LinearEval(targetParams, inputs)
+			return err == nil && err2 == nil && got.Cmp(want) == 0
+		}
+	} else if len(exInputs) > 0 {
+		ls.Check = func(params, inputs []int64) bool {
+			for i, ex := range exInputs {
+				if len(ex) != len(inputs) {
+					continue
+				}
+				eq := true
+				for j := range ex {
+					if ex[j] != inputs[j] {
+						eq = false
+						break
+					}
+				}
+				if eq {
+					got, err := noeVbmc_LinearEval(params, inputs)
+					return err == nil && got.Cmp(exOutputs[i]) == 0
+				}
+			}
+			return true
+		}
+	}
+	sSpec.Linear = ls
+	res, err := noeVbmc_Synthesize(sSpec)
+	if err != nil {
+		noeFail("E_RUNTIME_DOMAIN", err.Error())
+	}
+	pm := noeNewMap[string, int64]()
+	for i, p := range res.Params {
+		pm.Set(noestd_fmt.Sprintf("p%d", i), p)
+	}
+	status := noeVkernel_Status(res.Status)
+	obl := noeKNewObl("synth", status, noeVkernel_RuleRuntimeCheck, res.Candidate, nil)
+	if res.Status == "BOUNDED" && res.Candidate != "" && len(sSpec.Linear.InputVars) > 0 {
+		if elVal, ok := spec["examples"]; ok {
+			if el := noeSpecList(elVal, fn); len(el) > 0 {
+				var clauses []string
+				var inputs []map[string]string
+				for _, it := range el {
+					em := noeSpecMap(it, fn)
+					ins := noeSpecInts(em["inputs"], fn)
+					outI := noeSpecBigInt(em["output"], fn)
+					if len(ins) != len(sSpec.Linear.InputVars) {
+						continue
+					}
+					inp := make(map[string]string, len(ins))
+					var conds []string
+					for j, vn := range sSpec.Linear.InputVars {
+						vs := noestd_fmt.Sprintf("%d", ins[j])
+						inp[vn] = vs
+						conds = append(conds, noestd_fmt.Sprintf("%s != %s", vn, vs))
+					}
+					inputs = append(inputs, inp)
+					clauses = append(clauses, noestd_fmt.Sprintf("(%s || res == %s)", noestd_strings.Join(conds, " || "), outI.String()))
+				}
+				if len(inputs) > 0 && len(clauses) > 0 {
+					sEv := noeVkernel_SynthCertEvidence{
+						Spec:      noestd_strings.Join(clauses, " && "),
+						Candidate: res.Candidate,
+						Mode:      "bounded",
+						ResultVar: "res",
+						Inputs:    inputs,
+					}
+					o2 := noeKNewObl("synth", noeVkernel_StatusBounded, noeVkernel_RuleSynthCert, noestd_fmt.Sprintf("synth bounded: %s", res.Candidate), sEv)
+					if noeVkernel_VerifyObligation(&o2) == nil {
+						obl = o2
+					}
+				}
+			}
+		}
+	}
+	return noeSynthRec{
+		status:          noeStatus(status),
+		candidate:       res.Candidate,
+		params:          pm,
+		iterations:      int64(res.Iterations),
+		counterexamples: int64(len(res.Counterexamples)),
+		cert:            noeKCertOf(obl),
+	}
+}
+
+func noeSpecBigInt(v any, fn string) *noebig.Int {
+	switch x := v.(type) {
+	case int64:
+		return noebig.NewInt(x)
+	case *noebig.Int:
+		return x
+	}
+	noeFail("E_TYPE_MISMATCH", fn+"() expects Int")
+	return nil
+}
