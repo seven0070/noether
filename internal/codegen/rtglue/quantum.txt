@@ -3,10 +3,6 @@
 
 type noeCiv struct{ re, im noeIv }
 
-func (z noeCiv) noeFmt() string {
-	return "(" + noeDispX(z.re) + ") + (" + noeDispX(z.im) + ")i"
-}
-
 func noeQuant_Rat(m [][]noeCx) noeVquantum_MatRat {
 	out := make(noeVquantum_MatRat, len(m))
 	for i, r := range m {

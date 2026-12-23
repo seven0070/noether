@@ -618,6 +618,15 @@ func (g *gen) binary(x *ast.BinaryExpr) ev {
 
 // disp renders a value as the string println would print (Noether Display).
 func (g *gen) disp(v ev) string {
+	for t := v.t; ; {
+		if t.k == kCiv {
+			g.fail(nil, "displaying a Complex[Interval] value is not supported by Go codegen")
+		}
+		if t.k != kList {
+			break
+		}
+		t = *t.elem
+	}
 	switch v.t.k {
 	case kInt:
 		return "strconv.FormatInt(" + v.s + ", 10)"
@@ -633,7 +642,7 @@ func (g *gen) disp(v ev) string {
 		return "noeRStr(" + v.s + ")"
 	case kBigInt:
 		return "(" + v.s + ").String()"
-	case kCx, kCf, kCiv, kQty, kStatus, kCert, kADT, kTuple, kMap:
+	case kCx, kCf, kQty, kStatus, kCert, kADT, kTuple, kMap:
 		return "(" + v.s + ").noeFmt()"
 	}
 	if v.t.hasNew(g) {
@@ -899,7 +908,11 @@ func SupportedBuiltins() []string {
 		"int", "rat", "num", "den", "complex", "complex_f64", "c_re", "c_im", "c_conj", "c_abs2", "c_abs", "c_arg", "c_exp", "c_sqrt",
 		"map", "filter", "fold", "par_map", "par_range", "par_reduce", "ilog2",
 		"xgcd", "mod_inv", "pow_mod", "is_prime", "prime_cert", "prime_gaps",
-		"collatz_steps", "collatz_sieve", "collatz_range", "verify_cert", "ramsey_cnf", "schur_cnf", "solve_cnf", "poly_eq", "verify_sos", "bisect_root", "lo", "hi", "interval", "buckingham_pi", "euler_lagrange", "legendre", "hamilton_eqs", "poisson", "grobner", "ideal_mem", "nullstellensatz", "mat_det", "mat_inv", "mat_charpoly", "krawczyk_solve"}
+		"collatz_steps", "collatz_sieve", "collatz_range", "verify_cert", "ramsey_cnf", "schur_cnf", "solve_cnf", "poly_eq", "verify_sos", "bisect_root", "lo", "hi", "interval", "buckingham_pi", "euler_lagrange", "legendre", "hamilton_eqs", "poisson", "grobner", "ideal_mem", "nullstellensatz", "mat_det", "mat_inv", "mat_charpoly", "krawczyk_solve",
+		"smt_solve", "bmc_check", "synthesize", "rev_grad", "dual", "dual_val", "dual_deriv", "sin", "cos", "tan", "exp", "ln", "log", "tanh", "sinh", "cosh", "atan",
+		"plot_curve_svg", "plot_heatmap_svg", "plot_svg", "ode_enclose", "navier_stokes_2d", "pde_heat_1d", "midpoint", "iv_pi", "iv_e",
+		"pauli_x", "pauli_y", "pauli_z", "kron", "commutator", "is_hermitian", "is_unitary", "expect", "heisenberg_check", "complex_iv",
+		"schrodinger_split_step", "schrodinger_cn"}
 	sort.Strings(b)
 	return b
 }
