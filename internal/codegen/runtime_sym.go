@@ -839,8 +839,8 @@ type noeIv struct {
 }
 
 func noeIvFromRat(r *noebig.Rat) noeIv {
-	lo := new(noebig.Float).SetPrec(256).SetMode(noebig.ToNegativeInf).SetRat(r)
-	hi := new(noebig.Float).SetPrec(256).SetMode(noebig.ToPositiveInf).SetRat(r)
+	lo := new(noebig.Float).SetPrec(128).SetMode(noebig.ToNegativeInf).SetRat(r)
+	hi := new(noebig.Float).SetPrec(128).SetMode(noebig.ToPositiveInf).SetRat(r)
 	return noeIv{lo: lo, hi: hi}
 }
 
@@ -848,8 +848,8 @@ func noeIvFromF64(a, b float64) noeIv {
 	if a > b {
 		noeFail("E_RUNTIME_DOMAIN", "interval lo > hi")
 	}
-	lo := new(noebig.Float).SetPrec(256).SetMode(noebig.ToNegativeInf).SetFloat64(a)
-	hi := new(noebig.Float).SetPrec(256).SetMode(noebig.ToPositiveInf).SetFloat64(b)
+	lo := new(noebig.Float).SetPrec(128).SetMode(noebig.ToNegativeInf).SetFloat64(a)
+	hi := new(noebig.Float).SetPrec(128).SetMode(noebig.ToPositiveInf).SetFloat64(b)
 	return noeIv{lo: lo, hi: hi}
 }
 
@@ -872,20 +872,20 @@ func (iv noeIv) noeFmt() string {
 }
 
 func noeIvAdd(a, b noeIv) noeIv {
-	lo := new(noebig.Float).SetPrec(256).SetMode(noebig.ToNegativeInf).Add(a.lo, b.lo)
-	hi := new(noebig.Float).SetPrec(256).SetMode(noebig.ToPositiveInf).Add(a.hi, b.hi)
+	lo := new(noebig.Float).SetPrec(128).SetMode(noebig.ToNegativeInf).Add(a.lo, b.lo)
+	hi := new(noebig.Float).SetPrec(128).SetMode(noebig.ToPositiveInf).Add(a.hi, b.hi)
 	return noeIv{lo: lo, hi: hi}
 }
 
 func noeIvSub(a, b noeIv) noeIv {
-	lo := new(noebig.Float).SetPrec(256).SetMode(noebig.ToNegativeInf).Sub(a.lo, b.hi)
-	hi := new(noebig.Float).SetPrec(256).SetMode(noebig.ToPositiveInf).Sub(a.hi, b.lo)
+	lo := new(noebig.Float).SetPrec(128).SetMode(noebig.ToNegativeInf).Sub(a.lo, b.hi)
+	hi := new(noebig.Float).SetPrec(128).SetMode(noebig.ToPositiveInf).Sub(a.hi, b.lo)
 	return noeIv{lo: lo, hi: hi}
 }
 
 func noeIvNeg(a noeIv) noeIv {
-	lo := new(noebig.Float).SetPrec(256).SetMode(noebig.ToNegativeInf).Neg(a.hi)
-	hi := new(noebig.Float).SetPrec(256).SetMode(noebig.ToPositiveInf).Neg(a.lo)
+	lo := new(noebig.Float).SetPrec(128).SetMode(noebig.ToNegativeInf).Neg(a.hi)
+	hi := new(noebig.Float).SetPrec(128).SetMode(noebig.ToPositiveInf).Neg(a.lo)
 	return noeIv{lo: lo, hi: hi}
 }
 
@@ -893,8 +893,8 @@ func noeIvMul(a, b noeIv) noeIv {
 	pairs := [4][2]*noebig.Float{{a.lo, b.lo}, {a.lo, b.hi}, {a.hi, b.lo}, {a.hi, b.hi}}
 	var lo, hi *noebig.Float
 	for i, pr := range pairs {
-		pLo := new(noebig.Float).SetPrec(256).SetMode(noebig.ToNegativeInf).Mul(pr[0], pr[1])
-		pHi := new(noebig.Float).SetPrec(256).SetMode(noebig.ToPositiveInf).Mul(pr[0], pr[1])
+		pLo := new(noebig.Float).SetPrec(128).SetMode(noebig.ToNegativeInf).Mul(pr[0], pr[1])
+		pHi := new(noebig.Float).SetPrec(128).SetMode(noebig.ToPositiveInf).Mul(pr[0], pr[1])
 		if i == 0 || pLo.Cmp(lo) < 0 {
 			lo = pLo
 		}
@@ -909,9 +909,9 @@ func noeIvDiv(a, b noeIv) noeIv {
 	if b.lo.Sign() <= 0 && b.hi.Sign() >= 0 {
 		noeFail("E_DIV_ZERO", "interval division by zero")
 	}
-	one := new(noebig.Float).SetPrec(256).SetInt64(1)
-	invLo := new(noebig.Float).SetPrec(256).SetMode(noebig.ToNegativeInf).Quo(one, b.hi)
-	invHi := new(noebig.Float).SetPrec(256).SetMode(noebig.ToPositiveInf).Quo(one, b.lo)
+	one := new(noebig.Float).SetPrec(128).SetInt64(1)
+	invLo := new(noebig.Float).SetPrec(128).SetMode(noebig.ToNegativeInf).Quo(one, b.hi)
+	invHi := new(noebig.Float).SetPrec(128).SetMode(noebig.ToPositiveInf).Quo(one, b.lo)
 	return noeIvMul(a, noeIv{lo: invLo, hi: invHi})
 }
 
@@ -963,24 +963,596 @@ type noeRootRec struct {
 	cert   noeCert
 }
 
+// ---- bisect_root: faithful port of num.BisectRoot + sym.EvalInterval for polynomial inputs ----
+
+type noeNIv struct {
+	lo, hi *noebig.Float
+	prec   uint
+}
+
+func noeNNorm(p uint) uint {
+	if p == 0 {
+		return 128
+	}
+	if p < 53 {
+		return 53
+	}
+	return p
+}
+
+func noeNLo(p uint) *noebig.Float {
+	return new(noebig.Float).SetPrec(noeNNorm(p)).SetMode(noebig.ToNegativeInf)
+}
+
+func noeNHi(p uint) *noebig.Float {
+	return new(noebig.Float).SetPrec(noeNNorm(p)).SetMode(noebig.ToPositiveInf)
+}
+
+func noeNMax(a, b uint) uint {
+	if noeNNorm(a) >= noeNNorm(b) {
+		return noeNNorm(a)
+	}
+	return noeNNorm(b)
+}
+
+func noeNMake(lo, hi *noebig.Float, p uint) noeNIv {
+	p = noeNNorm(p)
+	return noeNIv{lo: noeNLo(p).Set(lo), hi: noeNHi(p).Set(hi), prec: p}
+}
+
+func noeNUnbounded(p uint) noeNIv {
+	p = noeNNorm(p)
+	return noeNIv{lo: noeNLo(p).SetInf(true), hi: noeNHi(p).SetInf(false), prec: p}
+}
+
+func (a noeNIv) containsZero() bool { return a.lo.Sign() <= 0 && a.hi.Sign() >= 0 }
+
+func (a noeNIv) width() *noebig.Float { return noeNHi(noeNNorm(a.prec)).Sub(a.hi, a.lo) }
+
+func (a noeNIv) widthF64() float64 {
+	wf := new(noebig.Float).SetPrec(53).SetMode(noebig.ToPositiveInf).Set(a.width())
+	f, _ := wf.Float64()
+	return f
+}
+
+func (a noeNIv) sub(b noeNIv) noeNIv {
+	p := noeNMax(a.prec, b.prec)
+	return noeNIv{lo: noeNLo(p).Sub(a.lo, b.hi), hi: noeNHi(p).Sub(a.hi, b.lo), prec: p}
+}
+
+func (a noeNIv) div(b noeNIv) (noeNIv, bool) {
+	if b.containsZero() {
+		return noeNIv{}, false
+	}
+	p := noeNMax(a.prec, b.prec)
+	pairs := [4][2]*noebig.Float{{a.lo, b.lo}, {a.lo, b.hi}, {a.hi, b.lo}, {a.hi, b.hi}}
+	var lo, hi *noebig.Float
+	for _, pr := range pairs {
+		cl := noeNLo(p).Quo(pr[0], pr[1])
+		ch := noeNHi(p).Quo(pr[0], pr[1])
+		if lo == nil || cl.Cmp(lo) < 0 {
+			lo = cl
+		}
+		if hi == nil || ch.Cmp(hi) > 0 {
+			hi = ch
+		}
+	}
+	return noeNIv{lo: lo, hi: hi, prec: p}, true
+}
+
+func (a noeNIv) divExtended(b noeNIv) []noeNIv {
+	p := noeNMax(a.prec, b.prec)
+	if !b.containsZero() {
+		iv, ok := a.div(b)
+		if !ok {
+			return []noeNIv{noeNUnbounded(p)}
+		}
+		return []noeNIv{iv}
+	}
+	if a.containsZero() {
+		return []noeNIv{noeNUnbounded(p)}
+	}
+	yLoZero := b.lo.Sign() == 0
+	yHiZero := b.hi.Sign() == 0
+	if yLoZero && yHiZero {
+		return nil
+	}
+	negInf := func() *noebig.Float { return noeNLo(p).SetInf(true) }
+	posInf := func() *noebig.Float { return noeNHi(p).SetInf(false) }
+	if yLoZero {
+		if a.hi.Sign() < 0 {
+			return []noeNIv{{lo: negInf(), hi: noeNHi(p).Quo(a.hi, b.hi), prec: p}}
+		}
+		return []noeNIv{{lo: noeNLo(p).Quo(a.lo, b.hi), hi: posInf(), prec: p}}
+	}
+	if yHiZero {
+		if a.hi.Sign() < 0 {
+			return []noeNIv{{lo: noeNLo(p).Quo(a.hi, b.lo), hi: posInf(), prec: p}}
+		}
+		return []noeNIv{{lo: negInf(), hi: noeNHi(p).Quo(a.lo, b.lo), prec: p}}
+	}
+	if a.hi.Sign() < 0 {
+		left := noeNIv{lo: negInf(), hi: noeNHi(p).Quo(a.hi, b.hi), prec: p}
+		right := noeNIv{lo: noeNLo(p).Quo(a.hi, b.lo), hi: posInf(), prec: p}
+		return []noeNIv{left, right}
+	}
+	left := noeNIv{lo: negInf(), hi: noeNHi(p).Quo(a.lo, b.lo), prec: p}
+	right := noeNIv{lo: noeNLo(p).Quo(a.lo, b.hi), hi: posInf(), prec: p}
+	return []noeNIv{left, right}
+}
+
+func (a noeNIv) intersect(b noeNIv) (noeNIv, bool) {
+	p := noeNMax(a.prec, b.prec)
+	lo := a.lo
+	if b.lo.Cmp(lo) > 0 {
+		lo = b.lo
+	}
+	hi := a.hi
+	if b.hi.Cmp(hi) < 0 {
+		hi = b.hi
+	}
+	if lo.Cmp(hi) > 0 {
+		return noeNIv{}, false
+	}
+	return noeNMake(lo, hi, p), true
+}
+
+func (a noeNIv) strictSubset(b noeNIv) bool { return b.lo.Cmp(a.lo) < 0 && a.hi.Cmp(b.hi) < 0 }
+
+func (a noeNIv) midpointInterval() noeNIv {
+	p := noeNNorm(a.prec)
+	two := new(noebig.Float).SetPrec(p).SetFloat64(2)
+	lo := noeNLo(p).Add(a.lo, a.hi)
+	lo.Quo(lo, two)
+	hi := noeNHi(p).Add(a.lo, a.hi)
+	hi.Quo(hi, two)
+	if lo.Cmp(a.lo) < 0 {
+		lo.Set(a.lo)
+	}
+	if hi.Cmp(a.hi) > 0 {
+		hi.Set(a.hi)
+	}
+	return noeNIv{lo: lo, hi: hi, prec: p}
+}
+
+func noeNOpposite(a, b noeNIv) bool {
+	return (a.hi.Sign() < 0 && b.lo.Sign() > 0) || (a.lo.Sign() > 0 && b.hi.Sign() < 0)
+}
+
+func noeNPoint(x *noebig.Float, p uint) noeNIv { return noeNMake(x, x, p) }
+
+// sym-level (EvalInterval) helpers.
+func noeNF(p uint, mode noebig.RoundingMode) *noebig.Float {
+	return new(noebig.Float).SetPrec(p).SetMode(mode)
+}
+
+func noeNFromRat(r *noebig.Rat, p uint) noeNIv {
+	return noeNIv{lo: noeNF(p, noebig.ToNegativeInf).SetRat(r), hi: noeNF(p, noebig.ToPositiveInf).SetRat(r), prec: p}
+}
+
+func noeNFromInt(n int64, p uint) noeNIv {
+	return noeNIv{lo: noeNF(p, noebig.ToNegativeInf).SetInt64(n), hi: noeNF(p, noebig.ToPositiveInf).SetInt64(n), prec: p}
+}
+
+func noeNAdd(a, b noeNIv, p uint) noeNIv {
+	return noeNIv{lo: noeNF(p, noebig.ToNegativeInf).Add(a.lo, b.lo), hi: noeNF(p, noebig.ToPositiveInf).Add(a.hi, b.hi), prec: p}
+}
+
+func noeNMul(a, b noeNIv, p uint) noeNIv {
+	corners := [4][2]*noebig.Float{{a.lo, b.lo}, {a.lo, b.hi}, {a.hi, b.lo}, {a.hi, b.hi}}
+	lo := noeNF(p, noebig.ToNegativeInf).Mul(corners[0][0], corners[0][1])
+	hi := noeNF(p, noebig.ToPositiveInf).Mul(corners[0][0], corners[0][1])
+	for i := 1; i < 4; i++ {
+		cl := noeNF(p, noebig.ToNegativeInf).Mul(corners[i][0], corners[i][1])
+		ch := noeNF(p, noebig.ToPositiveInf).Mul(corners[i][0], corners[i][1])
+		if cl.Cmp(lo) < 0 {
+			lo = cl
+		}
+		if ch.Cmp(hi) > 0 {
+			hi = ch
+		}
+	}
+	return noeNIv{lo: lo, hi: hi, prec: p}
+}
+
+func noeNvNeg(a noeNIv, p uint) noeNIv {
+	return noeNIv{lo: noeNF(p, noebig.ToNegativeInf).Neg(a.hi), hi: noeNF(p, noebig.ToPositiveInf).Neg(a.lo), prec: p}
+}
+
+func noeNPowPos(x *noebig.Float, n uint64, p uint, mode noebig.RoundingMode) *noebig.Float {
+	res := noeNF(p, mode).SetInt64(1)
+	base := noeNF(p, mode).Set(x)
+	for n > 0 {
+		if n&1 == 1 {
+			res.Mul(res, base)
+		}
+		n >>= 1
+		if n > 0 {
+			base.Mul(base, base)
+		}
+	}
+	return res
+}
+
+func noeNPowScalar(x *noebig.Float, n uint64, p uint, mode noebig.RoundingMode) *noebig.Float {
+	if x.Sign() == 0 {
+		return noeNF(p, mode)
+	}
+	if x.Sign() < 0 {
+		opp := noebig.ToPositiveInf
+		if mode == noebig.ToPositiveInf {
+			opp = noebig.ToNegativeInf
+		}
+		pos := noeNF(p, opp).Neg(x)
+		res := noeNPowPos(pos, n, p, opp)
+		return noeNF(p, mode).Neg(res)
+	}
+	return noeNPowPos(x, n, p, mode)
+}
+
+func noeNPowMono(a noeNIv, n uint64, p uint) noeNIv {
+	return noeNIv{lo: noeNPowPos(a.lo, n, p, noebig.ToNegativeInf), hi: noeNPowPos(a.hi, n, p, noebig.ToPositiveInf), prec: p}
+}
+
+func noeNPowUint(a noeNIv, n uint64, p uint) noeNIv {
+	if n == 0 {
+		return noeNFromInt(1, p)
+	}
+	if n == 1 {
+		return noeNIv{lo: noeNF(p, noebig.ToNegativeInf).Set(a.lo), hi: noeNF(p, noebig.ToPositiveInf).Set(a.hi), prec: p}
+	}
+	if n%2 == 0 {
+		if a.lo.Sign() <= 0 && a.hi.Sign() >= 0 {
+			loMag := noeNF(p, noebig.ToPositiveInf).Neg(a.lo)
+			maxMag := noeNF(p, noebig.ToPositiveInf).Set(a.hi)
+			if loMag.Cmp(maxMag) > 0 {
+				maxMag = loMag
+			}
+			hi := noeNPowMono(noeNIv{lo: maxMag, hi: maxMag, prec: p}, n, p).hi
+			return noeNIv{lo: noeNF(p, noebig.ToNegativeInf), hi: hi, prec: p}
+		}
+		if a.hi.Sign() < 0 {
+			return noeNPowMono(noeNvNeg(a, p), n, p)
+		}
+		return noeNPowMono(a, n, p)
+	}
+	return noeNIv{lo: noeNPowScalar(a.lo, n, p, noebig.ToNegativeInf), hi: noeNPowScalar(a.hi, n, p, noebig.ToPositiveInf), prec: p}
+}
+
+// A canonical polynomial term list, ordered exactly like sym.Add / sym.Mul canonicalisation:
+// terms sorted by body (Var < Pow < Mul, then lexicographic), constant last.
+type noeCE struct {
+	rank int // 1 Var, 3 Pow, 4 Mul
+	name string
+	exp  int
+	fs   []*noeCE
+}
+
+func noeCECmp(a, b *noeCE) int {
+	if a.rank != b.rank {
+		if a.rank < b.rank {
+			return -1
+		}
+		return 1
+	}
+	switch a.rank {
+	case 1:
+		return strings.Compare(a.name, b.name)
+	case 3:
+		if c := strings.Compare(a.name, b.name); c != 0 {
+			return c
+		}
+		if a.exp < b.exp {
+			return -1
+		}
+		if a.exp > b.exp {
+			return 1
+		}
+		return 0
+	}
+	n := len(a.fs)
+	if len(b.fs) < n {
+		n = len(b.fs)
+	}
+	for i := 0; i < n; i++ {
+		if c := noeCECmp(a.fs[i], b.fs[i]); c != 0 {
+			return c
+		}
+	}
+	if len(a.fs) < len(b.fs) {
+		return -1
+	}
+	if len(a.fs) > len(b.fs) {
+		return 1
+	}
+	return 0
+}
+
+type noeCTerm struct {
+	coeff   *noebig.Rat
+	factors []*noeCE // Var / Pow factors in base-name order; empty = constant
+	body    *noeCE
+}
+
+func noePolyCanonTerms(p noePoly) (terms []noeCTerm, constant *noebig.Rat) {
+	constant = new(noebig.Rat)
+	for _, t := range p.terms {
+		if len(t.m.vars) == 0 {
+			constant.Add(constant, t.c)
+			continue
+		}
+		vars := append([]noeVarPow(nil), t.m.vars...)
+		for i := 1; i < len(vars); i++ {
+			for j := i; j > 0 && vars[j].v < vars[j-1].v; j-- {
+				vars[j], vars[j-1] = vars[j-1], vars[j]
+			}
+		}
+		var fs []*noeCE
+		for _, vp := range vars {
+			if vp.e == 1 {
+				fs = append(fs, &noeCE{rank: 1, name: vp.v})
+			} else {
+				fs = append(fs, &noeCE{rank: 3, name: vp.v, exp: vp.e})
+			}
+		}
+		body := fs[0]
+		if len(fs) > 1 {
+			body = &noeCE{rank: 4, fs: fs}
+		}
+		terms = append(terms, noeCTerm{coeff: new(noebig.Rat).Set(t.c), factors: fs, body: body})
+	}
+	for i := 1; i < len(terms); i++ {
+		for j := i; j > 0 && noeCECmp(terms[j].body, terms[j-1].body) < 0; j-- {
+			terms[j], terms[j-1] = terms[j-1], terms[j]
+		}
+	}
+	return terms, constant
+}
+
+type noeCPoly struct {
+	terms    []noeCTerm
+	constant *noebig.Rat
+}
+
+func noeCPolyOf(s *noeSym) (noeCPoly, bool) {
+	p, ok := noeSymToPoly(s)
+	if !ok {
+		return noeCPoly{}, false
+	}
+	ts, c := noePolyCanonTerms(p)
+	return noeCPoly{terms: ts, constant: c}, true
+}
+
+// eval mirrors sym.EvalInterval on the canonical AddExpr/MulExpr/PowExpr tree (single variable v).
+func (cp noeCPoly) eval(v string, x noeNIv, p uint) (noeNIv, bool) {
+	p = noeNNorm(p)
+	if x.lo.Cmp(x.hi) > 0 {
+		return noeNIv{}, false
+	}
+	xv := noeNIv{lo: noeNF(p, noebig.ToNegativeInf).Set(x.lo), hi: noeNF(p, noebig.ToPositiveInf).Set(x.hi), prec: p}
+	acc := noeNFromInt(0, p)
+	addTerm := func(t noeNIv) { acc = noeNAdd(acc, t, p) }
+	for _, t := range cp.terms {
+		var tv noeNIv
+		one := t.coeff.Cmp(noebig.NewRat(1, 1)) == 0
+		if one && len(t.factors) == 1 {
+			tv = noeNEvalFactor(t.factors[0], v, xv, p)
+		} else {
+			tv = noeNFromInt(1, p)
+			if !one {
+				tv = noeNMul(tv, noeNFromRat(t.coeff, p), p)
+			}
+			for _, f := range t.factors {
+				tv = noeNMul(tv, noeNEvalFactor(f, v, xv, p), p)
+			}
+		}
+		addTerm(tv)
+	}
+	if cp.constant.Sign() != 0 {
+		addTerm(noeNFromRat(cp.constant, p))
+	}
+	return acc, true
+}
+
+func noeNEvalFactor(f *noeCE, v string, xv noeNIv, p uint) noeNIv {
+	if f.name != v {
+		noeFail("E_RUNTIME_DOMAIN", "sym: unbound variable \""+f.name+"\"")
+	}
+	if f.rank == 1 {
+		return noeNIv{lo: noeNF(p, noebig.ToNegativeInf).Set(xv.lo), hi: noeNF(p, noebig.ToPositiveInf).Set(xv.hi), prec: p}
+	}
+	return noeNPowUint(xv, uint64(f.exp), p)
+}
+
 func noeBisectRoot(f *noeSym, vSym *noeSym, aR, bR, tolR *noebig.Rat) noeRootRec {
 	if vSym.kind != noeSymVarK {
 		noeFail("E_TYPE_MISMATCH", "bisect_root() arg 2 must be a symbol variable")
 	}
 	v := vSym.name
+	fc, ok1 := noeCPolyOf(f)
+	dc, ok2 := noeCPolyOf(noeSymDiff(f, v))
+	if !ok1 || !ok2 {
+		return noeBisectRootLegacy(f, vSym, aR, bR, tolR)
+	}
+	const prec = uint(128)
+	fEval := func(iv noeNIv) noeNIv {
+		r, ok := fc.eval(v, iv, prec)
+		if !ok {
+			noeFail("E_RUNTIME_DOMAIN", "sym: inverted interval (lo > hi)")
+		}
+		return r
+	}
+	dfEval := func(iv noeNIv) (noeNIv, bool) { return dc.eval(v, iv, prec) }
+	res := noeNBisect(fEval, dfEval, aR, bR, tolR, prec, 250)
+	rLo, _ := res.root.lo.Rat(nil)
+	rHi, _ := res.root.hi.Rat(nil)
+	verify := func() bool {
+		fL := fEval(noeNFromRat(rLo, prec))
+		fH := fEval(noeNFromRat(rHi, prec))
+		return (fL.hi.Sign() < 0 && fH.lo.Sign() > 0) || (fL.lo.Sign() > 0 && fH.hi.Sign() < 0)
+	}
+	st := noeStatus("CERTIFIED")
+	if !verify() {
+		st = noeStatus("UNKNOWN")
+	}
+	return noeRootRec{
+		status: st,
+		root:   noeIv{lo: res.root.lo, hi: res.root.hi},
+		width:  res.width,
+		iters:  int64(res.iters),
+		cert:   noeCert{kind: "interval_root", verify: verify},
+	}
+}
+
+type noeNRootRes struct {
+	root  noeNIv
+	width float64
+	iters int
+}
+
+func noeNBisect(f func(noeNIv) noeNIv, df func(noeNIv) (noeNIv, bool), lo, hi, tol *noebig.Rat, prec uint, maxIters int) noeNRootRes {
+	if lo.Cmp(hi) > 0 {
+		noeFail("E_RUNTIME_DOMAIN", "num: invalid interval (lo > hi)")
+	}
+	if tol.Sign() <= 0 {
+		noeFail("E_RUNTIME_DOMAIN", "num: BisectRoot requires positive tolerance")
+	}
+	p := noeNNorm(prec)
+	if maxIters <= 0 {
+		maxIters = 200
+	}
+	tolF := noeNLo(p).SetRat(tol)
+	X := noeNIv{lo: noeNLo(p).SetRat(lo), hi: noeNHi(p).SetRat(hi), prec: p}
+	fAll := f(X)
+	if !fAll.containsZero() {
+		noeFail("E_RUNTIME_DOMAIN", "num: no root verified in interval: f does not contain 0")
+	}
+	fLo := f(noeNPoint(X.lo, p))
+	fHi := f(noeNPoint(X.hi, p))
+	verified := noeNOpposite(fLo, fHi) || (X.lo.Cmp(X.hi) == 0 && fAll.containsZero())
+	shrinkRatio := noeNHi(p).SetFloat64(0.75)
+	iters := 0
+	for iter := 1; iter <= maxIters; iter++ {
+		iters = iter
+		w := X.width()
+		if w.Cmp(tolF) <= 0 {
+			if !verified {
+				fl := f(noeNPoint(X.lo, p))
+				fh := f(noeNPoint(X.hi, p))
+				if noeNOpposite(fl, fh) {
+					verified = true
+				} else if fX := f(X); !fX.containsZero() {
+					noeFail("E_RUNTIME_DOMAIN", "num: no root verified in interval: narrowed enclosure excludes 0")
+				}
+			}
+			return noeNRootRes{root: X, width: X.widthF64(), iters: iter - 1}
+		}
+		m := X.midpointInterval()
+		fm := f(m)
+		newtonAccepted := false
+		if df != nil {
+			if dfX, ok := df(X); ok {
+				parts := fm.divExtended(dfX)
+				var cands []noeNIv
+				strictInside := false
+				for _, part := range parts {
+					nx := m.sub(part)
+					if inter, ok := nx.intersect(X); ok {
+						cands = append(cands, inter)
+						if nx.strictSubset(X) {
+							strictInside = true
+						}
+					}
+				}
+				if len(cands) == 0 {
+					noeFail("E_RUNTIME_DOMAIN", "num: no root verified in interval: Interval Newton proved no root")
+				}
+				if len(cands) == 1 {
+					cand := cands[0]
+					if strictInside {
+						verified = true
+					}
+					maxAcceptable := noeNHi(p).Mul(w, shrinkRatio)
+					if strictInside || cand.width().Cmp(maxAcceptable) <= 0 {
+						X = cand
+						newtonAccepted = true
+					}
+				} else if len(cands) == 2 {
+					for _, cand := range cands {
+						cl := f(noeNPoint(cand.lo, p))
+						ch := f(noeNPoint(cand.hi, p))
+						if noeNOpposite(cl, ch) {
+							X = cand
+							verified = true
+							newtonAccepted = true
+							break
+						}
+					}
+				}
+			}
+		}
+		if newtonAccepted {
+			continue
+		}
+		left := noeNMake(X.lo, m.hi, p)
+		right := noeNMake(m.lo, X.hi, p)
+		if left.width().Cmp(w) >= 0 && right.width().Cmp(w) >= 0 {
+			break
+		}
+		fL := f(noeNPoint(X.lo, p))
+		fR := f(noeNPoint(X.hi, p))
+		if noeNOpposite(fL, fm) {
+			X = left
+			verified = true
+			continue
+		}
+		if noeNOpposite(fm, fR) {
+			X = right
+			verified = true
+			continue
+		}
+		fLeft := f(left)
+		fRight := f(right)
+		leftHas := fLeft.containsZero()
+		rightHas := fRight.containsZero()
+		if leftHas && !rightHas {
+			X = left
+		} else if rightHas && !leftHas {
+			X = right
+		} else if leftHas && rightHas {
+			if left.width().Cmp(right.width()) <= 0 {
+				X = left
+			} else {
+				X = right
+			}
+		} else {
+			noeFail("E_RUNTIME_DOMAIN", "num: no root verified in interval: neither half encloses 0")
+		}
+	}
+	if !verified {
+		noeFail("E_RUNTIME_DOMAIN", "num: no root verified in interval: failed to verify root")
+	}
+	return noeNRootRes{root: X, width: X.widthF64(), iters: iters}
+}
+
+func noeBisectRootLegacy(f *noeSym, vSym *noeSym, aR, bR, tolR *noebig.Rat) noeRootRec {
+	if vSym.kind != noeSymVarK {
+		noeFail("E_TYPE_MISMATCH", "bisect_root() arg 2 must be a symbol variable")
+	}
+	v := vSym.name
 	df := noeSymDiff(f, v)
-	lo := new(noebig.Float).SetPrec(256).SetMode(noebig.ToNegativeInf).SetRat(aR)
-	hi := new(noebig.Float).SetPrec(256).SetMode(noebig.ToPositiveInf).SetRat(bR)
-	tol := new(noebig.Float).SetPrec(256).SetRat(tolR)
-	two := new(noebig.Float).SetPrec(256).SetInt64(2)
+	lo := new(noebig.Float).SetPrec(128).SetMode(noebig.ToNegativeInf).SetRat(aR)
+	hi := new(noebig.Float).SetPrec(128).SetMode(noebig.ToPositiveInf).SetRat(bR)
+	tol := new(noebig.Float).SetPrec(128).SetRat(tolR)
+	two := new(noebig.Float).SetPrec(128).SetInt64(2)
 	var iters int64
 	for iters < 250 {
-		w := new(noebig.Float).SetPrec(256).SetMode(noebig.ToPositiveInf).Sub(hi, lo)
+		w := new(noebig.Float).SetPrec(128).SetMode(noebig.ToPositiveInf).Sub(hi, lo)
 		if w.Cmp(tol) <= 0 {
 			break
 		}
 		iters++
-		mid := new(noebig.Float).SetPrec(256).Add(lo, hi)
+		mid := new(noebig.Float).SetPrec(128).Add(lo, hi)
 		mid.Quo(mid, two)
 		midIv := noeIv{lo: new(noebig.Float).Set(mid), hi: new(noebig.Float).Set(mid)}
 		curIv := noeIv{lo: lo, hi: hi}
@@ -1010,7 +1582,7 @@ func noeBisectRoot(f *noeSym, vSym *noeSym, aR, bR, tolR *noebig.Rat) noeRootRec
 			lo = mid
 		}
 	}
-	wBig := new(noebig.Float).SetPrec(256).SetMode(noebig.ToPositiveInf).Sub(hi, lo)
+	wBig := new(noebig.Float).SetPrec(128).SetMode(noebig.ToPositiveInf).Sub(hi, lo)
 	wF, _ := new(noebig.Float).SetPrec(53).SetMode(noebig.ToPositiveInf).Set(wBig).Float64()
 	rootIv := noeIv{lo: lo, hi: hi}
 	rLo, _ := lo.Rat(nil)

@@ -449,174 +449,256 @@ func noeKrawczykSolve(A [][]noeIv, b []noeIv, prec int64) noeKrawczykRec {
 	}
 }
 
-// ---- Buchberger Grevlex Grobner Basis with Cofactor Tracking ----
+// ---- Buchberger Grobner basis: faithful port of internal/sym/grobner.go ----
+// (sugar-ordered pair queue, product + chain criteria, full interreduction, cofactor tracking)
 
 type noeGbTerm struct {
-	exp []int
-	c   *noebig.Rat
+	exps  []int
+	deg   int
+	coeff *noebig.Rat
 }
 
-type noeGbPoly struct {
-	terms []noeGbTerm // sorted descending in grevlex, all c != 0
-}
+type noeGbPoly []noeGbTerm
 
-func noeGrevlexCmp(a, b []int) int {
-	da, db := 0, 0
-	for i := range a {
-		da += a[i]
-		db += b[i]
-	}
-	if da != db {
-		if da > db {
-			return 1
+const (
+	noeOrdGrevlex = iota
+	noeOrdGrlex
+	noeOrdLex
+)
+
+func (p noeGbPoly) isZero() bool { return len(p) == 0 }
+
+func (p noeGbPoly) totalDegree() int {
+	best := -1
+	for _, t := range p {
+		if t.deg > best {
+			best = t.deg
 		}
-		return -1
 	}
-	for i := len(a) - 1; i >= 0; i-- {
-		if a[i] != b[i] {
-			if a[i] < b[i] {
+	return best
+}
+
+func (p noeGbPoly) isConst() bool { return len(p) == 1 && p[0].deg == 0 }
+
+func (p noeGbPoly) clone() noeGbPoly {
+	if len(p) == 0 {
+		return nil
+	}
+	out := make(noeGbPoly, len(p))
+	for i, t := range p {
+		exps := make([]int, len(t.exps))
+		copy(exps, t.exps)
+		out[i] = noeGbTerm{exps: exps, deg: t.deg, coeff: new(noebig.Rat).Set(t.coeff)}
+	}
+	return out
+}
+
+func noeGbCmpMonom(a []int, degA int, b []int, degB int, order int) int {
+	switch order {
+	case noeOrdGrevlex:
+		if degA != degB {
+			if degA > degB {
 				return 1
 			}
 			return -1
 		}
+		for i := len(a) - 1; i >= 0; i-- {
+			if a[i] != b[i] {
+				if a[i] < b[i] {
+					return 1
+				}
+				return -1
+			}
+		}
+		return 0
+	case noeOrdGrlex:
+		if degA != degB {
+			if degA > degB {
+				return 1
+			}
+			return -1
+		}
+		for i := 0; i < len(a); i++ {
+			if a[i] != b[i] {
+				if a[i] > b[i] {
+					return 1
+				}
+				return -1
+			}
+		}
+		return 0
+	case noeOrdLex:
+		for i := 0; i < len(a); i++ {
+			if a[i] != b[i] {
+				if a[i] > b[i] {
+					return 1
+				}
+				return -1
+			}
+		}
+		return 0
 	}
 	return 0
 }
 
-func noeGbZero() noeGbPoly { return noeGbPoly{} }
-
-func noeGbConst(c *noebig.Rat, nVars int) noeGbPoly {
-	if c.Sign() == 0 {
-		return noeGbZero()
+func noeGbScale(p noeGbPoly, c *noebig.Rat) noeGbPoly {
+	if len(p) == 0 || c == nil || c.Sign() == 0 {
+		return nil
 	}
-	return noeGbPoly{terms: []noeGbTerm{{exp: make([]int, nVars), c: new(noebig.Rat).Set(c)}}}
+	out := make(noeGbPoly, len(p))
+	for i, t := range p {
+		exps := make([]int, len(t.exps))
+		copy(exps, t.exps)
+		out[i] = noeGbTerm{exps: exps, deg: t.deg, coeff: new(noebig.Rat).Mul(t.coeff, c)}
+	}
+	return out
 }
 
-func noeGbAdd(a, b noeGbPoly) noeGbPoly {
-	var out []noeGbTerm
+func noeGbNeg(p noeGbPoly) noeGbPoly { return noeGbScale(p, noebig.NewRat(-1, 1)) }
+
+func noeGbConst(r *noebig.Rat, numVars int) noeGbPoly {
+	if r == nil || r.Sign() == 0 {
+		return nil
+	}
+	return noeGbPoly{{exps: make([]int, numVars), deg: 0, coeff: new(noebig.Rat).Set(r)}}
+}
+
+// noeGbSubMulTerm returns a - q*b, merging two strictly descending term lists.
+func noeGbSubMulTerm(a noeGbPoly, qExps []int, qDeg int, qCoeff *noebig.Rat, b noeGbPoly, order int) noeGbPoly {
+	if len(b) == 0 || qCoeff == nil || qCoeff.Sign() == 0 {
+		return a
+	}
+	numVars := len(qExps)
+	if len(a) == 0 {
+		out := make(noeGbPoly, len(b))
+		negQ := new(noebig.Rat).Neg(qCoeff)
+		for j, tb := range b {
+			exps := make([]int, numVars)
+			for k := 0; k < numVars; k++ {
+				exps[k] = qExps[k] + tb.exps[k]
+			}
+			out[j] = noeGbTerm{exps: exps, deg: qDeg + tb.deg, coeff: new(noebig.Rat).Mul(negQ, tb.coeff)}
+		}
+		return out
+	}
+	out := make(noeGbPoly, 0, len(a)+len(b))
+	shifted := make([]int, numVars)
 	i, j := 0, 0
-	for i < len(a.terms) && j < len(b.terms) {
-		cmp := noeGrevlexCmp(a.terms[i].exp, b.terms[j].exp)
-		if cmp > 0 {
-			out = append(out, noeGbTerm{exp: append([]int(nil), a.terms[i].exp...), c: new(noebig.Rat).Set(a.terms[i].c)})
+	for i < len(a) && j < len(b) {
+		tb := b[j]
+		for k := 0; k < numVars; k++ {
+			shifted[k] = qExps[k] + tb.exps[k]
+		}
+		sDeg := qDeg + tb.deg
+		cmp := noeGbCmpMonom(a[i].exps, a[i].deg, shifted, sDeg, order)
+		switch {
+		case cmp > 0:
+			out = append(out, a[i])
 			i++
-		} else if cmp < 0 {
-			out = append(out, noeGbTerm{exp: append([]int(nil), b.terms[j].exp...), c: new(noebig.Rat).Set(b.terms[j].c)})
+		case cmp < 0:
+			exps := make([]int, numVars)
+			copy(exps, shifted)
+			prod := new(noebig.Rat).Mul(qCoeff, tb.coeff)
+			prod.Neg(prod)
+			out = append(out, noeGbTerm{exps: exps, deg: sDeg, coeff: prod})
 			j++
-		} else {
-			s := new(noebig.Rat).Add(a.terms[i].c, b.terms[j].c)
-			if s.Sign() != 0 {
-				out = append(out, noeGbTerm{exp: append([]int(nil), a.terms[i].exp...), c: s})
+		default:
+			prod := new(noebig.Rat).Mul(qCoeff, tb.coeff)
+			diff := new(noebig.Rat).Sub(a[i].coeff, prod)
+			if diff.Sign() != 0 {
+				out = append(out, noeGbTerm{exps: a[i].exps, deg: a[i].deg, coeff: diff})
 			}
 			i++
 			j++
 		}
 	}
-	for ; i < len(a.terms); i++ {
-		out = append(out, noeGbTerm{exp: append([]int(nil), a.terms[i].exp...), c: new(noebig.Rat).Set(a.terms[i].c)})
+	for ; i < len(a); i++ {
+		out = append(out, a[i])
 	}
-	for ; j < len(b.terms); j++ {
-		out = append(out, noeGbTerm{exp: append([]int(nil), b.terms[j].exp...), c: new(noebig.Rat).Set(b.terms[j].c)})
-	}
-	return noeGbPoly{terms: out}
-}
-
-func noeGbSub(a, b noeGbPoly) noeGbPoly {
-	nb := noeGbPoly{terms: make([]noeGbTerm, len(b.terms))}
-	for i, t := range b.terms {
-		nb.terms[i] = noeGbTerm{exp: t.exp, c: new(noebig.Rat).Neg(t.c)}
-	}
-	return noeGbAdd(a, nb)
-}
-
-func noeGbMulTerm(a noeGbPoly, exp []int, c *noebig.Rat) noeGbPoly {
-	if c.Sign() == 0 || len(a.terms) == 0 {
-		return noeGbZero()
-	}
-	out := make([]noeGbTerm, len(a.terms))
-	for i, t := range a.terms {
-		e := make([]int, len(exp))
-		for k := range exp {
-			e[k] = t.exp[k] + exp[k]
+	for ; j < len(b); j++ {
+		tb := b[j]
+		exps := make([]int, numVars)
+		for k := 0; k < numVars; k++ {
+			exps[k] = qExps[k] + tb.exps[k]
 		}
-		out[i] = noeGbTerm{exp: e, c: new(noebig.Rat).Mul(t.c, c)}
+		prod := new(noebig.Rat).Mul(qCoeff, tb.coeff)
+		prod.Neg(prod)
+		out = append(out, noeGbTerm{exps: exps, deg: qDeg + tb.deg, coeff: prod})
 	}
-	return noeGbPoly{terms: out}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
-func noeGbScale(a noeGbPoly, c *noebig.Rat) noeGbPoly {
-	if c.Sign() == 0 || len(a.terms) == 0 {
-		return noeGbZero()
-	}
-	out := make([]noeGbTerm, len(a.terms))
-	for i, t := range a.terms {
-		out[i] = noeGbTerm{exp: append([]int(nil), t.exp...), c: new(noebig.Rat).Mul(t.c, c)}
-	}
-	return noeGbPoly{terms: out}
-}
-
-func noeGbFromPoly(p noePoly, varIdx map[string]int, nVars int) noeGbPoly {
-	out := noeGbZero()
+func noeGbFromPoly(p noePoly, varIdx map[string]int, numVars int, order int) noeGbPoly {
+	terms := make([]noeGbTerm, 0, len(p.terms))
 	for _, t := range p.terms {
-		exp := make([]int, nVars)
+		if t.c == nil || t.c.Sign() == 0 {
+			continue
+		}
+		exps := make([]int, numVars)
+		deg := 0
 		for _, vp := range t.m.vars {
 			idx, ok := varIdx[vp.v]
 			if !ok {
-				noeFail("E_RUNTIME_DOMAIN", "grobner: variable "+vp.v+" not in variable list")
+				noeFail("E_RUNTIME_DOMAIN", "sym: variable \""+vp.v+"\" not in variable list")
 			}
-			exp[idx] = vp.e
+			exps[idx] = vp.e
+			deg += vp.e
 		}
-		out = noeGbAdd(out, noeGbPoly{terms: []noeGbTerm{{exp: exp, c: new(noebig.Rat).Set(t.c)}}})
+		terms = append(terms, noeGbTerm{exps: exps, deg: deg, coeff: new(noebig.Rat).Set(t.c)})
 	}
-	return out
+	if len(terms) == 0 {
+		return nil
+	}
+	// Insertion sort, descending (monomials of one polynomial are pairwise distinct).
+	for i := 1; i < len(terms); i++ {
+		for j := i; j > 0 && noeGbCmpMonom(terms[j].exps, terms[j].deg, terms[j-1].exps, terms[j-1].deg, order) > 0; j-- {
+			terms[j], terms[j-1] = terms[j-1], terms[j]
+		}
+	}
+	return terms
 }
 
-func noeGbToSym(p noeGbPoly, varNames []string) *noeSym {
-	if len(p.terms) == 0 {
+// noeGbToSym mirrors sym.gbToExpr: Add of Mul(coeff, v^e...) terms in basis order.
+func noeGbToSym(p noeGbPoly, vars []string) *noeSym {
+	if len(p) == 0 {
 		return noeSymI(0)
 	}
-	np := noePolyZero()
-	for _, t := range p.terms {
-		var vps []noeVarPow
-		for i, e := range t.exp {
+	var acc *noeSym
+	for _, t := range p {
+		term := noeSymR(t.coeff)
+		for i, e := range t.exps {
 			if e > 0 {
-				vps = append(vps, noeVarPow{v: varNames[i], e: e})
+				var f *noeSym
+				if e == 1 {
+					f = noeSymVar(vars[i])
+				} else {
+					f = noeSymPow(noeSymVar(vars[i]), int64(e))
+				}
+				term = noeSymMul(term, f)
 			}
 		}
-		for i := 1; i < len(vps); i++ {
-			for j := i; j > 0 && vps[j].v < vps[j-1].v; j-- {
-				vps[j], vps[j-1] = vps[j-1], vps[j]
-			}
-		}
-		np.addTerm(noeMono{vars: vps}, t.c)
-	}
-	return noeSymFromPoly(np)
-}
-
-func noeGbDivides(a, b []int) ([]int, bool) {
-	diff := make([]int, len(a))
-	for i := range a {
-		if a[i] > b[i] {
-			return nil, false
-		}
-		diff[i] = b[i] - a[i]
-	}
-	return diff, true
-}
-
-func noeGbLcm(a, b []int) []int {
-	out := make([]int, len(a))
-	for i := range a {
-		if a[i] >= b[i] {
-			out[i] = a[i]
+		if acc == nil {
+			acc = term
 		} else {
-			out[i] = b[i]
+			acc = noeSymAdd(acc, term)
 		}
 	}
-	return out
+	return acc
 }
 
-func noeGbDisjoint(a, b []int) bool {
+func noeGbDivides(divisor, dividend []int) bool {
+	for i := range divisor {
+		if divisor[i] > dividend[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func noeGbCoprime(a, b []int) bool {
 	for i := range a {
 		if a[i] > 0 && b[i] > 0 {
 			return false
@@ -625,174 +707,578 @@ func noeGbDisjoint(a, b []int) bool {
 	return true
 }
 
-type noeGbElem struct {
-	p    noeGbPoly
-	cofs []noeGbPoly // p == sum cofs[i] * origGens[i]
+func noeGbLcm(a, b []int) ([]int, int) {
+	exps := make([]int, len(a))
+	deg := 0
+	for i := range a {
+		if a[i] >= b[i] {
+			exps[i] = a[i]
+		} else {
+			exps[i] = b[i]
+		}
+		deg += exps[i]
+	}
+	return exps, deg
 }
 
-func noeGbReduce(f noeGbPoly, fCofs []noeGbPoly, basis []noeGbElem, nGens int) (noeGbPoly, []noeGbPoly) {
-	rem := noeGbZero()
-	cofs := make([]noeGbPoly, nGens)
-	if fCofs != nil {
-		copy(cofs, fCofs)
+func noeGbDiff(a, b []int) ([]int, int) {
+	exps := make([]int, len(a))
+	deg := 0
+	for i := range a {
+		exps[i] = a[i] - b[i]
+		deg += exps[i]
 	}
-	cur := f
-	for len(cur.terms) > 0 {
-		lt := cur.terms[0]
-		reduced := false
-		for _, b := range basis {
-			if len(b.p.terms) == 0 {
+	return exps, deg
+}
+
+func noeGbCloneRow(row []noeGbPoly) []noeGbPoly {
+	out := make([]noeGbPoly, len(row))
+	for i, p := range row {
+		out[i] = p.clone()
+	}
+	return out
+}
+
+type noeGbPair struct {
+	i, j   int
+	sugar  int
+	lcm    []int
+	lcmDeg int
+	order  int
+}
+
+func noeGbPairLess(pa, pb *noeGbPair) bool {
+	if pa.sugar != pb.sugar {
+		return pa.sugar < pb.sugar
+	}
+	if c := noeGbCmpMonom(pa.lcm, pa.lcmDeg, pb.lcm, pb.lcmDeg, pa.order); c != 0 {
+		return c < 0
+	}
+	if pa.i != pb.i {
+		return pa.i < pb.i
+	}
+	return pa.j < pb.j
+}
+
+type noeGbHeap []*noeGbPair
+
+func (h *noeGbHeap) push(x *noeGbPair) {
+	*h = append(*h, x)
+	s := *h
+	i := len(s) - 1
+	for i > 0 {
+		p := (i - 1) / 2
+		if !noeGbPairLess(s[i], s[p]) {
+			break
+		}
+		s[i], s[p] = s[p], s[i]
+		i = p
+	}
+}
+
+func (h *noeGbHeap) pop() *noeGbPair {
+	s := *h
+	n := len(s) - 1
+	s[0], s[n] = s[n], s[0]
+	i := 0
+	for {
+		l := 2*i + 1
+		if l >= n {
+			break
+		}
+		j := l
+		if r := l + 1; r < n && noeGbPairLess(s[r], s[l]) {
+			j = r
+		}
+		if !noeGbPairLess(s[j], s[i]) {
+			break
+		}
+		s[i], s[j] = s[j], s[i]
+		i = j
+	}
+	item := s[n]
+	s[n] = nil
+	*h = s[:n]
+	return item
+}
+
+type noeGbKey struct{ i, j int }
+
+func noeGbMakeKey(a, b int) noeGbKey {
+	if a < b {
+		return noeGbKey{a, b}
+	}
+	return noeGbKey{b, a}
+}
+
+func noeGbChainDivisor(basis []noeGbPoly, processed map[noeGbKey]bool, i, j int, lcmExps []int) bool {
+	for k := range basis {
+		if k == i || k == j {
+			continue
+		}
+		if !noeGbDivides(basis[k][0].exps, lcmExps) {
+			continue
+		}
+		if processed[noeGbMakeKey(i, k)] && processed[noeGbMakeKey(j, k)] {
+			return true
+		}
+	}
+	return false
+}
+
+func noeGbReduceCof(h noeGbPoly, cof []noeGbPoly, sugar int, basis []noeGbPoly, cofRows [][]noeGbPoly, sugars []int, order int, skipIdx int, tailOnly bool, maxDeg int) (noeGbPoly, []noeGbPoly, int) {
+	if len(h) == 0 {
+		return nil, cof, sugar
+	}
+	numVars := len(h[0].exps)
+	qExps := make([]int, numVars)
+	startIdx := 0
+	if tailOnly {
+		startIdx = 1
+	}
+	for !h.isZero() {
+		foundTerm := -1
+		bestReducer := -1
+		for ti := startIdx; ti < len(h); ti++ {
+			tExps := h[ti].exps
+			bestLen := 0
+			for k, gk := range basis {
+				if k == skipIdx || len(gk) == 0 {
+					continue
+				}
+				if noeGbDivides(gk[0].exps, tExps) {
+					if bestReducer < 0 || len(gk) < bestLen {
+						bestReducer = k
+						bestLen = len(gk)
+					}
+				}
+			}
+			if bestReducer >= 0 {
+				foundTerm = ti
+				break
+			}
+		}
+		if bestReducer < 0 {
+			break
+		}
+		gk := basis[bestReducer]
+		t := h[foundTerm]
+		qDeg := 0
+		for d := 0; d < numVars; d++ {
+			qExps[d] = t.exps[d] - gk[0].exps[d]
+			qDeg += qExps[d]
+		}
+		qCoeff := new(noebig.Rat).Quo(t.coeff, gk[0].coeff)
+		h = noeGbSubMulTerm(h, qExps, qDeg, qCoeff, gk, order)
+		if h.totalDegree() > maxDeg {
+			noeFail("E_RUNTIME_DOMAIN", "sym: grobner exceeded max degree ("+strconv.Itoa(maxDeg)+")")
+		}
+		if sugars != nil && bestReducer < len(sugars) {
+			if s := sugars[bestReducer] + qDeg; s > sugar {
+				sugar = s
+			}
+		}
+		if cof != nil && cofRows != nil {
+			gCof := cofRows[bestReducer]
+			for m := range cof {
+				if len(gCof[m]) == 0 {
+					continue
+				}
+				cof[m] = noeGbSubMulTerm(cof[m], qExps, qDeg, qCoeff, gCof[m], order)
+			}
+		}
+	}
+	return h, cof, sugar
+}
+
+type noeGbBasis struct {
+	order     int
+	vars      []string
+	numGens   int
+	basisPoly []noeGbPoly
+	cofPoly   [][]noeGbPoly
+}
+
+func noeGbParseOrder(s string) (int, string) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "grevlex":
+		return noeOrdGrevlex, "grevlex"
+	case "grlex":
+		return noeOrdGrlex, "grlex"
+	case "lex":
+		return noeOrdLex, "lex"
+	}
+	noeFail("E_RUNTIME_DOMAIN", "unknown monomial order "+strconv.Quote(s)+" (expected \"grevlex\", \"grlex\", or \"lex\")")
+	return 0, ""
+}
+
+const (
+	noeGbMaxPairs  = 20000
+	noeGbMaxIters  = 10000
+	noeGbMaxDegree = 64
+)
+
+func noeGbCompute(gens []*noeSym, vars []*noeSym, order int) *noeGbBasis {
+	numOrig := len(gens)
+	polys := make([]noePoly, len(gens))
+	for i, g := range gens {
+		p, ok := noeSymToPoly(g)
+		if !ok {
+			noeFail("E_RUNTIME_DOMAIN", "sym: generator "+strconv.Itoa(i)+": not a polynomial")
+		}
+		polys[i] = p
+	}
+	var varList []string
+	varIdx := map[string]int{}
+	if len(vars) > 0 {
+		for _, v := range vars {
+			nm := strings.TrimSpace(noeSymVarName(v))
+			if nm == "" {
+				noeFail("E_RUNTIME_DOMAIN", "sym: empty variable name")
+			}
+			if _, ok := varIdx[nm]; !ok {
+				varIdx[nm] = len(varList)
+				varList = append(varList, nm)
+			}
+		}
+		for _, p := range polys {
+			for _, t := range p.terms {
+				for _, vp := range t.m.vars {
+					if _, ok := varIdx[vp.v]; !ok {
+						noeFail("E_RUNTIME_DOMAIN", "sym: variable \""+vp.v+"\" not in variable list")
+					}
+				}
+			}
+		}
+	} else {
+		seen := map[string]bool{}
+		for _, p := range polys {
+			for _, t := range p.terms {
+				for _, vp := range t.m.vars {
+					if !seen[vp.v] {
+						seen[vp.v] = true
+						varList = append(varList, vp.v)
+					}
+				}
+			}
+		}
+		for i := 1; i < len(varList); i++ {
+			for j := i; j > 0 && varList[j] < varList[j-1]; j-- {
+				varList[j], varList[j-1] = varList[j-1], varList[j]
+			}
+		}
+		for i, v := range varList {
+			varIdx[v] = i
+		}
+	}
+	numVars := len(varList)
+	res := &noeGbBasis{order: order, vars: varList, numGens: numOrig}
+
+	var basis []noeGbPoly
+	var cofRows [][]noeGbPoly
+	var sugars []int
+	for j, p := range polys {
+		if p.isZero() {
+			continue
+		}
+		gp := noeGbFromPoly(p, varIdx, numVars, order)
+		if len(gp) == 0 {
+			continue
+		}
+		deg := gp.totalDegree()
+		if deg > noeGbMaxDegree {
+			noeFail("E_RUNTIME_DOMAIN", "sym: grobner exceeded max degree ("+strconv.Itoa(noeGbMaxDegree)+")")
+		}
+		invLC := new(noebig.Rat).Inv(gp[0].coeff)
+		gp = noeGbScale(gp, invLC)
+		cof := make([]noeGbPoly, numOrig)
+		cof[j] = noeGbConst(invLC, numVars)
+		if gp.isConst() {
+			res.basisPoly = []noeGbPoly{gp}
+			res.cofPoly = [][]noeGbPoly{cof}
+			return res
+		}
+		basis = append(basis, gp)
+		cofRows = append(cofRows, cof)
+		sugars = append(sugars, deg)
+	}
+	if len(basis) == 0 {
+		return res
+	}
+
+	pq := &noeGbHeap{}
+	processed := map[noeGbKey]bool{}
+	totalPairs := 0
+	enqueuePairs := func(newIdx int) {
+		gn := basis[newIdx]
+		for i := 0; i < newIdx; i++ {
+			gi := basis[i]
+			if noeGbCoprime(gi[0].exps, gn[0].exps) {
+				processed[noeGbMakeKey(i, newIdx)] = true
 				continue
 			}
-			blt := b.p.terms[0]
-			if diff, ok := noeGbDivides(blt.exp, lt.exp); ok {
-				q := new(noebig.Rat).Quo(lt.c, blt.c)
-				cur = noeGbSub(cur, noeGbMulTerm(b.p, diff, q))
-				for k := 0; k < nGens; k++ {
-					if len(b.cofs[k].terms) > 0 {
-						cofs[k] = noeGbSub(cofs[k], noeGbMulTerm(b.cofs[k], diff, q))
-					}
+			totalPairs++
+			if totalPairs > noeGbMaxPairs {
+				noeFail("E_RUNTIME_DOMAIN", "sym: grobner exceeded max pairs ("+strconv.Itoa(noeGbMaxPairs)+")")
+			}
+			lcmExps, lcmDeg := noeGbLcm(gi[0].exps, gn[0].exps)
+			s1 := sugars[i] + (lcmDeg - gi[0].deg)
+			s2 := sugars[newIdx] + (lcmDeg - gn[0].deg)
+			sugar := s1
+			if s2 > sugar {
+				sugar = s2
+			}
+			pq.push(&noeGbPair{i: i, j: newIdx, sugar: sugar, lcm: lcmExps, lcmDeg: lcmDeg, order: order})
+		}
+	}
+	for m := 1; m < len(basis); m++ {
+		enqueuePairs(m)
+	}
+
+	iters := 0
+	for len(*pq) > 0 {
+		pair := pq.pop()
+		pk := noeGbMakeKey(pair.i, pair.j)
+		if processed[pk] {
+			continue
+		}
+		if noeGbChainDivisor(basis, processed, pair.i, pair.j, pair.lcm) {
+			processed[pk] = true
+			continue
+		}
+		iters++
+		if iters > noeGbMaxIters {
+			noeFail("E_RUNTIME_DOMAIN", "sym: grobner exceeded max iterations ("+strconv.Itoa(noeGbMaxIters)+")")
+		}
+		if pair.lcmDeg > noeGbMaxDegree {
+			noeFail("E_RUNTIME_DOMAIN", "sym: grobner exceeded max degree ("+strconv.Itoa(noeGbMaxDegree)+")")
+		}
+		gi, gj := basis[pair.i], basis[pair.j]
+		uiExps, uiDeg := noeGbDiff(pair.lcm, gi[0].exps)
+		ujExps, ujDeg := noeGbDiff(pair.lcm, gj[0].exps)
+		invCi := new(noebig.Rat).Inv(gi[0].coeff)
+		invCj := new(noebig.Rat).Inv(gj[0].coeff)
+		negInvCi := new(noebig.Rat).Neg(invCi)
+		sPoly := noeGbSubMulTerm(nil, uiExps, uiDeg, negInvCi, gi, order)
+		sPoly = noeGbSubMulTerm(sPoly, ujExps, ujDeg, invCj, gj, order)
+		sCof := make([]noeGbPoly, numOrig)
+		ciRow, cjRow := cofRows[pair.i], cofRows[pair.j]
+		for m := 0; m < numOrig; m++ {
+			var cm noeGbPoly
+			if len(ciRow[m]) > 0 {
+				cm = noeGbSubMulTerm(cm, uiExps, uiDeg, negInvCi, ciRow[m], order)
+			}
+			if len(cjRow[m]) > 0 {
+				cm = noeGbSubMulTerm(cm, ujExps, ujDeg, invCj, cjRow[m], order)
+			}
+			sCof[m] = cm
+		}
+		rem, remCof, remSugar := noeGbReduceCof(sPoly, sCof, pair.sugar, basis, cofRows, sugars, order, -1, false, noeGbMaxDegree)
+		processed[pk] = true
+		if rem.isZero() {
+			continue
+		}
+		invLC := new(noebig.Rat).Inv(rem[0].coeff)
+		rem = noeGbScale(rem, invLC)
+		for m := range remCof {
+			if len(remCof[m]) > 0 {
+				remCof[m] = noeGbScale(remCof[m], invLC)
+			}
+		}
+		if rem.isConst() {
+			res.basisPoly = []noeGbPoly{rem}
+			res.cofPoly = [][]noeGbPoly{remCof}
+			return res
+		}
+		newIdx := len(basis)
+		basis = append(basis, rem)
+		cofRows = append(cofRows, remCof)
+		sugars = append(sugars, remSugar)
+		enqueuePairs(newIdx)
+	}
+
+	var minBasis []noeGbPoly
+	var minCofs [][]noeGbPoly
+	for i, gi := range basis {
+		redundant := false
+		for j, gj := range basis {
+			if i == j {
+				continue
+			}
+			if noeGbDivides(gj[0].exps, gi[0].exps) {
+				if j < i || !noeGbDivides(gi[0].exps, gj[0].exps) {
+					redundant = true
+					break
 				}
-				reduced = true
+			}
+		}
+		if !redundant {
+			minBasis = append(minBasis, gi.clone())
+			minCofs = append(minCofs, noeGbCloneRow(cofRows[i]))
+		}
+	}
+	perm := make([]int, len(minBasis))
+	for i := range perm {
+		perm[i] = i
+	}
+	for a := 1; a < len(perm); a++ {
+		for b := a; b > 0; b-- {
+			pa, pb := minBasis[perm[b]][0], minBasis[perm[b-1]][0]
+			if noeGbCmpMonom(pa.exps, pa.deg, pb.exps, pb.deg, order) < 0 {
+				perm[b], perm[b-1] = perm[b-1], perm[b]
+			} else {
 				break
 			}
 		}
-		if !reduced {
-			rem = noeGbAdd(rem, noeGbPoly{terms: []noeGbTerm{lt}})
-			cur = noeGbPoly{terms: cur.terms[1:]}
-		}
 	}
-	return rem, cofs
+	orderedBasis := make([]noeGbPoly, len(minBasis))
+	orderedCofs := make([][]noeGbPoly, len(minBasis))
+	for i, pi := range perm {
+		orderedBasis[i] = minBasis[pi]
+		orderedCofs[i] = minCofs[pi]
+	}
+	for i := range orderedBasis {
+		red, redCof, _ := noeGbReduceCof(orderedBasis[i], orderedCofs[i], 0, orderedBasis, orderedCofs, nil, order, i, true, noeGbMaxDegree)
+		invLC := new(noebig.Rat).Inv(red[0].coeff)
+		red = noeGbScale(red, invLC)
+		for m := range redCof {
+			if len(redCof[m]) > 0 {
+				redCof[m] = noeGbScale(redCof[m], invLC)
+			}
+		}
+		orderedBasis[i] = red
+		orderedCofs[i] = redCof
+	}
+	for i, j := 0, len(orderedBasis)-1; i < j; i, j = i+1, j-1 {
+		orderedBasis[i], orderedBasis[j] = orderedBasis[j], orderedBasis[i]
+		orderedCofs[i], orderedCofs[j] = orderedCofs[j], orderedCofs[i]
+	}
+	res.basisPoly = orderedBasis
+	res.cofPoly = orderedCofs
+	return res
 }
 
-func noeGbCompute(gens []*noeSym, vars []*noeSym) ([]noeGbElem, []string, map[string]int) {
-	nVars := len(vars)
-	varNames := make([]string, nVars)
-	varIdx := map[string]int{}
+func noeGbLift(p noeGbPoly, oldVars, newVars int) noeGbPoly {
+	if len(p) == 0 || oldVars == newVars {
+		return p
+	}
+	out := make(noeGbPoly, len(p))
+	for i, t := range p {
+		exps := make([]int, newVars)
+		copy(exps, t.exps)
+		out[i] = noeGbTerm{exps: exps, deg: t.deg, coeff: new(noebig.Rat).Set(t.coeff)}
+	}
+	return out
+}
+
+// noeGbIdealMember mirrors sym.IdealMember. cofactors is nil when member is false.
+func noeGbIdealMember(gb *noeGbBasis, target *noeSym) (bool, []*noeSym, *noeSym) {
+	tp, ok := noeSymToPoly(target)
+	if !ok {
+		noeFail("E_RUNTIME_DOMAIN", "sym: target: not a polynomial")
+	}
+	vars := make([]string, len(gb.vars))
+	copy(vars, gb.vars)
+	varIdx := make(map[string]int, len(vars))
 	for i, v := range vars {
-		nm := noeSymVarName(v)
-		varNames[i] = nm
-		varIdx[nm] = i
+		varIdx[v] = i
 	}
-	nGens := len(gens)
-	var basis []noeGbElem
-	for i, gs := range gens {
-		gp, ok := noeSymToPoly(gs)
-		if !ok {
-			noeFail("E_RUNTIME_DOMAIN", "grobner: generator must be a polynomial")
-		}
-		gbp := noeGbFromPoly(gp, varIdx, nVars)
-		if len(gbp.terms) == 0 {
-			continue
-		}
-		invLC := new(noebig.Rat).Inv(gbp.terms[0].c)
-		cofs := make([]noeGbPoly, nGens)
-		cofs[i] = noeGbConst(invLC, nVars)
-		basis = append(basis, noeGbElem{p: noeGbScale(gbp, invLC), cofs: cofs})
-	}
-	type pair struct{ i, j int }
-	var pairs []pair
-	for i := 0; i < len(basis); i++ {
-		for j := i + 1; j < len(basis); j++ {
-			pairs = append(pairs, pair{i, j})
-		}
-	}
-	for len(pairs) > 0 {
-		pr := pairs[0]
-		pairs = pairs[1:]
-		gi, gj := basis[pr.i], basis[pr.j]
-		lti, ltj := gi.p.terms[0], gj.p.terms[0]
-		if noeGbDisjoint(lti.exp, ltj.exp) {
-			continue
-		}
-		lcm := noeGbLcm(lti.exp, ltj.exp)
-		di, _ := noeGbDivides(lti.exp, lcm)
-		dj, _ := noeGbDivides(ltj.exp, lcm)
-		ci := new(noebig.Rat).Inv(lti.c)
-		cj := new(noebig.Rat).Inv(ltj.c)
-		sp := noeGbSub(noeGbMulTerm(gi.p, di, ci), noeGbMulTerm(gj.p, dj, cj))
-		spCofs := make([]noeGbPoly, nGens)
-		for k := 0; k < nGens; k++ {
-			a := noeGbMulTerm(gi.cofs[k], di, ci)
-			b := noeGbMulTerm(gj.cofs[k], dj, cj)
-			spCofs[k] = noeGbSub(a, b)
-		}
-		rem, remCofs := noeGbReduce(sp, spCofs, basis, nGens)
-		if len(rem.terms) > 0 {
-			invLC := new(noebig.Rat).Inv(rem.terms[0].c)
-			rem = noeGbScale(rem, invLC)
-			for k := 0; k < nGens; k++ {
-				remCofs[k] = noeGbScale(remCofs[k], invLC)
-			}
-			newIdx := len(basis)
-			basis = append(basis, noeGbElem{p: rem, cofs: remCofs})
-			if len(rem.terms) == 1 && func() bool {
-				for _, e := range rem.terms[0].exp {
-					if e != 0 {
-						return false
-					}
-				}
-				return true
-			}() {
-				break
-			}
-			for k := 0; k < newIdx; k++ {
-				pairs = append(pairs, pair{k, newIdx})
+	var extra []string
+	seen := map[string]bool{}
+	for _, t := range tp.terms {
+		for _, vp := range t.m.vars {
+			if _, ok := varIdx[vp.v]; !ok && !seen[vp.v] {
+				seen[vp.v] = true
+				extra = append(extra, vp.v)
 			}
 		}
 	}
-	return basis, varNames, varIdx
+	for i := 1; i < len(extra); i++ {
+		for j := i; j > 0 && extra[j] < extra[j-1]; j-- {
+			extra[j], extra[j-1] = extra[j-1], extra[j]
+		}
+	}
+	for _, v := range extra {
+		varIdx[v] = len(vars)
+		vars = append(vars, v)
+	}
+	tgb := noeGbFromPoly(tp, varIdx, len(vars), gb.order)
+	if tgb.isZero() {
+		zeros := make([]*noeSym, gb.numGens)
+		for i := range zeros {
+			zeros[i] = noeSymI(0)
+		}
+		return true, zeros, noeSymI(0)
+	}
+	if len(gb.basisPoly) == 0 {
+		return false, nil, noeGbToSym(tgb, vars)
+	}
+	basis := gb.basisPoly
+	cofRows := gb.cofPoly
+	if len(vars) != len(gb.vars) {
+		basis = make([]noeGbPoly, len(gb.basisPoly))
+		cofRows = make([][]noeGbPoly, len(gb.cofPoly))
+		for i := range gb.basisPoly {
+			basis[i] = noeGbLift(gb.basisPoly[i], len(gb.vars), len(vars))
+			row := make([]noeGbPoly, len(gb.cofPoly[i]))
+			for j := range gb.cofPoly[i] {
+				row[j] = noeGbLift(gb.cofPoly[i][j], len(gb.vars), len(vars))
+			}
+			cofRows[i] = row
+		}
+	}
+	cof := make([]noeGbPoly, gb.numGens)
+	rem, cof, _ := noeGbReduceCof(tgb, cof, 0, basis, cofRows, nil, gb.order, -1, false, int(^uint(0)>>1))
+	if rem.isZero() {
+		out := make([]*noeSym, len(cof))
+		for j, p := range cof {
+			out[j] = noeGbToSym(noeGbNeg(p), vars)
+		}
+		return true, out, noeSymI(0)
+	}
+	return false, nil, noeGbToSym(rem, vars)
 }
 
 type noeGrobnerRec struct {
 	order string
-	count int64
+	vars  []string
 	basis []*noeSym
+	count int64
 }
 
 type noeIdealMemRec struct {
 	member    bool
-	status    noeStatus
 	cofactors []*noeSym
 	remainder *noeSym
+	status    noeStatus
 	cert      noeCert
 }
 
 type noeNullstellensatzRec struct {
 	inconsistent bool
-	status       noeStatus
 	cofactors    []*noeSym
+	status       noeStatus
 	cert         noeCert
 }
 
 func noeGrobner(gens, vars []*noeSym, order string) noeGrobnerRec {
-	basis, varNames, _ := noeGbCompute(gens, vars)
-	out := make([]*noeSym, len(basis))
-	for i, b := range basis {
-		out[i] = noeGbToSym(b.p, varNames)
+	ord, name := noeGbParseOrder(order)
+	gb := noeGbCompute(gens, vars, ord)
+	out := make([]*noeSym, len(gb.basisPoly))
+	for i, b := range gb.basisPoly {
+		out[i] = noeGbToSym(b, gb.vars)
 	}
-	return noeGrobnerRec{order: order, count: int64(len(out)), basis: out}
+	vs := gb.vars
+	if vs == nil {
+		vs = []string{}
+	}
+	return noeGrobnerRec{order: name, vars: vs, basis: out, count: int64(len(out))}
 }
 
-func noeIdealMem(gens, vars []*noeSym, goal *noeSym, order string) noeIdealMemRec {
-	basis, varNames, varIdx := noeGbCompute(gens, vars)
-	gp, ok := noeSymToPoly(goal)
-	if !ok {
-		noeFail("E_RUNTIME_DOMAIN", "ideal_mem: goal must be a polynomial")
-	}
-	gbg := noeGbFromPoly(gp, varIdx, len(vars))
-	// Track: goal - sum(q_k * g_k) = rem => sum(q_k * g_k) = goal - rem
-	// noeGbReduce returns (rem, -sum(q_k * b.cofs)), so negate remCofs!
-	rem, negCofs := noeGbReduce(gbg, nil, basis, len(gens))
-	cofs := make([]*noeSym, len(gens))
-	for i := range gens {
-		pos := noeGbScale(negCofs[i], noebig.NewRat(-1, 1))
-		cofs[i] = noeGbToSym(pos, varNames)
-	}
-	remSym := noeGbToSym(rem, varNames)
-	member := len(rem.terms) == 0
-	verify := func() bool {
-		if !member {
+func noeGbCertVerify(gens []*noeSym, goal *noeSym, cofs []*noeSym) func() bool {
+	return func() bool {
+		gp, ok := noeSymToPoly(goal)
+		if !ok || len(cofs) != len(gens) {
 			return false
 		}
 		acc := noePolyZero()
@@ -806,26 +1292,42 @@ func noeIdealMem(gens, vars []*noeSym, goal *noeSym, order string) noeIdealMemRe
 		}
 		return noePolySub(gp, acc).isZero()
 	}
-	st := noeStatus("UNKNOWN")
-	if member && verify() {
+}
+
+func noeIdealMem(gens, vars []*noeSym, goal *noeSym, order string) noeIdealMemRec {
+	ord, _ := noeGbParseOrder(order)
+	gb := noeGbCompute(gens, vars, ord)
+	member, cofs, rem := noeGbIdealMember(gb, goal)
+	if cofs == nil {
+		cofs = []*noeSym{}
+	}
+	verify := noeGbCertVerify(gens, goal, cofs)
+	st := noeStatus("REFUTED")
+	if member {
 		st = noeStatus("PROVED")
+		if !verify() {
+			st = noeStatus("UNKNOWN")
+		}
 	}
-	return noeIdealMemRec{
-		member:    member,
-		status:    st,
-		cofactors: cofs,
-		remainder: remSym,
-		cert:      noeCert{kind: "grobner_ideal", verify: verify},
-	}
+	return noeIdealMemRec{member: member, cofactors: cofs, remainder: rem, status: st, cert: noeCert{kind: "grobner_ideal", verify: verify}}
 }
 
 func noeNullstellensatz(gens, vars []*noeSym, order string) noeNullstellensatzRec {
-	res := noeIdealMem(gens, vars, noeSymI(1), order)
-	return noeNullstellensatzRec{
-		inconsistent: res.member,
-		status:       res.status,
-		cofactors:    res.cofactors,
-		cert:         noeCert{kind: "nullstellensatz", verify: res.cert.verify},
+	ord, _ := noeGbParseOrder(order)
+	gb := noeGbCompute(gens, vars, ord)
+	if len(gb.basisPoly) == 1 && gb.basisPoly[0].isConst() {
+		invC := new(noebig.Rat).Inv(gb.basisPoly[0][0].coeff)
+		cofs := make([]*noeSym, len(gb.cofPoly[0]))
+		for j, p := range gb.cofPoly[0] {
+			cofs[j] = noeGbToSym(noeGbScale(p, invC), gb.vars)
+		}
+		verify := noeGbCertVerify(gens, noeSymI(1), cofs)
+		st := noeStatus("PROVED")
+		if !verify() {
+			st = noeStatus("UNKNOWN")
+		}
+		return noeNullstellensatzRec{inconsistent: true, cofactors: cofs, status: st, cert: noeCert{kind: "nullstellensatz", verify: verify}}
 	}
+	return noeNullstellensatzRec{inconsistent: false, cofactors: []*noeSym{}, status: noeStatus("UNKNOWN"), cert: noeCert{kind: "nullstellensatz", verify: func() bool { return false }}}
 }
 `

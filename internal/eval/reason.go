@@ -805,8 +805,16 @@ func (e *Evaluator) runSATWithResult(cnf sat.CNF, varMap map[string]int, span di
 		isSat = true
 		status = kernel.StatusProved
 		if varMap != nil {
-			for k, v := range extractNamedModel(varMap, res.Model) {
-				modelMap.SetString(k, value.Bool(v))
+			// Insert in sorted name order: ranging over the Go map would make the printed model order
+			// nondeterministic from run to run.
+			named := extractNamedModel(varMap, res.Model)
+			names := make([]string, 0, len(named))
+			for k := range named {
+				names = append(names, k)
+			}
+			sort.Strings(names)
+			for _, k := range names {
+				modelMap.SetString(k, value.Bool(named[k]))
 			}
 		} else {
 			for i, b := range res.Model {

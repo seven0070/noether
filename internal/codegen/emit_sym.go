@@ -160,8 +160,9 @@ func (g *gen) callSym(x *ast.CallExpr, name string, args func(func(int, []ev) ty
 		evs := args(nil)
 		rt := g.ensureBuiltinRec("noeGrobnerRec", []recField{
 			{name: "order", goName: "order", t: tString},
-			{name: "count", goName: "count", t: tInt},
+			{name: "vars", goName: "vars", t: listOf(tString)},
 			{name: "basis", goName: "basis", t: listOf(tSym)},
+			{name: "count", goName: "count", t: tInt},
 		})
 		return ev{s: fmt.Sprintf("noeGrobner(%s, %s, %s)", evs[0].s, evs[1].s, evs[2].s), t: rt}, true
 	case "ideal_mem":
@@ -172,9 +173,9 @@ func (g *gen) callSym(x *ast.CallExpr, name string, args func(func(int, []ev) ty
 		goal := g.toSym(evs[2], x)
 		rt := g.ensureBuiltinRec("noeIdealMemRec", []recField{
 			{name: "member", goName: "member", t: tBool},
-			{name: "status", goName: "status", t: tStatus},
 			{name: "cofactors", goName: "cofactors", t: listOf(tSym)},
 			{name: "remainder", goName: "remainder", t: tSym},
+			{name: "status", goName: "status", t: tStatus},
 			{name: "cert", goName: "cert", t: tCert},
 		})
 		return ev{s: fmt.Sprintf("noeIdealMem(%s, %s, %s, %s)", evs[0].s, evs[1].s, goal.s, evs[3].s), t: rt}, true
@@ -185,8 +186,8 @@ func (g *gen) callSym(x *ast.CallExpr, name string, args func(func(int, []ev) ty
 		evs := args(nil)
 		rt := g.ensureBuiltinRec("noeNullstellensatzRec", []recField{
 			{name: "inconsistent", goName: "inconsistent", t: tBool},
-			{name: "status", goName: "status", t: tStatus},
 			{name: "cofactors", goName: "cofactors", t: listOf(tSym)},
+			{name: "status", goName: "status", t: tStatus},
 			{name: "cert", goName: "cert", t: tCert},
 		})
 		return ev{s: fmt.Sprintf("noeNullstellensatz(%s, %s, %s)", evs[0].s, evs[1].s, evs[2].s), t: rt}, true
@@ -331,7 +332,7 @@ func (g *gen) callSym(x *ast.CallExpr, name string, args func(func(int, []ev) ty
 
 func (g *gen) simulateExpr(x *ast.SimulateExpr) ev {
 	sys := g.toSym(g.expr(x.System, tSym), x)
-	method := `"verlet"`
+	method := `"yoshida4"`
 	stateStr := "noeNewMap[string, float64]()"
 	paramsStr := "noeNewMap[string, float64]()"
 	dtStr := "0.01"

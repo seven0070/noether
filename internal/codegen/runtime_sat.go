@@ -129,23 +129,128 @@ func noeSchurCNF(n, colors int64) noeSchurCNFRec {
 	}
 }
 
-// ---- Standalone CDCL SAT solver + independent RUP verifier ----
+// ---- CDCL SAT solver: faithful port of internal/sat (v2 / Luby baseline, proof emission on) ----
+// Decision/conflict counts are printed by programs, so every heuristic below (EVSIDS heap, phase
+// saving, Luby restarts, 1-UIP analysis, watch-list order) mirrors the interpreter's solver exactly.
+
+type noeVarHeap struct {
+	heap     []int
+	pos      []int
+	activity []float64
+}
+
+func noeNewVarHeap(numVars int, activity []float64) *noeVarHeap {
+	h := &noeVarHeap{heap: make([]int, numVars), pos: make([]int, numVars), activity: activity}
+	for v := 0; v < numVars; v++ {
+		h.heap[v] = v
+		h.pos[v] = v
+	}
+	return h
+}
+
+func (h *noeVarHeap) less(i, j int) bool { return h.activity[h.heap[i]] > h.activity[h.heap[j]] }
+
+func (h *noeVarHeap) swap(i, j int) {
+	h.heap[i], h.heap[j] = h.heap[j], h.heap[i]
+	h.pos[h.heap[i]] = i
+	h.pos[h.heap[j]] = j
+}
+
+func (h *noeVarHeap) siftUp(i int) {
+	for i > 0 {
+		p := (i - 1) >> 1
+		if !h.less(i, p) {
+			break
+		}
+		h.swap(i, p)
+		i = p
+	}
+}
+
+func (h *noeVarHeap) siftDown(i int) {
+	n := len(h.heap)
+	for {
+		l := (i << 1) + 1
+		if l >= n {
+			break
+		}
+		best := l
+		if r := l + 1; r < n && h.less(r, l) {
+			best = r
+		}
+		if !h.less(best, i) {
+			break
+		}
+		h.swap(i, best)
+		i = best
+	}
+}
+
+func (h *noeVarHeap) push(v int) {
+	if h.pos[v] >= 0 {
+		return
+	}
+	h.pos[v] = len(h.heap)
+	h.heap = append(h.heap, v)
+	h.siftUp(h.pos[v])
+}
+
+func (h *noeVarHeap) pop() int {
+	if len(h.heap) == 0 {
+		return -1
+	}
+	top := h.heap[0]
+	last := h.heap[len(h.heap)-1]
+	h.heap = h.heap[:len(h.heap)-1]
+	h.pos[top] = -1
+	if len(h.heap) > 0 {
+		h.heap[0] = last
+		h.pos[last] = 0
+		h.siftDown(0)
+	}
+	return top
+}
+
+func (h *noeVarHeap) increase(v int) {
+	if h.pos[v] >= 0 {
+		h.siftUp(h.pos[v])
+	}
+}
 
 type noeSatSolver struct {
-	nVars     int
-	clauses   [][]int32 // internal lit: 2*v (pos), 2*v+1 (neg)
-	watches   [][]int
-	val       []int8 // 0=unassigned, 1=true, -1=false
+	numVars   int
+	clauses   [][]int32
+	watches   [][]int32
+	assign    []int8
 	level     []int
-	reason    []int
+	reason    []int32
+	phase     []bool
+	activity  []float64
+	varInc    float64
+	varDecay  float64
+	heap      *noeVarHeap
 	trail     []int32
 	trailLim  []int
 	qhead     int
-	activity  []float64
-	varInc    float64
+	seenTag   []uint32
+	curTag    uint32
+	trace     [][]int32
 	decisions int64
 	conflicts int64
-	rupTrace  [][]int32
+}
+
+func noeLuby(y int64) int64 {
+	size, seq := int64(1), int64(0)
+	for size < y+1 {
+		seq++
+		size = 2*size + 1
+	}
+	for size-1 != y {
+		size = (size - 1) >> 1
+		seq--
+		y %= size
+	}
+	return int64(1) << seq
 }
 
 func noeDimacsToLit(d int64) int32 {
@@ -155,99 +260,87 @@ func noeDimacsToLit(d int64) int32 {
 	return int32(2*(-d-1) + 1)
 }
 
-func (s *noeSatSolver) litVal(l int32) int8 {
-	v := s.val[l>>1]
-	if l&1 == 1 {
-		return -v
+func noeNormalizeClause(raw []int32) ([]int32, bool) {
+	if len(raw) <= 1 {
+		return append([]int32(nil), raw...), false
 	}
-	return v
+	c := append([]int32(nil), raw...)
+	for i := 1; i < len(c); i++ {
+		for j := i; j > 0 && c[j] < c[j-1]; j-- {
+			c[j], c[j-1] = c[j-1], c[j]
+		}
+	}
+	out := c[:0]
+	for _, l := range c {
+		if len(out) > 0 {
+			prev := out[len(out)-1]
+			if prev == l {
+				continue
+			}
+			if prev == (l ^ 1) {
+				return nil, true
+			}
+		}
+		out = append(out, l)
+	}
+	return out, false
 }
 
-func (s *noeSatSolver) enqueue(l int32, r int) bool {
-	cur := s.litVal(l)
-	if cur != 0 {
-		return cur > 0
+func (s *noeSatSolver) litVal(l int32) int8 { return s.assign[l>>1] * (1 - 2*int8(l&1)) }
+
+func (s *noeSatSolver) decisionLevel() int { return len(s.trailLim) }
+
+func (s *noeSatSolver) enqueue(l int32, reason int32) bool {
+	if v := s.litVal(l); v != 0 {
+		return v > 0
 	}
-	v := l >> 1
-	if l&1 == 0 {
-		s.val[v] = 1
-	} else {
-		s.val[v] = -1
-	}
-	s.level[v] = len(s.trailLim)
-	s.reason[v] = r
+	vr := l >> 1
+	s.assign[vr] = 1 - 2*int8(l&1)
+	s.level[vr] = s.decisionLevel()
+	s.reason[vr] = reason
 	s.trail = append(s.trail, l)
 	return true
 }
 
-func (s *noeSatSolver) propagate() int {
-	for s.qhead < len(s.trail) {
-		p := s.trail[s.qhead]
-		s.qhead++
-		fp := p ^ 1
-		ws := s.watches[fp]
-		keep := 0
-		confl := -1
-		for i := 0; i < len(ws); i++ {
-			cid := ws[i]
-			cl := s.clauses[cid]
-			if cl[0] == fp {
-				cl[0], cl[1] = cl[1], cl[0]
-			}
-			if s.litVal(cl[0]) > 0 {
-				ws[keep] = cid
-				keep++
-				continue
-			}
-			found := false
-			for k := 2; k < len(cl); k++ {
-				if s.litVal(cl[k]) >= 0 {
-					cl[1], cl[k] = cl[k], cl[1]
-					s.watches[cl[1]] = append(s.watches[cl[1]], cid)
-					found = true
-					break
-				}
-			}
-			if found {
-				continue
-			}
-			ws[keep] = cid
-			keep++
-			if s.litVal(cl[0]) < 0 {
-				confl = cid
-				for j := i + 1; j < len(ws); j++ {
-					ws[keep] = ws[j]
-					keep++
-				}
-				break
-			}
-			s.enqueue(cl[0], cid)
-		}
-		s.watches[fp] = ws[:keep]
-		if confl >= 0 {
-			s.qhead = len(s.trail)
-			return confl
-		}
-	}
-	return -1
+func (s *noeSatSolver) attachClause(c []int32) int32 {
+	cid := int32(len(s.clauses))
+	s.clauses = append(s.clauses, c)
+	s.watches[c[0]] = append(s.watches[c[0]], cid)
+	s.watches[c[1]] = append(s.watches[c[1]], cid)
+	return cid
 }
 
 func (s *noeSatSolver) backtrack(lvl int) {
-	if len(s.trailLim) <= lvl {
+	if s.decisionLevel() <= lvl {
 		return
 	}
-	cut := s.trailLim[lvl]
-	for i := len(s.trail) - 1; i >= cut; i-- {
-		v := s.trail[i] >> 1
-		s.val[v] = 0
+	limit := s.trailLim[lvl]
+	for i := len(s.trail) - 1; i >= limit; i-- {
+		l := s.trail[i]
+		v := int(l >> 1)
+		s.phase[v] = (l & 1) == 0
+		s.assign[v] = 0
 		s.reason[v] = -1
+		s.heap.push(v)
 	}
-	s.trail = s.trail[:cut]
+	s.trail = s.trail[:limit]
+	s.qhead = limit
 	s.trailLim = s.trailLim[:lvl]
-	s.qhead = cut
 }
 
-func (s *noeSatSolver) bumpVar(v int32) {
+func (s *noeSatSolver) pickBranchVar() int {
+	for {
+		v := s.heap.pop()
+		if v < 0 {
+			return -1
+		}
+		if s.assign[v] == 0 {
+			return v
+		}
+	}
+}
+
+func (s *noeSatSolver) bumpVar(v int) {
 	s.activity[v] += s.varInc
 	if s.activity[v] > 1e100 {
 		for i := range s.activity {
@@ -255,73 +348,220 @@ func (s *noeSatSolver) bumpVar(v int32) {
 		}
 		s.varInc *= 1e-100
 	}
+	s.heap.increase(v)
 }
 
-func (s *noeSatSolver) analyze(confl int) ([]int32, int) {
-	curLvl := len(s.trailLim)
-	seen := make([]bool, s.nVars)
-	learnt := []int32{0}
+func (s *noeSatSolver) propagate() int32 {
+	for s.qhead < len(s.trail) {
+		p := s.trail[s.qhead]
+		s.qhead++
+		fp := p ^ 1
+		ws := s.watches[fp]
+		j := 0
+		for i := 0; i < len(ws); i++ {
+			cid := ws[i]
+			c := s.clauses[cid]
+			if c[0] == fp {
+				c[0], c[1] = c[1], c[0]
+			}
+			if s.litVal(c[0]) > 0 {
+				ws[j] = cid
+				j++
+				continue
+			}
+			moved := false
+			for k := 2; k < len(c); k++ {
+				if s.litVal(c[k]) >= 0 {
+					c[1], c[k] = c[k], c[1]
+					s.watches[c[1]] = append(s.watches[c[1]], cid)
+					moved = true
+					break
+				}
+			}
+			if moved {
+				continue
+			}
+			ws[j] = cid
+			j++
+			if !s.enqueue(c[0], cid) {
+				j += copy(ws[j:], ws[i+1:])
+				s.watches[fp] = ws[:j]
+				return cid
+			}
+		}
+		s.watches[fp] = ws[:j]
+	}
+	return -1
+}
+
+func (s *noeSatSolver) selectSecondWatch(learned []int32) int {
+	if len(learned) <= 1 {
+		return 0
+	}
+	bestIdx := 1
+	btLevel := s.level[learned[1]>>1]
+	for i := 2; i < len(learned); i++ {
+		if l := s.level[learned[i]>>1]; l > btLevel {
+			btLevel = l
+			bestIdx = i
+		}
+	}
+	learned[1], learned[bestIdx] = learned[bestIdx], learned[1]
+	return btLevel
+}
+
+func (s *noeSatSolver) analyze(confl int32) ([]int32, int) {
+	s.curTag++
+	if s.curTag == 0 {
+		for i := range s.seenTag {
+			s.seenTag[i] = 0
+		}
+		s.curTag = 1
+	}
+	tag := s.curTag
+	curLvl := s.decisionLevel()
+	learned := make([]int32, 1, 8)
 	pathC := 0
 	p := int32(-1)
 	idx := len(s.trail) - 1
-	cid := confl
 	for {
-		cl := s.clauses[cid]
-		start := 0
-		if p >= 0 {
-			start = 1
+		var c []int32
+		if p < 0 {
+			c = s.clauses[confl]
+		} else {
+			c = s.clauses[s.reason[p>>1]]
 		}
-		for i := start; i < len(cl); i++ {
-			q := cl[i]
-			v := q >> 1
-			if !seen[v] && s.level[v] > 0 {
-				seen[v] = true
+		for _, q := range c {
+			v := int(q >> 1)
+			if p >= 0 && v == int(p>>1) {
+				continue
+			}
+			if s.seenTag[v] == tag {
+				continue
+			}
+			if s.level[v] > 0 {
+				s.seenTag[v] = tag
 				s.bumpVar(v)
 				if s.level[v] == curLvl {
 					pathC++
 				} else {
-					learnt = append(learnt, q)
+					learned = append(learned, q)
 				}
 			}
 		}
-		for !seen[s.trail[idx]>>1] {
+		for s.seenTag[s.trail[idx]>>1] != tag {
 			idx--
 		}
 		p = s.trail[idx]
-		idx--
-		seen[p>>1] = false
+		s.seenTag[p>>1] = 0
 		pathC--
+		idx--
 		if pathC == 0 {
 			break
 		}
-		cid = s.reason[p>>1]
 	}
-	learnt[0] = p ^ 1
-	btLvl := 0
-	if len(learnt) > 1 {
-		maxI := 1
-		for i := 2; i < len(learnt); i++ {
-			if s.level[learnt[i]>>1] > s.level[learnt[maxI]>>1] {
-				maxI = i
-			}
-		}
-		learnt[1], learnt[maxI] = learnt[maxI], learnt[1]
-		btLvl = s.level[learnt[1]>>1]
+	learned[0] = p ^ 1
+	if len(learned) == 1 {
+		return learned, 0
 	}
-	s.varInc /= 0.95
-	return learnt, btLvl
+	return learned, s.selectSecondWatch(learned)
 }
 
-func (s *noeSatSolver) pickBranchVar() int {
-	best := -1
-	bestAct := -1.0
-	for v := 0; v < s.nVars; v++ {
-		if s.val[v] == 0 && s.activity[v] > bestAct {
-			bestAct = s.activity[v]
-			best = v
-		}
+type noeSatRun struct {
+	sat       bool
+	model     []bool
+	trace     [][]int32
+	decisions int64
+	conflicts int64
+}
+
+func noeCdclSolve(numVars int, clauses [][]int32) noeSatRun {
+	s := &noeSatSolver{
+		numVars:  numVars,
+		assign:   make([]int8, numVars),
+		level:    make([]int, numVars),
+		reason:   make([]int32, numVars),
+		phase:    make([]bool, numVars),
+		activity: make([]float64, numVars),
+		varInc:   1.0,
+		varDecay: 0.95,
+		seenTag:  make([]uint32, numVars),
+		watches:  make([][]int32, 2*numVars),
 	}
-	return best
+	s.heap = noeNewVarHeap(numVars, s.activity)
+	for i := range s.reason {
+		s.reason[i] = -1
+	}
+	unsat := func() noeSatRun {
+		s.trace = append(s.trace, []int32{})
+		return noeSatRun{sat: false, trace: s.trace, decisions: s.decisions, conflicts: s.conflicts}
+	}
+	for _, raw := range clauses {
+		c, taut := noeNormalizeClause(raw)
+		if taut {
+			continue
+		}
+		if len(c) == 0 {
+			return unsat()
+		}
+		if len(c) == 1 {
+			if !s.enqueue(c[0], -1) {
+				return unsat()
+			}
+			continue
+		}
+		s.attachClause(c)
+	}
+	if confl := s.propagate(); confl >= 0 {
+		return unsat()
+	}
+	var restartIdx, conflictsSinceRestart int64
+	nextRestart := noeLuby(restartIdx) * 100
+	for {
+		if confl := s.propagate(); confl >= 0 {
+			s.conflicts++
+			conflictsSinceRestart++
+			if s.decisionLevel() == 0 {
+				return unsat()
+			}
+			learned, btLevel := s.analyze(confl)
+			s.trace = append(s.trace, append([]int32(nil), learned...))
+			s.backtrack(btLevel)
+			if len(learned) == 1 {
+				if !s.enqueue(learned[0], -1) {
+					return unsat()
+				}
+			} else {
+				cid := s.attachClause(learned)
+				if !s.enqueue(learned[0], cid) {
+					return unsat()
+				}
+			}
+			s.varInc /= s.varDecay
+			continue
+		}
+		if conflictsSinceRestart >= nextRestart {
+			restartIdx++
+			nextRestart = noeLuby(restartIdx) * 100
+			conflictsSinceRestart = 0
+			s.backtrack(0)
+		}
+		v := s.pickBranchVar()
+		if v < 0 {
+			model := make([]bool, numVars)
+			for i := 0; i < numVars; i++ {
+				model[i] = s.assign[i] > 0
+			}
+			return noeSatRun{sat: true, model: model, decisions: s.decisions, conflicts: s.conflicts}
+		}
+		s.decisions++
+		s.trailLim = append(s.trailLim, len(s.trail))
+		l := int32(v << 1)
+		if !s.phase[v] {
+			l |= 1
+		}
+		s.enqueue(l, -1)
+	}
 }
 
 func noeVerifySatModel(nVars int, orig [][]int32, model []bool) bool {
@@ -453,115 +693,48 @@ func noeSolveCNF(numVars int64, rawClauses [][]int64, varNames []string) noeSatR
 		noeFail("E_RUNTIME_DOMAIN", "solve_cnf num_vars must be non-negative")
 	}
 	orig := make([][]int32, len(rawClauses))
+	outOfRange := false
 	for i, rc := range rawClauses {
 		cl := make([]int32, len(rc))
 		for j, d := range rc {
 			if d == 0 {
 				noeFail("E_RUNTIME_DOMAIN", "DIMACS literal must be nonzero")
 			}
-			v := d
-			if v < 0 {
-				v = -v
-			}
-			if int(v) > nv {
-				nv = int(v)
-			}
 			cl[j] = noeDimacsToLit(d)
+			if int(cl[j]>>1) >= nv {
+				outOfRange = true
+			}
 		}
 		orig[i] = cl
 	}
-	s := &noeSatSolver{
-		nVars:    nv,
-		watches:  make([][]int, 2*nv),
-		val:      make([]int8, nv),
-		level:    make([]int, nv),
-		reason:   make([]int, nv),
-		activity: make([]float64, nv),
-		varInc:   1.0,
-	}
-	for i := 0; i < nv; i++ {
-		s.reason[i] = -1
-	}
-	unsat := false
-	for _, cl := range orig {
-		if len(cl) == 0 {
-			unsat = true
-			s.rupTrace = append(s.rupTrace, []int32{})
-			break
-		}
-		if len(cl) == 1 {
-			if !s.enqueue(cl[0], -1) {
-				unsat = true
-				s.rupTrace = append(s.rupTrace, []int32{})
-				break
-			}
-			continue
-		}
-		c := make([]int32, len(cl))
-		copy(c, cl)
-		cid := len(s.clauses)
-		s.clauses = append(s.clauses, c)
-		s.watches[c[0]] = append(s.watches[c[0]], cid)
-		s.watches[c[1]] = append(s.watches[c[1]], cid)
-	}
-	if !unsat && s.propagate() >= 0 {
-		unsat = true
-		s.rupTrace = append(s.rupTrace, []int32{})
-	}
-	for !unsat {
-		v := s.pickBranchVar()
-		if v < 0 {
-			break
-		}
-		s.decisions++
-		s.trailLim = append(s.trailLim, len(s.trail))
-		s.enqueue(int32(2*v), -1)
-		for {
-			confl := s.propagate()
-			if confl < 0 {
-				break
-			}
-			s.conflicts++
-			if len(s.trailLim) == 0 {
-				unsat = true
-				s.rupTrace = append(s.rupTrace, []int32{})
-				break
-			}
-			learnt, btLvl := s.analyze(confl)
-			cp := make([]int32, len(learnt))
-			copy(cp, learnt)
-			s.rupTrace = append(s.rupTrace, cp)
-			s.backtrack(btLvl)
-			if len(learnt) == 1 {
-				if !s.enqueue(learnt[0], -1) {
-					unsat = true
-					s.rupTrace = append(s.rupTrace, []int32{})
-					break
-				}
-			} else {
-				cid := len(s.clauses)
-				s.clauses = append(s.clauses, learnt)
-				s.watches[learnt[0]] = append(s.watches[learnt[0]], cid)
-				s.watches[learnt[1]] = append(s.watches[learnt[1]], cid)
-				s.enqueue(learnt[0], cid)
-			}
-		}
-	}
 	m := noeNewMap[string, bool]()
-	if !unsat {
-		model := make([]bool, nv)
-		for i := 0; i < nv; i++ {
-			model[i] = s.val[i] > 0
-		}
+	if outOfRange {
+		// The interpreter's solver answers UNKNOWN for a literal beyond num_vars.
+		cert := noeCert{kind: "sat_unsat_rup", verify: func() bool { return false }}
+		return noeSatResultRec{sat: false, status: noeStatus("UNKNOWN"), model: m, cert: cert}
+	}
+	res := noeCdclSolve(nv, orig)
+	if res.sat {
+		model := res.model
 		if len(varNames) > 0 {
-			for i, vn := range varNames {
+			// Sorted by name, matching the interpreter (which inserts the named model in sorted order).
+			idx := make([]int, 0, len(varNames))
+			for i := range varNames {
 				if i < nv {
-					m.Set(vn, model[i])
+					idx = append(idx, i)
 				}
+			}
+			for a := 1; a < len(idx); a++ {
+				for b := a; b > 0 && varNames[idx[b]] < varNames[idx[b-1]]; b-- {
+					idx[b], idx[b-1] = idx[b-1], idx[b]
+				}
+			}
+			for _, i := range idx {
+				m.Set(varNames[i], model[i])
 			}
 		} else {
 			for i := 0; i < nv; i++ {
-				m.Set("x"+strconv.Itoa(i+1), model[i])
+				m.Set("v"+strconv.Itoa(i+1), model[i])
 			}
 		}
 		cert := noeCert{
@@ -572,17 +745,9 @@ func noeSolveCNF(numVars int64, rawClauses [][]int64, varNames []string) noeSatR
 		if !noeVerifyCert(cert) {
 			st = noeStatus("UNKNOWN")
 		}
-		return noeSatResultRec{
-			sat:         true,
-			status:      st,
-			decisions:   s.decisions,
-			conflicts:   s.conflicts,
-			rup_clauses: 0,
-			model:       m,
-			cert:        cert,
-		}
+		return noeSatResultRec{sat: true, status: st, decisions: res.decisions, conflicts: res.conflicts, model: m, cert: cert}
 	}
-	proof := s.rupTrace
+	proof := res.trace
 	cert := noeCert{
 		kind:   "sat_unsat_rup",
 		verify: func() bool { return noeVerifySatRUP(nv, orig, proof) },
@@ -591,14 +756,6 @@ func noeSolveCNF(numVars int64, rawClauses [][]int64, varNames []string) noeSatR
 	if !noeVerifyCert(cert) {
 		st = noeStatus("UNKNOWN")
 	}
-	return noeSatResultRec{
-		sat:         false,
-		status:      st,
-		decisions:   s.decisions,
-		conflicts:   s.conflicts,
-		rup_clauses: int64(len(proof)),
-		model:       m,
-		cert:        cert,
-	}
+	return noeSatResultRec{sat: false, status: st, decisions: res.decisions, conflicts: res.conflicts, rup_clauses: int64(len(proof)), model: m, cert: cert}
 }
 `
