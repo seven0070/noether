@@ -1,0 +1,36 @@
+name: verify
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build
+        run: make build
+      - name: Unit tests
+        run: go test -count=1 ./internal/... ./cmd/...
+      - name: Discovery pair check
+        run: ./scripts/validate_discovery_pair.sh
+      - name: Repeated certified search
+        run: ./scripts/discovery_cycle.sh
+      - name: Autonomous discovery campaign
+        run: ./scripts/autonomous_discover.sh
+      - name: Stored autonomous certificates
+        run: ./scripts/check_autonomous_proofs.sh
+      - name: Published infinite colorings
+        run: |
+          for k in 4 12 20 28 32 36; do
+            go run ./scripts/valuation_coloring --colors=3 --a=1 --b=2 --c="$k" --prime=2 --n=4000
+          done
+          for k in $(seq 9 24) 100; do
+            go run ./scripts/lemma_coloring --k="$k" --n=4000
+          done
+      - name: Checker-gated research loop
+        run: ./scripts/research_loop.sh

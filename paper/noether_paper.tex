@@ -74,10 +74,11 @@ or offline AI proposers to TCB-checked verdicts and deterministic repair hints.
 Finally, we report a certified computational discovery campaign covering 42
 exactness pairs (84 entries, 168/168 \texttt{noether-verify} checks, 0
 orphans) for weak and standard 3-color Rado numbers, shifted Schur families,
-and van der Waerden anchors, including 28 newly certified homogeneous and
-shifted weak Rado grid pairs and an empirical linear fit
-$WR_3(x+y+c=z)=13c+22$ for $c \in \{1,\dots,10\}$ (explicitly reported as an
-unproved conjecture). We state honestly what is kernel-verified, what is
+and van der Waerden anchors, including homogeneous and shifted weak Rado
+grid pairs. The certified instances $WR_3(x+y+c=z)=13c+22$ for
+$c \in \{1,\dots,10\}$ match the published theorem of Boza, Mar\'in,
+Revuelta, and Sanz (2019); the certificates check those instances and do
+not reprove the general theorem. We state honestly what is kernel-verified, what is
 bounded or runtime-checked, what lies outside our TCB, and which external
 tools were absent on our host.
 \end{abstract}
@@ -689,17 +690,16 @@ $10$ & 152 & 151 & 20.272 & 567.469 & 152 & 193.377 & 4,723.224 & 19,756 &   926
 \end{tabular}
 \end{table}
 
-\paragraph{Empirical conjecture (not a proved theorem).}
+\paragraph{Literature match.}
 Every certified entry for $c \in \{1,\dots,10\}$ satisfies
 \begin{equation}
 WR_3(x + y + c = z) = 13c + 22
 \label{eq:wr3-conjecture}
 \end{equation}
-exactly (cf.\ the standard non-weak shifted Schur formula $R_3 = 13c + 14$
-noted in \texttt{discoveries/results.json} referencing Schaal 1995). We
-emphasize explicitly that~\eqref{eq:wr3-conjecture} is an \textbf{empirical
-conjecture} verified only on the finite range $c \in \{1,\dots,10\}$; Noether
-does \emph{not} prove it for arbitrary $c \ge 11$.
+exactly. This is the published theorem $WR_2(3,c)=13c+22$ for $c>0$
+(Boza, Mar\'in, Revuelta, and Sanz, Experimental Mathematics 2019).
+Noether's certificates check these ten instances. They do not reprove
+\eqref{eq:wr3-conjecture} for every $c>0$.
 
 \subsection{Track C: Literature Validation Anchors and $WR_2$ Shift Check}
 
