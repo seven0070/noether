@@ -616,12 +616,12 @@ func (e *Evaluator) installQuantumPdeBuiltins(reg func(string, value.BuiltinFunc
 			return nil, err
 		}
 		cfg := pde.Heat1DConfig{
-			L:        1.0,
-			Alpha:    0.1,
-			Dt:       0.001,
-			Steps:    50,
+			L:        pde.DefaultLength,
+			Alpha:    pde.DefaultHeatAlpha,
+			Dt:       pde.DefaultHeatDt,
+			Steps:    pde.DefaultHeatSteps,
 			Scheme:   pde.HeatFTCS,
-			Periodic: true,
+			Periodic: pde.DefaultPeriodic,
 		}
 		if v, ok := spec["l"]; ok {
 			cfg.L, _ = asFloat64(v, ctx.Span, "pde_heat_1d")
@@ -658,7 +658,7 @@ func (e *Evaluator) installQuantumPdeBuiltins(reg func(string, value.BuiltinFunc
 				return nil, err
 			}
 		} else {
-			n := 32
+			n := pde.DefaultGridN
 			if nv, ok := spec["n"]; ok {
 				n64, _ := asInt64(nv, ctx.Span, "pde_heat_1d")
 				if err := chargePhysAlloc(e.meterForCall(ctx), e.Opts, n64, 8, ctx.Span); err != nil {
@@ -688,11 +688,11 @@ func (e *Evaluator) installQuantumPdeBuiltins(reg func(string, value.BuiltinFunc
 			return nil, err
 		}
 		cfg := pde.Wave1DConfig{
-			L:        1.0,
-			C:        1.0,
-			Dt:       0.005,
-			Steps:    50,
-			Periodic: true,
+			L:        pde.DefaultLength,
+			C:        pde.DefaultWaveC,
+			Dt:       pde.DefaultWaveDt,
+			Steps:    pde.DefaultWaveSteps,
+			Periodic: pde.DefaultPeriodic,
 		}
 		if v, ok := spec["l"]; ok {
 			cfg.L, _ = asFloat64(v, ctx.Span, "pde_wave_1d")
@@ -726,7 +726,7 @@ func (e *Evaluator) installQuantumPdeBuiltins(reg func(string, value.BuiltinFunc
 				return nil, err
 			}
 		} else {
-			n := 32
+			n := pde.DefaultGridN
 			if nv, ok := spec["n"]; ok {
 				n64, _ := asInt64(nv, ctx.Span, "pde_wave_1d")
 				if err := chargePhysAlloc(e.meterForCall(ctx), e.Opts, n64, 8, ctx.Span); err != nil {
@@ -833,7 +833,7 @@ func (e *Evaluator) installQuantumPdeBuiltins(reg func(string, value.BuiltinFunc
 		if err != nil {
 			return nil, err
 		}
-		n := 32
+		n := pde.DefaultGridN
 		if v, ok := spec["n"]; ok {
 			n64, _ := asInt64(v, ctx.Span, "navier_stokes_2d")
 			if n64 > 0 && n64 > math.MaxInt64/n64 {
@@ -847,15 +847,15 @@ func (e *Evaluator) installQuantumPdeBuiltins(reg func(string, value.BuiltinFunc
 			}
 			n = int(n64)
 		}
-		nu := 0.05
+		nu := pde.DefaultNS2DNu
 		if v, ok := spec["nu"]; ok {
 			nu, _ = asFloat64(v, ctx.Span, "navier_stokes_2d")
 		}
-		dt := 0.01
+		dt := pde.DefaultNS2DDt
 		if v, ok := spec["dt"]; ok {
 			dt, _ = asFloat64(v, ctx.Span, "navier_stokes_2d")
 		}
-		steps := 50
+		steps := pde.DefaultNS2DSteps
 		if v, ok := spec["steps"]; ok {
 			s64, _ := asInt64(v, ctx.Span, "navier_stokes_2d")
 			steps = int(s64)

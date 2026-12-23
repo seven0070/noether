@@ -46,6 +46,12 @@ func (g *gen) coerce(v ev, want ty) (ev, bool) {
 	if want.k == kRat && v.t.k == kInt {
 		return g.toRat(v), true
 	}
+	if want.k == kRat && v.t.k == kBigInt {
+		return ev{s: "new(noebig.Rat).SetInt(" + v.s + ")", t: tRat}, true
+	}
+	if want.k == kBigInt && v.t.k == kInt {
+		return g.toBigInt(v), true
+	}
 	return v, false
 }
 

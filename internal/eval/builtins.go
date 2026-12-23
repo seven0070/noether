@@ -66,7 +66,7 @@ func (e *Evaluator) installBuiltins() {
 	}
 
 	reg := func(name string, fn value.BuiltinFunc) {
-		e.Global.DefineConst(name, &value.BuiltinVal{Name: name, Fn: fn})
+		e.Global.DefineConst(name, &value.BuiltinVal{Name: name, Fn: e.guardHostEffect(name, fn)})
 	}
 
 	// --- Core IO / Assertions / Utility ---
@@ -1865,6 +1865,9 @@ func (e *Evaluator) installBuiltins() {
 	})
 
 	e.installBuiltinsV2(reg)
+	for _, install := range extraBuiltinInstallers {
+		install(e, reg)
+	}
 }
 
 func requireArity(name string, args []value.Value, want int, span diag.Span) error {

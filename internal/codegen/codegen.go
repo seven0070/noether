@@ -267,11 +267,16 @@ func generate(name string, src []byte, f *ast.File) (res Result, err error) {
 		}
 	}()
 	g := &gen{
-		buf:   &strings.Builder{},
-		recs:  map[string]*recInfo{},
-		alias: map[string]ty{},
-		fns:   map[string]*fnSig{},
-		pkg:   map[string]bool{},
+		buf:        &strings.Builder{},
+		recs:       map[string]*recInfo{},
+		adts:       map[string]*adtInfo{},
+		variants:   map[string]*adtVariant{},
+		tuples:     map[string]*tupleInfo{},
+		untypedFns: map[string]*ast.FnDecl{},
+		monos:      map[string]*monoSpec{},
+		alias:      map[string]ty{},
+		fns:        map[string]*fnSig{},
+		pkg:        map[string]bool{},
 	}
 	g.used = g.pkg
 	g.scopes = []map[string]*sym{{}}
@@ -316,11 +321,16 @@ func generate(name string, src []byte, f *ast.File) (res Result, err error) {
 	for _, item := range f.Items {
 		switch x := item.(type) {
 		case *ast.TypeDecl:
-			if len(x.TypeParams) > 0 || len(x.Variants) > 0 {
-				g.fail(x, "generic types and sum types (ADTs) are not supported (type %s)", x.Name)
+			if len(x.TypeParams) > 0 {
+				g.fail(x, "generic types are not supported (type %s)", x.Name)
 			}
 			typeDecls = append(typeDecls, x)
-			if _, isRec := x.Alias.(*ast.RecordType); isRec {
+			if len(x.Variants) > 0 {
+				ai := &adtInfo{name: x.Name, goName: mangle(x.Name), decl: x}
+				g.pkg[ai.goName] = true
+				g.adts[x.Name] = ai
+				g.adtList = append(g.adtList, x.Name)
+			} else if _, isRec := x.Alias.(*ast.RecordType); isRec {
 				ri := &recInfo{name: x.Name, goName: mangle(x.Name), decl: x}
 				g.pkg[ri.goName] = true
 				g.recs[x.Name] = ri
@@ -334,6 +344,27 @@ func generate(name string, src []byte, f *ast.File) (res Result, err error) {
 		}
 	}
 	for _, td := range typeDecls {
+		if len(td.Variants) > 0 {
+			ai := g.adts[td.Name]
+			for i, v := range td.Variants {
+				av := &adtVariant{
+					adtName:  td.Name,
+					name:     v.Name,
+					tag:      i,
+					isTuple:  v.IsTuple,
+					isRecord: v.IsRecord,
+				}
+				for _, tt := range v.TupleTypes {
+					av.tupleTypes = append(av.tupleTypes, g.tyOf(tt))
+				}
+				for _, fl := range v.Fields {
+					av.fields = append(av.fields, recField{name: fl.Name, goName: mangle(fl.Name), t: g.tyOf(fl.Type)})
+				}
+				ai.variants = append(ai.variants, av)
+				g.variants[v.Name] = av
+			}
+			continue
+		}
 		switch a := td.Alias.(type) {
 		case *ast.RecordType:
 			ri := g.recs[td.Name]
@@ -353,10 +384,18 @@ func generate(name string, src []byte, f *ast.File) (res Result, err error) {
 			sig.goName += "_"
 		}
 		g.pkg[sig.goName] = true
+		hasUntyped := false
 		for _, p := range fd.Params {
 			if p.Type == nil {
-				g.fail(fd, "parameter %s of %s needs a type annotation", p.Name, fd.Name)
+				hasUntyped = true
+				break
 			}
+		}
+		if hasUntyped {
+			g.untypedFns[fd.Name] = fd
+			continue
+		}
+		for _, p := range fd.Params {
 			sig.params = append(sig.params, g.tyOf(p.Type))
 		}
 		if fd.ReturnType != nil {
@@ -409,17 +448,26 @@ func generate(name string, src []byte, f *ast.File) (res Result, err error) {
 	for _, nm := range g.recList {
 		body.WriteString(g.recordDecl(g.recs[nm]))
 	}
+	for _, nm := range g.adtList {
+		body.WriteString(g.adtDecl(g.adts[nm]))
+	}
+	for _, tk := range g.tupleOrder {
+		body.WriteString(g.tupleDecl(g.tuples[tk]))
+	}
 	for _, v := range g.globals {
 		body.WriteString(v + "\n")
 	}
 	body.WriteString("\n")
 	body.WriteString(fnCode.String())
+	body.WriteString(g.monoCode.String())
 	body.WriteString("func noeMain() {\n")
 	body.WriteString(mainBody)
 	body.WriteString("}\n")
 	// The extended runtime (Rat / Complex / Qty) is linked in only when the program uses it, so
 	// programs outside those features keep byte-identical generated Go.
-	useExt := usesExtendedRuntime(body.String())
+	bodyStr := body.String()
+	domRt := emitDomainRuntime(bodyStr)
+	useExt := usesExtendedRuntime(bodyStr) || usesDomainExtendedBig(bodyStr)
 	out.WriteString("package main\n\n")
 	if useExt {
 		out.WriteString(runtimeFeatureImports)
@@ -427,10 +475,13 @@ func generate(name string, src []byte, f *ast.File) (res Result, err error) {
 		out.WriteString(runtimeImports)
 	}
 	out.WriteString("\n")
-	out.WriteString(body.String())
+	out.WriteString(bodyStr)
 	out.WriteString(runtimeSource)
 	if useExt {
 		out.WriteString(runtimeFeatureSource)
+	}
+	if domRt != "" {
+		out.WriteString(domRt)
 	}
 
 	formatted, ferr := format.Source([]byte(out.String()))

@@ -12,11 +12,15 @@ the Go code at runtime), the checks performed by Noether's Go trusted core:
 Exit codes:  0 = VALID, 1 = INVALID (definitively rejected), 2 = usage error, 4 = internal error,
              3 = UNSUPPORTED (some obligation uses a rule this verifier does not implement and
                  nothing else was found wrong; this verifier abstains and NEVER reports VALID).
-Rules implemented independently here:
-  Refl Sym Trans Cong PolyEq LinArith SatUnsatRup SatModel BoundedForall CheckedSim RuntimeCheck
-All other rules (IntervalBound, Induction1D, PrimeCert, SOS, BuckinghamPi, Collatz*,
-and all 11 cert/v2 proof rules) are structurally validated (status/rule names, digest, lattice,
-v2-rule-in-v1 ban) but their semantic check is reported as UNSUPPORTED (exit 3).
+Rules implemented independently here (semantic check, exact rationals via fractions.Fraction):
+  cert/v1: Refl Sym Trans Cong PolyEq LinArith IntervalBound(rational+abs+sqrt fragment) SatUnsatRup SatModel
+           BoundedForall Induction1D PrimeCert SOS BuckinghamPi CheckedSim RuntimeCheck CollatzSieve CollatzRange
+  cert/v2: GrobnerIdeal Nullstellensatz SmtModel(bool/LRA/LIA/eq-without-EUF subset) MatCert(all ops incl.
+           Krawczyk, exact intervals) QuantumCert(ComplexRat, ComplexIV) PdeMonitor BmcCert(mode=refuted)
+           SynthCert(mode=bounded)
+Abstains (exit 3, never VALID) on: SmtUnsat, OdeEnclosure, LoopInvariant, IntervalBound with sin/cos/tan/exp/ln
+or non-integer powers, SmtModel with EUF, QuantumCert float64/ComplexFloat, BmcCert bounded/k_induction,
+SynthCert smt.  The reason for each abstention is printed in --json output ("unsupported_reasons").
 """
 import hashlib
 import json
@@ -1321,6 +1325,17 @@ def verify_obligation(o, depth, unsupported):
     elif o.has_evidence:
         pass  # explicit null
     r = o.rule
+    if r in FULLY_UNSUPPORTED:
+        unsupported.add(r)
+        UNSUPPORTED_REASONS[r] = FULLY_UNSUPPORTED[r]
+        return
+    if r in EXT_RULES:
+        try:
+            EXT_RULES[r](o, depth, unsupported)
+        except Unsupported as u:
+            unsupported.add(r)
+            UNSUPPORTED_REASONS[r] = str(u)
+        return
     if r not in IMPLEMENTED:
         unsupported.add(r)
         return
@@ -1542,7 +1557,7 @@ def verify_linarith(o):
             raise Invalid("LinArith witness violates row %d" % i)
 
 
-def verify_polyeq(o):
+def verify_polyeq(o, allow_ind_goal=False):
     ev = decode_evidence(o)
     lhs_src, rhs_src = ev["lhs"] or "", ev["rhs"] or ""
     lhs, rhs = parse_expr(lhs_src), parse_expr(rhs_src)
@@ -1559,7 +1574,7 @@ def verify_polyeq(o):
                 gl, gr = parse_expr(de[0]), parse_expr(de[1])
                 if norm_rat_lit(gl) != norm_rat_lit(lhs) or norm_rat_lit(gr) != norm_rat_lit(rhs):
                     raise Invalid("PolyEq goal does not match evidence (!=)")
-            else:
+            elif not allow_ind_goal:
                 raise Invalid("PolyEq goal must be an equality lhs == rhs")
     lerr = rerr = None
     lrf = rrf = None
@@ -1730,6 +1745,1902 @@ def verify_pkg_bytes(data, artifact=None):
     return cert, unsupported, notes
 
 
+
+# =======================================================================================
+# Extended rules (independent re-implementation from the certificate formats).
+# Every handler below either (a) semantically checks the obligation and raises Invalid on
+# any failure, or (b) raises Unsupported (abstain).  Nothing returns "ok" without a check.
+# Rules / modes that are NOT implemented are listed in FULLY_UNSUPPORTED or raise Unsupported
+# with a reason; the reasons are exposed in --json output as "unsupported_reasons".
+# =======================================================================================
+UNSUPPORTED_REASONS = {}
+
+FULLY_UNSUPPORTED = {
+    "SmtUnsat": "DPLL(T) refutation checking (EUF/LRA Farkas/branch-and-bound/Chvatal-Gomory/bit-blast lemma "
+                "checkers) is ~1000 lines of theory-specific lemma formats; not re-implemented",
+    "OdeEnclosure": "needs a rigorous interval Taylor-jet (AD) engine incl. transcendental functions; not re-implemented",
+    "LoopInvariant": "sub-proofs are bound to the loop formulas by textual goal matching and need SmtUnsat; "
+                     "no independent semantic check exists",
+}
+
+
+def _t_uint(bits):
+    hi = (1 << bits) - 1
+
+    def f(v, path):
+        if v is None:
+            return 0
+        if isinstance(v, JNum) and INT_RE.match(v):
+            n = int(v)
+            if 0 <= n <= hi:
+                return n
+        raise Invalid("%s: expected uint%d" % (path, bits))
+    return f
+
+
+def _t_arr(n, elem):
+    """Go fixed-size array [n]T: extra JSON elements are skipped, missing ones are zero values."""
+    def f(v, path):
+        if v is None:
+            return [elem(None, path) for _ in range(n)]
+        if not isinstance(v, list):
+            raise Invalid("%s: expected array" % path)
+        out = [elem(x, "%s[%d]" % (path, i)) for i, x in enumerate(v[:n])]
+        while len(out) < n:
+            out.append(elem(None, path))
+        return out
+    return f
+
+
+def _t_ptr(inner):
+    def f(v, path):
+        return None if v is None else inner(v, path)
+    return f
+
+
+_PAIR = _t_arr(2, _t_str)
+_STRMAT = _t_list(_t_list(_t_str))
+_LU = _t_struct({"p": _t_list(_t_int(64)), "l": _STRMAT, "u": _STRMAT})
+_CIV = _t_struct({"re": _PAIR, "im": _PAIR})
+
+
+def _t_pratt(v, path):
+    if v is None:
+        return None
+    return _t_struct({"n": _t_str, "g": _t_str, "factors": _t_list(_t_struct({"p": _t_str, "cert": _t_pratt}))})(v, path)
+
+
+def _t_pock(v, path):
+    if v is None:
+        return None
+    return _t_struct({"n": _t_str, "a": _t_str, "factors": _t_list(_t_struct(
+        {"p": _t_str, "exp": _t_int(64), "a": _t_str, "cert": _t_pratt}))})(v, path)
+
+
+EVIDENCE_SCHEMAS.update({
+    "IntervalBound": _t_struct({"expr": _t_str, "vars": _t_list(_t_str),
+                                "boxes": _t_list(_t_struct({"bounds": _t_map(_PAIR)})),
+                                "op": _t_str, "witness": _t_map(_t_str), "prec": _t_uint(64)}),
+    "Induction1D": _t_struct({"base_goal": _t_str, "step_goal": _t_str}),
+    "PrimeCert": _t_struct({"n": _t_str, "kind": _t_str, "status": _t_str, "cert": _t_raw}),
+    "SOS": _t_struct({"poly": _t_str, "lower_bound": _t_str,
+                      "terms": _t_list(_t_struct({"coeff": _t_str, "poly": _t_str})), "vars": _t_list(_t_str)}),
+    "BuckinghamPi": _t_struct({"names": _t_list(_t_str), "dims": _t_list(_t_str), "vectors": _STRMAT}),
+    "CollatzSieve": _t_struct({"k": _t_int(64), "total": _t_int(64), "rules": _t_list(_t_struct(
+        {"residue": _t_str, "steps": _t_int(64), "a": _t_str, "b": _t_str}))}),
+    "CollatzRange": _t_struct({"lo": _t_str, "hi": _t_str, "limit": _t_int(64), "max_steps": _t_int(64),
+                               "max_step_n": _t_str, "max_peak": _t_str, "max_peak_n": _t_str}),
+    "GrobnerIdeal": _t_struct({"target": _t_str, "gens": _t_list(_t_str), "cofactors": _t_list(_t_str),
+                               "vars": _t_list(_t_str)}),
+    "Nullstellensatz": _t_struct({"gens": _t_list(_t_str), "cofactors": _t_list(_t_str), "vars": _t_list(_t_str)}),
+    "SmtModel": _t_struct({"num_vars": _t_int(64), "clauses": CLAUSES,
+                           "atoms": _t_list(_t_struct({"var": _t_int(64), "kind": _t_str, "expr": _t_str})),
+                           "model": _t_list(_t_bool), "rat_env": _t_map(_t_str), "int_vars": _t_list(_t_str),
+                           "euf_classes": _t_list(_t_list(_t_str))}),
+    "MatCert": _t_struct({"op": _t_str, "a": _STRMAT, "b": _STRMAT, "rhs": _t_list(_t_str), "x": _t_list(_t_str),
+                          "n": _STRMAT, "pivots": _t_list(_t_int(64)), "det": _t_str, "lu": _t_ptr(_LU),
+                          "e": _STRMAT, "e_inv": _STRMAT, "r": _STRMAT, "coeffs": _t_list(_t_str),
+                          "char_evals": _t_list(_t_struct({"lambda": _t_str, "value": _t_str, "lu": _LU})),
+                          "a_iv": _t_list(_t_list(_PAIR)), "b_iv": _t_list(_PAIR), "x_box": _t_list(_PAIR),
+                          "r_approx": _STRMAT, "prec": _t_uint(64)}),
+    "QuantumCert": _t_struct({"kind": _t_str, "mode": _t_str,
+                              "a": _t_list(_t_list(_PAIR)), "b": _t_list(_t_list(_PAIR)),
+                              "c": _t_list(_t_list(_PAIR)), "psi": _t_list(_PAIR),
+                              "a_iv": _t_list(_t_list(_CIV)), "b_iv": _t_list(_t_list(_CIV)),
+                              "c_iv": _t_list(_t_list(_CIV)), "psi_iv": _t_list(_CIV),
+                              "tol": _t_float, "prec": _t_uint(64)}),
+    "PdeMonitor": _t_struct({"scheme": _t_str, "cfl": _t_float, "cfl_limit": _t_float, "max_div": _t_float,
+                             "energy_ratio": _t_float, "norm_err": _t_float, "tol": _t_float}),
+    "BmcCert": _t_struct({"mode": _t_str, "k": _t_int(64), "init": _t_str, "trans": _t_str, "safe": _t_str,
+                          "trace": _t_list(_t_struct({"step": _t_int(64), "state": _t_map(_t_str)}))}),
+    "SynthCert": _t_struct({"spec": _t_str, "candidate": _t_str, "mode": _t_str, "result_var": _t_str,
+                            "inputs": _t_list(_t_map(_t_str))}),
+})
+
+
+def _collect_vars(e, out):
+    t = e[0]
+    if t == "var":
+        out.add(e[1])
+    elif t in ("neg", "not"):
+        _collect_vars(e[1], out)
+    elif t == "bin":
+        _collect_vars(e[2], out)
+        _collect_vars(e[3], out)
+    elif t == "call":
+        for a in e[2]:
+            _collect_vars(a, out)
+    return out
+
+
+def _has_call(e):
+    t = e[0]
+    if t == "call":
+        return True
+    if t in ("neg", "not"):
+        return _has_call(e[1])
+    if t == "bin":
+        return _has_call(e[2]) or _has_call(e[3])
+    return False
+
+
+def to_poly(e):
+    """Polynomial over Q (denominator must be a non-zero constant), as the kernel's exprToPoly."""
+    num, den = to_ratfunc(e)
+    c = p_is_const(den)
+    if c is None or c == 0:
+        raise Invalid("expression is not a polynomial (non-constant denominator)")
+    if c == 1:
+        return num
+    return p_mul(num, p_const(1 / c))
+
+
+def _p_sub(p, q):
+    return p_add(p, p_neg(q))
+
+
+def _go_ws_norm(s):
+    return "".join(s.split())
+
+
+# ---------------------------------------------------------------------------------------
+# Induction1D
+# ---------------------------------------------------------------------------------------
+def _is_ident_char(c):
+    return ("a" <= c <= "z") or ("A" <= c <= "Z") or ("0" <= c <= "9") or c == "_"
+
+
+def _subst_ident(src, name, repl):
+    out, i, n = [], 0, len(src)
+    while i < n:
+        if _is_ident_char(src[i]):
+            j = i
+            while j < n and _is_ident_char(src[j]):
+                j += 1
+            out.append(repl if src[i:j] == name else src[i:j])
+            i = j
+            continue
+        out.append(src[i])
+        i += 1
+    return "".join(out)
+
+
+def _norm_nospace(s):
+    return "".join(ch for ch in s if ch not in " \t\n\r")
+
+
+def _split_top_implies(s):
+    depth = 0
+    for i in range(len(s) - 1):
+        ch = s[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif ch == "=" and depth == 0 and s[i + 1] == ">":
+            return s[:i].strip(GO_WS), s[i + 2:].strip(GO_WS)
+    return None
+
+
+def _infer_step_var(body, ind_var, hyp):
+    nb, nh = _norm_nospace(body), _norm_nospace(hyp)
+    i, n = 0, len(nb)
+    while i < n:
+        if _is_ident_char(nb[i]):
+            start = i
+            while i < n and _is_ident_char(nb[i]):
+                i += 1
+            if nb[start:i] == ind_var:
+                if start <= len(nh) and nb[:start] == nh[:start]:
+                    j = start
+                    while j < len(nh) and _is_ident_char(nh[j]):
+                        j += 1
+                    if j > start:
+                        return nh[start:j]
+                return ind_var
+            continue
+        i += 1
+    return ind_var
+
+
+def _match_induction_goals(goal, base_goal, step_goal):
+    g = goal.strip(GO_WS)
+    if not g.lower().startswith("forall "):
+        raise Invalid("Induction1D goal must start with 'forall <var>:'")
+    colon = g.find(":")
+    if colon < 0:
+        raise Invalid("Induction1D goal missing ':'")
+    header = g[len("forall "):colon].strip(GO_WS)
+    body = g[colon + 1:].strip(GO_WS)
+    if header == "" or body == "":
+        raise Invalid("Induction1D goal has empty quantifier or body")
+    j = 0
+    while j < len(header) and _is_ident_char(header[j]):
+        j += 1
+    ind_var = header[:j]
+    if ind_var == "":
+        raise Invalid("Induction1D goal missing induction variable")
+    base_val = "0"
+    rest = header[j:].strip(GO_WS)
+    if rest.startswith(">="):
+        v = rest[2:].strip(GO_WS)
+        try:
+            parse_bigint(v)
+        except Invalid:
+            raise Invalid("Induction1D goal has non-integer base bound %r" % v)
+        base_val = v
+    if _norm_nospace(base_goal) != _norm_nospace(_subst_ident(body, ind_var, base_val)):
+        raise Invalid("Induction1D base_goal does not match body[%s:=%s]" % (ind_var, base_val))
+    imp = _split_top_implies(step_goal)
+    if imp is None or imp[0] == "" or imp[1] == "":
+        raise Invalid("Induction1D step_goal must be of the form P(k) => P(k+1)")
+    hyp, concl = imp
+    sv = _infer_step_var(body, ind_var, hyp)
+    if _norm_nospace(hyp) != _norm_nospace(_subst_ident(body, ind_var, sv)):
+        raise Invalid("Induction1D step_goal hypothesis does not match body[%s:=%s]" % (ind_var, sv))
+    c1 = _norm_nospace(_subst_ident(body, ind_var, sv + "+1"))
+    c2 = _norm_nospace(_subst_ident(body, ind_var, "(" + sv + "+1)"))
+    nc = _norm_nospace(concl)
+    if nc != c1 and nc != c2:
+        raise Invalid("Induction1D step_goal conclusion does not match body[%s:=%s+1]" % (ind_var, sv))
+
+
+def verify_induction1d(o, depth, unsupported):
+    _need_status(o, ("PROVED",), "Induction1D")
+    ev = decode_evidence(o)
+    bg, sg = (ev["base_goal"] or "").strip(GO_WS), (ev["step_goal"] or "").strip(GO_WS)
+    if bg == "" or sg == "":
+        raise Invalid("Induction1D requires non-empty base_goal and step_goal")
+    if len(o.subs) != 2:
+        raise Invalid("Induction1D requires exactly 2 sub-proofs (base and step)")
+    base, step = o.subs
+    if base.status != "PROVED" or step.status != "PROVED":
+        raise Invalid("Induction1D premises must be PROVED")
+    if base.goal.strip(GO_WS) == "" or base.goal.strip(GO_WS) != bg:
+        raise Invalid("Induction1D base sub-proof goal mismatch")
+    if step.goal.strip(GO_WS) == "" or step.goal.strip(GO_WS) != sg:
+        raise Invalid("Induction1D step sub-proof goal mismatch")
+    _match_induction_goals(o.goal, bg, sg)
+    for sp in (base, step):
+        if sp.rule == "PolyEq":
+            if depth + 1 > MAX_PROOF_DEPTH:
+                raise Invalid("proof nesting depth exceeds limit")
+            if sp.status not in STATUS_RANK:
+                raise Invalid("invalid status")
+            if sp.has_evidence and sp.evidence is not None:
+                check_strict_tree(sp.evidence)
+            _need_status(sp, ("PROVED", "REFUTED"), "PolyEq")
+            verify_polyeq(sp, allow_ind_goal=True)
+        else:
+            verify_obligation(sp, depth + 1, unsupported)
+
+
+# ---------------------------------------------------------------------------------------
+# PrimeCert (own Miller-Rabin / BPSW / Pratt / Pocklington)
+# ---------------------------------------------------------------------------------------
+DET_MR_BOUND = 3317044064679887385961981
+DET_MR_BASES = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37)
+
+
+def _sprp(n, a):
+    d, s = n - 1, 0
+    while d % 2 == 0:
+        d //= 2
+        s += 1
+    x = pow(a, d, n)
+    if x == 1 or x == n - 1:
+        return True
+    for _ in range(s - 1):
+        x = x * x % n
+        if x == n - 1:
+            return True
+    return False
+
+
+def is_prime_det_mr(n):
+    if n < 2 or n >= DET_MR_BOUND:
+        return False
+    for a in DET_MR_BASES:
+        if n == a:
+            return True
+        if n % a == 0:
+            return False
+    return all(_sprp(n, a) for a in DET_MR_BASES)
+
+
+def _jacobi(a, n):
+    a %= n
+    r = 1
+    while a:
+        while a % 2 == 0:
+            a //= 2
+            if n % 8 in (3, 5):
+                r = -r
+        a, n = n, a
+        if a % 4 == 3 and n % 4 == 3:
+            r = -r
+        a %= n
+    return r if n == 1 else 0
+
+
+def _strong_lucas(n):
+    """Strong Lucas probable-prime test with Selfridge's method A parameters (n odd, not a square)."""
+    D = 5
+    while True:
+        j = _jacobi(D, n)
+        if j == -1:
+            break
+        if j == 0 and abs(D) != n:
+            return False
+        D = -D - 2 if D > 0 else -D + 2
+        if abs(D) > 1000000:
+            return None
+    P, Q = 1, (1 - D) // 4
+    d, s = n + 1, 0
+    while d % 2 == 0:
+        d //= 2
+        s += 1
+    inv2 = (n + 1) // 2
+
+    def half(x):
+        return (x * inv2) % n
+    U, V, Qk = 1, P % n, Q % n
+    for bit in bin(d)[3:]:
+        U, V = (U * V) % n, (V * V - 2 * Qk) % n
+        Qk = (Qk * Qk) % n
+        if bit == "1":
+            U, V = half(P * U + V), half(D * U + P * V)
+            Qk = (Qk * Q) % n
+    if U == 0 or V == 0:
+        return True
+    for _ in range(s - 1):
+        V = (V * V - 2 * Qk) % n
+        Qk = (Qk * Qk) % n
+        if V == 0:
+            return True
+    return False
+
+
+def py_is_composite(n):
+    """True iff n is definitely composite (or < 2). Never claims primality."""
+    if n < 2:
+        return True
+    for p in DET_MR_BASES:
+        if n == p:
+            return False
+        if n % p == 0:
+            return True
+    if n < DET_MR_BOUND:
+        return not all(_sprp(n, a) for a in DET_MR_BASES)
+    if not _sprp(n, 2):
+        return True
+    r = math.isqrt(n)
+    if r * r == n:
+        return True
+    res = _strong_lucas(n)
+    return res is False
+
+
+def _verify_pratt(pc, depth):
+    if depth > 128:
+        raise Invalid("Pratt certificate depth limit exceeded")
+    if pc is None:
+        raise Invalid("nil Pratt certificate")
+    n = parse_bigint(pc["n"] or "")
+    if n < 2:
+        raise Invalid("Pratt n < 2")
+    if n == 2:
+        return
+    if n % 2 == 0:
+        raise Invalid("Pratt n is even")
+    g = parse_bigint(pc["g"] or "")
+    if g <= 1 or g >= n:
+        raise Invalid("Pratt witness out of range")
+    nm1 = n - 1
+    if pow(g, nm1, n) != 1:
+        raise Invalid("Pratt Fermat check failed")
+    facs = pc["factors"] or []
+    if not facs:
+        raise Invalid("Pratt cert has no factors of n-1")
+    rem, seen = nm1, set()
+    for f in facs:
+        p = parse_bigint(f["p"] or "")
+        if p < 2:
+            raise Invalid("Pratt factor < 2")
+        if p in seen:
+            raise Invalid("Pratt duplicate factor")
+        seen.add(p)
+        if rem % p != 0:
+            raise Invalid("Pratt factor does not divide n-1")
+        if f["cert"] is not None:
+            try:
+                cn = parse_bigint(f["cert"]["n"] or "")
+            except Invalid:
+                raise Invalid("Pratt sub-cert n mismatch")
+            if cn != p:
+                raise Invalid("Pratt sub-cert n mismatch")
+            _verify_pratt(f["cert"], depth + 1)
+        elif not is_prime_det_mr(p):
+            raise Invalid("Pratt factor lacks primality certificate")
+        if pow(g, nm1 // p, n) == 1:
+            raise Invalid("Pratt order check failed")
+        while rem % p == 0:
+            rem //= p
+    if rem != 1:
+        raise Invalid("Pratt factors incomplete for n-1")
+
+
+def _verify_pocklington(pc, depth):
+    if depth > 128:
+        raise Invalid("Pocklington certificate depth limit exceeded")
+    n = parse_bigint(pc["n"] or "")
+    if n < 2:
+        raise Invalid("Pocklington n < 2")
+    if n == 2:
+        return
+    if n % 2 == 0:
+        raise Invalid("Pocklington n is even")
+    nm1 = n - 1
+    F, seen = 1, set()
+    for f in pc["factors"] or []:
+        p = parse_bigint(f["p"] or "")
+        e = f["exp"] or 0
+        if p < 2 or e < 1:
+            raise Invalid("invalid Pocklington factor")
+        if e > nm1.bit_length():
+            raise Invalid("Pocklington factor exponent exceeds n-1")
+        if p in seen:
+            raise Invalid("Pocklington duplicate factor")
+        seen.add(p)
+        if f["cert"] is not None:
+            try:
+                cn = parse_bigint(f["cert"]["n"] or "")
+            except Invalid:
+                raise Invalid("Pocklington sub-cert n mismatch")
+            if cn != p:
+                raise Invalid("Pocklington sub-cert n mismatch")
+            _verify_pratt(f["cert"], depth + 1)
+        elif not is_prime_det_mr(p):
+            raise Invalid("Pocklington factor lacks primality certificate")
+        a = parse_bigint((f["a"] or "") or (pc["a"] or ""))
+        if a <= 1 or a >= n:
+            raise Invalid("Pocklington base out of range")
+        if pow(a, nm1, n) != 1:
+            raise Invalid("Pocklington Fermat check failed")
+        t = pow(a, nm1 // p, n) - 1
+        if math.gcd(t, n) != 1:
+            raise Invalid("Pocklington gcd check failed")
+        F *= p ** e
+    if nm1 % F != 0:
+        raise Invalid("Pocklington F does not divide n-1")
+    if F * F <= n:
+        raise Invalid("Pocklington bound failed: F^2 <= n")
+
+
+def verify_primecert(o, depth, unsupported):
+    ev = decode_evidence(o)
+    n = parse_bigint(ev["n"] or "")
+    kind = (ev["kind"] or "").strip(GO_WS).lower()
+    pst = (ev["status"] or "").strip(GO_WS)
+    cert = ev["cert"]
+    if kind == "bpsw" or pst == "PROBABILISTIC_PRIME":
+        if o.status in ("PROVED", "CERTIFIED"):
+            raise Invalid("probabilistic primality cannot be promoted to %s" % o.status)
+        if o.status not in ("UNKNOWN", "CHECKED"):
+            raise Invalid("probabilistic primality must be UNKNOWN or CHECKED")
+        if py_is_composite(n):
+            raise Invalid("PrimeCert BPSW rejected composite n")
+        return
+    if kind == "composite" or pst == "COMPOSITE":
+        if o.status != "REFUTED":
+            raise Invalid("composite PrimeCert requires status REFUTED")
+        if not isinstance(cert, JObj):
+            raise Invalid("PrimeCert composite witness: expected object")
+        cc = _t_struct({"factor": _t_str})(cert, "cert")
+        f = parse_bigint(cc["factor"] or "")
+        if f <= 1 or f >= n or n % f != 0:
+            raise Invalid("PrimeCert factor is not a non-trivial factor of n")
+        return
+    if o.status != "PROVED":
+        raise Invalid("PrimeCert %s requires status PROVED" % kind)
+    if pst != "PROVED_PRIME":
+        raise Invalid("PrimeCert status field must be PROVED_PRIME")
+    if kind == "det_mr":
+        if n >= DET_MR_BOUND:
+            raise Invalid("det_mr is only deterministic below the Sorenson-Webster bound")
+        if not is_prime_det_mr(n):
+            raise Invalid("det_mr rejected composite n")
+        return
+    if kind in ("pratt", "pocklington"):
+        if cert is None:
+            raise Invalid("%s PrimeCert requires cert payload" % kind)
+        if kind == "pratt":
+            pc = _t_pratt(cert, "cert")
+            if pc is None:
+                raise Invalid("Pratt cert is null")
+            if parse_bigint(pc["n"] or "") != n:
+                raise Invalid("Pratt cert n does not match obligation n")
+            _verify_pratt(pc, 0)
+        else:
+            pc = _t_pock(cert, "cert")
+            if pc is None:
+                raise Invalid("Pocklington cert is null")
+            if parse_bigint(pc["n"] or "") != n:
+                raise Invalid("Pocklington cert n does not match obligation n")
+            _verify_pocklington(pc, 0)
+        return
+    raise Invalid("unknown PrimeCert kind %r" % ev["kind"])
+
+
+# ---------------------------------------------------------------------------------------
+# SOS / BuckinghamPi / Collatz*
+# ---------------------------------------------------------------------------------------
+def verify_sos(o, depth, unsupported):
+    _need_status(o, ("PROVED",), "SOS")
+    ev = decode_evidence(o)
+    pe = parse_expr(ev["poly"] or "")
+    p = to_poly(pe)
+    lb = parse_rat(ev["lower_bound"] or "")
+    allowed = set(ev["vars"] or [])
+
+    def chk(e):
+        if allowed and not (_collect_vars(e, set()) <= allowed):
+            raise Invalid("SOS: undeclared variable")
+    chk(pe)
+    acc = {}
+    for t in ev["terms"] or []:
+        c = parse_rat(t["coeff"] or "")
+        if c < 0:
+            raise Invalid("SOS term has negative coefficient")
+        qe = parse_expr(t["poly"] or "")
+        chk(qe)
+        q = to_poly(qe)
+        acc = p_add(acc, p_mul(p_const(c), p_mul(q, q)))
+    if _p_sub(_p_sub(p, p_const(lb)), acc):
+        raise Invalid("SOS identity failed: poly - lower_bound - sum(c_i * q_i^2) != 0")
+
+
+def _eval_dim(e, scale, out):
+    t = e[0]
+    if t == "num":
+        if e[1] != 1:
+            raise Invalid("dimension base constant must be 1")
+        return
+    if t == "var":
+        cur = out.get(e[1], Fraction(0)) + scale
+        if cur == 0:
+            out.pop(e[1], None)
+        else:
+            out[e[1]] = cur
+        return
+    if t == "bin":
+        op = e[1]
+        if op == "*":
+            _eval_dim(e[2], scale, out)
+            _eval_dim(e[3], scale, out)
+            return
+        if op == "/":
+            _eval_dim(e[2], scale, out)
+            _eval_dim(e[3], -scale, out)
+            return
+        if op == "^":
+            _eval_dim(e[2], scale * eval_rat(e[3], {}), out)
+            return
+        raise Invalid("unsupported dimension operator %r" % op)
+    raise Invalid("unsupported dimension expression node")
+
+
+def _parse_dim_vec(s):
+    s = s.strip(GO_WS)
+    if s == "":
+        raise Invalid("empty dimension string")
+    has_open, has_close = s.startswith("["), s.endswith("]")
+    if has_open != has_close:
+        raise Invalid("unmatched bracket in dimension string")
+    if has_open or "," in s:
+        trim = s[1:-1].strip(GO_WS) if has_open else s
+        if "[" in trim or "]" in trim:
+            raise Invalid("unexpected bracket in dimension tuple")
+        if trim == "":
+            raise Invalid("empty dimension tuple")
+        parts = trim.split(",")
+        out = {}
+        for i, p in enumerate(parts):
+            r = parse_rat(p)
+            if r != 0:
+                out["#%d" % i] = r
+        return out, True, len(parts)
+    if "[" in s or "]" in s:
+        raise Invalid("unexpected bracket in dimension expression")
+    out = {}
+    _eval_dim(parse_expr(s), Fraction(1), out)
+    return out, False, 0
+
+
+def verify_buckingham(o, depth, unsupported):
+    _need_status(o, ("PROVED",), "BuckinghamPi")
+    ev = decode_evidence(o)
+    names, dims, vectors = ev["names"] or [], ev["dims"] or [], ev["vectors"] or []
+    n = len(names)
+    if n == 0 or len(dims) != n:
+        raise Invalid("BuckinghamPi names/dims mismatch")
+    if not vectors:
+        raise Invalid("BuckinghamPi requires at least one nullspace vector")
+    seen, dvs, keys = set(), [], set()
+    ref_tuple = ref_len = None
+    for j in range(n):
+        nm = names[j].strip(GO_WS)
+        if nm == "":
+            raise Invalid("BuckinghamPi empty variable name")
+        if nm in seen:
+            raise Invalid("BuckinghamPi duplicate variable name")
+        seen.add(nm)
+        dv, is_tuple, tlen = _parse_dim_vec(dims[j])
+        if j == 0:
+            ref_tuple, ref_len = is_tuple, tlen
+        else:
+            if is_tuple != ref_tuple:
+                raise Invalid("BuckinghamPi cannot mix named dimension expressions and exponent tuples")
+            if is_tuple and tlen != ref_len:
+                raise Invalid("BuckinghamPi tuple length mismatch")
+        dvs.append(dv)
+        keys |= set(dv)
+    for g, vec in enumerate(vectors):
+        if len(vec) != n:
+            raise Invalid("BuckinghamPi vector length mismatch")
+        exps = [parse_rat(x) for x in vec]
+        if all(x == 0 for x in exps):
+            raise Invalid("BuckinghamPi vector is identically zero")
+        for dk in keys:
+            acc = Fraction(0)
+            for j in range(n):
+                if dk in dvs[j] and exps[j] != 0:
+                    acc += dvs[j][dk] * exps[j]
+            if acc != 0:
+                raise Invalid("BuckinghamPi vector %d is not dimensionless on %s" % (g, dk))
+
+
+def _collatz_rule_ok(k, residue, steps, a_claim, b_claim):
+    if k < 1 or k > 20:
+        raise Invalid("collatz rule k out of range")
+    if steps < 1:
+        raise Invalid("collatz rule steps must be >= 1")
+    mod = 1 << k
+    if residue < 0 or residue >= mod:
+        raise Invalid("collatz residue out of range")
+    a, b = mod, residue
+    for _ in range(steps):
+        if a % 2 != 0:
+            raise Invalid("collatz parity becomes ambiguous")
+        if b % 2 == 0:
+            a //= 2
+            b //= 2
+        else:
+            a *= 3
+            b = 3 * b + 1
+    if a != a_claim or b != b_claim:
+        raise Invalid("collatz rule simulation mismatch")
+    if a >= mod:
+        raise Invalid("collatz rule does not contract")
+    if residue >= 2:
+        if not b < residue:
+            raise Invalid("collatz rule does not contract")
+    elif not (a + b < mod + residue):
+        raise Invalid("collatz rule does not contract")
+
+
+def verify_collatz_sieve(o, depth, unsupported):
+    _need_status(o, ("BOUNDED",), "CollatzSieve")
+    ev = decode_evidence(o)
+    k = ev["k"] or 0
+    if k < 1 or k > 20:
+        raise Invalid("CollatzSieve k out of range [1, 20]")
+    if (ev["total"] or 0) != (1 << k):
+        raise Invalid("CollatzSieve total != 2^k")
+    rules = ev["rules"] or []
+    if not rules:
+        raise Invalid("CollatzSieve requires at least one rule")
+    seen = set()
+    for r in rules:
+        res, a, b = parse_bigint(r["residue"] or ""), parse_bigint(r["a"] or ""), parse_bigint(r["b"] or "")
+        if res in seen:
+            raise Invalid("CollatzSieve duplicate residue")
+        seen.add(res)
+        _collatz_rule_ok(k, res, r["steps"] or 0, a, b)
+
+
+def _collatz_range_stats(lo, hi):
+    steps_c, peak_c = {}, {}
+    best_s, best_sn, best_p, best_pn = -1, lo, 0, lo
+    for n in range(lo, hi + 1):
+        cur, s, pk = n, 0, n
+        while cur != 1 and not (lo <= cur < n):
+            if cur & 1:
+                cur = 3 * cur + 1
+                if cur > pk:
+                    pk = cur
+            else:
+                cur >>= 1
+            s += 1
+        if cur == 1:
+            tot, peak = s, pk
+        else:
+            tot, peak = s + steps_c[cur], max(pk, peak_c[cur])
+        steps_c[n], peak_c[n] = tot, peak
+        if tot > best_s:
+            best_s, best_sn = tot, n
+        if peak > best_p:
+            best_p, best_pn = peak, n
+    return best_s, best_sn, best_p, best_pn
+
+
+def verify_collatz_range(o, depth, unsupported):
+    _need_status(o, ("BOUNDED",), "CollatzRange")
+    ev = decode_evidence(o)
+    lo, hi = parse_bigint(ev["lo"] or ""), parse_bigint(ev["hi"] or "")
+    if lo <= 0 or hi < lo:
+        raise Invalid("CollatzRange requires 1 <= lo <= hi")
+    lim = ev["limit"] or 0
+    if lim <= 0 or lim > 1_000_000:
+        raise Invalid("CollatzRange limit out of range")
+    if hi - lo + 1 > lim:
+        raise Invalid("CollatzRange count exceeds limit")
+    msn, mp, mpn = parse_bigint(ev["max_step_n"] or ""), parse_bigint(ev["max_peak"] or ""), parse_bigint(ev["max_peak_n"] or "")
+    s, sn, p, pn = _collatz_range_stats(lo, hi)
+    if s != (ev["max_steps"] or 0) or sn != msn or p != mp or pn != mpn:
+        raise Invalid("CollatzRange mismatch with re-execution")
+
+# ---------------------------------------------------------------------------------------
+# Exact rational interval arithmetic (a tighter, exact superset-free analogue of the kernel's
+# outward-rounded intervals). Transcendental functions are not implemented -> Unsupported.
+# ---------------------------------------------------------------------------------------
+def _iv_add(a, b):
+    return (a[0] + b[0], a[1] + b[1])
+
+
+def _iv_sub(a, b):
+    return (a[0] - b[1], a[1] - b[0])
+
+
+def _iv_neg(a):
+    return (-a[1], -a[0])
+
+
+def _iv_mul(a, b):
+    ps = (a[0] * b[0], a[0] * b[1], a[1] * b[0], a[1] * b[1])
+    return (min(ps), max(ps))
+
+
+def _iv_div(a, b):
+    if b[0] <= 0 <= b[1]:
+        raise Invalid("interval division by interval containing zero")
+    return _iv_mul(a, (1 / b[1], 1 / b[0]))
+
+
+def _iv_pow(a, n):
+    if n == 0:
+        return (Fraction(1), Fraction(1))
+    if abs(n) > 10_000:
+        raise Unsupported("interval exponent too large for the exact checker")
+    if n < 0:
+        return _iv_div((Fraction(1), Fraction(1)), _iv_pow(a, -n))
+    if n % 2 == 1 or a[0] >= 0:
+        return (a[0] ** n, a[1] ** n)
+    if a[1] <= 0:
+        return (a[1] ** n, a[0] ** n)
+    return (Fraction(0), max(a[0] ** n, a[1] ** n))
+
+
+def _iv_abs(a):
+    if a[0] >= 0:
+        return a
+    if a[1] <= 0:
+        return _iv_neg(a)
+    return (Fraction(0), max(-a[0], a[1]))
+
+
+_SQRT_K = 160
+
+
+def _sqrt_bounds(x):
+    """(lo, hi) rational bounds with lo <= sqrt(x) <= hi; exact when x is a rational square."""
+    if x == 0:
+        return Fraction(0), Fraction(0)
+    rn, rd = math.isqrt(x.numerator), math.isqrt(x.denominator)
+    if rn * rn == x.numerator and rd * rd == x.denominator:
+        r = Fraction(rn, rd)
+        return r, r
+    s = math.isqrt((x.numerator << (2 * _SQRT_K)) // x.denominator)
+    return Fraction(s, 1 << _SQRT_K), Fraction(s + 1, 1 << _SQRT_K)
+
+
+def _iv_sqrt(a):
+    if a[0] < 0:
+        raise Invalid("interval sqrt of negative value")
+    return (_sqrt_bounds(a[0])[0], _sqrt_bounds(a[1])[1])
+
+
+def iv_eval(e, env):
+    t = e[0]
+    if t == "num":
+        return (e[1], e[1])
+    if t == "var":
+        if e[1] not in env:
+            raise Invalid("unbound variable %r" % e[1])
+        return env[e[1]]
+    if t == "neg":
+        return _iv_neg(iv_eval(e[1], env))
+    if t == "bin":
+        op = e[1]
+        if op not in ("+", "-", "*", "/", "^"):
+            raise Invalid("unsupported interval operator %r" % op)
+        if op == "^":
+            if e[3][0] == "num" and e[3][1].denominator == 1 and -(1 << 63) <= e[3][1].numerator < (1 << 63):
+                return _iv_pow(iv_eval(e[2], env), e[3][1].numerator)
+            raise Unsupported("non-integer-literal power needs interval exp/ln (transcendental)")
+        a, b = iv_eval(e[2], env), iv_eval(e[3], env)
+        return {"+": _iv_add, "-": _iv_sub, "*": _iv_mul, "/": _iv_div}[op](a, b)
+    if t == "call":
+        name, args = e[1], e[2]
+        if name == "abs":
+            if len(args) != 1:
+                raise Invalid("abs expects 1 arg")
+            return _iv_abs(iv_eval(args[0], env))
+        if name == "sqrt":
+            if len(args) != 1:
+                raise Invalid("sqrt expects 1 arg")
+            return _iv_sqrt(iv_eval(args[0], env))
+        if name == "pow":
+            if len(args) != 2:
+                raise Invalid("pow expects 2 args")
+            return iv_eval(("bin", "^", args[0], args[1]), env)
+        if name in ("sin", "cos", "tan", "exp", "ln"):
+            raise Unsupported("interval %s (transcendental) not implemented" % name)
+        raise Invalid("unsupported interval function %r" % name)
+    raise Invalid("unsupported interval expression")
+
+
+_NEG_OP = {">=": "<", ">": "<=", "<=": ">", "<": ">=", "==": "!=", "!=": "=="}
+
+
+def _iv_op_ok(iv, op):
+    lo, hi = iv
+    return {">=": lo >= 0, ">": lo > 0, "<=": hi <= 0, "<": hi < 0, "==": lo == 0 and hi == 0,
+            "!=": lo > 0 or hi < 0}[op]
+
+
+def _parse_goal_interval_1d(goal):
+    i = goal.find(" on [")
+    if i < 0:
+        return None
+    rest = goal[i + len(" on ["):]
+    end = rest.find("]")
+    if end < 0:
+        return None
+    parts = rest[:end].split(",")
+    if len(parts) != 2:
+        return None
+    try:
+        lo, hi = parse_rat(parts[0]), parse_rat(parts[1])
+    except (Invalid, Unsupported):
+        return None
+    if lo > hi:
+        return None
+    return lo, hi
+
+
+def _verify_cover(boxes):
+    """Every point of the bounding hull must lie in some (closed) box."""
+    if not boxes:
+        raise Invalid("no interval boxes provided")
+    d = len(boxes[0][0])
+    if d == 0:
+        raise Invalid("interval cover dimension must be > 0")
+    if d == 1:
+        iv = sorted((b[0][0], b[1][0]) for b in boxes)
+        reach = iv[0][1]
+        for lo, hi in iv[1:]:
+            if lo > reach:
+                raise Invalid("interval boxes do not form a gap-free cover")
+            reach = max(reach, hi)
+        return
+    coords = []
+    for j in range(d):
+        cs = sorted({b[0][j] for b in boxes} | {b[1][j] for b in boxes})
+        pts = []
+        for i, c in enumerate(cs):
+            pts.append(c)
+            if i + 1 < len(cs):
+                pts.append((c + cs[i + 1]) / 2)
+        coords.append(pts)
+    total = 1
+    for pts in coords:
+        total *= len(pts)
+    if total * len(boxes) > 20_000_000:
+        raise Unsupported("box cover too large for the exact grid checker")
+    import itertools
+    for p in itertools.product(*coords):
+        if not any(all(b[0][j] <= p[j] <= b[1][j] for j in range(d)) for b in boxes):
+            raise Invalid("interval boxes do not form a gap-free cover")
+
+
+def verify_interval_bound(o, depth, unsupported):
+    _need_status(o, ("CERTIFIED", "REFUTED"), "IntervalBound")
+    ev = decode_evidence(o)
+    prec = ev["prec"] or 128
+    if prec < 53:
+        raise Invalid("IntervalBound prec < 53")
+    if prec > 4096:
+        raise Invalid("IntervalBound prec exceeds limit")
+    expr = parse_expr(ev["expr"] or "")
+    op = (ev["op"] or "").strip(GO_WS)
+    if op == "" and expr[0] == "bin" and expr[1] in _NEG_OP:
+        op = expr[1]
+        expr = ("bin", "-", expr[2], expr[3])
+    if op not in _NEG_OP:
+        raise Invalid("IntervalBound invalid op %r" % ev["op"])
+    variables, boxes_ev, witness = ev["vars"] or [], ev["boxes"] or [], ev["witness"] or {}
+
+    def box_bounds(bi, box):
+        bd = box["bounds"] or {}
+        los, his = [], []
+        for vn in variables:
+            if vn not in bd:
+                raise Invalid("IntervalBound box %d missing bound for var %r" % (bi, vn))
+            lo, hi = parse_rat(bd[vn][0]), parse_rat(bd[vn][1])
+            if lo > hi:
+                raise Invalid("IntervalBound box %d var %r has lo > hi" % (bi, vn))
+            los.append(lo)
+            his.append(hi)
+        return los, his
+
+    if o.status == "REFUTED":
+        wr = {k: parse_rat(v) for k, v in witness.items()}
+        if boxes_ev:
+            if len(boxes_ev) > 10_000:
+                raise Invalid("IntervalBound box count exceeds limit")
+            in_any = False
+            for bi, box in enumerate(boxes_ev):
+                in_box = True
+                los, his = box_bounds(bi, box)
+                for vi, vn in enumerate(variables):
+                    if vn not in wr:
+                        raise Invalid("IntervalBound REFUTED witness missing var %r" % vn)
+                    if wr[vn] < los[vi] or wr[vn] > his[vi]:
+                        in_box = False
+                if in_box:
+                    in_any = True
+            if not in_any:
+                raise Invalid("IntervalBound REFUTED witness lies outside domain boxes")
+        g = _parse_goal_interval_1d(o.goal)
+        if g is not None:
+            ev_vars = _collect_vars(expr, set())
+            target = ""
+            if len(ev_vars) == 1:
+                target = next(iter(ev_vars))
+            elif variables:
+                target = variables[0]
+            if target != "":
+                if target not in wr:
+                    raise Invalid("IntervalBound REFUTED witness missing var %r" % target)
+                if wr[target] < g[0] or wr[target] > g[1]:
+                    raise Invalid("IntervalBound REFUTED witness lies outside goal domain")
+        iv = iv_eval(expr, {k: (v, v) for k, v in wr.items()})
+        if not _iv_op_ok(iv, _NEG_OP[op]):
+            raise Invalid("IntervalBound witness does not refute %s 0" % op)
+        return
+    if not boxes_ev:
+        raise Invalid("IntervalBound CERTIFIED requires at least one box")
+    if len(boxes_ev) > 10_000:
+        raise Invalid("IntervalBound box count exceeds limit")
+    rboxes = []
+    for bi, box in enumerate(boxes_ev):
+        los, his = box_bounds(bi, box)
+        env = {vn: (los[i], his[i]) for i, vn in enumerate(variables)}
+        rboxes.append((los, his))
+        iv = iv_eval(expr, env)
+        if not _iv_op_ok(iv, op):
+            raise Invalid("IntervalBound box %d failed %s 0" % (bi, op))
+    _verify_cover(rboxes)
+    if len(variables) == 1:
+        g = _parse_goal_interval_1d(o.goal)
+        if g is not None:
+            hl = min(b[0][0] for b in rboxes)
+            hh = max(b[1][0] for b in rboxes)
+            if hl > g[0] or hh < g[1]:
+                raise Invalid("IntervalBound boxes do not cover goal domain")
+
+
+# ---------------------------------------------------------------------------------------
+# GrobnerIdeal / Nullstellensatz
+# ---------------------------------------------------------------------------------------
+def _polys_equal_str(a, b):
+    if _go_ws_norm(a) == _go_ws_norm(b):
+        return True
+    try:
+        return not _p_sub(to_poly(parse_expr(a)), to_poly(parse_expr(b)))
+    except (Invalid, Unsupported):
+        return False
+
+
+def _ideal_combo(o, target_src, gens, cofs, variables):
+    _need_status(o, ("PROVED",), o.rule)
+    if not gens:
+        raise Invalid("%s requires at least one generator" % o.rule)
+    if len(cofs) != len(gens):
+        raise Invalid("%s generator/cofactor count mismatch" % o.rule)
+    allowed = set(variables)
+
+    def chk(e, label):
+        if allowed and not (_collect_vars(e, set()) <= allowed):
+            raise Invalid("%s uses undeclared variable" % label)
+    te = parse_expr(target_src)
+    chk(te, "target")
+    total = {}
+    for i in range(len(gens)):
+        ge = parse_expr(gens[i])
+        chk(ge, "gen[%d]" % i)
+        ce = parse_expr(cofs[i])
+        chk(ce, "cofactor[%d]" % i)
+        total = p_add(total, p_mul(to_poly(ce), to_poly(ge)))
+    if _p_sub(to_poly(te), total):
+        raise Invalid("%s identity failed: target - sum cofactors*gens != 0" % o.rule)
+
+
+def _goal_binds_ideal(o, target_src, gens):
+    goal = o.goal.strip(GO_WS)
+    if goal == "":
+        raise Invalid("%s requires non-empty goal" % o.rule)
+    idx = goal.find("\u2208")
+    if idx >= 0:
+        lhs, rhs = goal[:idx].strip(GO_WS), goal[idx + 1:].strip(GO_WS)
+    else:
+        i2 = goal.lower().find(" in ")
+        if i2 < 0:
+            raise Invalid("%s goal does not match ideal membership form" % o.rule)
+        lhs, rhs = goal[:i2].strip(GO_WS), goal[i2 + 4:].strip(GO_WS)
+    if not _polys_equal_str(lhs, target_src):
+        raise Invalid("%s goal target does not match evidence target" % o.rule)
+    if rhs.startswith("\u27e8") and rhs.endswith("\u27e9"):
+        inner = rhs[1:-1].strip(GO_WS)
+    elif rhs.startswith("<") and rhs.endswith(">"):
+        inner = rhs[1:-1].strip(GO_WS)
+    else:
+        raise Invalid("%s goal ideal must be delimited by <...>" % o.rule)
+    if inner == "":
+        raise Invalid("%s goal generator list is empty" % o.rule)
+    parts = inner.split(",")
+    if len(parts) != len(gens):
+        raise Invalid("%s goal generator count mismatch" % o.rule)
+    for i, p in enumerate(parts):
+        if not _polys_equal_str(p.strip(GO_WS), gens[i]):
+            raise Invalid("%s goal generator[%d] mismatch" % (o.rule, i))
+
+
+def verify_grobner(o, depth, unsupported):
+    ev = decode_evidence(o)
+    if (ev["target"] or "").strip(GO_WS) == "":
+        raise Invalid("GrobnerIdeal requires non-empty target")
+    _ideal_combo(o, ev["target"], ev["gens"] or [], ev["cofactors"] or [], ev["vars"] or [])
+    _goal_binds_ideal(o, ev["target"], ev["gens"] or [])
+
+
+def verify_nullstellensatz(o, depth, unsupported):
+    ev = decode_evidence(o)
+    _ideal_combo(o, "1", ev["gens"] or [], ev["cofactors"] or [], ev["vars"] or [])
+    _goal_binds_ideal(o, "1", ev["gens"] or [])
+
+
+# ---------------------------------------------------------------------------------------
+# SmtModel (subset: boolean/LRA/LIA/eq/neq atoms evaluated exactly; EUF congruence -> Unsupported)
+# ---------------------------------------------------------------------------------------
+def verify_smt_model(o, depth, unsupported):
+    _need_status(o, ("PROVED", "REFUTED"), "SmtModel")
+    ev = decode_evidence(o)
+    nv, clauses, model = ev["num_vars"] or 0, ev["clauses"] or [], ev["model"] or []
+    verify_model(nv, clauses, model)
+    env = {k: parse_rat(v) for k, v in (ev["rat_env"] or {}).items()}
+    int_vars = set()
+    for iv in ev["int_vars"] or []:
+        if iv not in env:
+            raise Invalid("SmtModel int_var %r missing from rat_env" % iv)
+        if env[iv].denominator != 1:
+            raise Invalid("SmtModel int_var %r has non-integer value" % iv)
+        int_vars.add(iv)
+    if ev["euf_classes"]:
+        raise Unsupported("EUF congruence-closure model classes not re-implemented")
+    seen = set()
+    for i, a in enumerate(ev["atoms"] or []):
+        var, kind, expr = a["var"] or 0, a["kind"] or "", a["expr"] or ""
+        if var < 0 or var >= nv:
+            raise Invalid("SmtModel atom %d var out of range" % i)
+        if var in seen:
+            raise Invalid("SmtModel duplicate atom var %d" % var)
+        seen.add(var)
+        truth = model[var]
+        if kind == "bool":
+            continue
+        if kind in ("lra", "lia"):
+            e = parse_expr(expr)
+            if kind == "lia" and not (_collect_vars(e, set()) <= int_vars):
+                raise Invalid("SmtModel lia atom %d var missing from int_vars" % i)
+            if eval_bool(e, env) != truth:
+                raise Invalid("SmtModel atom %d evaluates differently from the model" % i)
+        elif kind in ("eq", "neq"):
+            if kind == "eq":
+                sp = split_equality(expr)
+                is_diseq = False
+                if sp is None or sp[0] == "" or sp[1] == "":
+                    raise Invalid("SmtModel eq atom must be 'lhs == rhs'")
+            else:
+                sp = split_disequality(expr)
+                is_diseq = True
+                if sp is None or sp[0] == "" or sp[1] == "":
+                    sp = split_equality(expr)
+                    is_diseq = False
+                    if sp is None or sp[0] == "" or sp[1] == "":
+                        raise Invalid("SmtModel neq atom must be 'lhs != rhs'")
+            try:
+                le, re_ = parse_expr(sp[0]), parse_expr(sp[1])
+            except Invalid:
+                raise Unsupported("EUF term atoms not re-implemented")
+            if _has_call(le) or _has_call(re_):
+                raise Unsupported("EUF/function-term atoms need congruence closure; not re-implemented")
+            try:
+                eq = eval_rat(le, env) == eval_rat(re_, env)
+            except Invalid:
+                raise Unsupported("non-evaluable eq atom needs EUF reasoning; not re-implemented")
+            if (not eq if is_diseq else eq) != truth:
+                raise Invalid("SmtModel eq atom %d evaluates differently from the model" % i)
+        elif kind == "bv":
+            raise Invalid("SmtModel bit-vector atoms cannot be evaluated via rational arithmetic")
+        else:
+            raise Invalid("SmtModel atom %d unknown kind %r" % (i, kind))
+
+
+# ---------------------------------------------------------------------------------------
+# MatCert
+# ---------------------------------------------------------------------------------------
+def _mat(raw, name):
+    rows = len(raw)
+    if rows == 0 or rows > 256:
+        raise Invalid("%s row count out of range" % name)
+    cols = len(raw[0])
+    if cols == 0 or cols > 256:
+        raise Invalid("%s col count out of range" % name)
+    M = []
+    for i in range(rows):
+        if len(raw[i]) != cols:
+            raise Invalid("%s row %d width mismatch" % (name, i))
+        M.append([parse_rat(x) for x in raw[i]])
+    return M, rows, cols
+
+
+def _mmul(A, B):
+    m, k, n = len(A), len(B), len(B[0])
+    return [[sum((A[i][p] * B[p][j] for p in range(k) if A[i][p] != 0 and B[p][j] != 0), Fraction(0))
+             for j in range(n)] for i in range(m)]
+
+
+def _is_identity(M):
+    n = len(M)
+    return all(len(M[i]) == n and all(M[i][j] == (1 if i == j else 0) for j in range(n)) for i in range(n))
+
+
+def _mdet(src):
+    n = len(src)
+    M = [r[:] for r in src]
+    det = Fraction(1)
+    for c in range(n):
+        piv = next((r for r in range(c, n) if M[r][c] != 0), None)
+        if piv is None:
+            return Fraction(0)
+        if piv != c:
+            M[c], M[piv] = M[piv], M[c]
+            det = -det
+        det *= M[c][c]
+        for r in range(c + 1, n):
+            if M[r][c] != 0:
+                f = M[r][c] / M[c][c]
+                for k in range(c, n):
+                    M[r][k] -= f * M[c][k]
+    return det
+
+
+def _mrank(src):
+    M = [r[:] for r in src]
+    m, n = len(M), len(M[0])
+    rank = 0
+    for c in range(n):
+        if rank >= m:
+            break
+        piv = next((r for r in range(rank, m) if M[r][c] != 0), None)
+        if piv is None:
+            continue
+        M[rank], M[piv] = M[piv], M[rank]
+        for r in range(rank + 1, m):
+            if M[r][c] != 0:
+                f = M[r][c] / M[rank][c]
+                for k in range(c, n):
+                    M[r][k] -= f * M[rank][k]
+        rank += 1
+    return rank
+
+
+def _minv(src):
+    n = len(src)
+    aug = [src[i][:] + [Fraction(1 if i == j else 0) for j in range(n)] for i in range(n)]
+    for c in range(n):
+        piv = next((r for r in range(c, n) if aug[r][c] != 0), None)
+        if piv is None:
+            raise Invalid("singular matrix")
+        aug[c], aug[piv] = aug[piv], aug[c]
+        pv = aug[c][c]
+        aug[c] = [x / pv for x in aug[c]]
+        for r in range(n):
+            if r != c and aug[r][c] != 0:
+                f = aug[r][c]
+                aug[r] = [aug[r][k] - f * aug[c][k] for k in range(2 * n)]
+    return [row[n:] for row in aug]
+
+
+def _verify_lu(A, lu):
+    if lu is None:
+        raise Invalid("missing LU witness")
+    n = len(A)
+    if n == 0 or len(A[0]) != n:
+        raise Invalid("LU requires square matrix")
+    P = lu["p"] or []
+    if len(P) != n:
+        raise Invalid("LU permutation length mismatch")
+    seen = [False] * n
+    for p in P:
+        if p < 0 or p >= n or seen[p]:
+            raise Invalid("LU invalid permutation")
+        seen[p] = True
+    inv = sum(1 for i in range(n) for j in range(i + 1, n) if P[i] > P[j])
+    L, lr, lc = _mat(lu["l"] or [], "L")
+    U, ur, uc = _mat(lu["u"] or [], "U")
+    if lr != n or lc != n or ur != n or uc != n:
+        raise Invalid("LU factor dimension mismatch")
+    for i in range(n):
+        if L[i][i] != 1:
+            raise Invalid("LU L diagonal != 1")
+        for j in range(i + 1, n):
+            if L[i][j] != 0:
+                raise Invalid("LU L not lower triangular")
+        for j in range(i):
+            if U[i][j] != 0:
+                raise Invalid("LU U not upper triangular")
+    LU = _mmul(L, U)
+    for i in range(n):
+        for j in range(n):
+            if LU[i][j] != A[P[i]][j]:
+                raise Invalid("LU mismatch: L*U != P*A")
+    det = Fraction(-1 if inv % 2 else 1)
+    for i in range(n):
+        det *= U[i][i]
+    return det
+
+
+def _mid(lo, hi):
+    return (lo + hi) / 2
+
+
+def _verify_krawczyk(o, ev):
+    _need_status(o, ("CERTIFIED",), "MatCert krawczyk")
+    prec = ev["prec"] or 256
+    if prec < 53 or prec > 4096:
+        raise Invalid("MatCert krawczyk prec out of range")
+    AIv, BIv, XB = ev["a_iv"] or [], ev["b_iv"] or [], ev["x_box"] or []
+    n = len(AIv)
+    if n == 0 or n > 256 or len(BIv) != n or len(XB) != n:
+        raise Invalid("MatCert krawczyk dimension mismatch")
+
+    def piv(pair, label):
+        lo, hi = parse_rat(pair[0]), parse_rat(pair[1])
+        if lo > hi:
+            raise Invalid("%s lo > hi" % label)
+        return (lo, hi)
+    A, Amid = [], []
+    for i in range(n):
+        if len(AIv[i]) != n:
+            raise Invalid("MatCert krawczyk row width != n")
+        row = [piv(AIv[i][j], "a_iv") for j in range(n)]
+        A.append(row)
+        Amid.append([_mid(*x) for x in row])
+    B, X, xmid = [], [], []
+    for i in range(n):
+        B.append(piv(BIv[i], "b_iv"))
+        xv = piv(XB[i], "x_box")
+        X.append(xv)
+        m = _mid(*xv)
+        xmid.append((m, m))
+    if ev["r_approx"]:
+        R, _, _ = _mat(ev["r_approx"], "r_approx")
+        if len(R) != n or len(R[0]) != n:
+            raise Invalid("MatCert krawczyk invalid r_approx")
+    else:
+        R = _minv(Amid)
+    zero = (Fraction(0), Fraction(0))
+
+    def isum(items):
+        acc = zero
+        for x in items:
+            acc = _iv_add(acc, x)
+        return acc
+    res = []
+    for i in range(n):
+        acc = isum(_iv_mul(A[i][j], xmid[j]) for j in range(n))
+        res.append(_iv_sub(acc, B[i]))
+    dx = [_iv_sub(X[i], xmid[i]) for i in range(n)]
+    for i in range(n):
+        rres = isum(_iv_mul((R[i][j], R[i][j]), res[j]) for j in range(n))
+        corr = zero
+        for j in range(n):
+            ra = isum(_iv_mul((R[i][k], R[i][k]), A[k][j]) for k in range(n))
+            idv = (Fraction(1), Fraction(1)) if i == j else zero
+            corr = _iv_add(corr, _iv_mul(_iv_sub(idv, ra), dx[j]))
+        ki = _iv_add(_iv_sub(xmid[i], rres), corr)
+        if ki[0] <= X[i][0] or ki[1] >= X[i][1]:
+            raise Invalid("MatCert krawczyk failed strict inclusion at index %d" % i)
+
+
+def verify_matcert(o, depth, unsupported):
+    ev = decode_evidence(o)
+    op = ev["op"] or ""
+    if op == "krawczyk":
+        return _verify_krawczyk(o, ev)
+    _need_status(o, ("PROVED",), "MatCert " + op)
+    A, m, n = _mat(ev["a"] or [], "a")
+    if op == "inv":
+        if m != n:
+            raise Invalid("MatCert inv requires square matrix")
+        B, br, bc = _mat(ev["b"] or [], "b")
+        if br != n or bc != n:
+            raise Invalid("MatCert inv invalid B")
+        if not _is_identity(_mmul(A, B)) or not _is_identity(_mmul(B, A)):
+            raise Invalid("MatCert inv failed: A*B != I")
+    elif op == "solve":
+        b = [parse_rat(x) for x in ev["rhs"] or []]
+        x = [parse_rat(v) for v in ev["x"] or []]
+        if len(b) != m or len(x) != n:
+            raise Invalid("MatCert solve dimension mismatch")
+        for i in range(m):
+            if sum((A[i][j] * x[j] for j in range(n)), Fraction(0)) != b[i]:
+                raise Invalid("MatCert solve mismatch at row %d" % i)
+    elif op == "nullspace":
+        N, nr, k = _mat(ev["n"] or [], "n")
+        if nr != n:
+            raise Invalid("MatCert nullspace invalid N")
+        AN = _mmul(A, N)
+        if any(AN[i][j] != 0 for i in range(m) for j in range(k)):
+            raise Invalid("MatCert nullspace A*N != 0")
+        piv = ev["pivots"] or []
+        if len(piv) != k:
+            raise Invalid("MatCert nullspace pivot count mismatch")
+        seen = set()
+        sub = []
+        for p in piv:
+            if p < 0 or p >= n or p in seen:
+                raise Invalid("MatCert nullspace invalid/duplicate pivot")
+            seen.add(p)
+            sub.append(N[p][:k])
+        if _mdet(sub) == 0:
+            raise Invalid("MatCert nullspace columns not independent on pivot rows")
+        if k != n - _mrank(A):
+            raise Invalid("MatCert nullspace basis size != nullity")
+    elif op == "det":
+        if m != n:
+            raise Invalid("MatCert det requires square matrix")
+        claimed = parse_rat(ev["det"] or "")
+        if claimed != _verify_lu(A, ev["lu"]):
+            raise Invalid("MatCert det mismatch")
+    elif op == "rref":
+        E, er, ec = _mat(ev["e"] or [], "e")
+        EI, ir, ic = _mat(ev["e_inv"] or [], "e_inv")
+        R, rr, rc = _mat(ev["r"] or [], "r")
+        if er != m or ec != m or ir != m or ic != m or rr != m or rc != n:
+            raise Invalid("MatCert rref dimension mismatch")
+        if not _is_identity(_mmul(EI, E)):
+            raise Invalid("MatCert rref failed: E_inv*E != I")
+        if _mmul(E, A) != R:
+            raise Invalid("MatCert rref E*A != R")
+        last, zero_seen = -1, False
+        for i in range(m):
+            pc = next((j for j in range(n) if R[i][j] != 0), None)
+            if pc is None:
+                zero_seen = True
+                continue
+            if zero_seen:
+                raise Invalid("MatCert rref nonzero row below zero row")
+            if R[i][pc] != 1:
+                raise Invalid("MatCert rref pivot != 1")
+            if pc <= last:
+                raise Invalid("MatCert rref pivot columns not increasing")
+            if any(r != i and R[r][pc] != 0 for r in range(m)):
+                raise Invalid("MatCert rref pivot column not cleared")
+            last = pc
+    elif op == "charpoly":
+        if m != n:
+            raise Invalid("MatCert charpoly requires square matrix")
+        raw = ev["coeffs"] or []
+        if len(raw) != n + 1:
+            raise Invalid("MatCert charpoly coeffs length mismatch")
+        co = [parse_rat(x) for x in raw]
+        if co[n] != 1:
+            raise Invalid("MatCert charpoly must be monic")
+        wits = ev["char_evals"] or []
+        if len(wits) < n + 1:
+            raise Invalid("MatCert charpoly requires at least n+1 lambda witnesses")
+        seen = set()
+        for w in wits:
+            lam = parse_rat(w["lambda"] or "")
+            if lam in seen:
+                raise Invalid("MatCert charpoly duplicate lambda")
+            seen.add(lam)
+            M = [[(lam if i == j else Fraction(0)) - A[i][j] for j in range(n)] for i in range(n)]
+            detM = _verify_lu(M, w["lu"])
+            pl = co[n]
+            for k in range(n - 1, -1, -1):
+                pl = pl * lam + co[k]
+            if (w["value"] or "").strip(GO_WS) != "" and parse_rat(w["value"]) != pl:
+                raise Invalid("MatCert charpoly witness value mismatch")
+            if detM != pl:
+                raise Invalid("MatCert charpoly mismatch")
+    else:
+        raise Invalid("unknown MatCert op %r" % op)
+
+
+# ---------------------------------------------------------------------------------------
+# QuantumCert (ComplexRat and ComplexIV exact; float64/ComplexFloat -> Unsupported)
+# ---------------------------------------------------------------------------------------
+def _cmat(raw, name):
+    n = len(raw)
+    if n == 0 or n > 256:
+        raise Invalid("%s invalid matrix size" % name)
+    M = []
+    for i in range(n):
+        if len(raw[i]) != n:
+            raise Invalid("%s must be square" % name)
+        M.append([(parse_rat(raw[i][j][0]), parse_rat(raw[i][j][1])) for j in range(n)])
+    return M, n
+
+
+def _c_mul(a, b):
+    return (a[0] * b[0] - a[1] * b[1], a[0] * b[1] + a[1] * b[0])
+
+
+def _c_add(a, b):
+    return (a[0] + b[0], a[1] + b[1])
+
+
+def _c_sub(a, b):
+    return (a[0] - b[0], a[1] - b[1])
+
+
+def _c_conj(a):
+    return (a[0], -a[1])
+
+
+_C0 = (Fraction(0), Fraction(0))
+
+
+def _cmmul(A, B):
+    n = len(A)
+    out = []
+    for i in range(n):
+        row = []
+        for j in range(n):
+            acc = _C0
+            for k in range(n):
+                acc = _c_add(acc, _c_mul(A[i][k], B[k][j]))
+            row.append(acc)
+        out.append(row)
+    return out
+
+
+def _cdag(A):
+    n = len(A)
+    return [[_c_conj(A[j][i]) for j in range(n)] for i in range(n)]
+
+
+def _cexpect(A, psi):
+    n = len(psi)
+    acc = _C0
+    for i in range(n):
+        row = _C0
+        for j in range(n):
+            row = _c_add(row, _c_mul(A[i][j], psi[j]))
+        acc = _c_add(acc, _c_mul(_c_conj(psi[i]), row))
+    return acc
+
+
+def _c_is_herm(A):
+    n = len(A)
+    return all(_c_conj(A[j][i]) == A[i][j] for i in range(n) for j in range(n))
+
+
+def _c_is_unitary(U):
+    n = len(U)
+    P1, P2 = _cmmul(_cdag(U), U), _cmmul(U, _cdag(U))
+    one = (Fraction(1), Fraction(0))
+    for i in range(n):
+        for j in range(n):
+            tgt = one if i == j else _C0
+            if P1[i][j] != tgt or P2[i][j] != tgt:
+                return False
+    return True
+
+
+def _quantum_rat(o, ev):
+    _need_status(o, ("PROVED", "REFUTED"), "QuantumCert ComplexRat")
+    A, n = _cmat(ev["a"] or [], "a")
+    kind = ev["kind"] or ""
+    if kind == "hermitian":
+        holds = _c_is_herm(A)
+    elif kind == "unitary":
+        holds = _c_is_unitary(A)
+    elif kind == "commutator":
+        B, nb = _cmat(ev["b"] or [], "b")
+        C, nc = _cmat(ev["c"] or [], "c")
+        if nb != n or nc != n:
+            raise Invalid("QuantumCert commutator dimension mismatch")
+        AB, BA = _cmmul(A, B), _cmmul(B, A)
+        holds = all(_c_sub(AB[i][j], BA[i][j]) == C[i][j] for i in range(n) for j in range(n))
+    elif kind == "heisenberg":
+        B, nb = _cmat(ev["b"] or [], "b")
+        if nb != n:
+            raise Invalid("QuantumCert heisenberg invalid b")
+        if not _c_is_herm(A) or not _c_is_herm(B):
+            raise Invalid("QuantumCert heisenberg requires Hermitian operators A and B")
+        raw = ev["psi"] or []
+        if len(raw) != n:
+            raise Invalid("QuantumCert heisenberg psi length mismatch")
+        psi = [(parse_rat(p[0]), parse_rat(p[1])) for p in raw]
+        if sum((x[0] * x[0] + x[1] * x[1] for x in psi), Fraction(0)) != 1:
+            raise Invalid("QuantumCert heisenberg state not normalized")
+        eA, eB = _cexpect(A, psi), _cexpect(B, psi)
+        eA2, eB2 = _cexpect(_cmmul(A, A), psi), _cexpect(_cmmul(B, B), psi)
+        varA, varB = eA2[0] - eA[0] * eA[0], eB2[0] - eB[0] * eB[0]
+        AB, BA = _cmmul(A, B), _cmmul(B, A)
+        comm = [[_c_sub(AB[i][j], BA[i][j]) for j in range(n)] for i in range(n)]
+        ec = _cexpect(comm, psi)
+        holds = varA * varB >= Fraction(1, 4) * (ec[0] * ec[0] + ec[1] * ec[1])
+    else:
+        raise Invalid("unknown QuantumCert kind %r" % kind)
+    if o.status == "PROVED" and not holds:
+        raise Invalid("QuantumCert ComplexRat %s check failed" % kind)
+    if o.status == "REFUTED" and holds:
+        raise Invalid("QuantumCert ComplexRat %s actually holds (cannot be REFUTED)" % kind)
+
+
+def _civ_mat(raw, name):
+    n = len(raw)
+    if n == 0 or n > 256:
+        raise Invalid("%s invalid matrix size" % name)
+    M = []
+    for i in range(n):
+        if len(raw[i]) != n:
+            raise Invalid("%s must be square" % name)
+        row = []
+        for j in range(n):
+            c = raw[i][j]
+            rl, rh = parse_rat(c["re"][0]), parse_rat(c["re"][1])
+            il, ih = parse_rat(c["im"][0]), parse_rat(c["im"][1])
+            if rl > rh or il > ih:
+                raise Invalid("%s[%d][%d] invalid interval" % (name, i, j))
+            row.append(((rl, rh), (il, ih)))
+        M.append(row)
+    return M, n
+
+
+def _ci_mul(a, b):
+    rr, ii = _iv_mul(a[0], b[0]), _iv_mul(a[1], b[1])
+    ri, ir = _iv_mul(a[0], b[1]), _iv_mul(a[1], b[0])
+    return (_iv_sub(rr, ii), _iv_add(ri, ir))
+
+
+def _ci_add(a, b):
+    return (_iv_add(a[0], b[0]), _iv_add(a[1], b[1]))
+
+
+def _ci_sub(a, b):
+    return (_iv_sub(a[0], b[0]), _iv_sub(a[1], b[1]))
+
+
+def _ci_conj(a):
+    return (a[0], _iv_neg(a[1]))
+
+
+_CI0 = ((Fraction(0), Fraction(0)), (Fraction(0), Fraction(0)))
+
+
+def _ci_mmul(A, B):
+    n = len(A)
+    out = []
+    for i in range(n):
+        row = []
+        for j in range(n):
+            acc = _CI0
+            for k in range(n):
+                acc = _ci_add(acc, _ci_mul(A[i][k], B[k][j]))
+            row.append(acc)
+        out.append(row)
+    return out
+
+
+def _ci_expect(A, psi):
+    n = len(psi)
+    acc = _CI0
+    for i in range(n):
+        row = _CI0
+        for j in range(n):
+            row = _ci_add(row, _ci_mul(A[i][j], psi[j]))
+        acc = _ci_add(acc, _ci_mul(_ci_conj(psi[i]), row))
+    return acc
+
+
+def _ci_abs2(a):
+    return _iv_add(_iv_pow(a[0], 2), _iv_pow(a[1], 2))
+
+
+def _ci_zero_within(a, tol):
+    if a[0][0] > 0 or a[0][1] < 0 or a[1][0] > 0 or a[1][1] < 0:
+        return False
+    return _iv_abs(a[0])[1] <= tol and _iv_abs(a[1])[1] <= tol
+
+
+def _ci_disjoint_zero(a):
+    return a[0][0] > 0 or a[0][1] < 0 or a[1][0] > 0 or a[1][1] < 0
+
+
+def _quantum_iv(o, ev):
+    _need_status(o, ("CERTIFIED", "REFUTED"), "QuantumCert ComplexIV")
+    prec = ev["prec"] or 128
+    if prec < 53 or prec > 4096:
+        raise Invalid("QuantumCert prec out of range")
+    tol_f = ev["tol"] if ev["tol"] is not None else 0.0
+    if tol_f == 0.0 and math.copysign(1.0, tol_f) > 0:
+        tol_f = 1e-12
+    if math.isnan(tol_f) or math.isinf(tol_f) or tol_f <= 0 or tol_f > 0.1:
+        raise Invalid("QuantumCert invalid tol")
+    tol = Fraction(tol_f)
+    A, n = _civ_mat(ev["a_iv"] or [], "a_iv")
+    kind = ev["kind"] or ""
+
+    def herm_sym(M):
+        return all(M[i][j] == _ci_conj(M[j][i]) for i in range(n) for j in range(n))
+    if kind == "hermitian":
+        if o.status == "CERTIFIED" and not herm_sym(A):
+            raise Invalid("QuantumCert ComplexIV hermitian requires conjugate-symmetric interval matrix")
+        if o.status == "REFUTED":
+            if not any(_ci_disjoint_zero(_ci_sub(A[i][j], _ci_conj(A[j][i]))) for i in range(n) for j in range(n)):
+                raise Invalid("QuantumCert ComplexIV hermitian REFUTED requires strictly disjoint conjugate entries")
+        return
+    if kind == "unitary":
+        dag = [[_ci_conj(A[j][i]) for j in range(n)] for i in range(n)]
+        P = _ci_mmul(dag, A)
+        one = ((Fraction(1), Fraction(1)), (Fraction(0), Fraction(0)))
+        all_ok, any_dis = True, False
+        for i in range(n):
+            for j in range(n):
+                d = _ci_sub(P[i][j], one if i == j else _CI0)
+                if not _ci_zero_within(d, tol):
+                    all_ok = False
+                if _ci_disjoint_zero(d):
+                    any_dis = True
+        if o.status == "CERTIFIED" and not all_ok:
+            raise Invalid("QuantumCert ComplexIV unitary check failed")
+        if o.status == "REFUTED" and not any_dis:
+            raise Invalid("QuantumCert ComplexIV unitary REFUTED not strictly violated")
+        return
+    if kind == "commutator":
+        B, nb = _civ_mat(ev["b_iv"] or [], "b_iv")
+        C, nc = _civ_mat(ev["c_iv"] or [], "c_iv")
+        if nb != n or nc != n:
+            raise Invalid("QuantumCert ComplexIV commutator dimension mismatch")
+        AB, BA = _ci_mmul(A, B), _ci_mmul(B, A)
+        all_ok, any_dis = True, False
+        for i in range(n):
+            for j in range(n):
+                d = _ci_sub(_ci_sub(AB[i][j], BA[i][j]), C[i][j])
+                if not _ci_zero_within(d, tol):
+                    all_ok = False
+                if _ci_disjoint_zero(d):
+                    any_dis = True
+        if o.status == "CERTIFIED" and not all_ok:
+            raise Invalid("QuantumCert ComplexIV commutator check failed")
+        if o.status == "REFUTED" and not any_dis:
+            raise Invalid("QuantumCert ComplexIV commutator REFUTED not strictly violated")
+        return
+    if kind == "heisenberg":
+        B, nb = _civ_mat(ev["b_iv"] or [], "b_iv")
+        if nb != n:
+            raise Invalid("QuantumCert ComplexIV heisenberg invalid b_iv")
+        if not herm_sym(A) or not herm_sym(B):
+            raise Invalid("QuantumCert ComplexIV heisenberg requires conjugate-symmetric Hermitian A and B")
+        raw = ev["psi_iv"] or []
+        if len(raw) != n:
+            raise Invalid("QuantumCert ComplexIV heisenberg psi_iv length mismatch")
+        psi, norm2 = [], (Fraction(0), Fraction(0))
+        for c in raw:
+            rl, rh = parse_rat(c["re"][0]), parse_rat(c["re"][1])
+            il, ih = parse_rat(c["im"][0]), parse_rat(c["im"][1])
+            if rl > rh or il > ih:
+                raise Invalid("QuantumCert psi_iv invalid interval")
+            z = ((rl, rh), (il, ih))
+            psi.append(z)
+            norm2 = _iv_add(norm2, _ci_abs2(z))
+        dn = _iv_sub(norm2, (Fraction(1), Fraction(1)))
+        if not _ci_zero_within((dn, (Fraction(0), Fraction(0))), tol):
+            raise Invalid("QuantumCert ComplexIV heisenberg state not normalized")
+        eA, eB = _ci_expect(A, psi), _ci_expect(B, psi)
+        eA2, eB2 = _ci_expect(_ci_mmul(A, A), psi), _ci_expect(_ci_mmul(B, B), psi)
+        varA = _iv_sub(eA2[0], _iv_pow(eA[0], 2))
+        varB = _iv_sub(eB2[0], _iv_pow(eB[0], 2))
+        lhs = _iv_mul(varA, varB)
+        AB, BA = _ci_mmul(A, B), _ci_mmul(B, A)
+        comm = [[_ci_sub(AB[i][j], BA[i][j]) for j in range(n)] for i in range(n)]
+        rhs = _iv_mul((Fraction(1, 4), Fraction(1, 4)), _ci_abs2(_ci_expect(comm, psi)))
+        if o.status == "CERTIFIED" and lhs[0] < rhs[1]:
+            raise Invalid("QuantumCert ComplexIV heisenberg not certified")
+        if o.status == "REFUTED" and lhs[1] >= rhs[0]:
+            raise Invalid("QuantumCert ComplexIV heisenberg REFUTED not strictly violated")
+        return
+    raise Invalid("unknown QuantumCert kind %r" % kind)
+
+
+def verify_quantum(o, depth, unsupported):
+    ev = decode_evidence(o)
+    mode = ev["mode"] or ""
+    if mode == "ComplexRat":
+        return _quantum_rat(o, ev)
+    if mode == "ComplexIV":
+        return _quantum_iv(o, ev)
+    if mode in ("float64", "ComplexFloat"):
+        raise Unsupported("float64 QuantumCert modes depend on bit-exact complex128 evaluation order; not re-implemented")
+    raise Invalid("unknown QuantumCert mode %r" % mode)
+
+
+# ---------------------------------------------------------------------------------------
+# PdeMonitor / BmcCert / SynthCert
+# ---------------------------------------------------------------------------------------
+def verify_pde_monitor(o, depth, unsupported):
+    _need_status(o, ("CHECKED",), "PdeMonitor")
+    ev = decode_evidence(o)
+    if (ev["scheme"] or "").strip(GO_WS) == "":
+        raise Invalid("PdeMonitor requires non-empty scheme")
+    cfl, lim, div = ev["cfl"] or 0.0, ev["cfl_limit"] or 0.0, ev["max_div"] or 0.0
+    en, ne, tol = ev["energy_ratio"] or 0.0, ev["norm_err"] or 0.0, ev["tol"] or 0.0
+    if not all(math.isfinite(x) for x in (cfl, lim, div, en, ne, tol)):
+        raise Invalid("PdeMonitor metrics must all be finite")
+    if lim <= 0 or cfl < 0 or tol <= 0 or tol > 1.0:
+        raise Invalid("PdeMonitor requires cfl >= 0, cfl_limit > 0, 0 < tol <= 1")
+    if cfl > lim:
+        raise Invalid("PdeMonitor CFL violation")
+    if div < 0 or div > tol:
+        raise Invalid("PdeMonitor max_div exceeds tol")
+    if ne < 0 or ne > tol:
+        raise Invalid("PdeMonitor norm_err exceeds tol")
+    if en < 0 or en > 1.0 + tol:
+        raise Invalid("PdeMonitor energy_ratio exceeds 1+tol")
+
+
+def _is_next_key(k):
+    return k.endswith("_next") or k.startswith("next_") or k.endswith("_p")
+
+
+def verify_bmc(o, depth, unsupported):
+    ev = decode_evidence(o)
+    k = ev["k"] or 0
+    if k < 0:
+        raise Invalid("BmcCert invalid k")
+    if any((ev[f] or "").strip(GO_WS) == "" for f in ("init", "trans", "safe")):
+        raise Invalid("BmcCert requires non-empty init, trans, and safe")
+    mode = ev["mode"] or ""
+    if mode == "refuted":
+        _need_status(o, ("REFUTED",), "BmcCert refuted")
+        trace = ev["trace"] or []
+        if len(trace) == 0 or len(trace) > k + 1:
+            raise Invalid("BmcCert trace length out of range")
+        init, trans, safe = parse_expr(ev["init"]), parse_expr(ev["trans"]), parse_expr(ev["safe"])
+        states = []
+        for i, st in enumerate(trace):
+            if (st["step"] or 0) != i:
+                raise Invalid("BmcCert trace step %d expected index %d" % (st["step"] or 0, i))
+            states.append({kk: parse_rat(v) for kk, v in (st["state"] or {}).items()})
+        try:
+            ok_init = eval_bool(init, states[0])
+        except Invalid:
+            ok_init = False
+        if not ok_init:
+            raise Invalid("BmcCert trace step 0 fails Init")
+        for i in range(len(states) - 1):
+            tenv = {kk: v for kk, v in states[i].items() if not _is_next_key(kk)}
+            for kk, v in states[i + 1].items():
+                if _is_next_key(kk):
+                    continue
+                tenv[kk + "_next"] = v
+                tenv["next_" + kk] = v
+                tenv[kk + "_p"] = v
+            try:
+                ok_t = eval_bool(trans, tenv)
+            except Invalid:
+                ok_t = False
+            if not ok_t:
+                raise Invalid("BmcCert transition %d->%d fails Trans" % (i, i + 1))
+        try:
+            ok_safe = eval_bool(safe, states[-1])
+        except Invalid:
+            raise Invalid("BmcCert final state Safe is not evaluable")
+        if ok_safe:
+            raise Invalid("BmcCert final trace step does not violate Safe")
+        return
+    if mode in ("bounded", "k_induction"):
+        raise Unsupported("BmcCert %s is bound to SmtUnsat/SatUnsatRup sub-proofs by textual goal matching; "
+                          "only mode=refuted (concrete trace replay) is re-implemented" % mode)
+    raise Invalid("unknown BmcCert mode %r" % mode)
+
+
+def verify_synth(o, depth, unsupported):
+    ev = decode_evidence(o)
+    if (ev["spec"] or "").strip(GO_WS) == "" or (ev["candidate"] or "").strip(GO_WS) == "":
+        raise Invalid("SynthCert requires non-empty spec and candidate")
+    mode = ev["mode"] or ""
+    if mode == "smt":
+        raise Unsupported("SynthCert smt mode relies on an SmtUnsat sub-proof bound by textual matching; "
+                          "only mode=bounded (finite input replay) is re-implemented")
+    if mode != "bounded":
+        raise Invalid("unknown SynthCert mode %r" % mode)
+    _need_status(o, ("BOUNDED",), "SynthCert bounded")
+    inputs = ev["inputs"] or []
+    if not inputs:
+        raise Invalid("SynthCert bounded requires at least 1 test input")
+    spec, cand = parse_expr(ev["spec"]), parse_expr(ev["candidate"])
+    rv = (ev["result_var"] or "").strip(GO_WS) or "res"
+    for i, inp in enumerate(inputs):
+        env = {}
+        for kk, v in inp.items():
+            if kk == "result" or kk == rv:
+                raise Invalid("SynthCert input %d must not supply reserved result variable" % i)
+            env[kk] = parse_rat(v)
+        cv = eval_rat(cand, env)
+        env[rv] = cv
+        env["result"] = cv
+        if not eval_bool(spec, env):
+            raise Invalid("SynthCert candidate falsified spec on input %d" % i)
+
+
+EXT_RULES = {
+    "IntervalBound": verify_interval_bound, "Induction1D": verify_induction1d, "PrimeCert": verify_primecert,
+    "SOS": verify_sos, "BuckinghamPi": verify_buckingham, "CollatzSieve": verify_collatz_sieve,
+    "CollatzRange": verify_collatz_range, "GrobnerIdeal": verify_grobner, "Nullstellensatz": verify_nullstellensatz,
+    "SmtModel": verify_smt_model, "MatCert": verify_matcert, "QuantumCert": verify_quantum,
+    "PdeMonitor": verify_pde_monitor, "BmcCert": verify_bmc, "SynthCert": verify_synth,
+}
+
+
 # ---------------------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------------------
@@ -1811,7 +3722,7 @@ def main(argv):
             c, unsup = verify_cert_bytes(_read(vals["cert"]))
             rep.update(schema=c.schema, status=c.overall_status, digest=c.digest, obligations=len(c.obligations))
             if unsup:
-                rep.update(unsupported_rules=sorted(unsup), error="rules not implemented by this verifier")
+                rep.update(unsupported_rules=sorted(unsup), unsupported_reasons={k: UNSUPPORTED_REASONS[k] for k in sorted(unsup) if k in UNSUPPORTED_REASONS}, error="rules not implemented by this verifier")
                 return _emit(opts["json"], rep, "cert %s: rules not independently checked: %s" % (
                     vals["cert"], ",".join(sorted(unsup))), 3)
             rep["valid"] = True
@@ -1822,7 +3733,7 @@ def main(argv):
         rep.update(schema="noether.pkg/v1", status=c.overall_status, digest=c.digest,
                    obligations=len(c.obligations), notes=notes)
         if unsup:
-            rep.update(unsupported_rules=sorted(unsup))
+            rep.update(unsupported_rules=sorted(unsup), unsupported_reasons={k: UNSUPPORTED_REASONS[k] for k in sorted(unsup) if k in UNSUPPORTED_REASONS})
             return _emit(opts["json"], rep, "pkg %s: rules not independently checked: %s" % (
                 vals["pkg"], ",".join(sorted(unsup))), 3)
         rep["valid"] = True

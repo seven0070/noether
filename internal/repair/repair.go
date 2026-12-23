@@ -46,6 +46,12 @@ type Options struct {
 	// SandboxMode forces the sandbox isolation mode (tests). Any mode other than the bwrap
 	// minimal-rootfs modes makes repair fail closed with *SealError.
 	SandboxMode sandbox.IsolationMode
+	// Policy is the sandbox policy to enforce. nil = sandbox.StrictPolicy(). A policy that is weaker
+	// than strict (allows unsandboxed commands, excluded commands, a weaker nested sandbox, network)
+	// is refused with *SealError; there is no way to loosen it from here.
+	Policy *sandbox.Policy
+	// Suggest asks for advisory improvement suggestions (see Suggest). Never applied.
+	Suggest bool
 }
 
 // Patch is one verified, accepted edit.
@@ -100,8 +106,13 @@ type Result struct {
 	// minimal-rootfs sandbox; SandboxMode names the exact isolation mode.
 	Sealed      bool   `json:"sealed"`
 	SandboxMode string `json:"sandbox_mode,omitempty"`
-	Applied     bool   `json:"applied"`
-	GuardOK     bool   `json:"soundness_guard_ok"` // protected theorem/assert/clause text is byte-for-byte (whitespace-normalized) unchanged
+	// SandboxPolicy records the strict sandbox policy that was enforced for every execution.
+	SandboxPolicy *sandbox.PolicyRecord `json:"sandbox_policy,omitempty"`
+	// Suggestions are ADVISORY improvement tweaks (opt-in: Options.Suggest / --suggest), each measured
+	// in the sealed sandbox; never applied, CHECKED at most.
+	Suggestions []Suggestion `json:"suggestions,omitempty"`
+	Applied     bool         `json:"applied"`
+	GuardOK     bool         `json:"soundness_guard_ok"` // protected theorem/assert/clause text is byte-for-byte (whitespace-normalized) unchanged
 }
 
 // Attempt runs the repair engine with default options (dry run: never writes the file).
@@ -112,21 +123,31 @@ func sha(s string) string {
 	return hex.EncodeToString(h[:])
 }
 
-// copySiblings copies exactly the imported sibling .noe files (the screened import closure) so
-// relative imports resolve inside the sandbox; unrelated files in the directory are NOT copied.
+// copySiblings copies exactly the imported files (the screened import closure, relative slash
+// paths such as "lib/util.noe") into dstDir PRESERVING the directory layout, so relative imports
+// resolve inside the sandbox exactly as they did on the host; unrelated files are NOT copied. It
+// re-checks every path component for symlinks at copy time and never follows one.
 func copySiblings(srcFile, dstDir string, names []string) {
+	root := filepath.Dir(srcFile)
 	n, total := 0, int64(0)
 	for _, name := range names {
-		src := filepath.Join(filepath.Dir(srcFile), name)
-		info, err := os.Lstat(src)
-		if err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 || total+info.Size() > 4<<20 || n >= 64 {
+		rel := filepath.FromSlash(name)
+		if name == "" || !filepath.IsLocal(rel) {
 			continue
 		}
-		b, err := os.ReadFile(src)
+		info, exists, link := lstatNoSymlinks(root, name)
+		if !exists || link || !info.Mode().IsRegular() || info.Size() > maxClosureFile || total+info.Size() > maxClosureTotal || n >= maxClosureFiles {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(root, rel))
 		if err != nil {
 			continue
 		}
-		if os.WriteFile(filepath.Join(dstDir, name), b, 0o600) == nil {
+		dst := filepath.Join(dstDir, rel)
+		if os.MkdirAll(filepath.Dir(dst), 0o700) != nil {
+			continue
+		}
+		if os.WriteFile(dst, b, 0o600) == nil {
 			n++
 			total += info.Size()
 		}
@@ -260,16 +281,26 @@ func AttemptWith(file string, opts Options) (Result, error) {
 	if mode == "" {
 		mode = sandbox.DetectIsolationMode()
 	}
+	pol := sandbox.StrictPolicy()
+	if opts.Policy != nil {
+		pol = *opts.Policy
+	}
+	if err := pol.Validate(); err != nil {
+		return Result{}, &SealError{Mode: mode, Detail: err.Error()}
+	}
 	ver := opts.Verifier
 	if ver == nil {
 		if !mode.IsBwrapFS() {
 			return Result{}, &SealError{Mode: mode}
 		}
+		if err := pol.Admit(mode); err != nil {
+			return Result{}, &SealError{Mode: mode, Detail: err.Error()}
+		}
 		bin := locateNoether(opts.NoetherBin, file)
 		if bin == "" {
 			return Result{}, &SealError{Mode: mode, Detail: "cannot locate bin/noether to execute inside the sealed sandbox"}
 		}
-		ver = sealedVerifier{bin: bin, timeout: opts.Timeout, forceMode: opts.SandboxMode}
+		ver = sealedVerifier{bin: bin, timeout: opts.Timeout, forceMode: opts.SandboxMode, policy: pol}
 	}
 
 	tmpDir, err := os.MkdirTemp("", "noether-repair-*")
@@ -288,7 +319,13 @@ func AttemptWith(file string, opts Options) (Result, error) {
 		return escapeResultMsgs(file, esc), nil
 	}
 	_, isSealed := ver.(sealedVerifier)
+	var polRec *sandbox.PolicyRecord
+	if isSealed {
+		r := pol.Record(mode)
+		polRec = &r
+	}
 	res := Result{
+		SandboxPolicy: polRec,
 		Sealed:        isSealed,
 		SandboxMode:   string(mode),
 		File:          file,
@@ -301,6 +338,9 @@ func AttemptWith(file string, opts Options) (Result, error) {
 		Verdict:       VerdictClean,
 	}
 	if len(before.Diags) == 0 {
+		if opts.Suggest {
+			addSuggestions(&res, st, orig, before, protectedFragments(strings.Split(orig, "\n")))
+		}
 		return res, nil
 	}
 	for _, d := range before.Diags {
@@ -444,6 +484,10 @@ func AttemptWith(file string, opts Options) (Result, error) {
 		}
 		res.Strategy = strings.Join(strategies, "; ")
 		res.Line, res.OldLine, res.NewLine = patches[0].Line, patches[0].OldLine, patches[0].NewLine
+		if opts.Suggest {
+			// advisory tweaks for the repaired program; the repair itself is already final
+			addSuggestions(&res, st, cur, curOut, origFrags)
+		}
 		if opts.Apply {
 			if err := applyPatch(file, orig, cur); err != nil {
 				res.Refusals = append(res.Refusals, "apply refused: "+err.Error())
@@ -506,4 +550,14 @@ func applyPatch(file, orig, patched string) error {
 		return err
 	}
 	return nil
+}
+
+// addSuggestions runs the opt-in advisory suggestion pass on a verified-clean source. Suggestions are
+// never applied; a failure only records a note.
+func addSuggestions(res *Result, st *attemptState, src string, baseline Outcome, origFrags []string) {
+	sugs, note := st.suggest(src, baseline, origFrags)
+	res.Suggestions = sugs
+	if note != "" {
+		res.Refusals = append(res.Refusals, "suggest: "+note)
+	}
 }

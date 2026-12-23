@@ -17,11 +17,19 @@
 //     name, version, blob digest, status and source SHA-256. The caller supplies the public key; the
 //     registry never trusts a key stored next to the data.
 //
+// Anti-rollback / anti-deletion / revocation (see antirollback.go): index.json is a v2 index with a
+// monotonic sequence number and an Ed25519-signed head that covers the exact entry and tombstone sets;
+// readers keep a locally pinned high-water mark (default: a sibling file of the registry directory) and
+// reject an older signed index (ErrRollback), a same-sequence fork (ErrRollback), an entry deleted from
+// index.json or a deleted blob (ErrDeleted), and a head that does not match the entries
+// (ErrIndexTampered). A legitimate removal is a signed tombstone (Remove). Keys can be revoked locally.
+//
 // HONEST SCOPE: this is a single-machine, single-writer registry (in-process mutex, atomic renames,
-// no cross-process locking, no network protocol, no key rotation or revocation). Entries are signed
-// individually, so a rollback to an older signed index or deleting an entry from index.json is not
-// detected. A signature proves who published the bytes; the epistemic status (PROVED, CHECKED, ...)
-// comes only from the re-verified embedded certificate.
+// no cross-process locking, no network protocol, no key rotation). The pin file is the local trust
+// root: its first creation is trust-on-first-use, and anyone who can edit it can lower it. Legacy v1
+// indexes have no head, so deletion from a v1 index is undetectable until the first v2 write. A
+// signature proves who published the bytes; the epistemic status (PROVED, CHECKED, ...) comes only from
+// the re-verified embedded certificate.
 package registry
 
 import (
@@ -81,8 +89,10 @@ type Entry struct {
 }
 
 type index struct {
-	Schema  string  `json:"schema"`
-	Entries []Entry `json:"entries"`
+	Schema     string      `json:"schema"`
+	Entries    []Entry     `json:"entries"`
+	Tombstones []Tombstone `json:"tombstones,omitempty"`
+	Head       *Head       `json:"head,omitempty"`
 }
 
 // Registry is a handle to a registry directory.
@@ -92,6 +102,9 @@ type Registry struct {
 	verifierBin     string
 	requireExternal bool
 	noDiscovery     bool
+	pinPath         string
+	noPin           bool
+	revoked         map[string]bool
 }
 
 // Option configures Open.
@@ -130,7 +143,7 @@ func Open(dir string, opts ...Option) (*Registry, error) {
 	if err := os.MkdirAll(filepath.Join(abs, "blobs"), 0o755); err != nil {
 		return nil, fmt.Errorf("registry: %w", err)
 	}
-	r := &Registry{dir: abs}
+	r := &Registry{dir: abs, pinPath: defaultPinPath(abs)}
 	for _, o := range opts {
 		o(r)
 	}
@@ -195,7 +208,7 @@ func (r *Registry) loadIndex() (*index, error) {
 	if err := json.Unmarshal(b, &ix); err != nil {
 		return nil, fmt.Errorf("registry: corrupt index.json: %w", err)
 	}
-	if ix.Schema != IndexSchema {
+	if ix.Schema != IndexSchema && ix.Schema != IndexSchemaV2 {
 		return nil, fmt.Errorf("registry: unsupported index schema %q", ix.Schema)
 	}
 	return &ix, nil
@@ -325,9 +338,10 @@ func (r *Registry) publish(pkg *pkgcert.Package, version string, priv ed25519.Pr
 	blob = append(blob, '\n')
 	digest := sha(blob)
 
+	pub := priv.Public().(ed25519.PublicKey)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	ix, err := r.loadIndex()
+	ix, err := r.authIndexLocked(pub) // revocation, signed head, rollback and deletion checks
 	if err != nil {
 		return Entry{}, err
 	}
@@ -351,19 +365,14 @@ func (r *Registry) publish(pkg *pkgcert.Package, version string, priv ed25519.Pr
 			return Entry{}, fmt.Errorf("%w: %s@%s", ErrConflict, pkg.Name, version)
 		}
 	}
-	pub := priv.Public().(ed25519.PublicKey)
 	e := Entry{Name: pkg.Name, Version: version, Digest: digest, Status: pkg.OverallStatus, SourceSHA256: pkg.SourceSHA256, KeyID: KeyID(pub)}
 	e.Signature = hex.EncodeToString(ed25519.Sign(priv, signingPayload(e)))
 	if err := writeAtomic(r.blobPath(digest), blob); err != nil {
 		return Entry{}, fmt.Errorf("registry: write blob: %w", err)
 	}
 	ix.Entries = append(ix.Entries, e)
-	out, err := json.MarshalIndent(ix, "", "  ")
-	if err != nil {
+	if err := r.commitLocked(ix, priv); err != nil {
 		return Entry{}, err
-	}
-	if err := writeAtomic(r.indexPath(), append(out, '\n')); err != nil {
-		return Entry{}, fmt.Errorf("registry: write index: %w", err)
 	}
 	return e, nil
 }
@@ -402,8 +411,26 @@ func versionLess(a, b string) bool {
 	return len(as) < len(bs)
 }
 
-func (r *Registry) find(name, version string) (Entry, error) {
-	entries, err := r.List()
+// authEntries returns the authenticated, sorted entry list (see authIndexLocked).
+func (r *Registry) authEntries(pub ed25519.PublicKey) ([]Entry, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ix, err := r.authIndexLocked(pub)
+	if err != nil {
+		return nil, err
+	}
+	out := append([]Entry(nil), ix.Entries...)
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return versionLess(out[i].Version, out[j].Version)
+	})
+	return out, nil
+}
+
+func (r *Registry) find(name, version string, pub ed25519.PublicKey) (Entry, error) {
+	entries, err := r.authEntries(pub)
 	if err != nil {
 		return Entry{}, err
 	}
@@ -443,6 +470,9 @@ func (r *Registry) check(e Entry, pub ed25519.PublicKey) (*pkgcert.Package, erro
 		return nil, fmt.Errorf("%w: malformed digest %q", ErrDigestMismatch, e.Digest)
 	}
 	blob, err := os.ReadFile(r.blobPath(e.Digest))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("%w: blob for %s@%s", ErrDeleted, e.Name, e.Version)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("registry: read blob for %s@%s: %w", e.Name, e.Version, err)
 	}
@@ -466,7 +496,7 @@ func (r *Registry) check(e Entry, pub ed25519.PublicKey) (*pkgcert.Package, erro
 // package only after the Ed25519 signature (with the caller's pubKey), the SHA-256 blob digest,
 // pkgcert.Verify, the status gate and the external verifier have all passed.
 func (r *Registry) Install(name, version string, pubKey ed25519.PublicKey) (*pkgcert.Package, error) {
-	e, err := r.find(name, version)
+	e, err := r.find(name, version, pubKey)
 	if err != nil {
 		return nil, err
 	}
@@ -476,7 +506,7 @@ func (r *Registry) Install(name, version string, pubKey ed25519.PublicKey) (*pkg
 // InstallTo is Install followed by writing the verified package to destDir/<name>-<version>.pkg.json.
 // It returns the written path.
 func (r *Registry) InstallTo(name, version string, pubKey ed25519.PublicKey, destDir string) (string, error) {
-	e, err := r.find(name, version)
+	e, err := r.find(name, version, pubKey)
 	if err != nil {
 		return "", err
 	}
@@ -503,17 +533,21 @@ type Verification struct {
 // Report is the result of VerifyAll.
 type Report struct {
 	Entries []Verification
+	Seq     uint64   // sequence number of the authenticated index (0: legacy v1 index without a head)
 	Orphans []string // blob files not referenced by the index, or whose name is not their SHA-256
 }
 
 // VerifyAll authenticates every entry with pubKey (signature, digest, pkgcert.Verify, status and
 // external gates) and audits the blobs directory. It returns an error joining every failure.
 func (r *Registry) VerifyAll(pubKey ed25519.PublicKey) (*Report, error) {
-	entries, err := r.List()
+	entries, err := r.authEntries(pubKey)
 	if err != nil {
 		return nil, err
 	}
 	rep := &Report{}
+	if st, perr := r.loadPin(); perr == nil {
+		rep.Seq = st.Seq
+	}
 	var errs []error
 	referenced := map[string]bool{}
 	for _, e := range entries {

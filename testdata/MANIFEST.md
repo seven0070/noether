@@ -37,3 +37,9 @@ The three `cert/v2` JSON fixtures (`07`, `08`, `10`) carry **valid canonical SHA
 | `fail/12_tensor_shape_dim_mismatch.noe` | `noether check` / `run` | `1` | `E_SHAPE_MISMATCH` | Calls `matmul(zeros([2, 3]), zeros([4, 5]))` with incompatible inner dimensions (`3 != 4`) |
 | `fail/13_pde_cfl_violation.noe` | `noether run` / `check --strict` | `1` | `E_CFL_VIOLATION` | Calls `pde_heat_1d` (`ftcs`) with `length = 1.0`, 5 grid points (`dx = 0.25`), `alpha = 1.0`, `dt = 1.0` (`cfl = 16.0 > cfl_limit = 0.5`) |
 
+
+## Reference values (`testdata/ref/`)
+
+| Fixture | Used by | Notes |
+|---|---|---|
+| `ref/ref_80digit.json` | `TestRedTeamV2SciComplexAndIV`, `TestRedTeamV2SciODE` | High-precision elementary-function values generated with mpmath. Test oracle only; not a certificate. |

@@ -218,9 +218,9 @@ func TestBatchMixedVerdicts(t *testing.T) {
 	ok := write(t, dir, "ok.noe", "println(1 + 2)\n")
 	// Exact Rat is supported now: 7/2 is CHECKED. The Go backend's int64 range is still loud on overflow
 	// (the interpreter has big ints): an honest REFUTED for this program, not a silent wrong answer.
-	rat := write(t, dir, "rat.noe", "println(2 ^ 70)\n")
+	rat := write(t, dir, "rat.noe", "fn p(n: Int) -> Int { if n == 0 { 1 } else { 2 * p(n - 1) } }\nprintln(p(70))\n")
 	// Outside the supported subset: codegen refuses, status is UNKNOWN (not REFUTED, not CHECKED).
-	lam := write(t, dir, "lambda.noe", "let f = |x: Int| x + 1\nprintln(f(1))\n")
+	lam := write(t, dir, "lambda.noe", "sym x\nprintln(x)\n")
 
 	br, err := ValidateBatch(bin, []string{ok, rat, lam}, "")
 	if err != nil {

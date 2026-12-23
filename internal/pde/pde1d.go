@@ -180,17 +180,9 @@ func validateGrid1D(u0 []float64, length, dt float64, steps int, periodic bool) 
 	}
 
 	x := make([]float64, n)
-	var dx float64
-	if periodic {
-		dx = length / float64(n)
-		for i := 0; i < n; i++ {
-			x[i] = float64(i) * dx
-		}
-	} else {
-		dx = length / float64(n-1)
-		for i := 0; i < n; i++ {
-			x[i] = float64(i) * dx
-		}
+	dx := GridDx1D(length, n, periodic) // shared with the static checker (cfl.go)
+	for i := 0; i < n; i++ {
+		x[i] = float64(i) * dx
 	}
 	return x, dx, nil
 }
@@ -330,8 +322,8 @@ func Heat1D(cfg Heat1DConfig) (PDE1DResult, error) {
 		return PDE1DResult{}, domainErr(fmt.Sprintf("unknown Heat1D scheme: %q", scheme))
 	}
 
-	r := cfg.Alpha * cfg.Dt / (dx * dx)
-	cflLimit := 0.5
+	r := HeatFTCSCFL(cfg.Alpha, cfg.Dt, cfg.L, len(cfg.U0), cfg.Periodic) // shared with the static checker
+	cflLimit := HeatFTCSLimit
 	if scheme == HeatFTCS && r > cflLimit {
 		return PDE1DResult{}, cflViolation("heat1d_ftcs", r, cflLimit, "alpha*dt/dx^2 must be <= 0.5")
 	}
@@ -497,8 +489,8 @@ func Wave1D(cfg Wave1DConfig) (PDE1DResult, error) {
 		}
 	}
 
-	cfl := math.Abs(cfg.C) * cfg.Dt / dx
-	const cflLimit = 1.0
+	cfl := WaveCFL(cfg.C, cfg.Dt, cfg.L, len(cfg.U0), cfg.Periodic) // shared with the static checker
+	const cflLimit = WaveLimit
 	if cfl > cflLimit {
 		return PDE1DResult{}, cflViolation("wave1d_leapfrog", cfl, cflLimit, "c*dt/dx must be <= 1.0")
 	}

@@ -1,0 +1,11 @@
+# Rules the independent Python verifier (tools/verify_py/noether_verify.py) ABSTAINS on (exit 3, never VALID).
+# One rule name per line. The L10 gate (noether level10-check) fails if Python abstains on a rule not listed here.
+# A PARTIAL_UNSUPPORTED artifact is "Go-checked, Python abstained"; it is never counted as a cross-check agreement.
+SmtUnsat        # DPLL(T) lemma checker not re-implemented
+OdeEnclosure    # needs an interval Taylor-jet engine
+LoopInvariant   # sub-proofs are bound to the loop formulas by textual heuristics
+BmcCert         # bounded / k_induction modes (only mode=refuted trace replay is re-implemented)
+SynthCert       # smt mode (only mode=bounded is re-implemented)
+SmtModel        # with EUF classes
+QuantumCert     # float64 modes (exact and interval modes are re-implemented)
+IntervalBound   # transcendental functions (sin/cos/tan/exp/ln)

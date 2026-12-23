@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 
 	"noether/internal/diag"
+	"noether/internal/eval"
 	"noether/internal/kernel"
 	"noether/internal/num"
 	"noether/internal/value"
@@ -2019,8 +2020,8 @@ func (v *VM) runFrame(entryCl *vmClosure, args []vmVal, remap []uint16, startSP 
 				}
 				argsSlice[i] = av
 			}
-			if (v.opts.Sandbox || (v.Meter != nil && v.Meter.Sandbox)) && bval.Name == "plot_svg" {
-				return unitVM(), runtimeErr("E_SANDBOX_DENIED", span, "plot_svg() is denied in sandbox mode (filesystem write disabled)")
+			if (v.opts.Sandbox || (v.Meter != nil && v.Meter.Sandbox)) && eval.IsHostEffectBuiltin(bval.Name) {
+				return unitVM(), eval.SandboxDenial(bval.Name, span)
 			}
 			if bval.Name == "range" && v.MaxAllocBytes > 0 && len(argsSlice) >= 2 {
 				if loV, ok1 := argsSlice[0].(value.IntVal); ok1 {
@@ -2193,8 +2194,8 @@ func (v *VM) runFrame(entryCl *vmClosure, args []vmVal, remap []uint16, startSP 
 				}
 				argsSlice[i] = av
 			}
-			if (v.opts.Sandbox || (v.Meter != nil && v.Meter.Sandbox)) && bval.Name == "plot_svg" {
-				return unitVM(), runtimeErr("E_SANDBOX_DENIED", span, "plot_svg() is denied in sandbox mode (filesystem write disabled)")
+			if (v.opts.Sandbox || (v.Meter != nil && v.Meter.Sandbox)) && eval.IsHostEffectBuiltin(bval.Name) {
+				return unitVM(), eval.SandboxDenial(bval.Name, span)
 			}
 			if bval.Name == "range" && v.MaxAllocBytes > 0 && len(argsSlice) >= 2 {
 				if loV, ok1 := argsSlice[0].(value.IntVal); ok1 {

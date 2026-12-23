@@ -142,11 +142,13 @@ func genCFL(lines []string, d Diag) []cand {
 	for float64(n) < cfl/limit && n < 1<<20 {
 		n <<= 1
 	}
-	// n is the minimal factor for the CFL the static check reported. The runtime stage may compute
-	// a larger CFL than the static one (different grid-spacing convention), so 2n and 4n are
-	// offered as lower-ranked fallbacks: the sealed run-stage verification decides which one
-	// holds and the smallest verified shrink wins.
-	for i, f := range []int64{n, n * 2, n * 4} {
+	// n is the minimal power-of-two factor for the CFL number the checker reported. That number now
+	// comes from internal/pde/cfl.go, the SAME computation the runtime uses, so n is exact (before
+	// the fix the checker said 16 for fixture 13 while run computed 25, and the first candidate
+	// failed in the sealed run stage). 2n stays as a lower-ranked fallback only because the
+	// message prints the CFL with 4 significant digits; the sealed check+run verification still
+	// decides, and the smallest verified shrink wins.
+	for i, f := range []int64{n, n * 2} {
 		ndt := dtV / float64(f) // exact: dividing by a power of two only changes the exponent
 		if ndt == 0 || steps*f > 10_000_000 {
 			continue

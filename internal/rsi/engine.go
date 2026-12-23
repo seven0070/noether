@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"noether/internal/repair"
+	"noether/internal/sandbox"
 	"noether/internal/swarm"
 )
 
@@ -162,7 +163,8 @@ func (p *tcbProbe) check(mode swarm.IsolationMode) (bool, string) {
 		return false, "TCB binary hash changed or unreadable"
 	}
 	run := func(cert string) swarm.SandboxResult {
-		return swarm.RunInSandbox(swarm.SandboxSpec{ForceMode: mode, Inputs: []string{cert}, Timeout: 60 * time.Second,
+		pol := sandbox.StrictPolicy() // the TCB probe is held to the same strict policy as the swarm
+		return swarm.RunInSandbox(swarm.SandboxSpec{ForceMode: mode, Policy: &pol, Inputs: []string{cert}, Timeout: 60 * time.Second,
 			Argv: []string{p.bin, "--cert", filepath.Base(cert), "--json"}})
 	}
 	if p.bad != "" {
@@ -263,6 +265,17 @@ func RunEngine(cfg RSIConfig) (RSIResult, error) {
 		// 1. Baseline (independent, sandboxed bin/noether) + snapshot for rollback.
 		base := swarm.RunSandboxed(cfg.Targets, sopts)
 		it.IsolationMode = string(base.IsolationMode)
+		if base.PolicyDenied > 0 {
+			// the strict sandbox policy refused this host/mode: nothing ran, so there is no baseline to
+			// repair against. Fail closed (never "all targets verified").
+			it.Baseline = toMetrics(base, false)
+			it.Decision, it.Reason, it.Candidate = DecisionNoop, "sandbox policy refused: "+base.Results[0].Error, it.Baseline
+			res.Final = it.Baseline
+			if err := finish(); err != nil {
+				return res, err
+			}
+			return res, fmt.Errorf("sandbox policy refused the swarm: %s", base.Results[0].Error)
+		}
 		tcbOK, tcbWhy := probe.check(base.IsolationMode)
 		it.Baseline = toMetrics(base, tcbOK)
 		res.Final = it.Baseline

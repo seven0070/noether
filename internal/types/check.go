@@ -12,6 +12,7 @@ import (
 	"noether/internal/dim"
 	"noether/internal/kernel"
 	"noether/internal/loader"
+	"noether/internal/pde"
 )
 
 type binding struct {
@@ -4831,68 +4832,116 @@ func mapLitStringField(e ast.Expr, key string) (string, bool) {
 	return "", false
 }
 
-func (s *checkState) checkStaticPDE1DCFL(name string, spec ast.Expr) {
-	dt, hasDT := mapLitFloatField(spec, "dt")
-	if !hasDT || dt <= 0 {
-		return
+// specKeyExpr returns the value expression of key in a map-literal spec.
+func specKeyExpr(spec ast.Expr, key string) (ast.Expr, bool) {
+	mp, ok := spec.(*ast.MapExpr)
+	if !ok {
+		return nil, false
 	}
-	dx, hasDX := mapLitFloatField(spec, "dx")
-	if !hasDX {
-		length, hasL := mapLitFloatField(spec, "length")
-		if hasL && length > 0 {
-			if mp, ok := spec.(*ast.MapExpr); ok {
-				for _, ent := range mp.Entries {
-					k := ""
-					if sl, ok := ent.Key.(*ast.StringLit); ok {
-						k = sl.Value
-					} else if id, ok := ent.Key.(*ast.IdentExpr); ok {
-						k = id.Name
-					}
-					if k == "u0" {
-						if lst, ok := ent.Value.(*ast.ListExpr); ok && len(lst.Elems) >= 2 {
-							dx = length / float64(len(lst.Elems)-1)
-							hasDX = true
-						}
-					}
-				}
-			}
+	for _, ent := range mp.Entries {
+		if sl, ok := ent.Key.(*ast.StringLit); ok && sl.Value == key {
+			return ent.Value, true
+		}
+		if id, ok := ent.Key.(*ast.IdentExpr); ok && id.Name == key {
+			return ent.Value, true
 		}
 	}
-	if !hasDX || dx <= 0 {
+	return nil, false
+}
+
+// specFloat resolves a numeric spec parameter exactly as the runtime builtin does: the first of
+// keys that is present wins; when none is present the builtin default def applies. ok is false
+// when the winning key is not a compile-time constant (the static check then stays silent).
+func specFloat(spec ast.Expr, def float64, keys ...string) (float64, bool) {
+	for _, k := range keys {
+		if ex, present := specKeyExpr(spec, k); present {
+			return evalConstFloat(ex)
+		}
+	}
+	return def, true
+}
+
+// specGridN resolves the grid size exactly as the runtime builtin does: len(u0) when u0 is given
+// (it must be a list literal here), else the `n` key, else the builtin default.
+func specGridN(spec ast.Expr) (int, bool) {
+	if ex, present := specKeyExpr(spec, "u0"); present {
+		if lst, ok := ex.(*ast.ListExpr); ok {
+			return len(lst.Elems), true
+		}
+		return 0, false
+	}
+	if ex, present := specKeyExpr(spec, "n"); present {
+		if r, ok := evalConstArithRat(ex); ok && r.IsInt() && r.Num().IsInt64() && r.Num().Int64() < 1<<31 {
+			return int(r.Num().Int64()), true
+		}
+		return 0, false
+	}
+	return pde.DefaultGridN, true
+}
+
+// specPeriodic resolves the `periodic` flag; an omitted key means the builtin default (periodic).
+func specPeriodic(spec ast.Expr) (bool, bool) {
+	if ex, present := specKeyExpr(spec, "periodic"); present {
+		if bl, ok := ex.(*ast.BoolLit); ok {
+			return bl.Value, true
+		}
+		return false, false
+	}
+	return pde.DefaultPeriodic, true
+}
+
+// checkStaticPDE1DCFL reports E_CFL_VIOLATION for a 1-D PDE call whose spec is a constant map
+// literal. The CFL number and limit come from internal/pde (cfl.go) -- the SAME functions the
+// runtime solvers use -- and every omitted key takes the runtime's builtin default, so `check` and
+// `run` can never disagree on the number (they used to: the checker assumed a closed grid
+// dx = L/(n-1) while the runtime defaults to a periodic grid dx = L/n, and the checker honoured a
+// `dx` key the runtime ignores).
+func (s *checkState) checkStaticPDE1DCFL(name string, spec ast.Expr) {
+	if _, ok := spec.(*ast.MapExpr); !ok {
 		return
 	}
-	scheme, _ := mapLitStringField(spec, "scheme")
+	n, okN := specGridN(spec)
+	periodic, okP := specPeriodic(spec)
+	length, okL := specFloat(spec, pde.DefaultLength, "l", "length")
+	if !okN || !okP || !okL || n < 3 || length <= 0 {
+		return
+	}
 	switch name {
 	case "pde_heat_1d":
-		if scheme == "cn" || scheme == "crank_nicolson" {
+		if ex, present := specKeyExpr(spec, "scheme"); present {
+			sl, ok := ex.(*ast.StringLit)
+			if !ok || sl.Value != string(pde.HeatFTCS) {
+				return // cn is unconditionally stable; anything else is not a constant FTCS call
+			}
+		}
+		alpha, okA := specFloat(spec, pde.DefaultHeatAlpha, "alpha")
+		dt, okD := specFloat(spec, pde.DefaultHeatDt, "dt")
+		if !okA || !okD || alpha < 0 || dt <= 0 {
 			return
 		}
-		alpha, hasA := mapLitFloatField(spec, "alpha")
-		if !hasA {
-			return
-		}
-		cfl := alpha * dt / (dx * dx)
-		if cfl > 0.5 {
+		cfl := pde.HeatFTCSCFL(alpha, dt, length, n, periodic)
+		if cfl > pde.HeatFTCSLimit {
 			s.bag.Add(diag.Diagnostic{
 				Code:     "E_CFL_VIOLATION",
 				Severity: "error",
 				Span:     spec.GetSpan(),
-				Message:  fmt.Sprintf("pde_heat_1d FTCS CFL violated: alpha*dt/dx^2 = %.4g > 0.5", cfl),
+				Message:  fmt.Sprintf("pde_heat_1d FTCS CFL violated: alpha*dt/dx^2 = %.4g > %.4g", cfl, pde.HeatFTCSLimit),
 				Hint:     "reduce dt, increase dx, or switch scheme to \"cn\"",
 			})
 		}
 	case "pde_wave_1d":
-		c, hasC := mapLitFloatField(spec, "c")
-		if !hasC {
+		c, okC := specFloat(spec, pde.DefaultWaveC, "c")
+		dt, okD := specFloat(spec, pde.DefaultWaveDt, "dt")
+		if !okC || !okD || c < 0 || dt <= 0 {
 			return
 		}
-		cfl := c * dt / dx
-		if cfl > 1.0 {
+		cfl := pde.WaveCFL(c, dt, length, n, periodic)
+		if cfl > pde.WaveLimit {
 			s.bag.Add(diag.Diagnostic{
 				Code:     "E_CFL_VIOLATION",
 				Severity: "error",
 				Span:     spec.GetSpan(),
-				Message:  fmt.Sprintf("pde_wave_1d leapfrog CFL violated: c*dt/dx = %.4g > 1.0", cfl),
+				Message:  fmt.Sprintf("pde_wave_1d leapfrog CFL violated: c*dt/dx = %.4g > %.4g", cfl, pde.WaveLimit),
 				Hint:     "reduce dt or increase dx so c*dt/dx <= 1.0",
 			})
 		}
@@ -4900,26 +4949,25 @@ func (s *checkState) checkStaticPDE1DCFL(name string, spec ast.Expr) {
 }
 
 func (s *checkState) checkStaticNS2DCFL(spec ast.Expr) {
-	nu, hasNu := mapLitFloatField(spec, "nu")
-	dt, hasDT := mapLitFloatField(spec, "dt")
-	nVal, hasN := mapLitFloatField(spec, "n")
-	if !hasNu || !hasDT || !hasN || nu <= 0 || dt <= 0 || nVal <= 0 {
+	if _, ok := spec.(*ast.MapExpr); !ok {
 		return
 	}
-	scheme, _ := mapLitStringField(spec, "scheme")
-	if scheme == "ab2_cn" {
+	nu, okNu := specFloat(spec, pde.DefaultNS2DNu, "nu")
+	dt, okDt := specFloat(spec, pde.DefaultNS2DDt, "dt")
+	nVal, okN := specFloat(spec, float64(pde.DefaultGridN), "n")
+	if !okNu || !okDt || !okN || nu < 0 || dt <= 0 || nVal < 4 || nVal != float64(int(nVal)) {
 		return
 	}
-	const twoPi = 6.283185307179586
-	dx := twoPi / nVal
-	diffCFL := nu * dt / (dx * dx)
-	if diffCFL >= 0.25 {
+	// Same shared viscous number and limit as the runtime solver. The runtime applies the viscous
+	// bound to every scheme (ab2_cn included), so the static check does too.
+	diffCFL := pde.NS2DDiffCFL(nu, dt, int(nVal))
+	if diffCFL >= pde.NS2DDiffLimit {
 		s.bag.Add(diag.Diagnostic{
 			Code:     "E_CFL_VIOLATION",
 			Severity: "error",
 			Span:     spec.GetSpan(),
-			Message:  fmt.Sprintf("navier_stokes_2d diffusion CFL violated: nu*dt/dx^2 = %.4g >= 0.25", diffCFL),
-			Hint:     "reduce dt, reduce nu, lower n, or use scheme \"ab2_cn\"",
+			Message:  fmt.Sprintf("navier_stokes_2d diffusion CFL violated: nu*dt/dx^2 = %.4g >= %.4g", diffCFL, pde.NS2DDiffLimit),
+			Hint:     "reduce dt, reduce nu, or lower n",
 		})
 	}
 }

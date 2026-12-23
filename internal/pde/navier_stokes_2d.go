@@ -368,12 +368,12 @@ func NavierStokes2D(cfg NS2DConfig) (NS2DResult, error) {
 		return NS2DResult{}, domainErr(fmt.Sprintf("unknown NavierStokes2D scheme: %q", scheme))
 	}
 
-	dx := 2.0 * math.Pi / float64(cfg.N)
+	dx := NS2DDx(cfg.N)
 	const (
 		advLimit  = 0.5
-		diffLimit = 0.25
+		diffLimit = NS2DDiffLimit
 	)
-	diffCFL := cfg.Nu * cfg.Dt / (dx * dx)
+	diffCFL := NS2DDiffCFL(cfg.Nu, cfg.Dt, cfg.N) // shared with the static checker
 	if diffCFL >= diffLimit {
 		return NS2DResult{}, cflViolation("ns2d_"+string(scheme), diffCFL, diffLimit, "nu*dt/dx^2 must be < 0.25")
 	}
