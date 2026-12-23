@@ -51,6 +51,11 @@ for k, checked in family.items():
         ordinary = record.get("ordinary_published")
         if isinstance(ordinary, int) and checked["threshold"] < ordinary:
             raise SystemExit(f"k={k} distinct value is below the ordinary published lower bound")
+        local_ordinary = record.get("ordinary_local_certified")
+        if isinstance(local_ordinary, int) and checked["threshold"] < local_ordinary:
+            raise SystemExit(f"k={k} distinct value is below the local ordinary comparison")
+        if k == 8 and local_ordinary != 422:
+            raise SystemExit("k=8 must record the local ordinary comparison 422")
     elif checked["kind"] == "lower-bound" and k == 4:
         if record["kind"] != "infinite" or record["literature_status"] != "published-lemma-application":
             raise SystemExit("k=4 must be recorded as a published-lemma infinite case")

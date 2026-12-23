@@ -52,7 +52,7 @@ The following table records the candidate values. Finite upper bounds rest on th
 | 8 | 786 | certified candidate, novelty unconfirmed |
 | \(\geq 9\) | \(\infty\) | published ordinary lemma |
 
-The finite candidates satisfy the ordinary lower bounds recorded by Chang, De Loera, and Wesley, and by Sario for \(k=7\): \(58\geq 43\), \(24\geq 14\), \(29\geq 1\), \(85\geq 45\), \(88\geq 40\), and \(183\geq 171\). For \(k=3\), the ordinary value 1 comes from the non-distinct solution \(x=y=z=1\).
+The finite candidates satisfy the ordinary lower bounds recorded by Chang, De Loera, and Wesley, and by Sario for \(k=7\): \(58\geq 43\), \(24\geq 14\), \(29\geq 1\), \(85\geq 45\), \(88\geq 40\), and \(183\geq 171\). For \(k=3\), the ordinary value 1 comes from the non-distinct solution \(x=y=z=1\). For \(k=8\), the checked tables do not publish an ordinary value. A local certificate gives the ordinary threshold 422, and \(786\geq 422\). That local value is not a published table entry.
 
 A literature search dated 2026-12-21 did not find these seven finite distinct-variable values in the sources listed in Section 8. That search was not exhaustive. Absence from those sources is not a priority claim.
 

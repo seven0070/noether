@@ -30,14 +30,14 @@ Checked sources:
 | 5 | exact 85 | 45, Chang Table 7 | not found in the checked sources | certified candidate, novelty unconfirmed |
 | 6 | exact 88 | 40, Chang Table 8 | not found in the checked sources | certified candidate, novelty unconfirmed |
 | 7 | exact 183 | 171, Sario Table 1, listed as `2x + y = 7z` | not found in the checked sources | certified candidate, novelty unconfirmed |
-| 8 | exact 786 | not in the checked tables | not found in the checked sources | certified candidate, novelty unconfirmed |
+| 8 | exact 786 | 422, locally certified; not in the checked tables | not found in the checked sources | certified candidate, novelty unconfirmed |
 | `k ≥ 9` | infinite | infinite, Chang Lemma 3.1(ii) | follows from the published ordinary lemma | published-lemma application |
 
-The finite certified values satisfy the ordinary lower-bound comparison: 58 ≥ 43, 24 ≥ 14, 29 ≥ 1, 85 ≥ 45, 88 ≥ 40, and 183 ≥ 171. For `k = 3`, the ordinary value 1 is the non-distinct solution `x = y = z = 1`. That comparison is weak and remains valid.
+The finite certified values satisfy the ordinary lower-bound comparison: 58 ≥ 43, 24 ≥ 14, 29 ≥ 1, 85 ≥ 45, 88 ≥ 40, 183 ≥ 171, and 786 ≥ 422. For `k = 3`, the ordinary value 1 is the non-distinct solution `x = y = z = 1`. That comparison is weak and remains valid. The ordinary value 422 for `k = 8` is a local certified computation in [`ordinary_k8.json`](ordinary_k8.json). It is not a published table entry.
 
 Towell's 2-color distinct-variable values `15` for `2x + y = z` and `13` for `2x + y = 3z` are different problems. They do not determine the 3-color distinct-variable thresholds.
 
-Chang's tables stop at coefficient 6. Sario's Table 1 does not list `2x + y = 8z`. No ordinary 3-color value for `k = 8` was taken from those tables.
+Chang's tables stop at coefficient 6. Sario's Table 1 does not list `2x + y = 8z`. No ordinary 3-color value for `k = 8` was taken from those tables. The later local certificate for ordinary 422 is recorded separately and is not treated as a published source.
 
 ## Infinite cases
 

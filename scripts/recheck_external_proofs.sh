@@ -92,5 +92,6 @@ check_unsat family-3color-x-2y-5z 85
 check_unsat family-3color-x-2y-6z 88
 check_unsat family-3color-x-2y-7z 183
 check_unsat family-3color-x-2y-8z 786
+check_unsat ordinary-3color-x-2y-8z 422
 
-echo "PASS: drat-trim and cake_lpr accepted 7 stored UNSAT proofs"
+echo "PASS: drat-trim and cake_lpr accepted 8 stored UNSAT proofs"

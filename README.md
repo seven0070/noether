@@ -226,6 +226,7 @@ All **14** `.noe` demos run cleanly and emit kernel-verified certificates (Demos
 - [`research/CHALLENGES.md`](research/CHALLENGES.md) — invitation for outside reproduction, extension, and original research
 - [`agents/qwen/README.md`](agents/qwen/README.md) — unfine-tuned Qwen3.5-0.8B coding baseline; the checker accepts or rejects each proposed program
 - [`docs/OUTSIDER.md`](docs/OUTSIDER.md) — how a researcher outside the project can recheck the certificates with [`scripts/outsider_recheck.sh`](scripts/outsider_recheck.sh)
+- [`docs/PAPER_INDEX_SCREEN.md`](docs/PAPER_INDEX_SCREEN.md) — screen of the 2026 research-paper index against the open maturity levels
 - [`benchmarks/README.md`](benchmarks/README.md) — SAT/CnC benchmark methodology, scaling analysis, and full tables ([`results.json`](benchmarks/results.json))
 - [`scripts/reproduce_paper.sh`](scripts/reproduce_paper.sh) — one-command 6-step artifact reproduction script
 - [`scripts/ai_conjecture_demo.sh`](scripts/ai_conjecture_demo.sh) — offline AI conjecture-and-verify & sandbox-escape demo
