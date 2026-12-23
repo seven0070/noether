@@ -270,15 +270,11 @@ func TestRuntimeErrorsExitOneWithStructuredStderr(t *testing.T) {
 
 func TestUnsupportedConstructsAreRejectedNotMiscompiled(t *testing.T) {
 	cases := map[string]string{
-		"lambda":       "let f = |x: Int| x + 1\nprintln(f(1))\n",
-		"map":          "let m = #{ a: 1 }\nprintln(m)\n",
-		"tuple":        "println((1, 2))\n",
-		"big_int":      "println(123456789012345678901234567890)\n",
-		"sym":          "sym x\nprintln(1)\n",
 		"empty_list":   "let e = []\nprintln(e)\n",
 		"sqrt_int":     "println(sqrt(2))\n",
 		"unknown_call": "println(sum([1]))\n",
-		"adt":          "type T = A | B\nprintln(1)\n",
+		"generic_adt":  "type Box[T] = Box(T)\nprintln(1)\n",
+		"steps_meter":  "println(steps())\n",
 	}
 	for name, src := range cases {
 		if _, err := EmitGoSource(name+".noe", src); err == nil {

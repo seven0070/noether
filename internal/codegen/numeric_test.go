@@ -445,10 +445,8 @@ func TestExactNumberUnsupportedStaysRejected(t *testing.T) {
 		"deg_unit":          "println(90 [deg])\n",
 		"dimensionless_qty": "println(3 [rad])\n",
 		"rat_mod":           "println((1/2) % 2)\n",
-		"sym":               "sym x\nprintln(1)\n",
-		"int_big_rat":       "println(123456789012345678901234567890 / 3)\n",
-		"adt":               "type S = Circle(Rat) | Rect(Rat, Rat)\nprintln(1)\n",
-		"closure":           "let f = |x: Rat| x + 1\nprintln(f(1))\n",
+		"generic_adt":       "type Opt[T] = Some(T) | None\nprintln(1)\n",
+		"steps_meter":       "println(steps())\n",
 	}
 	for name, src := range cases {
 		if _, err := EmitGoSource(name+".noe", src); err == nil {

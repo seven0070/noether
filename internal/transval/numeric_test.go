@@ -125,7 +125,7 @@ func TestValidateMultiFileImport(t *testing.T) {
 func TestValidateImportedUnsupportedIsUnknown(t *testing.T) {
 	bin := noetherBin(t)
 	dir := t.TempDir()
-	write(t, dir, "lam.noe", "pub fn k(n: Int) -> Int { let f = |x: Int| x + 1\n f(n) }\n")
+	write(t, dir, "lam.noe", "pub fn k(n: Int) -> Int { steps() + n }\n")
 	a := write(t, dir, "a.noe", "import lam\nprintln(k(1))\n")
 	write(t, dir, "base.noe", "pub fn dbl(x: Int) -> Int { x * 2 }\n")
 	b := write(t, dir, "b.noe", "import base\nfn dbl(x: Int) -> Int { x * 3 }\nprintln(dbl(1))\n")

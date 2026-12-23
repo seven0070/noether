@@ -62,12 +62,21 @@ type target struct {
 }
 
 type gen struct {
-	buf     *strings.Builder
-	recs    map[string]*recInfo
-	recList []string
-	alias   map[string]ty
-	fns     map[string]*fnSig
-	fnOrder []string
+	buf        *strings.Builder
+	recs       map[string]*recInfo
+	recList    []string
+	adts       map[string]*adtInfo
+	adtList    []string
+	variants   map[string]*adtVariant
+	tuples     map[string]*tupleInfo
+	tupleOrder []string
+	untypedFns map[string]*ast.FnDecl
+	monos      map[string]*monoSpec
+	monoOrder  []string
+	monoCode   strings.Builder
+	alias      map[string]ty
+	fns        map[string]*fnSig
+	fnOrder    []string
 
 	scopes  []map[string]*sym
 	pkg     map[string]bool
@@ -168,6 +177,13 @@ func (g *gen) tyOf(te ast.TypeExpr) ty {
 					return listOf(g.tyOf(et))
 				}
 			}
+			if x.Name == "Map" && len(x.Args) == 2 {
+				kt, ok1 := x.Args[0].(ast.TypeExpr)
+				vt, ok2 := x.Args[1].(ast.TypeExpr)
+				if ok1 && ok2 {
+					return mapOf(g.tyOf(kt), g.tyOf(vt))
+				}
+			}
 			g.fail(te, "generic type %s is not supported", x.Name)
 		}
 		switch x.Name {
@@ -183,12 +199,19 @@ func (g *gen) tyOf(te ast.TypeExpr) ty {
 			return tString
 		case "Unit":
 			return tUnit
+		case "Status":
+			return tStatus
+		case "Cert":
+			return tCert
 		}
 		if a, ok := g.alias[x.Name]; ok {
 			return a
 		}
 		if _, ok := g.recs[x.Name]; ok {
 			return ty{k: kRec, name: x.Name}
+		}
+		if _, ok := g.adts[x.Name]; ok {
+			return ty{k: kADT, name: x.Name}
 		}
 		g.fail(te, "type %s is not supported by Go codegen (supported: Int, Rat, Float, Bool, String, Complex[Rat], Complex[Float], Qty[..], [T], record types)", x.Name)
 	case *ast.ListType:
@@ -197,7 +220,21 @@ func (g *gen) tyOf(te ast.TypeExpr) ty {
 		if len(x.Elems) == 0 {
 			return tUnit
 		}
-		g.fail(te, "tuple types are not supported")
+		elems := make([]ty, len(x.Elems))
+		for i, et := range x.Elems {
+			elems[i] = g.tyOf(et)
+		}
+		return tupleOf(elems)
+	case *ast.FnType:
+		params := make([]ty, len(x.Params))
+		for i, pt := range x.Params {
+			params[i] = g.tyOf(pt)
+		}
+		ret := tUnit
+		if x.Return != nil {
+			ret = g.tyOf(x.Return)
+		}
+		return fnOf(params, ret)
 	case *ast.RefineType:
 		// Refinement predicates are discharged by the kernel; codegen keeps the base type.
 		return g.tyOf(x.Base)
@@ -216,7 +253,10 @@ func (g *gen) intLit(x *ast.IntLit) ev {
 	}
 	v, err := strconv.ParseInt(raw, base, 64)
 	if err != nil {
-		g.fail(x, "integer literal %s does not fit int64 (Noether Int is arbitrary precision)", x.Raw)
+		if bi, ok := parseIntLitBig(x); ok {
+			return ev{s: "noeBigStr(" + strconv.Quote(bi.String()) + ")", t: tBigInt, lit: true}
+		}
+		g.fail(x, "invalid integer literal %s", x.Raw)
 	}
 	return ev{s: fmt.Sprintf("int64(%d)", v), t: tInt, lit: true}
 }
@@ -273,12 +313,18 @@ func (g *gen) expr(e ast.Expr, hint ty) ev {
 		return ev{s: strconv.Quote(x.Value), t: tString, lit: true}
 	case *ast.BoolLit:
 		return ev{s: strconv.FormatBool(x.Value), t: tBool, lit: true}
+	case *ast.StatusLit:
+		return ev{s: "noeStatus(" + strconv.Quote(x.Value) + ")", t: tStatus, lit: true}
 	case *ast.IdentExpr:
 		if s := g.lookup(x.Name); s != nil {
 			return ev{s: s.goName, t: s.t}
 		}
-		if _, ok := g.fns[x.Name]; ok {
-			g.fail(e, "function %s used as a value (first-class functions are not supported)", x.Name)
+		if v, ok := g.variants[x.Name]; ok && !v.isTuple && !v.isRecord {
+			ai := g.adts[v.adtName]
+			return ev{s: fmt.Sprintf("%s{tag: %d}", ai.goName, v.tag), t: ty{k: kADT, name: v.adtName}, lit: true}
+		}
+		if sig, ok := g.fns[x.Name]; ok {
+			return ev{s: sig.goName, t: fnOf(sig.params, sig.ret)}
 		}
 		g.fail(e, "undefined identifier %s", x.Name)
 	case *ast.UnaryExpr:
@@ -286,8 +332,12 @@ func (g *gen) expr(e ast.Expr, hint ty) ev {
 		switch {
 		case x.Op == "-" && o.t.k == kInt:
 			return ev{s: "noeNegI(" + o.s + ")", t: tInt}
+		case x.Op == "-" && o.t.k == kBigInt:
+			return ev{s: "noeBigNeg(" + o.s + ")", t: tBigInt}
 		case x.Op == "-" && o.t.k == kFloat:
 			return ev{s: "(-" + o.s + ")", t: tFloat}
+		case x.Op == "-" && o.t.k == kSym:
+			return ev{s: "noeSymNeg(" + o.s + ")", t: tSym}
 		case x.Op == "!" && o.t.k == kBool:
 			return ev{s: "(!" + o.s + ")", t: tBool}
 		}
@@ -303,12 +353,27 @@ func (g *gen) expr(e ast.Expr, hint ty) ev {
 		return g.call(x, hint)
 	case *ast.IndexExpr:
 		evs := g.seq([]ast.Expr{x.Target, x.Index}, nil)
+		if evs[0].t.k == kMap {
+			ck, ok := g.coerce(evs[1], *evs[0].t.key)
+			if !ok {
+				g.fail(e, "map index key mismatch: expected %s, got %s", evs[0].t.key, evs[1].t)
+			}
+			return ev{s: fmt.Sprintf("%s.Get(%s)", evs[0].s, ck.s), t: *evs[0].t.val}
+		}
 		if evs[0].t.k != kList || evs[1].t.k != kInt {
-			g.fail(e, "indexing is supported only for [T] with Int index (got %s[%s])", evs[0].t, evs[1].t)
+			g.fail(e, "indexing is supported only for [T] with Int index or Map[K, V] (got %s[%s])", evs[0].t, evs[1].t)
 		}
 		return ev{s: fmt.Sprintf("noeIdx(%s, %s)", evs[0].s, evs[1].s), t: *evs[0].t.elem}
 	case *ast.FieldExpr:
 		o := g.expr(x.Target, tNone)
+		if o.t.k == kMap && o.t.key.k == kString {
+			return ev{s: fmt.Sprintf("%s.Get(%s)", o.s, strconv.Quote(x.Field)), t: *o.t.val}
+		}
+		if o.t.k == kTuple {
+			if idx, err := strconv.Atoi(x.Field); err == nil && idx >= 0 && idx < len(o.t.elems) {
+				return ev{s: fmt.Sprintf("%s.F%d", o.s, idx), t: o.t.elems[idx]}
+			}
+		}
 		if o.t.k != kRec {
 			g.fail(e, "field access .%s on non-record type %s", x.Field, o.t)
 		}
@@ -321,12 +386,20 @@ func (g *gen) expr(e ast.Expr, hint ty) ev {
 	case *ast.ListExpr:
 		return g.listLit(x, hint)
 	case *ast.RecordExpr:
+		if v, ok := g.variants[x.TypeName]; ok {
+			return g.variantRecordLit(x, v)
+		}
 		return g.recordLit(x)
 	case *ast.TupleExpr:
-		if len(x.Elems) == 0 {
-			return g.unitEv()
-		}
-		g.fail(e, "tuples are not supported")
+		return g.tupleLit(x, hint)
+	case *ast.MapExpr:
+		return g.mapLit(x, hint)
+	case *ast.LambdaExpr:
+		return g.lambdaExpr(x, hint)
+	case *ast.SolveExpr:
+		return g.solveExpr(x)
+	case *ast.SimulateExpr:
+		return g.simulateExpr(x)
 	case *ast.IfExpr, *ast.MatchExpr, *ast.Block:
 		return g.valueOfStmt(e, hint)
 	}
@@ -451,6 +524,9 @@ func (g *gen) binary(x *ast.BinaryExpr) ev {
 	if x.Op == ".." || x.Op == "..=" {
 		g.fail(x, "range expressions are supported only as 'for x in a..b' iterators (or use range(a, b))")
 	}
+	if bv, ok := g.constBigIntBin(x); ok {
+		return bv
+	}
 	evs := g.seq([]ast.Expr{x.Left, x.Right}, func(i int, prev []ev) ty {
 		if i == 1 {
 			return prev[0].t
@@ -458,6 +534,12 @@ func (g *gen) binary(x *ast.BinaryExpr) ev {
 		return tNone
 	})
 	l, r := evs[0], evs[1]
+	if sv, ok := g.binarySym(x, l, r); ok {
+		return sv
+	}
+	if bv, ok := g.bigIntBinary(x, l, r); ok {
+		return bv
+	}
 	if nv, ok := g.numBinary(x, x.Op, l, r, x.Right); ok {
 		return nv
 	}
@@ -469,10 +551,14 @@ func (g *gen) binary(x *ast.BinaryExpr) ev {
 	switch x.Op {
 	case "==", "!=":
 		switch t.k {
-		case kInt, kFloat, kBool, kString:
+		case kInt, kFloat, kBool, kString, kStatus:
 			return ev{s: fmt.Sprintf("(%s %s %s)", l.s, x.Op, r.s), t: tBool}
-		case kList, kRec:
-			s := fmt.Sprintf("noeEq(%s, %s)", l.s, r.s)
+		case kList, kRec, kADT, kTuple, kMap, kCert:
+			eqFn := "noeEq"
+			if t.hasNew(g) {
+				eqFn = "noeEqX"
+			}
+			s := fmt.Sprintf("%s(%s, %s)", eqFn, l.s, r.s)
 			if x.Op == "!=" {
 				s = "(!" + s + ")"
 			}
@@ -526,7 +612,9 @@ func (g *gen) disp(v ev) string {
 		return "\"()\""
 	case kRat:
 		return "noeRStr(" + v.s + ")"
-	case kCx, kCf, kQty:
+	case kBigInt:
+		return "(" + v.s + ").String()"
+	case kCx, kCf, kQty, kStatus, kCert, kADT, kTuple, kMap:
 		return "(" + v.s + ").noeFmt()"
 	}
 	if v.t.hasNew(g) {
@@ -536,14 +624,24 @@ func (g *gen) disp(v ev) string {
 }
 
 func (g *gen) call(x *ast.CallExpr, hint ty) ev {
-	id, ok := x.Callee.(*ast.IdentExpr)
-	if !ok {
-		g.fail(x, "only direct calls to named functions are supported (got callee %T)", x.Callee)
-	}
 	if len(x.TypeArgs) > 0 {
 		g.fail(x, "explicit type arguments (turbofish) are not supported")
 	}
+	id, ok := x.Callee.(*ast.IdentExpr)
+	if !ok {
+		callee := g.expr(x.Callee, tNone)
+		return g.callFnValue(callee, x)
+	}
 	name := id.Name
+	if s := g.lookup(name); s != nil && s.t.k == kFn {
+		return g.callFnValue(ev{s: s.goName, t: s.t}, x)
+	}
+	if v, ok := g.variants[name]; ok && g.lookup(name) == nil {
+		return g.variantCall(x, v)
+	}
+	if ufd, ok := g.untypedFns[name]; ok && g.lookup(name) == nil {
+		return g.callUntypedFn(name, ufd, x)
+	}
 	if sig, ok := g.fns[name]; ok {
 		if g.lookup(name) == nil {
 			if len(x.Args) != len(sig.params) {
@@ -581,6 +679,9 @@ func (g *gen) call(x *ast.CallExpr, hint ty) ev {
 			haveArgs = true
 		}
 		return cachedArgs
+	}
+	if ev, ok := g.callExt(x, name, args, hint); ok {
+		return ev
 	}
 	if nv, ok := g.callNum(x, name, args); ok {
 		return nv
@@ -621,6 +722,10 @@ func (g *gen) call(x *ast.CallExpr, hint ty) ev {
 			}
 			return tNone
 		})
+		if (evs[0].t.k == kBigInt && evs[1].t.k == kInt) || (evs[0].t.k == kInt && evs[1].t.k == kBigInt) {
+			evs[0] = g.toBigInt(evs[0])
+			evs[1] = g.toBigInt(evs[1])
+		}
 		if !evs[0].t.eq(evs[1].t) {
 			g.fail(x, "assert_eq operands must share a type (got %s and %s)", evs[0].t, evs[1].t)
 		}
@@ -628,7 +733,15 @@ func (g *gen) call(x *ast.CallExpr, hint ty) ev {
 		if len(evs) == 3 {
 			msg = "\": \" + " + g.disp(evs[2])
 		}
-		g.w("noeAssertEq(%s, %s, %s)", evs[0].s, evs[1].s, msg)
+		if evs[0].t.k == kBigInt {
+			g.w("noeAssert(noeBigCmp(%s, %s) == 0, \"assert_eq failed: \" + (%s).String() + \" != \" + (%s).String() + %s)", evs[0].s, evs[1].s, evs[0].s, evs[1].s, msg)
+			return g.unitEv()
+		}
+		fn := "noeAssertEq"
+		if evs[0].t.hasNew(g) {
+			fn = "noeAssertEqX"
+		}
+		g.w("%s(%s, %s, %s)", fn, evs[0].s, evs[1].s, msg)
 		return g.unitEv()
 	case "abs":
 		arity(1, 1)
@@ -659,6 +772,9 @@ func (g *gen) call(x *ast.CallExpr, hint ty) ev {
 	case "sqrt":
 		arity(1, 1)
 		v := args(nil)[0]
+		if v.t.k == kSym {
+			return ev{s: "noeSymSqrt(" + v.s + ")", t: tSym}
+		}
 		if v.t.k != kFloat {
 			g.fail(x, "sqrt() is supported on Float only (Noether returns an Interval for Int), got %s", v.t)
 		}
@@ -683,8 +799,10 @@ func (g *gen) call(x *ast.CallExpr, hint ty) ev {
 			return ev{s: "int64(len(" + v.s + "))", t: tInt}
 		case kString:
 			return ev{s: "noeStrLen(" + v.s + ")", t: tInt}
+		case kMap:
+			return ev{s: v.s + ".Len()", t: tInt}
 		}
-		g.fail(x, "len() supports [T] and String, got %s", v.t)
+		g.fail(x, "len() supports [T], String and Map, got %s", v.t)
 	case "str":
 		arity(1, 1)
 		v := args(nil)[0]
@@ -753,7 +871,10 @@ func (g *gen) call(x *ast.CallExpr, hint ty) ev {
 func SupportedBuiltins() []string {
 	b := []string{"println", "print", "assert", "assert_eq", "abs", "min", "max", "sqrt", "pow", "len", "str",
 		"to_float", "floor", "ceil", "idiv", "floor_div", "gcd", "push", "range",
-		"int", "rat", "num", "den", "complex", "complex_f64", "c_re", "c_im", "c_conj", "c_abs2", "c_abs", "c_arg", "c_exp", "c_sqrt"}
+		"int", "rat", "num", "den", "complex", "complex_f64", "c_re", "c_im", "c_conj", "c_abs2", "c_abs", "c_arg", "c_exp", "c_sqrt",
+		"map", "filter", "fold", "par_map", "par_range", "par_reduce", "ilog2",
+		"xgcd", "mod_inv", "pow_mod", "is_prime", "prime_cert", "prime_gaps",
+		"collatz_steps", "collatz_sieve", "collatz_range", "verify_cert", "ramsey_cnf", "schur_cnf", "solve_cnf", "poly_eq", "verify_sos", "bisect_root", "lo", "hi", "interval", "buckingham_pi", "euler_lagrange", "legendre", "hamilton_eqs", "poisson", "grobner", "ideal_mem", "nullstellensatz", "mat_det", "mat_inv", "mat_charpoly", "krawczyk_solve"}
 	sort.Strings(b)
 	return b
 }
@@ -899,20 +1020,67 @@ func (g *gen) patCond(p ast.Pattern, subj ev, binds *[]bind) string {
 	case *ast.WildcardPat:
 		return "true"
 	case *ast.IdentPat:
+		if subj.t.k == kADT {
+			if vi, ok := g.variants[x.Name]; ok && vi.adtName == subj.t.name && !vi.isTuple && !vi.isRecord {
+				return fmt.Sprintf("(%s.tag == %d)", subj.s, vi.tag)
+			}
+		}
 		*binds = append(*binds, bind{x.Name, subj.t, subj.s})
 		return "true"
+	case *ast.VariantPat:
+		if subj.t.k != kADT {
+			g.fail(p, "variant pattern %s against non-ADT type %s", x.Name, subj.t)
+		}
+		vi, ok := g.variants[x.Name]
+		if !ok || vi.adtName != subj.t.name {
+			g.fail(p, "unknown variant %s for ADT %s", x.Name, subj.t.name)
+		}
+		if len(x.Args) != len(vi.tupleTypes) {
+			g.fail(p, "variant pattern %s expects %d argument(s), got %d", x.Name, len(vi.tupleTypes), len(x.Args))
+		}
+		conds := []string{fmt.Sprintf("(%s.tag == %d)", subj.s, vi.tag)}
+		for i, ap := range x.Args {
+			sub := ev{s: fmt.Sprintf("%s.v%d_%d", subj.s, vi.tag, i), t: vi.tupleTypes[i], lit: true}
+			c := g.patCond(ap, sub, binds)
+			if c != "true" {
+				conds = append(conds, c)
+			}
+		}
+		return "(" + strings.Join(conds, " && ") + ")"
+	case *ast.TuplePat:
+		if subj.t.k != kTuple {
+			g.fail(p, "tuple pattern against non-tuple type %s", subj.t)
+		}
+		if len(x.Elems) != len(subj.t.elems) {
+			g.fail(p, "tuple pattern arity %d does not match %s", len(x.Elems), subj.t)
+		}
+		var conds []string
+		for i, ep := range x.Elems {
+			sub := ev{s: fmt.Sprintf("%s.F%d", subj.s, i), t: subj.t.elems[i], lit: true}
+			c := g.patCond(ep, sub, binds)
+			if c != "true" {
+				conds = append(conds, c)
+			}
+		}
+		if len(conds) == 0 {
+			return "true"
+		}
+		return "(" + strings.Join(conds, " && ") + ")"
 	case *ast.LitPat:
 		v := g.expr(x.Value, subj.t)
 		if subj.t.k == kRat && v.t.k == kInt {
 			v = g.toRat(v)
 		}
+		if subj.t.k == kBigInt && v.t.k == kInt {
+			v = g.toBigInt(v)
+		}
 		if !v.t.eq(subj.t) {
 			g.fail(p, "literal pattern of type %s against %s", v.t, subj.t)
 		}
 		switch subj.t.k {
-		case kInt, kFloat, kBool, kString:
+		case kInt, kFloat, kBool, kString, kStatus:
 			return fmt.Sprintf("(%s == %s)", subj.s, v.s)
-		case kRat:
+		case kRat, kBigInt:
 			return fmt.Sprintf("(%s.Cmp(%s) == 0)", subj.s, v.s)
 		}
 		g.fail(p, "literal pattern on %s", subj.t)
@@ -1036,6 +1204,11 @@ func (g *gen) stmt(n ast.Node) {
 	switch s := n.(type) {
 	case *ast.LetDecl:
 		g.declareLet(s.Name, s.Type, s.Value, n, s.Mutable)
+	case *ast.SymDecl:
+		for _, nm := range s.Names {
+			symObj := g.declare(nm, tSym)
+			g.w("%s := noeSymVar(%q)", symObj.goName, nm)
+		}
 	case *ast.ConstDecl:
 		g.declareLet(s.Name, s.Type, s.Value, n, false)
 	case *ast.AssignStmt:
@@ -1058,6 +1231,11 @@ func (g *gen) stmt(n ast.Node) {
 			return
 		}
 		v := g.expr(s.Value, g.fnRet)
+		if g.fnRet.k == kNone {
+			g.fnRet = v.t
+			g.w("return %s", v.s)
+			return
+		}
 		cv, ok := g.coerce(v, g.fnRet)
 		if !ok {
 			g.fail(n, "return type mismatch: declared %s, got %s", g.fnRet, v.t)

@@ -16,19 +16,33 @@ const (
 	kUnit
 	kList
 	kRec
-	kRat // exact rational, Go *big.Rat (immutable by convention)
-	kCx  // Complex[Rat]: exact ComplexRat, Go noeCx
-	kCf  // Complex[Float]: ComplexFloat (IEEE-754 binary64 pair), Go noeCf
-	kQty // physical quantity: runtime value + unit tag, dimension tracked statically
+	kRat    // exact rational, Go *big.Rat (immutable by convention)
+	kCx     // Complex[Rat]: exact ComplexRat, Go noeCx
+	kCf     // Complex[Float]: ComplexFloat (IEEE-754 binary64 pair), Go noeCf
+	kQty    // physical quantity: runtime value + unit tag, dimension tracked statically
+	kADT    // algebraic data type (non-generic sum type)
+	kFn     // first-class function / closure
+	kTuple  // fixed-arity tuple
+	kMap    // ordered map #{k: v}
+	kBigInt // arbitrary-precision Int (*big.Int)
+	kStatus // epistemic status literal (PROVED, CERTIFIED, BOUNDED, CHECKED, REFUTED, UNKNOWN)
+	kCert   // runtime certificate (verified by verify_cert)
+	kSym    // symbolic expression (*noeSym)
+	kIv     // outward-rounded interval (noeIv)
 )
 
 // ty is the codegen-level static type of a supported Noether value.
 type ty struct {
-	k    kind
-	elem *ty    // kList
-	name string // kRec (Noether type name)
-	dim  string // kQty: canonical dimension string (dim.Vec.String()), the static dimension
-	qe   kind   // kQty: statically known magnitude kind (kInt/kRat/kFloat) or kNone when only known dynamically
+	k      kind
+	elem   *ty    // kList
+	name   string // kRec, kADT (Noether type name)
+	dim    string // kQty: canonical dimension string (dim.Vec.String()), the static dimension
+	qe     kind   // kQty: statically known magnitude kind (kInt/kRat/kFloat) or kNone when only known dynamically
+	params []ty   // kFn
+	ret    *ty    // kFn
+	elems  []ty   // kTuple
+	key    *ty    // kMap
+	val    *ty    // kMap
 }
 
 var (
@@ -41,9 +55,32 @@ var (
 	tRat    = ty{k: kRat}
 	tCx     = ty{k: kCx}
 	tCf     = ty{k: kCf}
+	tBigInt = ty{k: kBigInt}
+	tStatus = ty{k: kStatus}
+	tCert   = ty{k: kCert}
+	tSym    = ty{k: kSym}
+	tIv     = ty{k: kIv}
 )
 
 func listOf(e ty) ty { return ty{k: kList, elem: &e} }
+
+func fnOf(params []ty, ret ty) ty {
+	ps := make([]ty, len(params))
+	copy(ps, params)
+	r := ret
+	return ty{k: kFn, params: ps, ret: &r}
+}
+
+func tupleOf(elems []ty) ty {
+	es := make([]ty, len(elems))
+	copy(es, elems)
+	return ty{k: kTuple, elems: es}
+}
+
+func mapOf(k, v ty) ty {
+	kk, vv := k, v
+	return ty{k: kMap, key: &kk, val: &vv}
+}
 
 func (t ty) eq(o ty) bool {
 	if t.k != o.k {
@@ -52,17 +89,39 @@ func (t ty) eq(o ty) bool {
 	switch t.k {
 	case kList:
 		return t.elem.eq(*o.elem)
-	case kRec:
+	case kRec, kADT:
 		return t.name == o.name
 	case kQty:
 		return t.dim == o.dim
+	case kFn:
+		if len(t.params) != len(o.params) || !t.ret.eq(*o.ret) {
+			return false
+		}
+		for i := range t.params {
+			if !t.params[i].eq(o.params[i]) {
+				return false
+			}
+		}
+		return true
+	case kTuple:
+		if len(t.elems) != len(o.elems) {
+			return false
+		}
+		for i := range t.elems {
+			if !t.elems[i].eq(o.elems[i]) {
+				return false
+			}
+		}
+		return true
+	case kMap:
+		return t.key.eq(*o.key) && t.val.eq(*o.val)
 	}
 	return true
 }
 
 // hasNew reports whether values of t contain (directly or inside lists/records) any of the
-// kinds that need the extended runtime (Rat, Complex, Qty). Programs that never touch those
-// kinds keep byte-identical generated Go.
+// kinds that need the extended runtime (Rat, Complex, Qty, BigInt, ADT, Tuple, Map, Status, Cert).
+// Programs that never touch those kinds keep byte-identical generated Go.
 func (t ty) hasNew(g *gen) bool { return t.hasNewDepth(g, 0) }
 
 func (t ty) hasNewDepth(g *gen, depth int) bool {
@@ -70,7 +129,7 @@ func (t ty) hasNewDepth(g *gen, depth int) bool {
 		return false
 	}
 	switch t.k {
-	case kRat, kCx, kCf, kQty:
+	case kRat, kCx, kCf, kQty, kBigInt, kStatus, kCert, kSym, kIv:
 		return true
 	case kList:
 		return t.elem.hasNewDepth(g, depth+1)
@@ -82,6 +141,29 @@ func (t ty) hasNewDepth(g *gen, depth int) bool {
 				}
 			}
 		}
+	case kADT:
+		if ai, ok := g.adts[t.name]; ok {
+			for _, v := range ai.variants {
+				for _, ft := range v.tupleTypes {
+					if ft.hasNewDepth(g, depth+1) {
+						return true
+					}
+				}
+				for _, f := range v.fields {
+					if f.t.hasNewDepth(g, depth+1) {
+						return true
+					}
+				}
+			}
+		}
+	case kTuple:
+		for _, e := range t.elems {
+			if e.hasNewDepth(g, depth+1) {
+				return true
+			}
+		}
+	case kMap:
+		return t.key.hasNewDepth(g, depth+1) || t.val.hasNewDepth(g, depth+1)
 	}
 	return false
 }
@@ -100,6 +182,8 @@ func (t ty) String() string {
 	switch t.k {
 	case kInt:
 		return "Int"
+	case kBigInt:
+		return "BigInt"
 	case kFloat:
 		return "Float"
 	case kBool:
@@ -110,7 +194,7 @@ func (t ty) String() string {
 		return "()"
 	case kList:
 		return "[" + t.elem.String() + "]"
-	case kRec:
+	case kRec, kADT:
 		return t.name
 	case kRat:
 		return "Rat"
@@ -120,6 +204,28 @@ func (t ty) String() string {
 		return "Complex[Float]"
 	case kQty:
 		return "Qty[" + t.dim + "]"
+	case kStatus:
+		return "Status"
+	case kCert:
+		return "Cert"
+	case kSym:
+		return "Sym"
+	case kIv:
+		return "Interval"
+	case kFn:
+		ps := make([]string, len(t.params))
+		for i, p := range t.params {
+			ps[i] = p.String()
+		}
+		return "fn(" + strings.Join(ps, ", ") + ") -> " + t.ret.String()
+	case kTuple:
+		es := make([]string, len(t.elems))
+		for i, e := range t.elems {
+			es[i] = e.String()
+		}
+		return "(" + strings.Join(es, ", ") + ")"
+	case kMap:
+		return "Map[" + t.key.String() + ", " + t.val.String() + "]"
 	}
 	return "<unknown>"
 }
@@ -129,6 +235,8 @@ func (t ty) goType(g *gen) string {
 	switch t.k {
 	case kInt:
 		return "int64"
+	case kBigInt:
+		return "*noebig.Int"
 	case kFloat:
 		return "float64"
 	case kBool:
@@ -141,6 +249,8 @@ func (t ty) goType(g *gen) string {
 		return "[]" + t.elem.goType(g)
 	case kRec:
 		return g.recs[t.name].goName
+	case kADT:
+		return g.adts[t.name].goName
 	case kRat:
 		return "*noebig.Rat"
 	case kCx:
@@ -149,6 +259,28 @@ func (t ty) goType(g *gen) string {
 		return "noeCf"
 	case kQty:
 		return "noeQty"
+	case kStatus:
+		return "noeStatus"
+	case kCert:
+		return "noeCert"
+	case kSym:
+		return "*noeSym"
+	case kIv:
+		return "noeIv"
+	case kFn:
+		ps := make([]string, len(t.params))
+		for i, p := range t.params {
+			ps[i] = p.goType(g)
+		}
+		ret := ""
+		if t.ret != nil && t.ret.k != kUnit {
+			ret = " " + t.ret.goType(g)
+		}
+		return "func(" + strings.Join(ps, ", ") + ")" + ret
+	case kTuple:
+		return g.tupleGoName(t)
+	case kMap:
+		return "*noeMapVal[" + t.key.goType(g) + ", " + t.val.goType(g) + "]"
 	}
 	panic(fmt.Sprintf("codegen: goType of %v", t))
 }
