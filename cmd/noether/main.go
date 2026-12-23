@@ -133,6 +133,7 @@ func cmdRun(args []string) int {
 	runtimeContracts := fs.Bool("runtime-contracts", false, "enable runtime contract checks")
 	strict := fs.Bool("strict", false, "treat UNKNOWN obligations as exit code 2")
 	asJSON := fs.Bool("json", false, "output structured JSON")
+	sandboxed := fs.Bool("sandbox", false, "deny host effects (plot_svg, imports outside the file's directory) with E_SANDBOX_DENIED; caps allocation and stdout")
 	file, err := parseFlagsAndPositional(fs, args)
 	if err != nil || file == "" {
 		fmt.Fprintln(os.Stderr, "usage: noether run [flags] <file.noe>")
@@ -148,7 +149,16 @@ func cmdRun(args []string) int {
 	}
 
 	moveStart := time.Now()
-	g, lbag := loader.Load(file)
+	loadOpts := loader.LoadOptions{}
+	if *sandboxed {
+		abs, aerr := filepath.Abs(file)
+		if aerr != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", aerr)
+			return 2
+		}
+		loadOpts.AllowedImportDirs = []string{filepath.Dir(abs)}
+	}
+	g, lbag := loader.LoadWithOptions(file, loadOpts)
 	if lbag != nil && lbag.HasErrors() {
 		emitDiags(lbag, g.Sources, *asJSON)
 		code, hint := firstDiagInfo(lbag)
@@ -179,6 +189,7 @@ func cmdRun(args []string) int {
 		MaxSteps:         *maxSteps,
 		MaxDepth:         *maxDepth,
 		RuntimeContracts: *runtimeContracts,
+		Sandbox:          *sandboxed,
 	}
 	if *asJSON {
 		evalOpts.Stdout = func(string) {}

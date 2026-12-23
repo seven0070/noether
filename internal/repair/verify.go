@@ -2,12 +2,9 @@ package repair
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -15,8 +12,7 @@ import (
 
 	"noether/internal/cells"
 	"noether/internal/kernel"
-	"noether/internal/loader"
-	"noether/internal/types"
+	"noether/internal/sandbox"
 )
 
 // Diag is one error diagnostic observed while verifying a candidate in the sandbox.
@@ -89,15 +85,20 @@ func (o Outcome) count(key string) int {
 }
 
 // ---------------------------------------------------------------------------
-// Binary-backed verifier: runs `bin/noether check` then `bin/noether run` as a
-// subprocess confined to the sandbox directory with a scrubbed environment and a
-// wall-clock timeout. Runtime-only failures (assert, assert_eq) are only visible
+// Sealed binary-backed verifier: runs `bin/noether check` then `bin/noether run` inside the
+// swarm bwrap sandbox with a scrubbed environment and a wall-clock timeout. Runtime-only failures (assert, assert_eq) are only visible
 // through `run`, so it is required for the soundness guard to be meaningful.
 // ---------------------------------------------------------------------------
 
-type binVerifier struct {
-	bin     string
-	timeout time.Duration
+// sealedVerifier runs bin/noether check + run ONLY inside the swarm's bwrap minimal-rootfs sandbox
+// (internal/sandbox == swarm.RunInSandbox; mode linux-bwrap-fs-net-pid+prlimit): the host
+// filesystem, network, /home, /workspace and /etc are invisible, writes land in a private
+// tmpfs, and the only host file exposed is the noether binary at /opt/noether/bin/noether.
+// If that sandbox is unavailable it FAILS CLOSED: it never executes a candidate on the host.
+type sealedVerifier struct {
+	bin       string
+	timeout   time.Duration
+	forceMode sandbox.IsolationMode // tests only; any mode that is not bwrap-fs is refused anyway
 }
 
 type jsonDiag struct {
@@ -135,29 +136,55 @@ func parseJSONResult(out []byte) (jsonResult, bool) {
 	return r, false
 }
 
-func (v binVerifier) exec(file, sub string) (jsonResult, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), v.timeout)
-	defer cancel()
+func (v sealedVerifier) exec(file, sub string) (jsonResult, error) {
+	mode := v.forceMode
+	if mode == "" {
+		mode = sandbox.DetectIsolationMode()
+	}
+	if !mode.IsBwrapFS() {
+		return jsonResult{}, &SealError{Mode: mode}
+	}
+	// Candidate + its (already screened) imports are COPIED into the sandbox workdir through
+	// SandboxSpec.Inputs and referenced by basename; nothing else from the host is visible.
 	dir := filepath.Dir(file)
-	cmd := exec.CommandContext(ctx, v.bin, sub, "--json", filepath.Base(file))
-	cmd.Dir = dir
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "TMPDIR=" + dir, "NOETHER_LEDGER=off", "LANG=C"}
-	cmd.WaitDelay = time.Second
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	runErr := cmd.Run()
-	if ctx.Err() != nil {
+	inputs := []string{file}
+	if ents, err := os.ReadDir(dir); err == nil {
+		for _, e := range ents {
+			if !e.IsDir() && filepath.Ext(e.Name()) == ".noe" && e.Name() != filepath.Base(file) {
+				inputs = append(inputs, filepath.Join(dir, e.Name()))
+			}
+		}
+	}
+	argv := []string{v.bin, sub, "--json"}
+	if sub == "run" {
+		// defence in depth: the interpreter itself also denies host effects (plot_svg, FS imports
+		// outside the file's directory) with E_SANDBOX_DENIED.
+		argv = append(argv, "--sandbox")
+	}
+	argv = append(argv, filepath.Base(file))
+	sr := sandbox.RunInSandbox(sandbox.SandboxSpec{
+		Argv:      argv,
+		Inputs:    inputs,
+		ForceMode: v.forceMode,
+		Timeout:   v.timeout,
+		Env:       []string{"PATH=/opt/noether/bin:/usr/bin:/bin", "HOME=/work", "TMPDIR=/tmp", "LC_ALL=C", "LANG=C", "NOETHER_LEDGER=off"},
+	})
+	if !sr.IsolationMode.IsBwrapFS() {
+		return jsonResult{}, &SealError{Mode: sr.IsolationMode}
+	}
+	if !sr.SandboxCleaned {
+		return jsonResult{}, fmt.Errorf("repair: sealed sandbox directory %s was not cleaned", sr.SandboxDir)
+	}
+	if sr.TimedOut {
 		return jsonResult{Diagnostics: []jsonDiag{{Code: "E_SANDBOX_TIMEOUT", Severity: "error", Message: fmt.Sprintf("noether %s exceeded %s sandbox timeout", sub, v.timeout)}}, Status: "error"}, nil
 	}
-	if r, ok := parseJSONResult(stdout.Bytes()); ok {
+	if r, ok := parseJSONResult([]byte(sr.Stdout)); ok {
 		return r, nil
 	}
-	var ee *exec.ExitError
-	if runErr != nil && !errors.As(runErr, &ee) {
-		return jsonResult{}, fmt.Errorf("repair: cannot execute %s: %w", v.bin, runErr)
+	if sr.Error != "" && sr.ExitCode < 0 {
+		return jsonResult{}, fmt.Errorf("repair: cannot execute %s in the sealed sandbox: %s", v.bin, sr.Error)
 	}
-	msg := strings.TrimSpace(stderr.String())
+	msg := strings.TrimSpace(sr.Stderr)
 	if len(msg) > 300 {
 		msg = msg[:300]
 	}
@@ -176,8 +203,8 @@ func convertDiags(in []jsonDiag) []Diag {
 	return out
 }
 
-func (v binVerifier) Verify(file string) (Outcome, error) {
-	o := Outcome{Engine: "bin/noether check+run"}
+func (v sealedVerifier) Verify(file string) (Outcome, error) {
+	o := Outcome{Engine: "bin/noether check+run (sealed: " + string(v.modeName()) + ")"}
 	chk, err := v.exec(file, "check")
 	if err != nil {
 		return o, err
@@ -199,35 +226,11 @@ func (v binVerifier) Verify(file string) (Outcome, error) {
 	return finishOutcome(o, file), nil
 }
 
-// ---------------------------------------------------------------------------
-// In-process static verifier (fallback when no noether binary is available):
-// same loader + type/dimension checker the CLI uses, but no VC or runtime stage.
-// ---------------------------------------------------------------------------
-
-type staticVerifier struct{}
-
-func (staticVerifier) Verify(file string) (Outcome, error) {
-	o := Outcome{Engine: "in-process static (loader+types; no runtime/VC stage)"}
-	g, lbag := loader.Load(file)
-	if lbag != nil && lbag.HasErrors() {
-		for _, d := range lbag.Items {
-			if d.Severity == "error" || d.Severity == "" {
-				o.Diags = append(o.Diags, Diag{Code: d.Code, Message: d.Message, Hint: d.Hint, Expected: d.Expected, Actual: d.Actual,
-					DimDiff: d.DimDiff, Line: d.Span.Line, Col: d.Span.Col, EndCol: d.Span.EndCol, Stage: stageOf(d.Code)})
-			}
-		}
-		return finishOutcome(o, file), nil
+func (v sealedVerifier) modeName() sandbox.IsolationMode {
+	if v.forceMode != "" {
+		return v.forceMode
 	}
-	_, tbag := types.CheckProgram(g, types.Options{Strict: false})
-	if tbag != nil {
-		for _, d := range tbag.Items {
-			if d.Severity == "error" || d.Severity == "" {
-				o.Diags = append(o.Diags, Diag{Code: d.Code, Message: d.Message, Hint: d.Hint, Expected: d.Expected, Actual: d.Actual,
-					DimDiff: d.DimDiff, Line: d.Span.Line, Col: d.Span.Col, EndCol: d.Span.EndCol, Stage: stageOf(d.Code)})
-			}
-		}
-	}
-	return finishOutcome(o, file), nil
+	return sandbox.DetectIsolationMode()
 }
 
 // finishOutcome sorts diagnostics deterministically and derives the honest status

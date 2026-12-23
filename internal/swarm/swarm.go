@@ -118,6 +118,10 @@ func runOneWorker(wid int, target string) WorkerResult {
 		return WorkerResult{WorkerID: wid, Target: target, Status: kernel.StatusRefuted, Error: err.Error()}
 	}
 
+	// Escape attempts are refused before ANY host-side load (cells.Analyze follows imports).
+	if _, esc := repair.ScreenClosure(target, string(src)); len(esc) > 0 {
+		return WorkerResult{WorkerID: wid, Target: target, Mode: "repair", Status: kernel.StatusRefuted, RefutedCells: len(esc), Error: "sandbox escape attempt refused: " + esc[0].String()}
+	}
 	cm, err := cells.Analyze(iso)
 	if err != nil {
 		return WorkerResult{WorkerID: wid, Target: target, Mode: "cells", Status: kernel.StatusRefuted, Error: err.Error()}

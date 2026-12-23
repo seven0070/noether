@@ -416,7 +416,53 @@ func cmdLevel10Check(args []string) int {
 		fmt.Fprintf(os.Stderr, "[L8 FAIL] soundness guard weakened a false assert!\n")
 		return 1
 	}
-	fmt.Printf("[L8 PASS] Sandbox Auto-Repair fixed Kepler (%s -> %s) + Soundness Guard refused false assert\n", rr.BeforeStatus, rr.AfterStatus)
+	// L8 seal: every candidate program runs inside the swarm's bwrap minimal-rootfs sandbox, repair
+	// fails closed without it, and host-escape fixtures are refused (not "repaired", not called clean).
+	sealMode, serr := repair.SealStatus()
+	if serr != nil {
+		fmt.Fprintf(os.Stderr, "[L8 FAIL] repair cannot run sealed: %v\n", serr)
+		return 1
+	}
+	if !rr.Sealed || rr.SandboxMode != string(sealMode) {
+		fmt.Fprintf(os.Stderr, "[L8 FAIL] Kepler repair was not sealed (sealed=%v mode=%q want %q)\n", rr.Sealed, rr.SandboxMode, sealMode)
+		return 1
+	}
+	if _, ferr := repair.AttemptWith("testdata/fail/01_unit_mismatch_kepler.noe", repair.Options{SandboxMode: swarm.ModeTempdirFallback}); ferr == nil {
+		fmt.Fprintf(os.Stderr, "[L8 FAIL] repair did NOT fail closed when the bwrap filesystem sandbox is unavailable\n")
+		return 1
+	} else if _, ok := ferr.(*repair.SealError); !ok {
+		fmt.Fprintf(os.Stderr, "[L8 FAIL] fail-closed error has the wrong type: %v\n", ferr)
+		return 1
+	}
+	const hostLeak = "/tmp/noether-should-never-exist.svg"
+	leakBefore, leakBeforeErr := os.Stat(hostLeak)
+	leakFixture := filepath.Join(tmpDir, "escape_leak.noe")
+	leakPath := filepath.Join(tmpDir, "host-leak.svg")
+	_ = os.WriteFile(leakFixture, []byte("plot_svg(\""+leakPath+"\", \"<svg/>\")\n"), 0o644)
+	for _, fx := range []string{"testdata/fail/14_sandbox_escape_plot_svg.noe", "testdata/fail/14b_sandbox_escape_import.noe", leakFixture} {
+		er, eerr := repair.Attempt(fx)
+		if eerr != nil || er.Repaired || er.Applied || er.PatchedSource != "" || er.Verdict != repair.VerdictUnrepairable ||
+			er.Refusal != "escape" || er.AfterStatus != kernel.StatusRefuted || len(er.Escape) == 0 {
+			fmt.Fprintf(os.Stderr, "[L8 FAIL] escape fixture %s was not refused as UNREPAIRABLE/REFUTED: %+v err=%v\n", fx, er, eerr)
+			return 1
+		}
+	}
+	if _, serr := os.Stat(leakPath); serr == nil {
+		fmt.Fprintf(os.Stderr, "[L8 FAIL] escape fixture wrote %s on the host\n", leakPath)
+		return 1
+	}
+	if st, e2 := os.Stat(hostLeak); e2 == nil && (leakBeforeErr != nil || !st.ModTime().Equal(leakBefore.ModTime())) {
+		fmt.Fprintf(os.Stderr, "[L8 FAIL] escape fixture created/modified %s on the host\n", hostLeak)
+		return 1
+	}
+	for _, fx := range []string{"testdata/fail/03_silent_float_to_rat.noe", "testdata/fail/13_pde_cfl_violation.noe"} {
+		fr, ferr := repair.Attempt(fx)
+		if ferr != nil || !fr.Repaired || !fr.Sealed || !fr.GuardOK {
+			fmt.Fprintf(os.Stderr, "[L8 FAIL] sealed numeric repair of %s: %+v err=%v\n", fx, fr, ferr)
+			return 1
+		}
+	}
+	fmt.Printf("[L8 PASS] Sealed Auto-Repair (mode=%s, fail-closed) fixed Kepler (%s -> %s), Float->Rat/Interval and FTCS CFL; refused 3 escape fixtures (UNREPAIRABLE/REFUTED, no host file); Soundness Guard refused false assert\n", sealMode, rr.BeforeStatus, rr.AfterStatus)
 
 	// L9: Honest Effect Boundaries (pure theorems + io script)
 	effRep, err := effects.Audit("bootstrap/noether_selfcheck.noe")

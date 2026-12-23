@@ -240,6 +240,12 @@ func TestVMDiffParity(t *testing.T) {
 		}
 		for _, f := range files {
 			f := f
+			// Sandbox-escape fixtures are NEVER executed on the host by the diff harness (plot_svg
+			// really writes /tmp/noether-should-never-exist.svg); soundness_test.go checks them
+			// through the sandboxed verify-ai path (E_SANDBOX_DENIED) instead.
+			if strings.HasPrefix(filepath.Base(f), "14_sandbox_escape_") || strings.HasPrefix(filepath.Base(f), "14b_sandbox_escape_") {
+				continue
+			}
 			t.Run(filepath.Base(f), func(t *testing.T) {
 				runDiffPair(t, bin, root, certDir, f, false)
 			})

@@ -916,8 +916,14 @@ func genCandidates(lines []string, d Diag, ctx *fileCtx) ([]cand, string) {
 		cs = genIdent(lines, d, ctx)
 	case strings.HasPrefix(d.Code, "E_PARSE"):
 		cs = genParse(lines, d)
+	case d.Code == "E_TYPE_MISMATCH" && d.Expected == "Rat" && d.Actual == "Float":
+		cs = genFloatToRat(lines, d)
 	case d.Code == "E_TYPE_MISMATCH":
 		cs = genNarrow(lines, d)
+	case d.Code == "E_PROMO_UNCERTIFIED":
+		cs = genPromoInterval(lines, d)
+	case d.Code == "E_CFL_VIOLATION":
+		cs = genCFL(lines, d)
 	case d.Code == "E_VC_REFUTED" && strings.Contains(d.Message, "division by zero"):
 		return nil, "division by zero has no semantics-preserving automatic repair (the divisor is a program decision)"
 	default:

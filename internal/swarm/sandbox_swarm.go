@@ -214,7 +214,11 @@ func runTarget(wid int, target string, o Options) TargetResult {
 		return tr
 	}
 	rr, err := repair.Attempt(target)
-	if err != nil || !rr.Repaired || rr.PatchedSource == "" {
+	if err != nil {
+		tr.Error = "auto-repair did not run: " + err.Error() // incl. *repair.SealError (fail closed)
+		return tr
+	}
+	if !rr.Repaired || rr.PatchedSource == "" {
 		return tr
 	}
 	t2 := sandboxCheck(wid, target, []byte(rr.PatchedSource), o)

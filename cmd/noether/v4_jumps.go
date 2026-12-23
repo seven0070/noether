@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -12,9 +13,9 @@ import (
 	"noether/internal/cells"
 	"noether/internal/codegen"
 	"noether/internal/diag"
+	"noether/internal/envelope"
 	"noether/internal/kernel"
 	"noether/internal/ledger"
-	"noether/internal/envelope"
 	"noether/internal/pkgcert"
 	"noether/internal/repair"
 )
@@ -244,23 +245,49 @@ func cmdRepair(args []string) int {
 	t0 := time.Now()
 	res, err := repair.Attempt(file)
 	if err != nil {
+		var se *repair.SealError
+		if errors.As(err, &se) {
+			// Fail closed: never run the candidate on the host. Nothing was executed.
+			fmt.Fprintf(os.Stderr, "REPAIR CANNOT RUN SEALED %s: %v\n", file, err)
+			return 3
+		}
 		fmt.Fprintf(os.Stderr, "repair error: %v\n", err)
+		return 1
+	}
+	switch res.Refusal {
+	case "escape":
+		recordLedgerMove("repair", file, "REFUTED", t0, "", repair.EscapeCode, strings.Join(res.Escape, "; "))
+		fmt.Printf("SANDBOX REFUSED %s: ESCAPE ATTEMPT - UNREPAIRABLE (status=%s); nothing was executed\n", file, res.AfterStatus)
+		for _, d := range res.Escape {
+			fmt.Printf("  -> %s\n", d)
+		}
+		fmt.Printf("  repair never deletes or rewrites an escape attempt to make it pass\n")
+		return 1
+	case "not-source":
+		recordLedgerMove("repair", file, "UNKNOWN", t0, "", "E_REPAIR_NOT_SOURCE", "certificate artifact")
+		fmt.Printf("SANDBOX REFUSED %s: not Noether source - UNREPAIRABLE (status=%s)\n", file, res.AfterStatus)
+		for _, r := range res.Refusals {
+			fmt.Printf("  -> %s\n", r)
+		}
 		return 1
 	}
 	if res.BeforeRefuted == 0 {
 		recordLedgerMove("repair", file, string(res.BeforeStatus), t0, "", "", "")
-		fmt.Printf("SANDBOX CLEAN %s: 0 refuted cells (status=%s)\n", file, res.BeforeStatus)
+		fmt.Printf("SANDBOX CLEAN %s: 0 refuted cells (status=%s, sealed=%s)\n", file, res.BeforeStatus, res.SandboxMode)
 		return 0
 	}
 	if !res.Repaired {
 		recordLedgerMove("repair", file, "REFUTED", t0, "", "E_REPAIR_UNRESOLVED", strings.Join(res.Diagnostics, "; "))
-		fmt.Printf("SANDBOX DIAGNOSIS %s: %d cells REFUTED (no auto-patch verified)\n", file, res.BeforeRefuted)
+		fmt.Printf("SANDBOX DIAGNOSIS %s: %d cells REFUTED (no auto-patch verified; sealed=%s)\n", file, res.BeforeRefuted, res.SandboxMode)
 		for _, d := range res.Diagnostics {
 			fmt.Printf("  -> %s\n", d)
 		}
+		for _, r := range res.Refusals {
+			fmt.Printf("  x %s\n", r)
+		}
 		return 1
 	}
-	fmt.Printf("SANDBOX VERIFIED REPAIR %s (%s -> %s, 0 refuted cells)\n", file, res.BeforeStatus, res.AfterStatus)
+	fmt.Printf("SANDBOX VERIFIED REPAIR %s (%s -> %s, 0 refuted cells, re-verified sealed in %s)\n", file, res.BeforeStatus, res.AfterStatus, res.SandboxMode)
 	fmt.Printf("  strategy: %s\n", res.Strategy)
 	fmt.Printf("  - L%d: %s\n", res.Line, res.OldLine)
 	fmt.Printf("  + L%d: %s\n", res.Line, res.NewLine)

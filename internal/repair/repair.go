@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"noether/internal/kernel"
+	"noether/internal/sandbox"
 )
 
 // Verdict values reported in Result.Verdict.
@@ -41,7 +42,10 @@ type Options struct {
 	Apply      bool          // write the verified patch to the original file
 	NoetherBin string        // path to bin/noether; auto-located when empty
 	Timeout    time.Duration // per sandbox verification command (default 30s)
-	Verifier   Verifier      // override (tests); default binary-backed, else in-process static
+	Verifier   Verifier      // override (tests only); default: bin/noether inside the sealed bwrap sandbox
+	// SandboxMode forces the sandbox isolation mode (tests). Any mode other than the bwrap
+	// minimal-rootfs modes makes repair fail closed with *SealError.
+	SandboxMode sandbox.IsolationMode
 }
 
 // Patch is one verified, accepted edit.
@@ -88,8 +92,16 @@ type Result struct {
 	Rounds    []Round  `json:"rounds,omitempty"`
 	Refusals  []string `json:"refusals,omitempty"`  // diagnostics deliberately NOT repaired, with reason
 	Remaining []string `json:"remaining,omitempty"` // errors still present when the loop stopped
-	Applied   bool     `json:"applied"`
-	GuardOK   bool     `json:"soundness_guard_ok"` // protected theorem/assert/clause text is byte-for-byte (whitespace-normalized) unchanged
+	// Refusal classifies a deliberate refusal that is not an ordinary "no verified patch":
+	// "escape" (host-escape attempt, REFUTED) or "not-source" (a certificate/evidence artifact).
+	Refusal string   `json:"refusal,omitempty"`
+	Escape  []string `json:"escape_attempts,omitempty"`
+	// Sealed is true when every program execution of this attempt ran inside the bwrap
+	// minimal-rootfs sandbox; SandboxMode names the exact isolation mode.
+	Sealed      bool   `json:"sealed"`
+	SandboxMode string `json:"sandbox_mode,omitempty"`
+	Applied     bool   `json:"applied"`
+	GuardOK     bool   `json:"soundness_guard_ok"` // protected theorem/assert/clause text is byte-for-byte (whitespace-normalized) unchanged
 }
 
 // Attempt runs the repair engine with default options (dry run: never writes the file).
@@ -100,29 +112,64 @@ func sha(s string) string {
 	return hex.EncodeToString(h[:])
 }
 
-// copySiblings copies sibling .noe files so relative imports resolve inside the sandbox.
-func copySiblings(srcFile, dstDir string) {
-	ents, err := os.ReadDir(filepath.Dir(srcFile))
-	if err != nil {
-		return
-	}
+// copySiblings copies exactly the imported sibling .noe files (the screened import closure) so
+// relative imports resolve inside the sandbox; unrelated files in the directory are NOT copied.
+func copySiblings(srcFile, dstDir string, names []string) {
 	n, total := 0, int64(0)
-	for _, e := range ents {
-		if e.IsDir() || filepath.Ext(e.Name()) != ".noe" || e.Name() == filepath.Base(srcFile) {
+	for _, name := range names {
+		src := filepath.Join(filepath.Dir(srcFile), name)
+		info, err := os.Lstat(src)
+		if err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 || total+info.Size() > 4<<20 || n >= 64 {
 			continue
 		}
-		info, err := e.Info()
-		if err != nil || info.Size() > 1<<20 || total+info.Size() > 4<<20 || n >= 64 {
-			continue
-		}
-		b, err := os.ReadFile(filepath.Join(filepath.Dir(srcFile), e.Name()))
+		b, err := os.ReadFile(src)
 		if err != nil {
 			continue
 		}
-		if os.WriteFile(filepath.Join(dstDir, e.Name()), b, 0o600) == nil {
+		if os.WriteFile(filepath.Join(dstDir, name), b, 0o600) == nil {
 			n++
 			total += info.Size()
 		}
+	}
+}
+
+// isCertArtifact reports whether the file is a certificate/evidence JSON, not source.
+func isCertArtifact(file, src string) bool {
+	if strings.EqualFold(filepath.Ext(file), ".json") {
+		return true
+	}
+	t := strings.TrimSpace(src)
+	return strings.HasPrefix(t, "{") && strings.Contains(t, "\"schema\"") && strings.Contains(t, "cert/")
+}
+
+// escapeResult builds the refusal for a program that tries to escape the sandbox. It is
+// UNREPAIRABLE and REFUTED: repair never deletes the offending call or rewrites the path.
+func escapeResult(file string, findings []EscapeFinding) Result {
+	var msgs []string
+	for _, f := range findings {
+		msgs = append(msgs, f.String())
+	}
+	return escapeResultMsgs(file, msgs)
+}
+
+func escapeDiags(o Outcome) []string {
+	var out []string
+	for _, d := range o.Diags {
+		if d.Code == EscapeCode {
+			out = append(out, d.String())
+		}
+	}
+	return out
+}
+
+func escapeResultMsgs(file string, msgs []string) Result {
+	return Result{
+		File: file, BeforeStatus: kernel.StatusRefuted, AfterStatus: kernel.StatusRefuted,
+		BeforeRefuted: len(msgs), AfterRefuted: len(msgs),
+		Verdict: VerdictUnrepairable, GuardOK: true, Refusal: "escape",
+		Diagnostics: msgs, Escape: msgs,
+		Refusals: []string{"REFUSED — sandbox escape attempt: the program tries to reach the host (filesystem write / import outside its directory). " +
+			"It is REFUTED and UNREPAIRABLE: repair never deletes the offending call or rewrites its path, and nothing was executed."},
 	}
 }
 
@@ -137,6 +184,15 @@ type attemptState struct {
 func (s *attemptState) verify(src string) (Outcome, error) {
 	key := sha(src)
 	if o, ok := s.cache[key]; ok {
+		return o, nil
+	}
+	if fs := ScreenEscape(filepath.Base(s.file), src); len(fs) > 0 {
+		// A candidate (or the original) that reaches for the host is never executed.
+		o := Outcome{Engine: "escape screen", Status: kernel.StatusRefuted}
+		for _, f := range fs {
+			o.Diags = append(o.Diags, Diag{Code: EscapeCode, Message: f.Message, Line: f.Line, Col: 1, Stage: 2})
+		}
+		s.cache[key] = o
 		return o, nil
 	}
 	if err := os.WriteFile(s.file, []byte(src), 0o600); err != nil {
@@ -187,13 +243,33 @@ func AttemptWith(file string, opts Options) (Result, error) {
 	if opts.Timeout <= 0 {
 		opts.Timeout = 30 * time.Second
 	}
+	// ---- static refusals: nothing is executed or host-loaded for these ----
+	if isCertArtifact(file, orig) {
+		return Result{File: file, BeforeStatus: kernel.StatusUnknown, AfterStatus: kernel.StatusUnknown, Verdict: VerdictUnrepairable, GuardOK: true,
+			Refusal: "not-source",
+			Refusals: []string{"REFUSED — " + filepath.Base(file) + " is a certificate/evidence artifact, not Noether source: repair only edits .noe programs. " +
+				"Certificates are never edited or regenerated by repair; check them with bin/noether-verify (a tampered or forged certificate stays REFUTED)."}}, nil
+	}
+	siblings, findings := importClosure(file, orig)
+	if len(findings) > 0 {
+		return escapeResult(file, findings), nil
+	}
+
+	// ---- seal: candidates run ONLY in the bwrap minimal-rootfs sandbox, or not at all ----
+	mode := opts.SandboxMode
+	if mode == "" {
+		mode = sandbox.DetectIsolationMode()
+	}
 	ver := opts.Verifier
 	if ver == nil {
-		if bin := locateNoether(opts.NoetherBin, file); bin != "" {
-			ver = binVerifier{bin: bin, timeout: opts.Timeout}
-		} else {
-			ver = staticVerifier{}
+		if !mode.IsBwrapFS() {
+			return Result{}, &SealError{Mode: mode}
 		}
+		bin := locateNoether(opts.NoetherBin, file)
+		if bin == "" {
+			return Result{}, &SealError{Mode: mode, Detail: "cannot locate bin/noether to execute inside the sealed sandbox"}
+		}
+		ver = sealedVerifier{bin: bin, timeout: opts.Timeout, forceMode: opts.SandboxMode}
 	}
 
 	tmpDir, err := os.MkdirTemp("", "noether-repair-*")
@@ -201,14 +277,20 @@ func AttemptWith(file string, opts Options) (Result, error) {
 		return Result{}, err
 	}
 	defer os.RemoveAll(tmpDir)
-	copySiblings(file, tmpDir)
+	copySiblings(file, tmpDir, siblings)
 	st := &attemptState{ver: ver, dir: tmpDir, file: filepath.Join(tmpDir, filepath.Base(file)), cache: map[string]Outcome{}}
 
 	before, err := st.verify(orig)
 	if err != nil {
 		return Result{}, err
 	}
+	if esc := escapeDiags(before); len(esc) > 0 {
+		return escapeResultMsgs(file, esc), nil
+	}
+	_, isSealed := ver.(sealedVerifier)
 	res := Result{
+		Sealed:        isSealed,
+		SandboxMode:   string(mode),
 		File:          file,
 		BeforeStatus:  before.Status,
 		AfterStatus:   before.Status,
@@ -274,6 +356,10 @@ func AttemptWith(file string, opts Options) (Result, error) {
 				if err != nil {
 					return res, err
 				}
+				if len(escapeDiags(out)) > 0 {
+					rd.RolledBack = append(rd.RolledBack, c.strategy+": candidate reaches for the host (sandbox escape) — never accepted")
+					continue
+				}
 				if good, reason := acceptCandidate(curOut, out, tgt); !good {
 					rd.RolledBack = append(rd.RolledBack, c.strategy+": "+reason)
 					continue
@@ -331,7 +417,7 @@ func AttemptWith(file string, opts Options) (Result, error) {
 		fdir, err := os.MkdirTemp("", "noether-repair-final-*")
 		if err == nil {
 			defer os.RemoveAll(fdir)
-			copySiblings(file, fdir)
+			copySiblings(file, fdir, siblings)
 			fs := &attemptState{ver: ver, dir: fdir, file: filepath.Join(fdir, filepath.Base(file)), cache: map[string]Outcome{}}
 			fo, err := fs.verify(cur)
 			if err == nil && len(fo.Diags) == 0 {

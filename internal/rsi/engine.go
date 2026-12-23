@@ -99,11 +99,17 @@ func fileSHA(p string) (string, error) {
 	return hex.EncodeToString(h[:]), nil
 }
 
-// DefaultProposer uses the Level-8 repair engine (each attempt already runs in its own temp sandbox).
+// DefaultProposer uses the Level-8 repair engine. Every candidate it executes runs inside the
+// sealed bwrap sandbox (repair fails closed with *repair.SealError otherwise), so RSI inherits the seal.
 func DefaultProposer(_ int, failing []swarm.TargetResult, _ []string) ([]Patch, error) {
 	var out []Patch
 	for _, f := range failing {
 		rr, err := repair.Attempt(f.Target)
+		var se *repair.SealError
+		if errors.As(err, &se) {
+			// Fail closed and say so: RSI inherits repair's seal; with no bwrap sandbox it proposes nothing.
+			return nil, err
+		}
 		if err != nil || !rr.Repaired || rr.PatchedSource == "" {
 			continue
 		}
