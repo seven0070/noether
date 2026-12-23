@@ -17,6 +17,7 @@ You check primary sources for mathematical values claimed in this repository. A 
 - Ordinary 3-color `x + 2y = z` is published as 43. The distinct-variable value checked in this repository is 58. These are different problems.
 - Sario's table lists ordinary `2x + y = 7z`. Swapping `x` and `y` gives ordinary `x + 2y = 7z`.
 - A value of 80 for `3x + 2y = 8z` is not a value for `x + 2y = 8z`.
+- A local certified ordinary value 422 for 3-color `x + 2y = 8z` is a computation in this repository. It is not a published table entry unless a primary source states it.
 - Towell's 2-color distinct results are not 3-color distinct results.
 - Chang, De Loera, and Wesley, Lemmas 3.1 and 3.4, prove ordinary non-regularity. A coloring that avoids every monochromatic solution also avoids every pairwise-distinct solution. That application is not a newly proved lemma.
 

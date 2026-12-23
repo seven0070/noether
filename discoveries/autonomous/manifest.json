@@ -148,5 +148,25 @@
     "path": "discoveries/autonomous/proofs/family-3color-x-2y-8z_n786.drat",
     "sha256": "c994ebb135c8487aea2f7b84e2ceaa0d8b5713ccc212738b33bc85667ccaaa95",
     "bytes": 1451022
+  },
+  {
+    "path": "discoveries/autonomous/proofs/ordinary-3color-x-2y-8z_n421.cnf",
+    "sha256": "4c2b7fd11773f9e92e52e46296e087a0cbdadd5f58838ffbc1fd529d88c98f4a",
+    "bytes": 1155940
+  },
+  {
+    "path": "discoveries/autonomous/proofs/ordinary-3color-x-2y-8z_n421.model.json",
+    "sha256": "054b956fbc6d0bcf08fba4023ee1172b90d19adf923dd9af2c717a3e422147eb",
+    "bytes": 13492
+  },
+  {
+    "path": "discoveries/autonomous/proofs/ordinary-3color-x-2y-8z_n422.cnf",
+    "sha256": "0d18c63fc349e91db95e5222c5b7d186a0e2e5ddde091f1cbf75423d1e1c9b4b",
+    "bytes": 1164642
+  },
+  {
+    "path": "discoveries/autonomous/proofs/ordinary-3color-x-2y-8z_n422.drat",
+    "sha256": "6a57725f4046c43c2f9148abe76569c4043a272d808fb3ebcdab9c2a2691b2a4",
+    "bytes": 40745
   }
 ]

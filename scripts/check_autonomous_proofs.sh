@@ -27,11 +27,11 @@ print(f"manifest ok: {len(manifest)} files")
 PY
 
 check_sat() {
-  local id="$1" n="$2" colors="$3" a="$4" b="$5" c="$6"
+  local id="$1" n="$2" colors="$3" a="$4" b="$5" c="$6" distinct="${7:-true}"
   local cnf="$PROOF_DIR/${id}_n${n}.cnf"
   local model="$PROOF_DIR/${id}_n${n}.model.json"
   "$VERIFY_BIN" --dimacs "$cnf" --model "$model" >/dev/null
-  "$WITNESS" --n="$n" --colors="$colors" --a="$a" --b="$b" --c="$c" --d=0 --distinct=true --model="$model" >/dev/null
+  "$WITNESS" --n="$n" --colors="$colors" --a="$a" --b="$b" --c="$c" --d=0 --distinct="$distinct" --model="$model" >/dev/null
 }
 
 check_unsat() {
@@ -61,6 +61,9 @@ check_unsat family-3color-x-2y-7z 183
 check_sat family-3color-x-2y-4z 800 3 1 2 4
 check_sat family-3color-x-2y-8z 785 3 1 2 8
 check_unsat family-3color-x-2y-8z 786
+# Ordinary 3-color x+2y=8z. Variables need not be distinct.
+check_sat ordinary-3color-x-2y-8z 421 3 1 2 8 false
+check_unsat ordinary-3color-x-2y-8z 422
 for k in 4 12 20 28 32 36; do
   go run ./scripts/valuation_coloring --colors=3 --a=1 --b=2 --c="$k" --prime=2 --n=4000 >/dev/null
 done

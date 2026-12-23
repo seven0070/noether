@@ -1,0 +1,19 @@
+{
+  "date": "2026-12-23",
+  "equation": "x + 2y = 8z",
+  "colors": 3,
+  "definition": "ordinary; variables need not be distinct",
+  "threshold": 422,
+  "sat_n": 421,
+  "unsat_n": 422,
+  "repeat_match": true,
+  "literature_status": "local-certified-computation",
+  "novelty_claim": false,
+  "checks": [
+    "bin/noether-verify accepted the SAT model at n=421 and the DRAT proof at n=422",
+    "scripts/rado_witness --distinct=false found 0 monochromatic solutions on the n=421 coloring",
+    "drat-trim printed s VERIFIED",
+    "cake_lpr printed s VERIFIED UNSAT",
+    "a second export and solve reproduced the same CNF files, model, and DRAT proof"
+  ]
+}
