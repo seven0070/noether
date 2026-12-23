@@ -65,6 +65,8 @@ func main() {
 		os.Exit(cmdSolveDIMACS(args))
 	case "discover":
 		os.Exit(cmdDiscover(args))
+	case "oracle":
+		os.Exit(cmdOracle(args))
 	case "help", "-h", "--help":
 		usage()
 		os.Exit(0)
@@ -76,7 +78,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: noether <run|check|prove|verify-cert|test|repl|ast|fmt|doc|bench|verify-ai|export-cnf|solve-dimacs|discover> [flags] [path]")
+	fmt.Fprintln(os.Stderr, "usage: noether <run|check|prove|verify-cert|test|repl|ast|fmt|doc|bench|verify-ai|export-cnf|solve-dimacs|discover|oracle> [flags] [path]")
 	fmt.Fprintln(os.Stderr, "commands:")
 	fmt.Fprintln(os.Stderr, "  run          [--engine=vm|tree] [--cert=path] [--strict] [--runtime-contracts] [--json] <file.noe>")
 	fmt.Fprintln(os.Stderr, "  check        [--strict] [--runtime-contracts] [--json] <file.noe>")
@@ -92,6 +94,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  export-cnf   --kind=<php|schur|rado|vdw|vdw_asym|ramsey> [params...] --out=<path.cnf>")
 	fmt.Fprintln(os.Stderr, "  solve-dimacs [--mode=v2|v3|cnc] [--workers=N] [--depth=D] [--restart=glucose|luby] [--drat=<p>] [--model=<p>] [--json] [--max-conflicts=N] [--timeout=S] <file.cnf>")
 	fmt.Fprintln(os.Stderr, "  discover     --track=<a|b|c|all> --out-dir=<dir> [--mode=v3|cnc] [--workers=N] [--wlog-first-zero] [--raw]")
+	fmt.Fprintln(os.Stderr, "  oracle       <list|solve|export-lean> [flags]  (untrusted external solvers + TCB verification + Lean 4 export)")
 }
 
 func cmdRun(args []string) int {
