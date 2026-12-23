@@ -5,6 +5,7 @@ import (
 	"sort"
 
 	"noether/internal/ast"
+	"noether/internal/eval"
 	"noether/internal/kernel"
 	"noether/internal/ledger"
 	"noether/internal/loader"
@@ -32,9 +33,15 @@ type AuditReport struct {
 	Items        []FnEffect    `json:"items"`
 }
 
-var ioBuiltins = map[string]bool{
-	"println": true, "print": true, "read_file": true, "write_file": true,
-	"env": true, "now": true, "http_get": true, "exec": true,
+// stdoutBuiltins write to the process's stdout (an io effect, but not a host-state write).
+var stdoutBuiltins = map[string]bool{"println": true, "print": true}
+
+// isIOBuiltin: a builtin has an io effect if it writes stdout or is declared in the evaluator's
+// host-effect table (internal/eval/host_effects.go), the same table the runtime sandbox denial and
+// the repair escape screen derive from. There is no separate list here to drift: the old hardcoded
+// names (read_file, write_file, env, now, http_get, exec) were never registered builtins.
+func isIOBuiltin(name string) bool {
+	return stdoutBuiltins[name] || eval.IsHostEffectBuiltin(name)
 }
 
 var aiBuiltins = map[string]bool{
@@ -163,7 +170,7 @@ func scanExpr(e ast.Expr, eff map[string]bool) {
 		scanExpr(x.Right, eff)
 	case *ast.CallExpr:
 		if id, ok := x.Callee.(*ast.IdentExpr); ok {
-			if ioBuiltins[id.Name] {
+			if isIOBuiltin(id.Name) {
 				eff["io"] = true
 			}
 			if aiBuiltins[id.Name] {

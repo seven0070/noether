@@ -30,25 +30,31 @@ import (
 )
 
 type ref80 struct {
-	Pi     string            `json:"pi"`
-	E      string            `json:"e"`
-	Tan1   string            `json:"tan1"`
-	Atan   map[string]string `json:"atan"`
-	Tanh   map[string]string `json:"tanh"`
-	Sinh   map[string]string `json:"sinh"`
-	Cosh   map[string]string `json:"cosh"`
-	Asin   map[string]string `json:"asin"`
-	Acos   map[string]string `json:"acos"`
-	Ln     map[string]string `json:"ln"`
-	Log2   map[string]string `json:"log2"`
-	Log10  map[string]string `json:"log10"`
-	Atan2  map[string]string `json:"atan2"`
-	CSqrt  map[string][]string `json:"csqrt"`
+	Pi    string              `json:"pi"`
+	E     string              `json:"e"`
+	Tan1  string              `json:"tan1"`
+	Atan  map[string]string   `json:"atan"`
+	Tanh  map[string]string   `json:"tanh"`
+	Sinh  map[string]string   `json:"sinh"`
+	Cosh  map[string]string   `json:"cosh"`
+	Asin  map[string]string   `json:"asin"`
+	Acos  map[string]string   `json:"acos"`
+	Ln    map[string]string   `json:"ln"`
+	Log2  map[string]string   `json:"log2"`
+	Log10 map[string]string   `json:"log10"`
+	Atan2 map[string]string   `json:"atan2"`
+	CSqrt map[string][]string `json:"csqrt"`
 }
 
 func loadRef80(t *testing.T) ref80 {
 	t.Helper()
-	b, err := os.ReadFile("/tmp/noether_qa2_sci/ref_80digit.json")
+	// Prefer the copy kept in the repo. /tmp can be cleared between runs.
+	path := filepath.Join("..", "testdata", "ref", "ref_80digit.json")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		path = "/tmp/noether_qa2_sci/ref_80digit.json"
+		b, err = os.ReadFile(path)
+	}
 	if err != nil {
 		t.Fatalf("read ref_80digit.json: %v", err)
 	}
@@ -549,13 +555,13 @@ func TestRedTeamV2SciTensorEinsumFFT(t *testing.T) {
 			spec string
 			ops  []*tensor.Tensor
 		}{
-			{"ij,jk->ik", []*tensor.Tensor{a, a}},        // size mismatch on j (3 vs 2)
-			{"ij->ik", []*tensor.Tensor{a}},              // missing output label k
-			{"ij->ii", []*tensor.Tensor{a}},              // repeated output label
-			{"i1->i", []*tensor.Tensor{a}},               // non-letter label
-			{"ij->j->i", []*tensor.Tensor{a}},            // multiple arrows
-			{"ij,jk->ik", []*tensor.Tensor{a}},           // wrong operand count
-			{"ijk->i", []*tensor.Tensor{a}},              // rank mismatch
+			{"ij,jk->ik", []*tensor.Tensor{a, a}}, // size mismatch on j (3 vs 2)
+			{"ij->ik", []*tensor.Tensor{a}},       // missing output label k
+			{"ij->ii", []*tensor.Tensor{a}},       // repeated output label
+			{"i1->i", []*tensor.Tensor{a}},        // non-letter label
+			{"ij->j->i", []*tensor.Tensor{a}},     // multiple arrows
+			{"ij,jk->ik", []*tensor.Tensor{a}},    // wrong operand count
+			{"ijk->i", []*tensor.Tensor{a}},       // rank mismatch
 		}
 		for _, bs := range badSpecs {
 			if _, err := tensor.Einsum(bs.spec, bs.ops...); err == nil {

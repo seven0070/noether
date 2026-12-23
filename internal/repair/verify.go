@@ -99,6 +99,7 @@ type sealedVerifier struct {
 	bin       string
 	timeout   time.Duration
 	forceMode sandbox.IsolationMode // tests only; any mode that is not bwrap-fs is refused anyway
+	policy    sandbox.Policy        // strict sandbox policy, enforced again by sandbox.RunInSandbox
 }
 
 type jsonDiag struct {
@@ -136,25 +137,65 @@ func parseJSONResult(out []byte) (jsonResult, bool) {
 	return r, false
 }
 
-func (v sealedVerifier) exec(file, sub string) (jsonResult, error) {
+// sealedRun executes argv (argv[1:] refer to files by basename) inside the strict bwrap sandbox
+// with the candidate's import closure copied in. It enforces the strict sandbox policy and fails
+// closed (*SealError) when the sealed sandbox is unavailable or refuses by policy.
+func (v sealedVerifier) sealedRun(file string, argv []string) (sandbox.SandboxResult, error) {
 	mode := v.forceMode
 	if mode == "" {
 		mode = sandbox.DetectIsolationMode()
 	}
 	if !mode.IsBwrapFS() {
-		return jsonResult{}, &SealError{Mode: mode}
+		return sandbox.SandboxResult{}, &SealError{Mode: mode}
 	}
-	// Candidate + its (already screened) imports are COPIED into the sandbox workdir through
-	// SandboxSpec.Inputs and referenced by basename; nothing else from the host is visible.
-	dir := filepath.Dir(file)
-	inputs := []string{file}
-	if ents, err := os.ReadDir(dir); err == nil {
-		for _, e := range ents {
-			if !e.IsDir() && filepath.Ext(e.Name()) == ".noe" && e.Name() != filepath.Base(file) {
-				inputs = append(inputs, filepath.Join(dir, e.Name()))
-			}
-		}
+	// Candidate + its (already screened) import closure are COPIED into the sandbox workdir through
+	// SandboxSpec.InputTree with their directory layout preserved (sub-directory imports resolve
+	// as on the host); nothing else from the host is visible.
+	tree, terr := collectTree(filepath.Dir(file))
+	if terr != nil {
+		return sandbox.SandboxResult{}, terr
 	}
+	pol := v.policy
+	if pol.Validate() != nil || !pol.Enabled { // a zero-value policy is NOT "no policy": fall back to strict
+		pol = sandbox.StrictPolicy()
+	}
+	sr := sandbox.RunInSandbox(sandbox.SandboxSpec{
+		Argv:      argv,
+		InputTree: tree,
+		ForceMode: v.forceMode,
+		Timeout:   v.timeout,
+		Policy:    &pol,
+		Env:       []string{"PATH=/opt/noether/bin:/usr/bin:/bin", "HOME=/work", "TMPDIR=/tmp", "LC_ALL=C", "LANG=C", "NOETHER_LEDGER=off"},
+	})
+	if sr.PolicyDenied {
+		return sr, &SealError{Mode: sr.IsolationMode, Detail: sr.Error}
+	}
+	if !sr.IsolationMode.IsBwrapFS() {
+		return sr, &SealError{Mode: sr.IsolationMode}
+	}
+	if !sr.SandboxCleaned {
+		return sr, fmt.Errorf("repair: sealed sandbox directory %s was not cleaned", sr.SandboxDir)
+	}
+	return sr, nil
+}
+
+// RunOutput runs the program (noether run --sandbox) in the sealed sandbox and returns what it
+// printed. Used to MEASURE suggestion metrics; it never runs anything on the host.
+func (v sealedVerifier) RunOutput(file string) (string, error) {
+	sr, err := v.sealedRun(file, []string{v.bin, "run", "--sandbox", filepath.Base(file)})
+	if err != nil {
+		return "", err
+	}
+	if sr.TimedOut {
+		return "", fmt.Errorf("measurement run exceeded %s sandbox timeout", v.timeout)
+	}
+	if sr.ExitCode != 0 {
+		return sr.Stdout, fmt.Errorf("measurement run failed (exit %d): %s", sr.ExitCode, strings.TrimSpace(sr.Stderr))
+	}
+	return sr.Stdout, nil
+}
+
+func (v sealedVerifier) exec(file, sub string) (jsonResult, error) {
 	argv := []string{v.bin, sub, "--json"}
 	if sub == "run" {
 		// defence in depth: the interpreter itself also denies host effects (plot_svg, FS imports
@@ -162,18 +203,9 @@ func (v sealedVerifier) exec(file, sub string) (jsonResult, error) {
 		argv = append(argv, "--sandbox")
 	}
 	argv = append(argv, filepath.Base(file))
-	sr := sandbox.RunInSandbox(sandbox.SandboxSpec{
-		Argv:      argv,
-		Inputs:    inputs,
-		ForceMode: v.forceMode,
-		Timeout:   v.timeout,
-		Env:       []string{"PATH=/opt/noether/bin:/usr/bin:/bin", "HOME=/work", "TMPDIR=/tmp", "LC_ALL=C", "LANG=C", "NOETHER_LEDGER=off"},
-	})
-	if !sr.IsolationMode.IsBwrapFS() {
-		return jsonResult{}, &SealError{Mode: sr.IsolationMode}
-	}
-	if !sr.SandboxCleaned {
-		return jsonResult{}, fmt.Errorf("repair: sealed sandbox directory %s was not cleaned", sr.SandboxDir)
+	sr, err := v.sealedRun(file, argv)
+	if err != nil {
+		return jsonResult{}, err
 	}
 	if sr.TimedOut {
 		return jsonResult{Diagnostics: []jsonDiag{{Code: "E_SANDBOX_TIMEOUT", Severity: "error", Message: fmt.Sprintf("noether %s exceeded %s sandbox timeout", sub, v.timeout)}}, Status: "error"}, nil
@@ -306,4 +338,29 @@ func locateNoether(explicit, target string) string {
 		}
 	}
 	return ""
+}
+
+// collectTree lists the regular .noe files below dir (the private repair temp directory, which
+// only ever holds the screened closure) as sandbox tree inputs with slash-separated relative
+// paths. Symlinks are never followed; they cannot exist there, and are rejected if they do.
+func collectTree(dir string) ([]sandbox.TreeInput, error) {
+	var out []sandbox.TreeInput
+	err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("repair: refusing symlink %s in the sealed sandbox input tree", p)
+		}
+		if d.IsDir() || filepath.Ext(d.Name()) != ".noe" {
+			return nil
+		}
+		rel, rerr := filepath.Rel(dir, p)
+		if rerr != nil {
+			return rerr
+		}
+		out = append(out, sandbox.TreeInput{Host: p, Rel: filepath.ToSlash(rel)})
+		return nil
+	})
+	return out, err
 }

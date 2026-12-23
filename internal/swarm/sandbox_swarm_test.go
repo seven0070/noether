@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"noether/internal/sandbox"
 )
 
 func tmpSet(t *testing.T) map[string]bool {
@@ -34,15 +36,29 @@ func assertNoLeaks(t *testing.T, before map[string]bool) {
 	}
 }
 
-func requireNamespaces(t *testing.T) {
+// requireNamespaces reports whether this host can run the strict sandbox policy (bwrap with minimal
+// rootfs + net + pid isolation). On a weaker host the real-run tests do NOT fall back to the weaker
+// mode: they fail (default) or, with NOETHER_ALLOW_WEAK_SANDBOX set, assert that the swarm refuses.
+func requireNamespaces(t *testing.T) bool {
 	t.Helper()
-	if DetectIsolationMode() != ModeBwrapFSNetPidPrlimit && os.Getenv("NOETHER_ALLOW_WEAK_SANDBOX") == "" {
+	if DetectIsolationMode().IsBwrapFS() {
+		return true
+	}
+	if os.Getenv("NOETHER_ALLOW_WEAK_SANDBOX") == "" {
 		t.Fatalf("expected real namespace isolation on this box, got %q", DetectIsolationMode())
 	}
+	rep := RunSandboxed([]string{"../../examples/01_collatz_sieve.noe"}, Options{Workers: 1, NoetherBin: "/bin/true"})
+	if rep.Passed != 0 || rep.PolicyDenied != 1 || !rep.Results[0].PolicyDenied {
+		t.Fatalf("weak host must be refused, not used: %+v", rep)
+	}
+	t.Logf("host isolation %q is weaker than the strict policy: swarm refused (no fallback)", DetectIsolationMode())
+	return false
 }
 
 func TestRunSandboxedSwarmOverRealNoeFiles(t *testing.T) {
-	requireNamespaces(t)
+	if !requireNamespaces(t) {
+		return
+	}
 	bin, err := FindNoetherBin()
 	if err != nil {
 		t.Skipf("bin/noether missing: %v", err)
@@ -57,6 +73,9 @@ func TestRunSandboxedSwarmOverRealNoeFiles(t *testing.T) {
 	t.Logf("mode=%s workers=%d targets=%d passed=%d refuted=%d dur=%.1fms jobs=%v", rep.IsolationMode, rep.Workers, rep.TotalTargets, rep.Passed, rep.Refuted, rep.DurationMS, rep.JobsPerWorker)
 	if rep.IsolationMode != DetectIsolationMode() || !rep.IsolationMode.Isolated() {
 		t.Fatalf("mode %s", rep.IsolationMode)
+	}
+	if rep.Policy == nil || !rep.Policy.Enforced || rep.Policy.SHA256 != sandbox.StrictPolicy().Digest() || rep.Policy.AllowUnsandboxedCommands || rep.Policy.EnableWeakerNestedSandbox || rep.Policy.NetworkAllowed {
+		t.Fatalf("swarm report must record the enforced strict policy, got %+v", rep.Policy)
 	}
 	if rep.Passed != len(ex) || rep.Refuted != 2 || !rep.AllCleaned {
 		t.Fatalf("unexpected report: passed=%d refuted=%d cleaned=%v", rep.Passed, rep.Refuted, rep.AllCleaned)
@@ -89,7 +108,9 @@ func TestRunSandboxedSwarmOverRealNoeFiles(t *testing.T) {
 }
 
 func TestRunSandboxedAutoRepairVerifiedInFreshSandbox(t *testing.T) {
-	requireNamespaces(t)
+	if !requireNamespaces(t) {
+		return
+	}
 	if _, err := FindNoetherBin(); err != nil {
 		t.Skip(err)
 	}

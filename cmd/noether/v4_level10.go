@@ -3,10 +3,14 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -16,11 +20,15 @@ import (
 	"noether/internal/crosscheck"
 	"noether/internal/effects"
 	"noether/internal/envelope"
+	"noether/internal/eval"
 	"noether/internal/kernel"
+	"noether/internal/pde"
 	"noether/internal/pkgcert"
+	"noether/internal/rattlebridge"
 	"noether/internal/registry"
 	"noether/internal/repair"
 	"noether/internal/rsi"
+	"noether/internal/sandbox"
 	"noether/internal/selfhost"
 	"noether/internal/shortcuts"
 	"noether/internal/solverbridge"
@@ -332,12 +340,30 @@ func cmdLevel10Check(args []string) int {
 		"examples/02_sos_and_quintic_root.noe",
 		"docs/wasm-demo/demo.noe",
 	}, swarm.Options{Workers: 3, NoetherBin: selfBin})
+	if swRep.PolicyDenied > 0 {
+		// A host without the bwrap filesystem sandbox is REFUSED by the strict policy: report it as a
+		// refusal (nothing ran, nothing is claimed), not as a verdict on the swarm itself.
+		fmt.Fprintf(os.Stderr, "[L4 REFUSED] strict sandbox policy denied %d/%d swarm targets in isolation mode %q (needs bwrap filesystem+net+pid isolation); nothing ran and no isolation claim is made\n",
+			swRep.PolicyDenied, swRep.TotalTargets, swRep.IsolationMode)
+		return 1
+	}
 	if swRep.Refuted != 0 || swRep.Passed != 3 || !swRep.AllCleaned {
 		fmt.Fprintf(os.Stderr, "[L4 FAIL] sandboxed swarm: %+v\n", swRep)
 		return 1
 	}
-	fmt.Printf("[L4 PASS] 3-Worker Isolated Swarm (%s) verified %d/%d clean, all sandboxes cleaned\n",
-		swRep.IsolationMode, swRep.Passed, swRep.TotalTargets)
+	if swRep.Policy == nil || !swRep.Policy.Enforced || swRep.Policy.SHA256 != sandbox.StrictPolicy().Digest() ||
+		swRep.Policy.AllowUnsandboxedCommands || swRep.Policy.EnableWeakerNestedSandbox || swRep.Policy.NetworkAllowed {
+		fmt.Fprintf(os.Stderr, "[L4 FAIL] swarm did not record/enforce the strict sandbox policy: %+v\n", swRep.Policy)
+		return 1
+	}
+	fmt.Printf("[L4 PASS] 3-Worker Isolated Swarm (%s) verified %d/%d clean, all sandboxes cleaned; strict sandbox policy enforced (sha256=%s)\n",
+		swRep.IsolationMode, swRep.Passed, swRep.TotalTargets, swRep.Policy.SHA256[:12])
+	if msg, err := checkSwarmStrictPolicy(selfBin); err != nil {
+		fmt.Fprintf(os.Stderr, "[L4 FAIL] swarm strict policy: %v\n", err)
+		return 1
+	} else {
+		fmt.Printf("[L4 PASS] %s\n", msg)
+	}
 	fsMsg, fsOK := checkHostFSIsolation(tmpDir)
 	if !fsOK {
 		fmt.Fprintf(os.Stderr, "[L4 FAIL] %s\n", fsMsg)
@@ -382,6 +408,12 @@ func cmdLevel10Check(args []string) int {
 		}
 	}
 	fmt.Printf("[L6 PASS] .noe -> Go + WebAssembly built cleanly for selfcheck + rich demo (status=%s)\n", kernel.StatusChecked)
+	cgMsg, err := checkExpandedCodegen(selfBin, tmpDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[L6 FAIL] expanded codegen gate: %v\n", err)
+		return 1
+	}
+	fmt.Printf("[L6 PASS] %s\n", cgMsg)
 	tvMsg, err := checkNumericAndImportTransval(selfBin, tmpDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[L6 FAIL] numeric/import translation validation: %v\n", err)
@@ -463,6 +495,14 @@ func cmdLevel10Check(args []string) int {
 		}
 	}
 	fmt.Printf("[L8 PASS] Sealed Auto-Repair (mode=%s, fail-closed) fixed Kepler (%s -> %s), Float->Rat/Interval and FTCS CFL; refused 3 escape fixtures (UNREPAIRABLE/REFUTED, no host file); Soundness Guard refused false assert\n", sealMode, rr.BeforeStatus, rr.AfterStatus)
+	l8Lines, err := checkRepairGate(selfBin, tmpDir)
+	for _, l := range l8Lines {
+		fmt.Println(l)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[L8 FAIL] %v\n", err)
+		return 1
+	}
 
 	// L9: Honest Effect Boundaries (pure theorems + io script)
 	effRep, err := effects.Audit("bootstrap/noether_selfcheck.noe")
@@ -522,6 +562,24 @@ func cmdLevel10Check(args []string) int {
 	fmt.Printf("[L10 PASS] Self-Hosting .noe Compiler Bootstrap (status=%s): Stage-0 == Stage-1 emitted Go (fixed point, sha256=%s), Stage-2 output matches the independent reference interpreter (core-subset only, not full-language self-hosting)\n",
 		shRes.Status, shRes.EmittedSHA256[:12])
 
+	// L10 (genuine self-hosting): selfhost_v2.noe compiles its OWN full source; Stage-2 and Stage-3 Go are
+	// byte-identical. Covers only the language subset that selfhost_v2.noe implements, so CHECKED, never PROVED.
+	v2Res, err := selfhost.RunSelfCompileFixedPoint(selfBin, "bootstrap/selfhost_v2.noe")
+	if err != nil || v2Res == nil || v2Res.Status != kernel.StatusChecked || !v2Res.Stage2EqStage3 || !v2Res.Stage3DemoEqStage0 || !v2Res.DemoOutputMatches {
+		fmt.Fprintf(os.Stderr, "[L10 FAIL] selfhost_v2 fixed point: %+v err=%v\n", v2Res, err)
+		return 1
+	}
+	fmt.Printf("[L10 PASS] Self-Compiling .noe Compiler selfhost_v2 (status=%s): compiled its own full source; Stage-2 Go == Stage-3 Go byte-for-byte (sha256=%s, %d bytes), Stage-3 demo Go == Stage-0 interpreter Go, demo output matches. Covers only the selfhost_v2 language subset; NOT full-language self-hosting\n",
+		v2Res.Status, v2Res.Stage2GoSHA256[:12], v2Res.Stage2GoBytes)
+
+	// L10 (Rattle bridge, outside the TCB): .noe contracts -> Rattle source. Never above CHECKED.
+	rbMsg, err := checkRattleBridge(tmpDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[L10 FAIL] rattle bridge: %v\n", err)
+		return 1
+	}
+	fmt.Printf("[L10 PASS] %s\n", rbMsg)
+
 	// L10 (registry): signed Ed25519 publish -> VerifyAll -> install round-trip, with the standalone
 	// verifier as a mandatory admission gate and wrong-key / tampered-blob rejection controls.
 	regMsg, err := checkRegistryRoundTrip(goVerify, tmpDir, loadedPkg)
@@ -530,6 +588,13 @@ func cmdLevel10Check(args []string) int {
 		return 1
 	}
 	fmt.Printf("[L10 PASS] %s\n", regMsg)
+	arMsg, err := checkRegistryAntiRollback(goVerify, tmpDir, loadedPkg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[L10 FAIL] registry anti-rollback: %v\n", err)
+		return 1
+	}
+	fmt.Printf("[L10 PASS] %s\n", arMsg)
+	fmt.Println(trustedBaseStatement)
 	fmt.Println("=== ALL 10 LEVELS PASSED ===")
 	return 0
 }
@@ -637,9 +702,13 @@ func runCrossChecks(selfBin, goVerify, pyVerify, tmpDir, certPath, pkgPath strin
 		return nil, fmt.Errorf("%s not found: the independent Python verifier cannot run (gate requires it)", crosscheck.PythonBin)
 	}
 	var out []string
+	nAgreed := 0 // artifacts on which BOTH verifiers returned the same definitive verdict
 	want := func(r crosscheck.Report, err error, status string) error {
 		if err != nil || r.Status != status {
 			return fmt.Errorf("%s: want %s, got err=%v %s", r.Kind, status, err, r)
+		}
+		if r.Agreed {
+			nAgreed++
 		}
 		return nil
 	}
@@ -701,17 +770,148 @@ func runCrossChecks(selfBin, goVerify, pyVerify, tmpDir, certPath, pkgPath strin
 	}
 	out = append(out, fmt.Sprintf("[L10 PASS] Dual-Verifier noether.pkg/v1: sealed package (%s) AGREED_VALID, source-tampered package AGREED_INVALID (Go side = package structure checks + noether-verify --cert; noether-verify has no --pkg mode)", pkgStatus(pb)))
 
-	// Unsupported rules: honest abstention.
-	sosCert := filepath.Join(tmpDir, "sos.cert.json")
-	if b, err := exec.Command(selfBin, "run", "--cert="+sosCert, "examples/02_sos_and_quintic_root.noe").CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("generating SOS cert: %v\n%s", err, b)
+	// Real certificates from the shipped examples (cert/v1 and cert/v2). Rules:
+	//   AGREED_VALID  = both verifiers independently accepted it ("independently re-checked");
+	//   PARTIAL_UNSUPPORTED = Go checked, Python ABSTAINED; allowed only for allowlisted rules and NEVER
+	//                   counted as an agreement; DISAGREEMENT / ERROR always fail the gate.
+	allow, err := loadUnsupportedAllowlist(filepath.Join("tools", "verify_py", "unsupported_allowlist.txt"))
+	if err != nil {
+		return nil, err
 	}
-	ru, err := crosscheck.CrossCheckCert(goVerify, pyVerify, sosCert)
-	if err != nil || ru.Status != crosscheck.StatusPartialUnsupported || ru.Agreed || ru.Go.Exit != 0 || ru.Python.Exit != 3 {
-		return nil, fmt.Errorf("SOS cert should be PARTIAL_UNSUPPORTED (go VALID, python exit 3): err=%v %s", err, ru)
+	type exCase struct {
+		ex      string
+		schema  string
+		want    string   // AGREED_VALID or PARTIAL_UNSUPPORTED
+		abstain []string // rules the Python verifier must name when it abstains
 	}
-	out = append(out, "[L10 PASS] Dual-Verifier honesty: SOS/IntervalBound cert is PARTIAL_UNSUPPORTED (Go VALID; Python exit 3 = abstained, did NOT verify it; no agreement claimed)")
+	cases := []exCase{
+		{"examples/02_sos_and_quintic_root.noe", "cert/v1", crosscheck.StatusAgreedValid, nil},
+		{"examples/08_grobner_geometry_proof.noe", "cert/v2", crosscheck.StatusAgreedValid, nil},
+		{"examples/11_navier_stokes_2d_vortex.noe", "cert/v2", crosscheck.StatusAgreedValid, nil},
+		{"examples/10_quantum_schrodinger_unitarity.noe", "cert/v2", crosscheck.StatusPartialUnsupported, []string{"QuantumCert"}},
+		{"examples/12_variational_revad_brachistochrone.noe", "cert/v2", crosscheck.StatusPartialUnsupported, []string{"OdeEnclosure"}},
+		{"examples/13_bmc_protocol_and_lia_synth.noe", "cert/v2", crosscheck.StatusPartialUnsupported, []string{"SmtUnsat"}},
+	}
+	nPartial := 0
+	var partialNames []string
+	for _, c := range cases {
+		cp := filepath.Join(tmpDir, strings.TrimSuffix(filepath.Base(c.ex), ".noe")+".cert.json")
+		// The run's own exit code is not the artifact: the certificate is, and both verifiers judge it.
+		_, _ = exec.Command(selfBin, "run", "--cert="+cp, c.ex).CombinedOutput()
+		if _, serr := os.Stat(cp); serr != nil {
+			return nil, fmt.Errorf("%s produced no certificate", c.ex)
+		}
+		if b, _ := os.ReadFile(cp); !strings.Contains(string(b), "\"schema\": \""+c.schema+"\"") && !strings.Contains(string(b), "\"schema\":\""+c.schema+"\"") {
+			return nil, fmt.Errorf("%s: expected a %s certificate", c.ex, c.schema)
+		}
+		rep, err := crosscheck.CrossCheckCert(goVerify, pyVerify, cp)
+		if err != nil || rep.Disagreement || rep.Status == crosscheck.StatusError || rep.Status == crosscheck.StatusDisagreement {
+			return nil, fmt.Errorf("%s: DISAGREEMENT/ERROR is never tolerated: err=%v %s", c.ex, err, rep)
+		}
+		if rep.Status != c.want {
+			return nil, fmt.Errorf("%s: want %s, got %s", c.ex, c.want, rep)
+		}
+		switch rep.Status {
+		case crosscheck.StatusAgreedValid:
+			if !rep.BothValid() {
+				return nil, fmt.Errorf("%s: AGREED_VALID without two VALID exits: %s", c.ex, rep)
+			}
+			nAgreed++
+		case crosscheck.StatusPartialUnsupported:
+			if rep.Agreed || rep.Python.Exit != 3 || rep.Go.Exit != 0 {
+				return nil, fmt.Errorf("%s: PARTIAL_UNSUPPORTED must be Go VALID + Python exit 3 and never an agreement: %s", c.ex, rep)
+			}
+			rules, err := pythonUnsupportedRules(pyVerify, cp)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %v", c.ex, err)
+			}
+			for _, r := range rules {
+				if !allow[r] {
+					return nil, fmt.Errorf("%s: Python abstains on %q which is NOT in tools/verify_py/unsupported_allowlist.txt (new unlisted unsupported rule fails the gate)", c.ex, r)
+				}
+			}
+			for _, want := range c.abstain {
+				found := false
+				for _, r := range rules {
+					found = found || r == want
+				}
+				if !found {
+					return nil, fmt.Errorf("%s: expected Python to name abstained rule %s, got %v", c.ex, want, rules)
+				}
+			}
+			nPartial++
+			partialNames = append(partialNames, fmt.Sprintf("%s[%s]", filepath.Base(c.ex), strings.Join(rules, ",")))
+		}
+		// negative control: a corrupted digest must be rejected by BOTH verifiers, also on abstained certs
+		raw, _ := os.ReadFile(cp)
+		var kcc kernel.Cert
+		if err := json.Unmarshal(raw, &kcc); err != nil || kcc.KernelDigestSHA256 == "" {
+			return nil, fmt.Errorf("%s: cannot parse certificate: %v", c.ex, err)
+		}
+		bad := filepath.Join(tmpDir, "bad-"+filepath.Base(cp))
+		_ = os.WriteFile(bad, []byte(strings.Replace(string(raw), kcc.KernelDigestSHA256, strings.Repeat("0", 64), 1)), 0o644)
+		rb, err := crosscheck.CrossCheckCert(goVerify, pyVerify, bad)
+		if e := want(rb, err, crosscheck.StatusAgreedInvalid); e != nil {
+			return nil, e
+		}
+	}
+	out = append(out, fmt.Sprintf("[L10 PASS] Dual-Verifier rule coverage (examples, cert/v1+cert/v2, each also re-run with a corrupted digest -> AGREED_INVALID): %d AGREED (independently re-checked by both verifiers, valid + tampered-invalid controls, DRAT/cert/pkg included), %d PARTIAL_UNSUPPORTED = Go-checked only, Python ABSTAINED, NOT counted as agreement: %s",
+		nAgreed, nPartial, strings.Join(partialNames, " ")))
+	out = append(out, "[L10 INFO] Python abstains (never VALID) on: "+strings.Join(sortedKeys(allow), ", ")+
+		" (allowlist tools/verify_py/unsupported_allowlist.txt; a new unlisted abstention fails the gate). Everything else in the rule table is re-implemented with exact rationals in Python.")
 	return out, nil
+}
+
+// loadUnsupportedAllowlist reads one rule name per line ('#' comments and blank lines ignored).
+func loadUnsupportedAllowlist(path string) (map[string]bool, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("unsupported-rule allowlist: %w", err)
+	}
+	m := map[string]bool{}
+	for _, l := range strings.Split(string(b), "\n") {
+		if i := strings.Index(l, "#"); i >= 0 {
+			l = l[:i]
+		}
+		if l = strings.TrimSpace(l); l != "" {
+			m[l] = true
+		}
+	}
+	if len(m) == 0 {
+		return nil, fmt.Errorf("unsupported-rule allowlist %s is empty", path)
+	}
+	return m, nil
+}
+
+func sortedKeys(m map[string]bool) []string {
+	var ks []string
+	for k := range m {
+		ks = append(ks, k)
+	}
+	sort.Strings(ks)
+	return ks
+}
+
+// pythonUnsupportedRules asks the Python verifier (--json) which rules it abstained on.
+func pythonUnsupportedRules(pyVerify, certPath string) ([]string, error) {
+	c := exec.Command(crosscheck.PythonBin, pyVerify, "--json", "--cert", certPath)
+	c.Env = append(os.Environ(), "PYTHONDONTWRITEBYTECODE=1")
+	outb, err := c.Output()
+	var ee *exec.ExitError
+	if err != nil && !(errors.As(err, &ee) && ee.ExitCode() == 3) {
+		return nil, fmt.Errorf("python --json: %v", err)
+	}
+	var rep struct {
+		Valid bool     `json:"valid"`
+		Rules []string `json:"unsupported_rules"`
+	}
+	if err := json.Unmarshal(outb, &rep); err != nil {
+		return nil, fmt.Errorf("python --json output: %v", err)
+	}
+	if rep.Valid || len(rep.Rules) == 0 {
+		return nil, fmt.Errorf("python abstention without named rules (valid=%v)", rep.Valid)
+	}
+	return rep.Rules, nil
 }
 
 func pkgStatus(raw []byte) string {
@@ -769,4 +969,538 @@ func checkRegistryRoundTrip(goVerify, tmpDir string, pkg *pkgcert.Package) (stri
 	}
 	return fmt.Sprintf("Registry Ed25519 round-trip: Publish(%s@%s, status=%s, key_id=%s) -> VerifyAll 1/1 OK, 0 orphans -> Install verified; wrong key and tampered blob both REJECTED (external verifier %s gates admission)",
 		entry.Name, entry.Version, entry.Status, entry.KeyID, filepath.Base(reg.Verifier())), nil
+}
+
+// ---------------------------------------------------------------------------
+// Gates added for the L4 / L6 / L8 / L10 hardening work. Everything here is outside the minimal TCB
+// (bin/noether-verify and its packages); ranks are never raised: codegen / self-host / repair
+// suggestions stay CHECKED, the Rattle bridge stays UNKNOWN without a Rattle binary and is at most
+// CHECKED with one, and a Python abstention (PARTIAL_UNSUPPORTED) is never an agreement.
+// ---------------------------------------------------------------------------
+
+const trustedBaseStatement = "[L10 INFO] Trusted base (explicit): Go toolchain with CGO_ENABLED=0; internal/kernel, internal/drat, internal/sat/rup, internal/num, internal/diag, cmd/noether-verify; " +
+	"CPython 3 stdlib (fractions, hashlib, json); the registry pin file; the verifier public key supplied by the caller. NOT trusted: the compiler/evaluator that produced a cert, registry directory contents, index.json, " +
+	"bin/noether itself, the repair engine, the Rattle bridge. Not covered: two verifiers agreeing excludes a shared bug only if the implementations differ; both follow one reading of the cert format, " +
+	"and Python uses exact rational intervals where Go uses outward-rounded big.Float (a hairline IntervalBound could surface as DISAGREEMENT, which fails this gate)."
+
+// gateMkTree writes rel->content below dir.
+func gateMkTree(dir string, files map[string]string) error {
+	for rel, c := range files {
+		p := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(p, []byte(c), 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// runGoTests runs `go test` for the given packages and -run regex under CGO_ENABLED=0.
+func runGoTests(pkgs []string, run string) error {
+	args := append([]string{"test", "-count=1", "-run", run}, pkgs...)
+	cmd := exec.Command("go", args...)
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "NOETHER_LEDGER=off")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("go test -run %q %s failed: %v\n%s", run, strings.Join(pkgs, " "), err, tailString(string(out), 2500))
+	}
+	return nil
+}
+
+func tailString(s string, n int) string {
+	if len(s) > n {
+		return "..." + s[len(s)-n:]
+	}
+	return s
+}
+
+// checkSwarmStrictPolicy: every weaker isolation mode (and every loosened policy) is REFUSED as a
+// whole: nothing runs, Passed == 0, denied targets are UNKNOWN with exit -1 (fail closed).
+func checkSwarmStrictPolicy(selfBin string) (string, error) {
+	targets := []string{"bootstrap/noether_selfcheck.noe", "docs/wasm-demo/demo.noe"}
+	weaker := []swarm.IsolationMode{swarm.ModeUserNetPidPrlimit, swarm.ModeUserNetPid, swarm.ModeBwrapPrlimit, swarm.ModeBwrap, swarm.ModeTempdirFallback}
+	for _, m := range weaker {
+		rep := swarm.RunSandboxed(targets, swarm.Options{Workers: 2, NoetherBin: selfBin, ForceMode: m})
+		if rep.PolicyDenied != len(targets) || rep.Passed != 0 || rep.Policy != nil || rep.Refuted != len(targets) {
+			return "", fmt.Errorf("mode %s was not refused: denied=%d passed=%d refuted=%d policy=%v", m, rep.PolicyDenied, rep.Passed, rep.Refuted, rep.Policy)
+		}
+		for _, r := range rep.Results {
+			if !r.PolicyDenied || r.Status != kernel.StatusUnknown || r.ExitCode != -1 || r.Error == "" || r.Passed {
+				return "", fmt.Errorf("mode %s: denied target %s is not UNKNOWN/exit -1/with error: %+v", m, r.Target, r)
+			}
+		}
+	}
+	loose := sandbox.StrictPolicy()
+	loose.AllowUnsandboxedCommands = true
+	rep := swarm.RunSandboxed(targets, swarm.Options{Workers: 2, NoetherBin: selfBin, Policy: &loose})
+	if rep.PolicyDenied != len(targets) || rep.Passed != 0 {
+		return "", fmt.Errorf("a loosened policy was not refused as a whole: denied=%d passed=%d", rep.PolicyDenied, rep.Passed)
+	}
+	return fmt.Sprintf("Swarm is strict: %d weaker isolation modes and a loosened policy each REFUSED all %d targets (policy_denied=%d, passed=0, denied targets UNKNOWN exit -1; no weaker-box fallback)",
+		len(weaker), len(targets), len(targets)), nil
+}
+
+// checkExpandedCodegen: native Go + WebAssembly (GOOS=js GOARCH=wasm, CGO_ENABLED=0) for the 8 programs
+// the code generator supports, translation validation over them, and a repo-wide scan. CHECKED only.
+func checkExpandedCodegen(selfBin, tmpDir string) (string, error) {
+	eight := []string{
+		"bootstrap/noether_selfcheck.noe",
+		"bootstrap/selfhost_compiler.noe",
+		"bootstrap/selfhost_v2.noe",
+		"docs/wasm-demo/demo.noe",
+		"testdata/pass/01_exact_and_units.noe",
+		"testdata/pass/02_closures_and_tco.noe",
+		"examples/01_collatz_sieve.noe",
+		"examples/03_prime_cert_gaps.noe",
+	}
+	for _, src := range eight {
+		cg, err := codegen.EmitGo(src)
+		if err != nil {
+			return "", fmt.Errorf("codegen %s: %w", src, err)
+		}
+		if err := codegen.BuildWASM(cg.GoSource, filepath.Join(tmpDir, strings.ReplaceAll(src, "/", "_")+".wasm")); err != nil {
+			return "", fmt.Errorf("wasm build %s: %w", src, err)
+		}
+	}
+	var scan []string
+	for _, pat := range []string{"examples/*.noe", "bootstrap/*.noe", "docs/wasm-demo/*.noe", "testdata/pass/*.noe"} {
+		m, err := filepath.Glob(pat)
+		if err != nil {
+			return "", err
+		}
+		scan = append(scan, m...)
+	}
+	sort.Strings(scan)
+	br, err := transval.ValidateBatch(selfBin, scan, filepath.Join(tmpDir, "repo-scan"))
+	if err != nil {
+		return "", fmt.Errorf("repo scan: %w", err)
+	}
+	byFile := map[string]transval.Report{}
+	for _, r := range br.Reports {
+		byFile[filepath.ToSlash(r.File)] = r
+		if r.VerifiedStatus == kernel.StatusRefuted {
+			return "", fmt.Errorf("REFUTED (miscompilation) %s: %s", r.File, r.Detail)
+		}
+		if r.VerifiedStatus == kernel.StatusProved || r.VerifiedStatus == kernel.StatusCertified {
+			return "", fmt.Errorf("bounded validation reported %s for %s (CHECKED is the ceiling)", r.VerifiedStatus, r.File)
+		}
+	}
+	for _, src := range eight {
+		r, ok := byFile[src]
+		if !ok || r.VerifiedStatus != kernel.StatusChecked || !r.Equivalent {
+			return "", fmt.Errorf("%s is not translation-validated CHECKED: %+v", src, r)
+		}
+	}
+	if br.Refuted != 0 || br.Checked < 8 {
+		return "", fmt.Errorf("repo scan: REFUTED=%d (want 0) CHECKED=%d (want >= 8)", br.Refuted, br.Checked)
+	}
+	return fmt.Sprintf("Expanded codegen: %d .noe files -> native Go + WebAssembly (GOOS=js GOARCH=wasm, CGO_ENABLED=0) and translation-validated; repo scan %d files: CHECKED=%d UNKNOWN=%d (outside the supported subset, reported, not hidden) REFUTED=%d; never PROVED (status=%s)",
+		len(eight), br.Total, br.Checked, br.Unknown, br.Refuted, kernel.StatusChecked), nil
+}
+
+// checkRattleBridge translates a core .noe program with contracts to Rattle. Outside the TCB.
+func checkRattleBridge(tmpDir string) (string, error) {
+	src := "fn add_pos(a: Int, b: Int) -> Int\n  requires a >= 0 && b >= 0\n  ensures a + b >= a\n{\n  return a + b\n}\n\nprintln(add_pos(3, 4))\n"
+	p := filepath.Join(tmpDir, "rattle_bridge_gate.noe")
+	if err := os.WriteFile(p, []byte(src), 0o644); err != nil {
+		return "", err
+	}
+	res, err := rattlebridge.TranslateAndCheck(p)
+	if err != nil {
+		return "", fmt.Errorf("translation failed: %w", err)
+	}
+	if !res.HasContracts || !strings.Contains(res.RattleSource, "requires {") || !strings.Contains(res.RattleSource, "ensures") || strings.TrimSpace(res.BuildBazel) == "" {
+		return "", fmt.Errorf("translation did not emit Rattle source with contracts + a Bazel scaffold: %+v", res)
+	}
+	if res.CheckerStatus == kernel.StatusProved || res.CheckerStatus == kernel.StatusCertified {
+		return "", fmt.Errorf("the Rattle bridge reported %s: it may never exceed CHECKED", res.CheckerStatus)
+	}
+	bin := rattlebridge.FindRattleBinary()
+	switch {
+	case bin == "" && res.CheckerStatus != kernel.StatusUnknown:
+		return "", fmt.Errorf("no Rattle binary exists but CheckerStatus=%s (must be UNKNOWN)", res.CheckerStatus)
+	case bin != "" && res.CheckerStatus != kernel.StatusUnknown && res.CheckerStatus != kernel.StatusChecked:
+		return "", fmt.Errorf("Rattle at %s returned %s for a translated contract program: %s", bin, res.CheckerStatus, res.CheckerNote)
+	}
+	if bin == "" {
+		return fmt.Sprintf("Rattle bridge (outside TCB): .noe contracts translated to Rattle (+ Bazel scaffold, sha256=%s); no Rattle binary under external/rattle or tools/bin, so the checker status is %s (UNKNOWN / not checked, never PROVED)", res.RattleSHA256[:12], res.CheckerStatus), nil
+	}
+	return fmt.Sprintf("Rattle bridge (outside TCB): translated and checked by %s (status=%s; at most CHECKED, never Noether PROVED/CERTIFIED): %s", bin, res.CheckerStatus, res.CheckerNote), nil
+}
+
+// checkRegistryAntiRollback: signed monotonic sequence + local pin. Each scenario uses its own registry
+// directory; the pin file lives OUTSIDE it (as in production: separate storage).
+func checkRegistryAntiRollback(goVerify, tmpDir string, pkg *pkgcert.Package) (string, error) {
+	pinDir := filepath.Join(tmpDir, "registry-pins")
+	if err := os.MkdirAll(pinDir, 0o755); err != nil {
+		return "", err
+	}
+	pub, priv, err := registry.GenerateKeypair()
+	if err != nil {
+		return "", err
+	}
+	fresh := func(name string) (*registry.Registry, error) {
+		return registry.Open(filepath.Join(tmpDir, "reg-ar-"+name),
+			registry.WithVerifier(goVerify), registry.RequireExternalVerifier(), registry.WithPinFile(filepath.Join(pinDir, name+".pin.json")))
+	}
+	publish2 := func(name string) (*registry.Registry, []byte, registry.Entry, error) {
+		r, err := fresh(name)
+		if err != nil {
+			return nil, nil, registry.Entry{}, err
+		}
+		if _, err := r.PublishVersion(pkg, "1.0.0", priv); err != nil {
+			return nil, nil, registry.Entry{}, fmt.Errorf("publish 1: %w", err)
+		}
+		old, err := os.ReadFile(filepath.Join(r.Dir(), "index.json"))
+		if err != nil {
+			return nil, nil, registry.Entry{}, err
+		}
+		e2, err := r.PublishVersion(pkg, "2.0.0", priv)
+		if err != nil {
+			return nil, nil, registry.Entry{}, fmt.Errorf("publish 2: %w", err)
+		}
+		return r, old, e2, nil
+	}
+	if filepath.Dir(pinDir) == "" {
+		return "", fmt.Errorf("bad pin dir")
+	}
+
+	// 1. rollback to an older, genuinely signed index
+	r, old, _, err := publish2("rollback")
+	if err != nil {
+		return "", err
+	}
+	rep, err := r.VerifyAll(pub)
+	if err != nil || rep == nil {
+		return "", fmt.Errorf("VerifyAll before rollback: %v", err)
+	}
+	pinned := rep.Seq
+	if strings.HasPrefix(r.PinPath(), r.Dir()) {
+		return "", fmt.Errorf("pin file %s is inside the registry directory", r.PinPath())
+	}
+	if err := os.WriteFile(filepath.Join(r.Dir(), "index.json"), old, 0o644); err != nil {
+		return "", err
+	}
+	if _, err := r.VerifyAll(pub); !errors.Is(err, registry.ErrRollback) {
+		return "", fmt.Errorf("restored older index: want ErrRollback, got %v", err)
+	}
+
+	// 2. an entry removed from the index (head kept) and 3. a deleted blob
+	r2, _, _, err := publish2("deleted-entry")
+	if err != nil {
+		return "", err
+	}
+	if _, err := r2.VerifyAll(pub); err != nil {
+		return "", err
+	}
+	raw, _ := os.ReadFile(filepath.Join(r2.Dir(), "index.json"))
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return "", err
+	}
+	ents, _ := m["entries"].([]any)
+	if len(ents) != 2 {
+		return "", fmt.Errorf("expected 2 index entries, got %d", len(ents))
+	}
+	m["entries"] = ents[:1]
+	nb, _ := json.MarshalIndent(m, "", "  ")
+	if err := os.WriteFile(filepath.Join(r2.Dir(), "index.json"), nb, 0o644); err != nil {
+		return "", err
+	}
+	if _, err := r2.VerifyAll(pub); !errors.Is(err, registry.ErrDeleted) {
+		return "", fmt.Errorf("entry removed from index: want ErrDeleted, got %v", err)
+	}
+	r3, _, e2, err := publish2("deleted-blob")
+	if err != nil {
+		return "", err
+	}
+	if err := os.Remove(filepath.Join(r3.Dir(), "blobs", e2.Digest+".pkg.json")); err != nil {
+		return "", err
+	}
+	if _, err := r3.VerifyAll(pub); !errors.Is(err, registry.ErrDeleted) {
+		return "", fmt.Errorf("deleted blob: want ErrDeleted, got %v", err)
+	}
+
+	// 4. key revocation
+	r4, _, _, err := publish2("revoked")
+	if err != nil {
+		return "", err
+	}
+	if err := r4.Revoke(registry.KeyID(pub), "gate: simulated key compromise"); err != nil {
+		return "", err
+	}
+	if _, err := r4.Install("", "1.0.0", pub); !errors.Is(err, registry.ErrKeyRevoked) {
+		return "", fmt.Errorf("revoked key: want ErrKeyRevoked on Install, got %v", err)
+	}
+	return fmt.Sprintf("Registry anti-rollback (signed monotonic sequence + local pin, pin file outside the registry dir; pinned sequence=%d): restored older signed index -> ErrRollback; entry removed from index -> ErrDeleted; blob deleted -> ErrDeleted; revoked signing key -> ErrKeyRevoked on Install", pinned), nil
+}
+
+// checkRepairGate runs the L8 repair/sandbox checks. It returns the PASS lines it earned (also on error).
+func checkRepairGate(selfBin, tmpDir string) ([]string, error) {
+	var out []string
+	add := func(format string, a ...any) { out = append(out, "[L8 PASS] "+fmt.Sprintf(format, a...)) }
+
+	msg, err := checkRepairSubdirImports(selfBin, tmpDir)
+	if err != nil {
+		return out, fmt.Errorf("sub-directory imports: %w", err)
+	}
+	add("%s", msg)
+	if msg, err = checkRepairCFLAgreement(selfBin); err != nil {
+		return out, fmt.Errorf("CFL agreement: %w", err)
+	}
+	add("%s", msg)
+	if msg, err = checkHostEffectTable(); err != nil {
+		return out, fmt.Errorf("host-effect table: %w", err)
+	}
+	add("%s", msg)
+	if msg, err = checkRepairStrictPolicy(selfBin, tmpDir); err != nil {
+		return out, fmt.Errorf("strict sandbox policy: %w", err)
+	}
+	add("%s", msg)
+	if msg, err = checkRepairSuggestions(selfBin, tmpDir); err != nil {
+		return out, fmt.Errorf("advisory suggestions: %w", err)
+	}
+	add("%s", msg)
+	c := exec.Command("python3", "-m", "unittest", "discover", "-s", filepath.Join("tools", "claude_hook"))
+	c.Env = append(os.Environ(), "PYTHONDONTWRITEBYTECODE=1", "NOETHER_LEDGER=off")
+	if b, err := c.CombinedOutput(); err != nil {
+		return out, fmt.Errorf("Claude Code-style guard hook tests (stdlib unittest): %v\n%s", err, tailString(string(b), 2000))
+	}
+	add("Claude Code-style guard hook (tools/claude_hook, Python stdlib, outside the Go core): unit tests pass; every allow (UNKNOWN) / deny (REFUTED) decision is appended to the existing Level 1 move ledger in its unchanged format")
+	return out, nil
+}
+
+func checkRepairSubdirImports(selfBin, tmpDir string) (string, error) {
+	root := filepath.Join(tmpDir, "subdir-repair")
+	outside := filepath.Join(root, "outside")
+	if err := gateMkTree(outside, map[string]string{"secret.noe": "let s = 1\n"}); err != nil {
+		return "", err
+	}
+	leak := filepath.Join(outside, "leak.svg")
+	const mainSrc = "import \"lib/util.noe\" as u\nlet r: Rat = 0.5f\nprintln(r)\n"
+	okDir := filepath.Join(root, "ok")
+	if err := gateMkTree(okDir, map[string]string{
+		"main.noe": mainSrc, "lib/util.noe": "import \"inner/deep.noe\" as d\nlet three = 3\n", "lib/inner/deep.noe": "let two = 2\n",
+		"lib/unrelated.noe": "let a = 1\n", "other.noe": "let b = 1\n", "lib/inner/extra.noe": "let c = 1\n",
+	}); err != nil {
+		return "", err
+	}
+	mainP := filepath.Join(okDir, "main.noe")
+	files, findings := repair.ScreenClosure(mainP, mainSrc)
+	sort.Strings(files)
+	if len(findings) != 0 || !reflect.DeepEqual(files, []string{"lib/inner/deep.noe", "lib/util.noe"}) {
+		return "", fmt.Errorf("import closure = %v findings=%v, want exactly lib/inner/deep.noe + lib/util.noe", files, findings)
+	}
+	rr, err := repair.AttemptWith(mainP, repair.Options{NoetherBin: selfBin})
+	if err != nil || !rr.Repaired || !rr.Sealed || !strings.Contains(rr.PatchedSource, "rat_exact_ieee(0.5f)") || rr.AfterStatus == kernel.StatusProved || rr.AfterStatus == kernel.StatusCertified {
+		return "", fmt.Errorf("nested-import repair: err=%v %+v", err, rr)
+	}
+	if b, _ := os.ReadFile(mainP); string(b) != mainSrc {
+		return "", fmt.Errorf("dry-run repair modified main.noe")
+	}
+	type tc struct {
+		name  string
+		main  string
+		files map[string]string
+		link  func(dir string) error
+	}
+	imp := "import \"lib/a.noe\" as a\nprintln(1)\n"
+	cases := []tc{
+		{"absolute import", imp, map[string]string{"lib/a.noe": "import \"" + filepath.Join(outside, "secret.noe") + "\" as s\nlet a = 1\n"}, nil},
+		{"dotdot", imp, map[string]string{"lib/a.noe": "import \"../main.noe\" as m\nlet a = 1\n"}, nil},
+		{"home", imp, map[string]string{"lib/a.noe": "import \"~/x.noe\" as x\nlet a = 1\n"}, nil},
+		{"plot_svg in nested import", imp, map[string]string{"lib/a.noe": "plot_svg(\"" + leak + "\", \"<svg/>\")\nlet a = 1\n"}, nil},
+		{"symlinked file", imp, map[string]string{"lib/keep.noe": "let k = 1\n"}, func(d string) error {
+			return os.Symlink(filepath.Join(outside, "secret.noe"), filepath.Join(d, "lib", "a.noe"))
+		}},
+		{"symlinked directory", imp, map[string]string{"keep.noe": "let k = 1\n"}, func(d string) error { return os.Symlink(outside, filepath.Join(d, "lib")) }},
+	}
+	for i, c := range cases {
+		dir := filepath.Join(root, fmt.Sprintf("esc%d", i))
+		c.files["main.noe"] = c.main
+		if err := gateMkTree(dir, c.files); err != nil {
+			return "", err
+		}
+		if c.link != nil {
+			if err := c.link(dir); err != nil {
+				return "", fmt.Errorf("%s: cannot set up symlink: %w", c.name, err)
+			}
+		}
+		p := filepath.Join(dir, "main.noe")
+		er, err := repair.AttemptWith(p, repair.Options{NoetherBin: selfBin, Apply: true})
+		if err != nil || er.Refusal != "escape" || er.Repaired || er.Applied || er.PatchedSource != "" ||
+			er.Verdict != repair.VerdictUnrepairable || er.AfterStatus != kernel.StatusRefuted || len(er.Escape) == 0 {
+			return "", fmt.Errorf("%s was not refused as an escape: err=%v %+v", c.name, err, er)
+		}
+		if b, _ := os.ReadFile(p); string(b) != c.main {
+			return "", fmt.Errorf("%s: main.noe was modified", c.name)
+		}
+		if _, err := os.Stat(leak); err == nil {
+			return "", fmt.Errorf("%s: host file %s was created", c.name, leak)
+		}
+	}
+	return fmt.Sprintf("Sub-directory imports: closure = lib/util.noe + lib/inner/deep.noe only (layout preserved, unrelated files not copied), repair REPAIRED+sealed (%s); %d escape variants (absolute, .., ~, symlinked file, symlinked dir, plot_svg in a nested import) -> UNREPAIRABLE/REFUTED, files untouched, no host write", rr.AfterStatus, len(cases)), nil
+}
+
+var (
+	gateStaticCFLRe  = regexp.MustCompile(`alpha\*dt/dx\^2 = ([0-9.eE+-]+) > ([0-9.eE+-]+)`)
+	gateRuntimeCFLRe = regexp.MustCompile(`cfl=([0-9.eE+-]+) exceeds limit=([0-9.eE+-]+)`)
+)
+
+func checkRepairCFLAgreement(selfBin string) (string, error) {
+	const fx = "testdata/fail/13_pde_cfl_violation.noe"
+	b, _ := exec.Command(selfBin, "check", fx).CombinedOutput()
+	m := gateStaticCFLRe.FindStringSubmatch(string(b))
+	if m == nil {
+		return "", fmt.Errorf("noether check reported no E_CFL_VIOLATION number for %s: %s", fx, tailString(string(b), 400))
+	}
+	static, _ := strconv.ParseFloat(m[1], 64)
+	// The runtime solver on the fixture's exact configuration and the builtin default (periodic) grid.
+	_, rerr := pde.Heat1D(pde.Heat1DConfig{U0: []float64{0, 1, 0, -1, 0}, L: 1, Alpha: 1, Dt: 1, Steps: 5, Scheme: pde.HeatFTCS, Periodic: pde.DefaultPeriodic})
+	if rerr == nil {
+		return "", fmt.Errorf("runtime accepted the CFL-violating configuration")
+	}
+	rm := gateRuntimeCFLRe.FindStringSubmatch(rerr.Error())
+	if rm == nil {
+		return "", fmt.Errorf("runtime error carries no CFL number: %v", rerr)
+	}
+	runtime, _ := strconv.ParseFloat(rm[1], 64)
+	if static != 25 || runtime != 25 {
+		return "", fmt.Errorf("check reports CFL %v, runtime reports %v; both must be 25 (periodic default grid)", static, runtime)
+	}
+	rr, err := repair.Attempt(fx)
+	if err != nil || !rr.Repaired || !rr.Sealed || len(rr.Patches) != 1 || !strings.Contains(rr.Patches[0].Strategy, "/64") || !strings.Contains(rr.Patches[0].Strategy, "steps 5 -> 320") {
+		return "", fmt.Errorf("fixture 13 repair is not dt/64 with steps 5 -> 320: err=%v %+v", err, rr)
+	}
+	if len(rr.Rounds) != 1 || rr.Rounds[0].Accepted == nil || rr.Rounds[0].ErrorsAfter != 0 || len(rr.Rounds[0].RolledBack) != 0 {
+		return "", fmt.Errorf("the first round must already verify with no rolled-back candidate (a repaired dt that fails at run time would be rolled back): %+v", rr.Rounds)
+	}
+	if err := runGoTests([]string{"./internal/pde"}, "CFL|Fixture13|RepairedDt"); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("CFL agreement on %s: noether check and the pde.Heat1D runtime both report CFL=%v (limit 0.5); repair picks dt/64 with steps 5 -> 320 (dt*steps preserved), first candidate passes sealed; go test ./internal/pde CFL|Fixture13|RepairedDt passes", fx, static), nil
+}
+
+func checkHostEffectTable() (string, error) {
+	repairSet := append([]string(nil), repair.HostEffectBuiltins()...)
+	evalSet := append([]string(nil), eval.HostWritingBuiltins()...)
+	sort.Strings(repairSet)
+	sort.Strings(evalSet)
+	if !reflect.DeepEqual(repairSet, evalSet) {
+		return "", fmt.Errorf("repair escape screen %v != runtime host-writing builtins %v (they must derive from one table)", repairSet, evalSet)
+	}
+	hasPlot := false
+	for _, n := range evalSet {
+		hasPlot = hasPlot || n == "plot_svg"
+		if !eval.IsHostEffectBuiltin(n) {
+			return "", fmt.Errorf("%s is host-writing but eval.IsHostEffectBuiltin denies nothing", n)
+		}
+	}
+	if !hasPlot {
+		return "", fmt.Errorf("plot_svg is missing from the host-effect table: %v", evalSet)
+	}
+	if err := runGoTests([]string{"./internal/repair"}, "HostEffect|EffectTable|RuntimeSandbox"); err != nil {
+		return "", err
+	}
+	if err := runGoTests([]string{"./internal/eval", "./internal/vm", "./internal/effects", "./internal/repair"}, "HostEffect|Sandbox|Hardcoded|Guard|EffectTable"); err != nil {
+		return "", err
+	}
+	if err := runGoTests([]string{"./cmd/noether"}, "TestRunSandboxDeniesNonPlotSVGHostWriter"); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("Registry-derived host-effect table: repair.HostEffectBuiltins() == eval.HostWritingBuiltins() (%s); runtime denial (VM, tree evaluator, effects audit) derives from the same table with no plot_svg literal left; a synthetic non-plot_svg writer is denied by run --sandbox on both engines", strings.Join(evalSet, ",")), nil
+}
+
+func checkRepairStrictPolicy(selfBin, tmpDir string) (string, error) {
+	const kepler = "testdata/fail/01_unit_mismatch_kepler.noe"
+	rr, err := repair.AttemptWith(kepler, repair.Options{NoetherBin: selfBin})
+	if err != nil || !rr.Repaired {
+		return "", fmt.Errorf("kepler: err=%v %+v", err, rr)
+	}
+	rec := rr.SandboxPolicy
+	if rec == nil || !rec.Enforced || rec.AllowUnsandboxedCommands || rec.EnableWeakerNestedSandbox || rec.NetworkAllowed || rec.SHA256 != sandbox.StrictPolicy().Digest() {
+		return "", fmt.Errorf("strict policy not recorded/enforced: %+v", rec)
+	}
+	src, _ := os.ReadFile(kepler)
+	loosen := map[string]func(*sandbox.Policy){
+		"allowUnsandboxedCommands":  func(p *sandbox.Policy) { p.AllowUnsandboxedCommands = true },
+		"excludedCommands":          func(p *sandbox.Policy) { p.ExcludedCommands = []string{"noether"} },
+		"enableWeakerNestedSandbox": func(p *sandbox.Policy) { p.EnableWeakerNestedSandbox = true },
+		"sandbox disabled":          func(p *sandbox.Policy) { p.Enabled = false },
+		"network domains":           func(p *sandbox.Policy) { p.Network.AllowedDomains = []string{"example.com"} },
+	}
+	var names []string
+	for n := range loosen {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		pol := sandbox.StrictPolicy()
+		loosen[n](&pol)
+		f := filepath.Join(tmpDir, "policy-"+strconv.Itoa(len(n))+".noe")
+		if err := os.WriteFile(f, src, 0o644); err != nil {
+			return "", err
+		}
+		res, err := repair.AttemptWith(f, repair.Options{NoetherBin: selfBin, Policy: &pol, Apply: true})
+		var se *repair.SealError
+		if !errors.As(err, &se) || res.Repaired || res.Applied {
+			return "", fmt.Errorf("weaker policy (%s) was not refused with *repair.SealError: err=%v %+v", n, err, res)
+		}
+		if b, _ := os.ReadFile(f); string(b) != string(src) {
+			return "", fmt.Errorf("weaker policy (%s): file modified", n)
+		}
+		// the CLI refuses too, with exit code 3
+		pj, _ := json.Marshal(map[string]any{"sandbox": pol})
+		pf := f + ".policy.json"
+		_ = os.WriteFile(pf, pj, 0o644)
+		cmd := exec.Command(selfBin, "repair", f, "--apply", "--policy", pf)
+		cmd.Env = append(os.Environ(), "NOETHER_LEDGER=off")
+		_ = cmd.Run()
+		if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 3 {
+			return "", fmt.Errorf("noether repair --policy (%s) must exit 3, got %v", n, cmd.ProcessState)
+		}
+		if b, _ := os.ReadFile(f); string(b) != string(src) {
+			return "", fmt.Errorf("noether repair --policy (%s) modified the file", n)
+		}
+	}
+	return fmt.Sprintf("Strict sandbox policy: repair records an enforced policy (sha256=%s, mode=%s, no unsandboxed commands, no weaker nested sandbox, no network); %d loosened policies (%s) -> *repair.SealError and CLI exit 3, files untouched",
+		rec.SHA256[:12], rec.Mode, len(names), strings.Join(names, ", ")), nil
+}
+
+func checkRepairSuggestions(selfBin, tmpDir string) (string, error) {
+	const src = "let r: Rat = 0.5f\nlet s = 0.1f + 0.2f\nprintln(r, s)\n"
+	f := filepath.Join(tmpDir, "suggest.noe")
+	if err := os.WriteFile(f, []byte(src), 0o644); err != nil {
+		return "", err
+	}
+	res, err := repair.AttemptWith(f, repair.Options{NoetherBin: selfBin, Suggest: true, Apply: true})
+	if err != nil || !res.Repaired || !res.Applied {
+		return "", fmt.Errorf("repair+suggest+apply: err=%v %+v", err, res)
+	}
+	applied, _ := os.ReadFile(f)
+	want := strings.Replace(src, "let r: Rat = 0.5f", "let r: Rat = rat_exact_ieee(0.5f)", 1)
+	if string(applied) != want {
+		return "", fmt.Errorf("the applied file must contain only the repair; got %q want %q", string(applied), want)
+	}
+	if len(res.Suggestions) == 0 {
+		return "", fmt.Errorf("no suggestion produced for 'let s = 0.1f + 0.2f'")
+	}
+	for _, s := range res.Suggestions {
+		measured := false
+		for _, m := range s.Metrics {
+			measured = measured || m.Measured
+		}
+		if !s.Advisory || s.Applied || !s.Verified || s.Status != kernel.StatusChecked || !measured {
+			return "", fmt.Errorf("suggestion %s must be advisory, unapplied, verified, CHECKED, with a measured metric: %+v", s.Class, s)
+		}
+		if s.Status == kernel.StatusProved || s.Status == kernel.StatusCertified {
+			return "", fmt.Errorf("suggestion %s has rank %s", s.Class, s.Status)
+		}
+		if strings.Contains(string(applied), strings.TrimSpace(s.NewLine)) && strings.TrimSpace(s.NewLine) != "" && s.NewLine != s.OldLine {
+			return "", fmt.Errorf("suggestion %s leaked into the applied file", s.Class)
+		}
+	}
+	return fmt.Sprintf("Suggestions are advisory: with Suggest+Apply the file contains only the verified repair; %d suggestion(s), each Advisory, not Applied, Verified in the sealed sandbox, status=%s (never PROVED/CERTIFIED) with a measured metric", len(res.Suggestions), kernel.StatusChecked), nil
 }

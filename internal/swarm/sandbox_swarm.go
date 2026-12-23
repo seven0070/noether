@@ -12,6 +12,7 @@ import (
 
 	"noether/internal/kernel"
 	"noether/internal/repair"
+	"noether/internal/sandbox"
 )
 
 // FindNoetherBin locates bin/noether: $NOETHER_BIN, else walks up from the cwd.
@@ -51,6 +52,11 @@ type Options struct {
 	// AutoRepair: after a refuted sandboxed check, try repair.Attempt (itself in a private
 	// temp dir) and RE-VERIFY the patched source with bin/noether in a fresh sandbox.
 	AutoRepair bool
+	// Policy is the sandbox policy every worker runs under. nil means sandbox.StrictPolicy(). A policy
+	// weaker than strict is refused as a whole; a host whose isolation mode (or ForceMode) is weaker
+	// than bwrap with filesystem+network+pid isolation is refused too: nothing runs, there is no
+	// tempdir / user-namespace fallback.
+	Policy *sandbox.Policy
 }
 
 // TargetResult is the sandboxed, per-worker outcome for one target.
@@ -58,6 +64,7 @@ type TargetResult struct {
 	WorkerID       int           `json:"worker_id"`
 	Target         string        `json:"target"`
 	Passed         bool          `json:"passed"`
+	PolicyDenied   bool          `json:"policy_denied,omitempty"` // refused by the sandbox policy; nothing ran
 	Status         kernel.Status `json:"status"`
 	ExitCode       int           `json:"exit_code"`
 	DurationMS     float64       `json:"duration_ms"`
@@ -73,15 +80,17 @@ type TargetResult struct {
 
 // SandboxReport summarizes a RunSandboxed swarm.
 type SandboxReport struct {
-	IsolationMode IsolationMode  `json:"isolation_mode"`
-	Workers       int            `json:"workers"`
-	TotalTargets  int            `json:"total_targets"`
-	Passed        int            `json:"passed"`
-	Refuted       int            `json:"refuted"`
-	AllCleaned    bool           `json:"all_sandboxes_cleaned"`
-	DurationMS    float64        `json:"duration_ms"`
-	JobsPerWorker map[int]int    `json:"jobs_per_worker"`
-	Results       []TargetResult `json:"results"` // sorted by Target
+	IsolationMode IsolationMode         `json:"isolation_mode"`
+	Workers       int                   `json:"workers"`
+	TotalTargets  int                   `json:"total_targets"`
+	Passed        int                   `json:"passed"`
+	Refuted       int                   `json:"refuted"` // targets that did not pass (includes policy-denied ones: fail closed)
+	PolicyDenied  int                   `json:"policy_denied,omitempty"`
+	Policy        *sandbox.PolicyRecord `json:"sandbox_policy,omitempty"` // set only when the policy admitted the run
+	AllCleaned    bool                  `json:"all_sandboxes_cleaned"`
+	DurationMS    float64               `json:"duration_ms"`
+	JobsPerWorker map[int]int           `json:"jobs_per_worker"`
+	Results       []TargetResult        `json:"results"` // sorted by Target
 }
 
 // RunSandboxed runs bin/noether (check --json by default) on every target. Each target
@@ -96,6 +105,23 @@ func RunSandboxed(targets []string, opts Options) SandboxReport {
 		mode = DetectIsolationMode()
 	}
 	rep := SandboxReport{IsolationMode: mode, TotalTargets: len(targets), AllCleaned: true, JobsPerWorker: map[int]int{}}
+	pol := sandbox.StrictPolicy()
+	if opts.Policy != nil {
+		pol = *opts.Policy
+	}
+	if perr := pol.Admit(mode); perr != nil {
+		// fail closed: no worker is started, no file is read, nothing is executed.
+		for _, t := range targets {
+			rep.Results = append(rep.Results, TargetResult{Target: t, Status: kernel.StatusUnknown, ExitCode: -1, IsolationMode: mode,
+				SandboxCleaned: true, PolicyDenied: true, Error: perr.Error()})
+		}
+		sort.Slice(rep.Results, func(i, j int) bool { return rep.Results[i].Target < rep.Results[j].Target })
+		rep.Refuted, rep.PolicyDenied = len(targets), len(targets)
+		rep.DurationMS = float64(time.Since(t0).Microseconds()) / 1000.0
+		return rep
+	}
+	pr := pol.Record(mode)
+	rep.Policy = &pr
 	workers := opts.Workers
 	if workers <= 0 {
 		workers = 4
@@ -121,7 +147,7 @@ func RunSandboxed(targets []string, opts Options) SandboxReport {
 		args = []string{"check", "--json"}
 	}
 	o := opts
-	o.NoetherBin, o.Args, o.ForceMode = bin, args, mode
+	o.NoetherBin, o.Args, o.ForceMode, o.Policy = bin, args, mode, &pol
 
 	var next int64 = -1
 	var mu sync.Mutex
@@ -155,6 +181,9 @@ func RunSandboxed(targets []string, opts Options) SandboxReport {
 		if !r.SandboxCleaned {
 			rep.AllCleaned = false
 		}
+		if r.PolicyDenied {
+			rep.PolicyDenied++
+		}
 	}
 	rep.Results = results
 	rep.DurationMS = float64(time.Since(t0).Microseconds()) / 1000.0
@@ -184,10 +213,11 @@ func sandboxCheck(wid int, target string, src []byte, o Options) TargetResult {
 	// Run by basename inside the sandbox's private workdir (the file is copied there).
 	argv := append([]string{o.NoetherBin}, o.Args...)
 	argv = append(argv, filepath.Base(target))
-	sr := RunInSandbox(SandboxSpec{Argv: argv, Inputs: []string{in}, ForceMode: o.ForceMode,
+	sr := RunInSandbox(SandboxSpec{Argv: argv, Inputs: []string{in}, ForceMode: o.ForceMode, Policy: o.Policy,
 		MemBytes: o.MemBytes, CPUSeconds: o.CPUSeconds, Timeout: o.Timeout})
 	tr.ExitCode, tr.DurationMS, tr.IsolationMode = sr.ExitCode, sr.DurationMS, sr.IsolationMode
 	tr.SandboxDir, tr.SandboxCleaned, tr.Error = sr.SandboxDir, sr.SandboxCleaned, sr.Error
+	tr.PolicyDenied = sr.PolicyDenied
 	var cj checkJSON
 	parsed := json.Unmarshal([]byte(sr.Stdout), &cj) == nil
 	for _, d := range cj.Diagnostics {
@@ -196,7 +226,7 @@ func sandboxCheck(wid int, target string, src []byte, o Options) TargetResult {
 	switch {
 	case sr.ExitCode == 0 && parsed && cj.Status == "ok":
 		tr.Passed, tr.Status = true, kernel.StatusChecked
-	case sr.ExitCode < 0 || sr.TimedOut:
+	case sr.ExitCode < 0 || sr.TimedOut || sr.PolicyDenied:
 		tr.Status = kernel.StatusUnknown
 	default:
 		tr.Status = kernel.StatusRefuted
@@ -213,7 +243,7 @@ func runTarget(wid int, target string, o Options) TargetResult {
 	if tr.Passed || !o.AutoRepair {
 		return tr
 	}
-	rr, err := repair.Attempt(target)
+	rr, err := repair.AttemptWith(target, repair.Options{Policy: o.Policy, SandboxMode: o.ForceMode})
 	if err != nil {
 		tr.Error = "auto-repair did not run: " + err.Error() // incl. *repair.SealError (fail closed)
 		return tr

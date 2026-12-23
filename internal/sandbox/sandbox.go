@@ -179,6 +179,11 @@ type SandboxSpec struct {
 	Argv []string
 	// Inputs are host files copied (never linked) into the private workdir.
 	Inputs []string
+	// InputTree are host files copied (never linked) into the private workdir at a RELATIVE path,
+	// preserving sub-directory layout (e.g. "lib/util.noe" -> /work/lib/util.noe). Each Rel must be
+	// a local slash-separated path (no "..", not absolute); each Host must be a regular file, not
+	// a symlink. A violation aborts the run before anything executes.
+	InputTree []TreeInput
 	// ForceMode overrides auto-detection (e.g. to test the fallback path). Empty = auto.
 	ForceMode IsolationMode
 	// MemBytes is the address-space cap (prlimit --as). 0 = 4 GiB. Negative = none.
@@ -191,6 +196,16 @@ type SandboxSpec struct {
 	KeepDir bool
 	// Env is the full environment. Nil = minimal (PATH, HOME=workdir, TMPDIR=workdir).
 	Env []string
+	// Policy, when non-nil, is enforced BEFORE anything runs: if the isolation mode is weaker than the
+	// policy allows (see StrictPolicy) the command is refused, never run unsandboxed or in a weaker
+	// sandbox, and SandboxResult.PolicyDenied is set.
+	Policy *Policy
+}
+
+// TreeInput is one host file copied into the sandbox workdir at the relative path Rel.
+type TreeInput struct {
+	Host string // host path of a regular file (symlinks are refused)
+	Rel  string // slash-separated path below the sandbox workdir
 }
 
 // SandboxResult is the outcome of RunInSandbox.
@@ -205,6 +220,8 @@ type SandboxResult struct {
 	SandboxCleaned bool          `json:"sandbox_cleaned"`       // true iff the dir was removed and verified gone
 	InputPaths     []string      `json:"input_paths,omitempty"` // sandbox-side paths of copied Inputs
 	Error          string        `json:"error,omitempty"`
+	// PolicyDenied is true when spec.Policy refused the run; nothing was executed.
+	PolicyDenied bool `json:"policy_denied,omitempty"`
 }
 
 type limitedBuf struct {
@@ -244,6 +261,14 @@ func RunInSandbox(spec SandboxSpec) SandboxResult {
 		mode = DetectIsolationMode()
 	}
 	res.IsolationMode = mode
+	if spec.Policy != nil {
+		if perr := spec.Policy.Admit(mode); perr != nil {
+			res.Error = perr.Error()
+			res.PolicyDenied = true
+			res.SandboxCleaned = true // no sandbox directory was created
+			return res
+		}
+	}
 	if len(spec.Argv) == 0 {
 		res.Error = "empty argv"
 		return res
@@ -273,6 +298,34 @@ func RunInSandbox(spec SandboxSpec) SandboxResult {
 		dst := filepath.Join(dir, filepath.Base(in))
 		if err := os.WriteFile(dst, data, 0o600); err != nil {
 			res.Error = "copy input: " + err.Error()
+			return finish()
+		}
+		res.InputPaths = append(res.InputPaths, dst)
+	}
+
+	for _, in := range spec.InputTree {
+		rel := filepath.FromSlash(in.Rel)
+		if in.Rel == "" || strings.ContainsRune(in.Rel, 0) || strings.ContainsRune(in.Rel, 0x5c) || !filepath.IsLocal(rel) {
+			res.Error = fmt.Sprintf("copy input tree: unsafe relative path %q", in.Rel)
+			return finish()
+		}
+		st, err := os.Lstat(in.Host)
+		if err != nil || !st.Mode().IsRegular() {
+			res.Error = fmt.Sprintf("copy input tree: %q is not a regular file (symlinks are refused)", in.Host)
+			return finish()
+		}
+		data, err := os.ReadFile(in.Host)
+		if err != nil {
+			res.Error = "copy input tree: " + err.Error()
+			return finish()
+		}
+		dst := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+			res.Error = "copy input tree: " + err.Error()
+			return finish()
+		}
+		if err := os.WriteFile(dst, data, 0o600); err != nil {
+			res.Error = "copy input tree: " + err.Error()
 			return finish()
 		}
 		res.InputPaths = append(res.InputPaths, dst)

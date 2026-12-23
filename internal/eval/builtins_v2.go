@@ -829,9 +829,7 @@ func (e *Evaluator) installRevADBuiltins(reg func(string, value.BuiltinFunc)) {
 
 func (e *Evaluator) installPlotBuiltins(reg func(string, value.BuiltinFunc)) {
 	reg("plot_svg", func(ctx *value.CallContext, args []value.Value) (value.Value, error) {
-		if e.isSandboxCall(ctx) {
-			return nil, runtimeErr("E_SANDBOX_DENIED", ctx.Span, "plot_svg() is denied in sandbox mode (filesystem write disabled)")
-		}
+		// sandbox denial is applied by the registry (host_effects.go guardHostEffect), not here.
 		if err := requireArity("plot_svg", args, 2, ctx.Span); err != nil {
 			return nil, err
 		}

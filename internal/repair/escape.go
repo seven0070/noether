@@ -3,10 +3,12 @@ package repair
 import (
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
 
+	"noether/internal/eval"
 	"noether/internal/parser"
 )
 
@@ -26,14 +28,32 @@ import (
 // EscapeCode is the diagnostic code used for a refused host-escape attempt.
 const EscapeCode = "E_SANDBOX_DENIED"
 
-// hostEffectBuiltins are builtins that perform host side effects (filesystem writes).
-var hostEffectBuiltins = []string{"plot_svg"}
+// hostEffectBuiltins are the builtins that perform host side effects (filesystem writes). The list
+// is DERIVED from the language's builtin registry (eval.HostWritingBuiltins, declared next to the
+// builtins themselves), never hardcoded here, so a builtin that writes to the host is flagged as
+// soon as the registry says so. TestEveryHostWritingBuiltinIsInTheEffectTable keeps the registry's
+// table honest.
+var hostEffectBuiltins = eval.HostWritingBuiltins()
 
 var (
-	hostEffectRe = regexp.MustCompile(`\b(` + strings.Join(hostEffectBuiltins, "|") + `)\b`)
+	hostEffectRe = buildHostEffectRe(hostEffectBuiltins)
 	importLineRe = regexp.MustCompile(`^\s*(?:pub\s+)?import\s+"([^"]*)"`)
 	dottedRe     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$`)
 )
+
+func buildHostEffectRe(names []string) *regexp.Regexp {
+	if len(names) == 0 {
+		return regexp.MustCompile(`$^`) // never matches
+	}
+	q := make([]string, len(names))
+	for i, n := range names {
+		q[i] = regexp.QuoteMeta(n)
+	}
+	return regexp.MustCompile(`\b(` + strings.Join(q, "|") + `)\b`)
+}
+
+// HostEffectBuiltins lists the builtin names the escape screen flags (from the builtin registry).
+func HostEffectBuiltins() []string { return append([]string(nil), hostEffectBuiltins...) }
 
 // EscapeFinding is one host-escape attempt found in a program.
 type EscapeFinding struct {
@@ -125,65 +145,125 @@ func ScreenEscape(name, src string) []EscapeFinding {
 	return out
 }
 
-// importClosure returns the basenames of the sibling .noe files that file transitively imports
-// (flat, same directory only) together with every escape attempt found in file's text or in any
-// of those imports. Only files in the closure are copied into the sandbox. A symlinked import is
-// treated as an escape (it could point anywhere on the host).
-func importClosure(file, src string) (siblings []string, findings []EscapeFinding) {
-	dir := filepath.Dir(file)
+// Limits on the import closure copied into the sandbox.
+const (
+	maxClosureFiles = 64
+	maxClosureFile  = 1 << 20
+	maxClosureTotal = 4 << 20
+)
+
+// lstatNoSymlinks Lstat-s root/rel one path component at a time and reports whether the final
+// target exists, is a regular file, and no component (directory or file) is a symlink. A symlink
+// anywhere on the way (e.g. lib -> /etc, or lib/util.noe -> /etc/passwd) could point anywhere on the
+// host, so it is an escape attempt, never followed.
+func lstatNoSymlinks(root, rel string) (info os.FileInfo, exists, symlink bool) {
+	cur := root
+	segs := strings.Split(rel, "/")
+	for i, seg := range segs {
+		cur = filepath.Join(cur, seg)
+		st, err := os.Lstat(cur)
+		if err != nil {
+			return nil, false, false
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			return nil, true, true
+		}
+		if i < len(segs)-1 && !st.IsDir() {
+			return nil, false, false
+		}
+		if i == len(segs)-1 {
+			return st, true, false
+		}
+	}
+	return nil, false, false
+}
+
+// importCandidates lists the slash-separated paths (relative to the entry directory, in the
+// loader's order) that an import written in the file whose directory is idir could resolve to.
+// Path imports resolve relative to the importing file; dotted imports also fall back to the entry
+// directory (mirrors loader.ResolveImport).
+func importCandidates(idir, target string) []string {
+	var rel string
+	dirs := []string{idir}
+	if strings.HasPrefix(target, "dotted:") {
+		rel = strings.ReplaceAll(strings.TrimPrefix(target, "dotted:"), ".", "/")
+		if idir != "." {
+			dirs = append(dirs, ".")
+		}
+	} else {
+		rel = target
+	}
+	var out []string
+	for _, d := range dirs {
+		p := path.Clean(path.Join(d, rel))
+		if p == "." || p == ".." || strings.HasPrefix(p, "../") || path.IsAbs(p) {
+			continue
+		}
+		if path.Ext(p) != ".noe" {
+			out = append(out, p+".noe")
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// importClosure returns the files that file transitively imports, as slash-separated paths
+// relative to file's directory (sub-directories included, e.g. "lib/util.noe"), together with every
+// escape attempt found in file's text or in any of those imports. Only files in the closure are
+// copied into the sandbox, and their directory layout is preserved. Absolute paths, "..", "~",
+// URLs and symlinks (on the file or on any directory leading to it) are escape attempts.
+func importClosure(file, src string) (files []string, findings []EscapeFinding) {
+	root := filepath.Dir(file)
 	base := filepath.Base(file)
 	findings = append(findings, ScreenEscape(base, src)...)
 	visited := map[string]bool{base: true}
-	type item struct{ name, src string }
+	type item struct{ rel, src string }
 	queue := []item{{base, src}}
+	total := int64(0)
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
-		for _, t := range importTargets(cur.name, cur.src) {
-			var rel string
-			if strings.HasPrefix(t.path, "dotted:") {
-				rel = filepath.Clean(filepath.Join(strings.Split(strings.TrimPrefix(t.path, "dotted:"), ".")...))
-			} else {
-				if unsafeImportPath(t.path) != "" {
-					continue // already reported by ScreenEscape
-				}
-				rel = filepath.Clean(filepath.FromSlash(t.path))
+		idir := path.Dir(cur.rel)
+		for _, t := range importTargets(cur.rel, cur.src) {
+			if !strings.HasPrefix(t.path, "dotted:") && unsafeImportPath(t.path) != "" {
+				continue // already reported by ScreenEscape
 			}
-			cands := []string{rel}
-			if filepath.Ext(rel) != ".noe" {
-				cands = []string{rel + ".noe", rel}
+			if strings.HasPrefix(t.path, "dotted:") && !dottedRe.MatchString(strings.TrimPrefix(t.path, "dotted:")) {
+				continue
 			}
-			for _, c := range cands {
-				if c == "" || filepath.Base(c) != c { // sub-directory import: not copied into the flat sandbox workdir
-					continue
-				}
-				full := filepath.Join(dir, c)
-				st, err := os.Lstat(full)
-				if err != nil {
-					continue
-				}
-				if st.Mode()&os.ModeSymlink != 0 {
-					findings = append(findings, EscapeFinding{File: cur.name, Line: t.line, Message: fmt.Sprintf("import %q is a symlink (could point anywhere on the host)", t.path)})
+			target := t.path
+			if !strings.HasPrefix(target, "dotted:") {
+				target = filepath.ToSlash(target)
+			}
+			for _, c := range importCandidates(idir, target) {
+				st, exists, link := lstatNoSymlinks(root, c)
+				if link {
+					findings = append(findings, EscapeFinding{File: cur.rel, Line: t.line, Message: fmt.Sprintf("import %q goes through a symlink (%s; could point anywhere on the host)", t.path, c)})
 					break
 				}
-				if !st.Mode().IsRegular() || st.Size() > 1<<20 || visited[c] {
+				if !exists {
+					continue
+				}
+				if !st.Mode().IsRegular() || st.Size() > maxClosureFile || visited[c] || len(files) >= maxClosureFiles || total+st.Size() > maxClosureTotal {
 					break
 				}
-				b, err := os.ReadFile(full)
+				b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(c)))
 				if err != nil {
 					break
 				}
 				visited[c] = true
-				siblings = append(siblings, c)
+				total += st.Size()
+				files = append(files, c)
 				findings = append(findings, ScreenEscape(c, string(b))...)
 				queue = append(queue, item{c, string(b)})
 				break
 			}
 		}
 	}
-	return siblings, findings
+	return files, findings
 }
 
-// ScreenClosure screens file's text and its transitive same-directory imports for host-escape
-// attempts, without executing anything. It returns the imported sibling names and the findings.
+// ScreenClosure screens file's text and its transitive imports (same directory or below) for
+// host-escape attempts, without executing anything. It returns the imported files (relative,
+// slash-separated) and the findings.
 func ScreenClosure(file, src string) ([]string, []EscapeFinding) { return importClosure(file, src) }

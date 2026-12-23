@@ -18,6 +18,7 @@ import (
 	"noether/internal/ledger"
 	"noether/internal/pkgcert"
 	"noether/internal/repair"
+	"noether/internal/sandbox"
 )
 
 // cmdCells runs Level 7 deterministic atomic symbol-cell analysis on a .noe file.
@@ -228,22 +229,51 @@ func cmdVerifyPkg(args []string) int {
 // cmdRepair runs a Level 8 self-aware isolated auto-patch + re-verify loop:
 // diagnoses refuted symbol cells in a disposable sandbox, synthesizes candidate
 // repairs, re-verifies each candidate, and only mutates the source with --apply.
+//
+//	noether repair <file.noe> [--apply] [--suggest] [--policy settings.json] [--json]
+//
+// --suggest adds ADVISORY improvement tweaks (larger dt, exact Rat, smaller interval), each measured
+// inside the sealed sandbox; they are never applied, not even with --apply, and are CHECKED at most.
+// Every execution runs under the strict sandbox policy (no unsandboxed fallback, no weaker nested
+// sandbox); --policy can only tighten it, a weaker policy file is refused.
 func cmdRepair(args []string) int {
 	file := ""
-	apply := false
-	for _, a := range args {
-		if a == "--apply" {
+	apply, suggest, asJSON := false, false, false
+	policyPath := ""
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--apply":
 			apply = true
-		} else if !strings.HasPrefix(a, "-") && file == "" {
+		case a == "--suggest":
+			suggest = true
+		case a == "--json":
+			asJSON = true
+		case a == "--policy" && i+1 < len(args):
+			i++
+			policyPath = args[i]
+		case strings.HasPrefix(a, "--policy="):
+			policyPath = strings.TrimPrefix(a, "--policy=")
+		case !strings.HasPrefix(a, "-") && file == "":
 			file = a
 		}
 	}
 	if file == "" {
-		fmt.Fprintln(os.Stderr, "usage: noether repair <file.noe> [--apply]")
+		fmt.Fprintln(os.Stderr, "usage: noether repair <file.noe> [--apply] [--suggest] [--policy settings.json] [--json]")
 		return 2
 	}
+	opts := repair.Options{Suggest: suggest}
+	if policyPath != "" {
+		pol, perr := sandbox.LoadPolicy(policyPath)
+		if perr != nil {
+			// A weaker (or unreadable) policy is refused as a whole; nothing is executed.
+			fmt.Fprintf(os.Stderr, "REPAIR REFUSED %s: %v\n", file, perr)
+			return 3
+		}
+		opts.Policy = &pol
+	}
 	t0 := time.Now()
-	res, err := repair.Attempt(file)
+	res, err := repair.AttemptWith(file, opts)
 	if err != nil {
 		var se *repair.SealError
 		if errors.As(err, &se) {
@@ -254,51 +284,104 @@ func cmdRepair(args []string) int {
 		fmt.Fprintf(os.Stderr, "repair error: %v\n", err)
 		return 1
 	}
+	code := reportRepair(file, res, apply, t0, asJSON)
+	if !asJSON {
+		printSuggestions(res, apply)
+	}
+	return code
+}
+
+// printSuggestions prints the advisory suggestions (never applied).
+func printSuggestions(res repair.Result, apply bool) {
+	if len(res.Suggestions) == 0 {
+		for _, r := range res.Refusals {
+			if strings.HasPrefix(r, "suggest:") {
+				fmt.Printf("  (no suggestions: %s)\n", strings.TrimPrefix(r, "suggest: "))
+			}
+		}
+		return
+	}
+	fmt.Printf("SUGGESTIONS (advisory, %d, each evaluated in the sealed sandbox, CHECKED at most, never applied", len(res.Suggestions))
+	if apply {
+		fmt.Printf(" - not even by --apply")
+	}
+	fmt.Printf("):\n")
+	for i, s := range res.Suggestions {
+		fmt.Printf("  %d. [%s] %s (status=%s)\n", i+1, s.Class, s.Why, s.Status)
+		fmt.Printf("     - L%d: %s\n     + L%d: %s\n", s.Line, s.OldLine, s.Line, s.NewLine)
+		for _, m := range s.Metrics {
+			src := "source"
+			if m.Measured {
+				src = "measured"
+			}
+			head := " "
+			if m.Name == s.Primary {
+				head = "*"
+			}
+			fmt.Printf("     %s %-20s before=%.6g after=%.6g (%s, better=%s) %s\n", head, m.Name, m.Before, m.After, src, m.Better, m.Note)
+		}
+		if s.Tradeoff != "" {
+			fmt.Printf("     trade-off: %s\n", s.Tradeoff)
+		}
+	}
+}
+
+func reportRepair(file string, res repair.Result, apply bool, t0 time.Time, asJSON bool) int {
+	if asJSON {
+		b, _ := json.MarshalIndent(res, "", "  ")
+		fmt.Println(string(b))
+	}
+	say := func(format string, a ...any) {
+		if !asJSON {
+			fmt.Printf(format, a...)
+		}
+	}
 	switch res.Refusal {
 	case "escape":
 		recordLedgerMove("repair", file, "REFUTED", t0, "", repair.EscapeCode, strings.Join(res.Escape, "; "))
-		fmt.Printf("SANDBOX REFUSED %s: ESCAPE ATTEMPT - UNREPAIRABLE (status=%s); nothing was executed\n", file, res.AfterStatus)
+		say("SANDBOX REFUSED %s: ESCAPE ATTEMPT - UNREPAIRABLE (status=%s); nothing was executed\n", file, res.AfterStatus)
 		for _, d := range res.Escape {
-			fmt.Printf("  -> %s\n", d)
+			say("  -> %s\n", d)
 		}
-		fmt.Printf("  repair never deletes or rewrites an escape attempt to make it pass\n")
+		say("  repair never deletes or rewrites an escape attempt to make it pass\n")
 		return 1
 	case "not-source":
 		recordLedgerMove("repair", file, "UNKNOWN", t0, "", "E_REPAIR_NOT_SOURCE", "certificate artifact")
-		fmt.Printf("SANDBOX REFUSED %s: not Noether source - UNREPAIRABLE (status=%s)\n", file, res.AfterStatus)
+		say("SANDBOX REFUSED %s: not Noether source - UNREPAIRABLE (status=%s)\n", file, res.AfterStatus)
 		for _, r := range res.Refusals {
-			fmt.Printf("  -> %s\n", r)
+			say("  -> %s\n", r)
 		}
 		return 1
 	}
 	if res.BeforeRefuted == 0 {
 		recordLedgerMove("repair", file, string(res.BeforeStatus), t0, "", "", "")
-		fmt.Printf("SANDBOX CLEAN %s: 0 refuted cells (status=%s, sealed=%s)\n", file, res.BeforeStatus, res.SandboxMode)
+		say("SANDBOX CLEAN %s: 0 refuted cells (status=%s, sealed=%s)\n", file, res.BeforeStatus, res.SandboxMode)
 		return 0
 	}
 	if !res.Repaired {
 		recordLedgerMove("repair", file, "REFUTED", t0, "", "E_REPAIR_UNRESOLVED", strings.Join(res.Diagnostics, "; "))
-		fmt.Printf("SANDBOX DIAGNOSIS %s: %d cells REFUTED (no auto-patch verified; sealed=%s)\n", file, res.BeforeRefuted, res.SandboxMode)
+		say("SANDBOX DIAGNOSIS %s: %d cells REFUTED (no auto-patch verified; sealed=%s)\n", file, res.BeforeRefuted, res.SandboxMode)
 		for _, d := range res.Diagnostics {
-			fmt.Printf("  -> %s\n", d)
+			say("  -> %s\n", d)
 		}
 		for _, r := range res.Refusals {
-			fmt.Printf("  x %s\n", r)
+			say("  x %s\n", r)
 		}
 		return 1
 	}
-	fmt.Printf("SANDBOX VERIFIED REPAIR %s (%s -> %s, 0 refuted cells, re-verified sealed in %s)\n", file, res.BeforeStatus, res.AfterStatus, res.SandboxMode)
-	fmt.Printf("  strategy: %s\n", res.Strategy)
-	fmt.Printf("  - L%d: %s\n", res.Line, res.OldLine)
-	fmt.Printf("  + L%d: %s\n", res.Line, res.NewLine)
+	say("SANDBOX VERIFIED REPAIR %s (%s -> %s, 0 refuted cells, re-verified sealed in %s)\n", file, res.BeforeStatus, res.AfterStatus, res.SandboxMode)
+	say("  strategy: %s\n", res.Strategy)
+	say("  - L%d: %s\n", res.Line, res.OldLine)
+	say("  + L%d: %s\n", res.Line, res.NewLine)
 	if apply {
+		// Only the verified repair is written; suggestions are advisory and never part of it.
 		if err := os.WriteFile(file, []byte(res.PatchedSource), 0o644); err != nil {
 			fmt.Fprintf(os.Stderr, "apply write error: %v\n", err)
 			return 1
 		}
-		fmt.Printf("  applied verified patch to %s\n", file)
+		say("  applied verified patch to %s\n", file)
 	} else {
-		fmt.Printf("  (dry-run: original file untouched; pass --apply to write verified patch)\n")
+		say("  (dry-run: original file untouched; pass --apply to write verified patch)\n")
 	}
 	recordLedgerMove("repair", file, string(res.AfterStatus), t0, "", "", res.Strategy)
 	return 0
