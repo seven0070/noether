@@ -1,0 +1,728 @@
+// ============================================================================
+// Noether Core Self-Hosting Compiler Bootstrap  (bootstrap/selfhost_compiler.noe)
+//
+// A real, small compiler WRITTEN IN .noe: lexer -> parser (precedence climbing,
+// scope-checked AST) -> Go emitter for the "mini-noe" core language:
+//
+//   let x = expr          x = expr          println(expr)
+//   while expr { ... }    if expr { ... } else { ... }   (also "else if")
+//   expr: Int literals, "strings", true/false, identifiers, ( ), unary - and !,
+//         * / %   + -   < <= > >=   == !=   &&   ||
+//
+// Mini-noe semantics are exactly those of the emitted Go (int arithmetic, truncating /).
+//
+// It uses ONLY constructs that both "noether run" (reference interpreter) and
+// internal/codegen (.noe -> Go) execute, so the very same file runs as
+//   (a) interpreted:  bin/noether run bootstrap/selfhost_compiler.noe
+//   (b) Stage-1:      codegen.BuildGoBinary(codegen.EmitGo(this file))
+// and both must print byte-identical Go source on stdout. internal/selfhost checks that,
+// then builds the emitted Go as Stage-2 and checks its output.
+//
+// HONEST SCOPE: this is a core bootstrap of a tiny language compiler. It is NOT a
+// rewrite of the 86k-LOC Go implementation, it cannot compile itself (it has no
+// functions/lists/records), and its results are CHECKED (differential execution),
+// never PROVED. .noe has no String indexing in the Go backend, so the embedded
+// program is a list of character codes (the readable text is in the comments below).
+// ============================================================================
+
+// ---- embedded input program (replaced by internal/selfhost.EmbedProgram) ----
+// BEGIN-EMBEDDED-PROGRAM
+// | // mini-noe demo: Fibonacci, Collatz, strings, booleans, nested control flow
+// | let a = 0
+// | let b = 1
+// | let i = 0
+// | while i < 10 {
+// |   println(a)
+// |   let t = a + b
+// |   a = b
+// |   b = t
+// |   i = i + 1
+// | }
+// | let n = 27
+// | let steps = 0
+// | while n != 1 {
+// |   if n % 2 == 0 { n = n / 2 } else { n = 3 * n + 1 }
+// |   steps = steps + 1
+// | }
+// | println("collatz steps for 27:")
+// | println(steps)
+// | if steps > 100 && !(steps == 0) {
+// |   println("long")
+// | } else if steps > 10 {
+// |   println("medium")
+// | } else {
+// |   println("short")
+// | }
+// | println(-steps + 2 * (3 + 4))
+let SRC = [
+  47, 47, 32, 109, 105, 110, 105, 45, 110, 111, 101, 32, 100, 101, 109, 111, 58, 32, 70, 105, 98, 111, 110, 97, 
+  99, 99, 105, 44, 32, 67, 111, 108, 108, 97, 116, 122, 44, 32, 115, 116, 114, 105, 110, 103, 115, 44, 32, 98, 
+  111, 111, 108, 101, 97, 110, 115, 44, 32, 110, 101, 115, 116, 101, 100, 32, 99, 111, 110, 116, 114, 111, 108, 32, 
+  102, 108, 111, 119, 10, 108, 101, 116, 32, 97, 32, 61, 32, 48, 10, 108, 101, 116, 32, 98, 32, 61, 32, 49, 
+  10, 108, 101, 116, 32, 105, 32, 61, 32, 48, 10, 119, 104, 105, 108, 101, 32, 105, 32, 60, 32, 49, 48, 32, 
+  123, 10, 32, 32, 112, 114, 105, 110, 116, 108, 110, 40, 97, 41, 10, 32, 32, 108, 101, 116, 32, 116, 32, 61, 
+  32, 97, 32, 43, 32, 98, 10, 32, 32, 97, 32, 61, 32, 98, 10, 32, 32, 98, 32, 61, 32, 116, 10, 32, 
+  32, 105, 32, 61, 32, 105, 32, 43, 32, 49, 10, 125, 10, 108, 101, 116, 32, 110, 32, 61, 32, 50, 55, 10, 
+  108, 101, 116, 32, 115, 116, 101, 112, 115, 32, 61, 32, 48, 10, 119, 104, 105, 108, 101, 32, 110, 32, 33, 61, 
+  32, 49, 32, 123, 10, 32, 32, 105, 102, 32, 110, 32, 37, 32, 50, 32, 61, 61, 32, 48, 32, 123, 32, 110, 
+  32, 61, 32, 110, 32, 47, 32, 50, 32, 125, 32, 101, 108, 115, 101, 32, 123, 32, 110, 32, 61, 32, 51, 32, 
+  42, 32, 110, 32, 43, 32, 49, 32, 125, 10, 32, 32, 115, 116, 101, 112, 115, 32, 61, 32, 115, 116, 101, 112, 
+  115, 32, 43, 32, 49, 10, 125, 10, 112, 114, 105, 110, 116, 108, 110, 40, 34, 99, 111, 108, 108, 97, 116, 122, 
+  32, 115, 116, 101, 112, 115, 32, 102, 111, 114, 32, 50, 55, 58, 34, 41, 10, 112, 114, 105, 110, 116, 108, 110, 
+  40, 115, 116, 101, 112, 115, 41, 10, 105, 102, 32, 115, 116, 101, 112, 115, 32, 62, 32, 49, 48, 48, 32, 38, 
+  38, 32, 33, 40, 115, 116, 101, 112, 115, 32, 61, 61, 32, 48, 41, 32, 123, 10, 32, 32, 112, 114, 105, 110, 
+  116, 108, 110, 40, 34, 108, 111, 110, 103, 34, 41, 10, 125, 32, 101, 108, 115, 101, 32, 105, 102, 32, 115, 116, 
+  101, 112, 115, 32, 62, 32, 49, 48, 32, 123, 10, 32, 32, 112, 114, 105, 110, 116, 108, 110, 40, 34, 109, 101, 
+  100, 105, 117, 109, 34, 41, 10, 125, 32, 101, 108, 115, 101, 32, 123, 10, 32, 32, 112, 114, 105, 110, 116, 108, 
+  110, 40, 34, 115, 104, 111, 114, 116, 34, 41, 10, 125, 10, 112, 114, 105, 110, 116, 108, 110, 40, 45, 115, 116, 
+  101, 112, 115, 32, 43, 32, 50, 32, 42, 32, 40, 51, 32, 43, 32, 52, 41, 41, 10
+]
+// END-EMBEDDED-PROGRAM
+
+type Lx = { kind: [Int], ta: [Int], tb: [Int], err: Int, epos: Int }
+type Ps = { src: [Int], kind: [Int], ta: [Int], tb: [Int], pos: Int, nodes: [Int], blk: [Int], scope: [Int], sbase: Int, err: Int, epos: Int, last: Int }
+
+// Token kinds: 1 NUM 2 IDENT 3 STR | 10 let 11 while 12 if 13 else 14 println 15 true 16 false
+// 20 + 21 - 22 * 23 / 24 % 25 == 26 != 27 < 28 <= 29 > 30 >= 31 = 32 ( 33 ) 34 { 35 } 36 && 37 || 38 ! | 99 EOF
+// Node kinds: 1 NUM 2 STR 3 VAR 4 BIN 5 UN 6 BOOL | 11 LET 12 ASSIGN 13 PRINT 14 WHILE 15 IF
+// Error codes: 10 bad char, 11 unterminated string, 12 number too long, 13 bad string char,
+//              20 unexpected token, 21 expected token, 22 undeclared variable, 23 redeclared variable, 24 trailing tokens
+
+fn at(xs: [Int], i: Int) -> Int {
+  if i >= 0 && i < len(xs) { xs[i] } else { 0 - 1 }
+}
+
+fn take(xs: [Int], n: Int) -> [Int] {
+  let mut out: [Int] = []
+  let mut i = 0
+  while i < n && i < len(xs) {
+    out = push(out, at(xs, i))
+    i = i + 1
+  }
+  out
+}
+
+fn cat_list(xs: [Int], ys: [Int]) -> [Int] {
+  let mut out = xs
+  let mut i = 0
+  while i < len(ys) {
+    out = push(out, at(ys, i))
+    i = i + 1
+  }
+  out
+}
+
+fn chr(c: Int) -> String {
+  match c {
+    32 => " ",
+    33 => "!",
+    34 => "\"",
+    35 => "#",
+    36 => "$",
+    37 => "%",
+    38 => "&",
+    39 => "'",
+    40 => "(",
+    41 => ")",
+    42 => "*",
+    43 => "+",
+    44 => ",",
+    45 => "-",
+    46 => ".",
+    47 => "/",
+    48 => "0",
+    49 => "1",
+    50 => "2",
+    51 => "3",
+    52 => "4",
+    53 => "5",
+    54 => "6",
+    55 => "7",
+    56 => "8",
+    57 => "9",
+    58 => ":",
+    59 => ";",
+    60 => "<",
+    61 => "=",
+    62 => ">",
+    63 => "?",
+    64 => "@",
+    65 => "A",
+    66 => "B",
+    67 => "C",
+    68 => "D",
+    69 => "E",
+    70 => "F",
+    71 => "G",
+    72 => "H",
+    73 => "I",
+    74 => "J",
+    75 => "K",
+    76 => "L",
+    77 => "M",
+    78 => "N",
+    79 => "O",
+    80 => "P",
+    81 => "Q",
+    82 => "R",
+    83 => "S",
+    84 => "T",
+    85 => "U",
+    86 => "V",
+    87 => "W",
+    88 => "X",
+    89 => "Y",
+    90 => "Z",
+    91 => "[",
+    92 => "\\",
+    93 => "]",
+    94 => "^",
+    95 => "_",
+    96 => "`",
+    97 => "a",
+    98 => "b",
+    99 => "c",
+    100 => "d",
+    101 => "e",
+    102 => "f",
+    103 => "g",
+    104 => "h",
+    105 => "i",
+    106 => "j",
+    107 => "k",
+    108 => "l",
+    109 => "m",
+    110 => "n",
+    111 => "o",
+    112 => "p",
+    113 => "q",
+    114 => "r",
+    115 => "s",
+    116 => "t",
+    117 => "u",
+    118 => "v",
+    119 => "w",
+    120 => "x",
+    121 => "y",
+    122 => "z",
+    123 => "{",
+    124 => "|",
+    125 => "}",
+    126 => "~",
+    _ => "?",
+  }
+}
+
+fn is_digit(c: Int) -> Bool { c >= 48 && c <= 57 }
+fn is_alpha(c: Int) -> Bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 }
+fn is_space(c: Int) -> Bool { c == 32 || c == 10 || c == 9 || c == 13 }
+
+fn word_eq(src: [Int], s: Int, e: Int, w: [Int]) -> Bool {
+  if e - s != len(w) {
+    false
+  } else {
+    let mut ok = true
+    let mut i = 0
+    while i < len(w) {
+      if at(src, s + i) != at(w, i) { ok = false }
+      i = i + 1
+    }
+    ok
+  }
+}
+
+fn keyword_kind(src: [Int], s: Int, e: Int) -> Int {
+  if word_eq(src, s, e, [108, 101, 116]) { 10 }
+  else if word_eq(src, s, e, [119, 104, 105, 108, 101]) { 11 }
+  else if word_eq(src, s, e, [105, 102]) { 12 }
+  else if word_eq(src, s, e, [101, 108, 115, 101]) { 13 }
+  else if word_eq(src, s, e, [112, 114, 105, 110, 116, 108, 110]) { 14 }
+  else if word_eq(src, s, e, [116, 114, 117, 101]) { 15 }
+  else if word_eq(src, s, e, [102, 97, 108, 115, 101]) { 16 }
+  else { 2 }
+}
+
+fn op2(c: Int, d: Int) -> Int {
+  if c == 61 && d == 61 { 25 }
+  else if c == 33 && d == 61 { 26 }
+  else if c == 60 && d == 61 { 28 }
+  else if c == 62 && d == 61 { 30 }
+  else if c == 38 && d == 38 { 36 }
+  else if c == 124 && d == 124 { 37 }
+  else { 0 }
+}
+
+fn op1(c: Int) -> Int {
+  match c {
+    43 => 20,
+    45 => 21,
+    42 => 22,
+    47 => 23,
+    37 => 24,
+    60 => 27,
+    62 => 29,
+    61 => 31,
+    40 => 32,
+    41 => 33,
+    123 => 34,
+    125 => 35,
+    33 => 38,
+    _ => 0,
+  }
+}
+
+// ---------------------------------------------------------------- lexer
+fn scan_digits(src: [Int], s: Int) -> Int {
+  let mut i = s
+  while i < len(src) && is_digit(at(src, i)) { i = i + 1 }
+  i
+}
+
+fn num_value(src: [Int], s: Int, e: Int) -> Int {
+  let mut v = 0
+  let mut i = s
+  while i < e {
+    v = v * 10 + (at(src, i) - 48)
+    i = i + 1
+  }
+  v
+}
+
+fn punct(src: [Int], i: Int) -> Int {
+  let k2 = op2(at(src, i), at(src, i + 1))
+  if k2 != 0 { k2 } else { op1(at(src, i)) }
+}
+
+fn punct_len(k: Int) -> Int {
+  match k {
+    25 | 26 | 28 | 30 | 36 | 37 => 2,
+    _ => 1,
+  }
+}
+
+fn tokenize(src: [Int]) -> Lx {
+  let n = len(src)
+  let mut i = 0
+  let mut ks: [Int] = []
+  let mut tas: [Int] = []
+  let mut tbs: [Int] = []
+  let mut err = 0
+  let mut epos = 0
+  while i < n && err == 0 {
+    let c = at(src, i)
+    if is_space(c) {
+      i = i + 1
+    } else if c == 47 && at(src, i + 1) == 47 {
+      while i < n && at(src, i) != 10 { i = i + 1 }
+    } else if is_digit(c) {
+      let e = scan_digits(src, i)
+      if e - i >= 18 {
+        err = 12
+        epos = i
+      } else {
+        ks = push(ks, 1)
+        tas = push(tas, num_value(src, i, e))
+        tbs = push(tbs, e)
+        i = e
+      }
+    } else if is_alpha(c) {
+      let s = i
+      while i < n && (is_alpha(at(src, i)) || is_digit(at(src, i))) { i = i + 1 }
+      ks = push(ks, keyword_kind(src, s, i))
+      tas = push(tas, s)
+      tbs = push(tbs, i)
+    } else if c == 34 {
+      let s = i + 1
+      i = s
+      while i < n && at(src, i) != 34 && at(src, i) >= 32 && at(src, i) <= 126 && at(src, i) != 92 { i = i + 1 }
+      if i >= n {
+        err = 11
+        epos = s
+      } else if at(src, i) != 34 {
+        err = 13
+        epos = i
+      } else {
+        ks = push(ks, 3)
+        tas = push(tas, s)
+        tbs = push(tbs, i)
+        i = i + 1
+      }
+    } else {
+      let k = punct(src, i)
+      if k == 0 {
+        err = 10
+        epos = i
+      } else {
+        let w = punct_len(k)
+        ks = push(ks, k)
+        tas = push(tas, i)
+        tbs = push(tbs, i + w)
+        i = i + w
+      }
+    }
+  }
+  Lx { kind: push(ks, 99), ta: push(tas, n), tb: push(tbs, n), err: err, epos: epos }
+}
+
+// ---------------------------------------------------------------- parser state helpers (immutable records)
+fn mk(p: Ps, pos: Int, nodes: [Int], blk: [Int], scope: [Int], sbase: Int, last: Int) -> Ps {
+  Ps { src: p.src, kind: p.kind, ta: p.ta, tb: p.tb, pos: pos, nodes: nodes, blk: blk, scope: scope, sbase: sbase, err: p.err, epos: p.epos, last: last }
+}
+
+fn fail(p: Ps, code: Int) -> Ps {
+  if p.err != 0 { p } else {
+    Ps { src: p.src, kind: p.kind, ta: p.ta, tb: p.tb, pos: p.pos, nodes: p.nodes, blk: p.blk, scope: p.scope, sbase: p.sbase, err: code, epos: p.pos, last: p.last }
+  }
+}
+
+fn cur(p: Ps) -> Int { at(p.kind, p.pos) }
+fn adv(p: Ps) -> Ps { mk(p, p.pos + 1, p.nodes, p.blk, p.scope, p.sbase, p.last) }
+fn with_last(p: Ps, last: Int) -> Ps { mk(p, p.pos, p.nodes, p.blk, p.scope, p.sbase, last) }
+
+fn want(p: Ps, k: Int) -> Ps {
+  if p.err != 0 { p } else if cur(p) == k { adv(p) } else { fail(p, 21) }
+}
+
+fn add_node(p: Ps, k: Int, a: Int, b: Int, c: Int) -> Ps {
+  let id = idiv(len(p.nodes), 4)
+  let ns = push(push(push(push(p.nodes, k), a), b), c)
+  mk(p, p.pos, ns, p.blk, p.scope, p.sbase, id)
+}
+
+fn same_name(src: [Int], s1: Int, e1: Int, s2: Int, e2: Int) -> Bool {
+  if e1 - s1 != e2 - s2 {
+    false
+  } else {
+    let mut ok = true
+    let mut i = 0
+    while i < e1 - s1 {
+      if at(src, s1 + i) != at(src, s2 + i) { ok = false }
+      i = i + 1
+    }
+    ok
+  }
+}
+
+// scope is a flat list [s0, e0, s1, e1, ...]; search entries in [from, len) (entry index)
+fn declared_from(p: Ps, s: Int, e: Int, from: Int) -> Bool {
+  let mut found = false
+  let mut i = from
+  while i < idiv(len(p.scope), 2) {
+    if same_name(p.src, at(p.scope, 2 * i), at(p.scope, 2 * i + 1), s, e) { found = true }
+    i = i + 1
+  }
+  found
+}
+
+fn declare(p: Ps, s: Int, e: Int) -> Ps {
+  mk(p, p.pos, p.nodes, p.blk, push(push(p.scope, s), e), p.sbase, p.last)
+}
+
+// ---------------------------------------------------------------- parser: expressions
+fn binprec(k: Int) -> Int {
+  match k {
+    37 => 1,
+    36 => 2,
+    25 | 26 => 3,
+    27 | 28 | 29 | 30 => 4,
+    20 | 21 => 5,
+    22 | 23 | 24 => 6,
+    _ => 0,
+  }
+}
+
+fn parse_primary(p: Ps) -> Ps {
+  if p.err != 0 { p } else {
+    let k = cur(p)
+    if k == 1 {
+      adv(add_node(p, 1, at(p.ta, p.pos), 0, 0))
+    } else if k == 3 {
+      adv(add_node(p, 2, at(p.ta, p.pos), at(p.tb, p.pos), 0))
+    } else if k == 15 {
+      adv(add_node(p, 6, 1, 0, 0))
+    } else if k == 16 {
+      adv(add_node(p, 6, 0, 0, 0))
+    } else if k == 2 {
+      let s = at(p.ta, p.pos)
+      let e = at(p.tb, p.pos)
+      if declared_from(p, s, e, 0) { adv(add_node(p, 3, s, e, 0)) } else { fail(p, 22) }
+    } else if k == 32 {
+      let q = parse_expr(adv(p), 1)
+      want(q, 33)
+    } else {
+      fail(p, 20)
+    }
+  }
+}
+
+fn parse_unary(p: Ps) -> Ps {
+  if p.err != 0 { p } else {
+    let k = cur(p)
+    if k == 21 || k == 38 {
+      let q = parse_unary(adv(p))
+      if q.err != 0 { q } else { add_node(q, 5, k, q.last, 0) }
+    } else {
+      parse_primary(p)
+    }
+  }
+}
+
+fn parse_expr(p: Ps, minp: Int) -> Ps {
+  let l = parse_unary(p)
+  parse_loop(l, minp, l.last)
+}
+
+fn parse_loop(p: Ps, minp: Int, lhs: Int) -> Ps {
+  if p.err != 0 { p } else {
+    let k = cur(p)
+    let pr = binprec(k)
+    if pr == 0 || pr < minp {
+      with_last(p, lhs)
+    } else {
+      let q = parse_expr(adv(p), pr + 1)
+      if q.err != 0 { q } else {
+        let r = add_node(q, 4, k, lhs, q.last)
+        parse_loop(r, minp, r.last)
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------- parser: statements
+fn parse_stmt(p: Ps) -> Ps {
+  if p.err != 0 { p } else {
+    let k = cur(p)
+    if k == 10 { parse_let(p) }
+    else if k == 2 { parse_assign(p) }
+    else if k == 14 { parse_print(p) }
+    else if k == 11 { parse_while(p) }
+    else if k == 12 { parse_if(p) }
+    else { fail(p, 20) }
+  }
+}
+
+fn parse_let(p: Ps) -> Ps {
+  let p1 = adv(p)
+  if cur(p1) != 2 { fail(p1, 21) } else {
+    let s = at(p1.ta, p1.pos)
+    let e = at(p1.tb, p1.pos)
+    if declared_from(p1, s, e, p1.sbase) { fail(p1, 23) } else {
+      let p2 = want(adv(p1), 31)
+      let q = parse_expr(p2, 1)
+      if q.err != 0 { q } else { declare(add_node(q, 11, s, e, q.last), s, e) }
+    }
+  }
+}
+
+fn parse_assign(p: Ps) -> Ps {
+  let s = at(p.ta, p.pos)
+  let e = at(p.tb, p.pos)
+  if !declared_from(p, s, e, 0) { fail(p, 22) } else {
+    let p2 = want(adv(p), 31)
+    let q = parse_expr(p2, 1)
+    if q.err != 0 { q } else { add_node(q, 12, s, e, q.last) }
+  }
+}
+
+fn parse_print(p: Ps) -> Ps {
+  let q = parse_expr(want(adv(p), 32), 1)
+  let r = want(q, 33)
+  if r.err != 0 { r } else { add_node(r, 13, 0, 0, q.last) }
+}
+
+fn parse_while(p: Ps) -> Ps {
+  let c = parse_expr(adv(p), 1)
+  if c.err != 0 { c } else {
+    let b = parse_block(c)
+    if b.err != 0 { b } else { add_node(b, 14, b.last, 0, c.last) }
+  }
+}
+
+fn parse_if(p: Ps) -> Ps {
+  let c = parse_expr(adv(p), 1)
+  if c.err != 0 { c } else {
+    let t = parse_block(c)
+    if t.err != 0 { t } else if cur(t) == 13 {
+      let t2 = adv(t)
+      if cur(t2) == 12 {
+        let nested = parse_if(t2)
+        if nested.err != 0 { nested } else {
+          let off = len(nested.blk)
+          let nb = push(push(nested.blk, 1), nested.last)
+          add_node(mk(nested, nested.pos, nested.nodes, nb, nested.scope, nested.sbase, nested.last), 15, t.last, off, c.last)
+        }
+      } else {
+        let e = parse_block(t2)
+        if e.err != 0 { e } else { add_node(e, 15, t.last, e.last, c.last) }
+      }
+    } else {
+      add_node(t, 15, t.last, 0 - 1, c.last)
+    }
+  }
+}
+
+fn parse_block(p: Ps) -> Ps {
+  let p1 = want(p, 34)
+  if p1.err != 0 { p1 } else {
+    let saved_len = len(p1.scope)
+    let saved_base = p1.sbase
+    let mut q = mk(p1, p1.pos, p1.nodes, p1.blk, p1.scope, idiv(len(p1.scope), 2), p1.last)
+    let mut items: [Int] = []
+    while q.err == 0 && cur(q) != 35 && cur(q) != 99 {
+      q = parse_stmt(q)
+      if q.err == 0 { items = push(items, q.last) }
+    }
+    let q2 = want(q, 35)
+    if q2.err != 0 { q2 } else {
+      let off = len(q2.blk)
+      let nb = cat_list(push(q2.blk, len(items)), items)
+      mk(q2, q2.pos, q2.nodes, nb, take(q2.scope, saved_len), saved_base, off)
+    }
+  }
+}
+
+fn parse_program(p: Ps) -> Ps {
+  let mut q = p
+  let mut items: [Int] = []
+  while q.err == 0 && cur(q) != 99 && cur(q) != 35 {
+    q = parse_stmt(q)
+    if q.err == 0 { items = push(items, q.last) }
+  }
+  if q.err != 0 { q } else if cur(q) != 99 { fail(q, 24) } else {
+    let off = len(q.blk)
+    let nb = cat_list(push(q.blk, len(items)), items)
+    mk(q, q.pos, q.nodes, nb, q.scope, q.sbase, off)
+  }
+}
+
+// ---------------------------------------------------------------- emitter (Go source on stdout)
+fn text(src: [Int], s: Int, e: Int) -> String {
+  let mut out = ""
+  let mut i = s
+  while i < e {
+    out = out + chr(at(src, i))
+    i = i + 1
+  }
+  out
+}
+
+fn opstr(k: Int) -> String {
+  match k {
+    20 => "+",
+    21 => "-",
+    22 => "*",
+    23 => "/",
+    24 => "%",
+    25 => "==",
+    26 => "!=",
+    27 => "<",
+    28 => "<=",
+    29 => ">",
+    30 => ">=",
+    36 => "&&",
+    37 => "||",
+    38 => "!",
+    _ => "?",
+  }
+}
+
+fn ind(d: Int) -> String {
+  let mut s = ""
+  let mut i = 0
+  while i < d {
+    s = s + "  "
+    i = i + 1
+  }
+  s
+}
+
+fn emit_expr(nodes: [Int], src: [Int], id: Int) -> String {
+  let k = at(nodes, 4 * id)
+  let a = at(nodes, 4 * id + 1)
+  let b = at(nodes, 4 * id + 2)
+  let c = at(nodes, 4 * id + 3)
+  if k == 1 { str(a) }
+  else if k == 2 { chr(34) + text(src, a, b) + chr(34) }
+  else if k == 3 { "v_" + text(src, a, b) }
+  else if k == 4 { "(" + emit_expr(nodes, src, b) + " " + opstr(a) + " " + emit_expr(nodes, src, c) + ")" }
+  else if k == 5 { "(" + opstr(a) + emit_expr(nodes, src, b) + ")" }
+  else if k == 6 { if a == 1 { "true" } else { "false" } }
+  else { "?" }
+}
+
+fn emit_block(nodes: [Int], blk: [Int], src: [Int], off: Int, depth: Int) {
+  let n = at(blk, off)
+  let mut i = 0
+  while i < n {
+    emit_stmt(nodes, blk, src, at(blk, off + 1 + i), depth)
+    i = i + 1
+  }
+}
+
+fn emit_stmt(nodes: [Int], blk: [Int], src: [Int], id: Int, depth: Int) {
+  let k = at(nodes, 4 * id)
+  let a = at(nodes, 4 * id + 1)
+  let b = at(nodes, 4 * id + 2)
+  let c = at(nodes, 4 * id + 3)
+  let pad = ind(depth)
+  if k == 11 {
+    println(pad + "v_" + text(src, a, b) + " := " + emit_expr(nodes, src, c))
+    println(pad + "_ = v_" + text(src, a, b))
+  } else if k == 12 {
+    println(pad + "v_" + text(src, a, b) + " = " + emit_expr(nodes, src, c))
+  } else if k == 13 {
+    println(pad + "fmt.Println(" + emit_expr(nodes, src, c) + ")")
+  } else if k == 14 {
+    println(pad + "for " + emit_expr(nodes, src, c) + " {")
+    emit_block(nodes, blk, src, a, depth + 1)
+    println(pad + "}")
+  } else if k == 15 {
+    println(pad + "if " + emit_expr(nodes, src, c) + " {")
+    emit_block(nodes, blk, src, a, depth + 1)
+    if b >= 0 {
+      println(pad + "} else {")
+      emit_block(nodes, blk, src, b, depth + 1)
+    }
+    println(pad + "}")
+  }
+}
+
+fn emit_program(p: Ps) {
+  println("// Code generated by bootstrap/selfhost_compiler.noe (Core .noe Self-Hosting Compiler Bootstrap). DO NOT EDIT.")
+  println("// " + str(len(p.kind)) + " tokens, " + str(idiv(len(p.nodes), 4)) + " AST nodes")
+  println("package main")
+  println("")
+  println("import \"fmt\"")
+  println("")
+  println("var _ = fmt.Sprint")
+  println("")
+  println("func main() {")
+  emit_block(p.nodes, p.blk, p.src, p.last, 1)
+  println("}")
+}
+
+fn compile(src: [Int]) {
+  let lx = tokenize(src)
+  if lx.err != 0 {
+    println("// SELFHOST-ERROR code=" + str(lx.err) + " at=" + str(lx.epos))
+  } else {
+    let p0 = Ps { src: src, kind: lx.kind, ta: lx.ta, tb: lx.tb, pos: 0, nodes: [], blk: [], scope: [], sbase: 0, err: 0, epos: 0, last: 0 }
+    let p = parse_program(p0)
+    if p.err != 0 {
+      println("// SELFHOST-ERROR code=" + str(p.err) + " at=" + str(p.epos))
+    } else {
+      emit_program(p)
+    }
+  }
+}
+
+compile(SRC)
+
+// ---- internal sanity asserts (silent; run identically in interpreter and Stage-1) ----
+assert_eq(chr(72) + chr(105), "Hi")
+assert_eq(binprec(22), 6)
+assert_eq(op1(40), 32)
+assert_eq(tokenize([49, 43, 50]).err, 0)
+assert_eq(len(tokenize([49, 43, 50]).kind), 4)
+assert_eq(tokenize([64]).err, 10)
+assert_eq(take(cat_list([1, 2], [3, 4]), 3), [1, 2, 3])

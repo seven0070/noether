@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"noether/internal/ast"
+	"noether/internal/dim"
 )
 
 // cgError is the internal panic payload for "this construct is outside the supported subset".
@@ -75,6 +76,9 @@ type gen struct {
 	inFn    bool
 	fnRet   ty
 	globals []string // Go "var" lines
+
+	reg     *dim.Registry      // unit/dimension registry replaying the program's dimension/unit declarations
+	dimVecs map[string]dim.Vec // canonical dimension string -> vector (for Qty static types)
 }
 
 func (g *gen) fail(n ast.Node, format string, a ...any) {
@@ -142,6 +146,22 @@ func (g *gen) atTop() bool { return !g.inFn && len(g.scopes) == 1 }
 func (g *gen) tyOf(te ast.TypeExpr) ty {
 	switch x := te.(type) {
 	case *ast.NamedType:
+		if x.Name == "Qty" {
+			return g.qtyTyOf(x)
+		}
+		if x.Name == "Complex" {
+			if len(x.Args) == 1 {
+				if et, ok := x.Args[0].(*ast.NamedType); ok && len(et.Args) == 0 {
+					switch et.Name {
+					case "Rat":
+						return tCx
+					case "Float":
+						return tCf
+					}
+				}
+			}
+			g.fail(te, "type %s is not supported: use Complex[Rat] (exact) or Complex[Float]; Complex[Interval] and an unparameterised Complex are not supported", ast.PrintNode(te))
+		}
 		if len(x.Args) > 0 {
 			if x.Name == "List" && len(x.Args) == 1 {
 				if et, ok := x.Args[0].(ast.TypeExpr); ok {
@@ -155,6 +175,8 @@ func (g *gen) tyOf(te ast.TypeExpr) ty {
 			return tInt
 		case "Float":
 			return tFloat
+		case "Rat":
+			return tRat
 		case "Bool":
 			return tBool
 		case "String":
@@ -168,7 +190,7 @@ func (g *gen) tyOf(te ast.TypeExpr) ty {
 		if _, ok := g.recs[x.Name]; ok {
 			return ty{k: kRec, name: x.Name}
 		}
-		g.fail(te, "type %s is not supported by Go codegen (supported: Int, Float, Bool, String, [T], record types)", x.Name)
+		g.fail(te, "type %s is not supported by Go codegen (supported: Int, Rat, Float, Bool, String, Complex[Rat], Complex[Float], Qty[..], [T], record types)", x.Name)
 	case *ast.ListType:
 		return listOf(g.tyOf(x.Elem))
 	case *ast.TupleType:
@@ -242,7 +264,11 @@ func (g *gen) expr(e ast.Expr, hint ty) ev {
 		}
 		return ev{s: "noeF(" + raw + ")", t: tFloat, lit: true}
 	case *ast.DecLit:
-		g.fail(e, "exact decimal (Rat) literal %s is not supported; use a Float literal (e.g. %sf)", x.Raw, x.Raw)
+		return g.ratLit(x)
+	case *ast.QtyLit:
+		return g.qtyLit(x)
+	case *ast.UnitConvExpr:
+		return g.unitConv(x)
 	case *ast.StringLit:
 		return ev{s: strconv.Quote(x.Value), t: tString, lit: true}
 	case *ast.BoolLit:
@@ -264,6 +290,11 @@ func (g *gen) expr(e ast.Expr, hint ty) ev {
 			return ev{s: "(-" + o.s + ")", t: tFloat}
 		case x.Op == "!" && o.t.k == kBool:
 			return ev{s: "(!" + o.s + ")", t: tBool}
+		}
+		if x.Op == "-" {
+			if nv, ok := g.numUnaryNeg(e, o); ok {
+				return nv
+			}
 		}
 		g.fail(e, "unsupported unary %s on %s", x.Op, o.t)
 	case *ast.BinaryExpr:
@@ -320,11 +351,32 @@ func (g *gen) listLit(x *ast.ListExpr, hint ty) ev {
 		return tNone
 	})
 	et := evs[0].t
+	hasRat := false
+	for _, v := range evs {
+		if v.t.k == kRat {
+			hasRat = true
+		}
+	}
+	if hasRat || (hint.k == kList && hint.elem.k == kRat) {
+		allExact := true
+		for _, v := range evs {
+			if !isExact(v.t) {
+				allExact = false
+			}
+		}
+		if allExact {
+			et = tRat
+			for i := range evs {
+				evs[i] = g.toRat(evs[i])
+			}
+		}
+	}
 	parts := make([]string, len(evs))
 	for i, v := range evs {
 		if !v.t.eq(et) {
 			g.fail(x, "list elements must share one type (got %s and %s)", et, v.t)
 		}
+		et = joinQty(et, v.t)
 		parts[i] = v.s
 	}
 	lt := listOf(et)
@@ -364,10 +416,11 @@ func (g *gen) recordLit(x *ast.RecordExpr) ev {
 	evs := g.seq(exprs, func(i int, _ []ev) ty { return fieldFor[i].t })
 	parts := make([]string, len(evs))
 	for i, v := range evs {
-		if !v.t.eq(fieldFor[i].t) {
+		cv, ok := g.coerce(v, fieldFor[i].t)
+		if !ok {
 			g.fail(x, "field %s expects %s, got %s", fieldFor[i].name, fieldFor[i].t, v.t)
 		}
-		parts[i] = fieldFor[i].goName + ": " + v.s
+		parts[i] = fieldFor[i].goName + ": " + cv.s
 	}
 	return ev{s: ri.goName + "{" + strings.Join(parts, ", ") + "}", t: ty{k: kRec, name: x.TypeName}}
 }
@@ -405,6 +458,9 @@ func (g *gen) binary(x *ast.BinaryExpr) ev {
 		return tNone
 	})
 	l, r := evs[0], evs[1]
+	if nv, ok := g.numBinary(x, x.Op, l, r, x.Right); ok {
+		return nv
+	}
 	if !l.t.eq(r.t) {
 		g.fail(x, "operator %s needs operands of one type (got %s and %s)", x.Op, l.t, r.t)
 	}
@@ -468,6 +524,13 @@ func (g *gen) disp(v ev) string {
 		return v.s
 	case kUnit:
 		return "\"()\""
+	case kRat:
+		return "noeRStr(" + v.s + ")"
+	case kCx, kCf, kQty:
+		return "(" + v.s + ").noeFmt()"
+	}
+	if v.t.hasNew(g) {
+		return "noeDispX(" + v.s + ")"
 	}
 	return "noeDisp(" + v.s + ")"
 }
@@ -489,10 +552,11 @@ func (g *gen) call(x *ast.CallExpr, hint ty) ev {
 			evs := g.seq(x.Args, func(i int, _ []ev) ty { return sig.params[i] })
 			parts := make([]string, len(evs))
 			for i, v := range evs {
-				if !v.t.eq(sig.params[i]) {
+				cv, ok := g.coerce(v, sig.params[i])
+				if !ok {
 					g.fail(x, "argument %d of %s: expected %s, got %s", i+1, name, sig.params[i], v.t)
 				}
-				parts[i] = v.s
+				parts[i] = cv.s
 			}
 			call := fmt.Sprintf("%s(%s)", sig.goName, strings.Join(parts, ", "))
 			if sig.ret.k == kUnit {
@@ -507,7 +571,20 @@ func (g *gen) call(x *ast.CallExpr, hint ty) ev {
 			g.fail(x, "%s() expects %d..%d arguments, got %d", name, lo, hi, len(x.Args))
 		}
 	}
-	args := func(h func(i int, prev []ev) ty) []ev { return g.seq(x.Args, h) }
+	// Arguments are evaluated exactly once (the extended-number lowering and the legacy lowering
+	// share the cached result so side effects and temporaries are never duplicated).
+	var cachedArgs []ev
+	haveArgs := false
+	args := func(h func(i int, prev []ev) ty) []ev {
+		if !haveArgs {
+			cachedArgs = g.seq(x.Args, h)
+			haveArgs = true
+		}
+		return cachedArgs
+	}
+	if nv, ok := g.callNum(x, name, args); ok {
+		return nv
+	}
 	need := func(v ev, k kind, what string) {
 		if v.t.k != k {
 			g.fail(x, "%s() %s must be %s, got %s", name, what, ty{k: k}, v.t)
@@ -655,10 +732,12 @@ func (g *gen) call(x *ast.CallExpr, hint ty) ev {
 			return tNone
 		})
 		need(evs[0], kList, "first argument")
-		if !evs[1].t.eq(*evs[0].t.elem) {
+		pv, pok := g.coerce(evs[1], *evs[0].t.elem)
+		if !pok {
 			g.fail(x, "push() element type mismatch: %s vs %s", evs[1].t, evs[0].t.elem)
 		}
-		return ev{s: fmt.Sprintf("noePush(%s, %s)", evs[0].s, evs[1].s), t: evs[0].t}
+		lt := listOf(joinQty(*evs[0].t.elem, pv.t))
+		return ev{s: fmt.Sprintf("noePush(%s, %s)", evs[0].s, pv.s), t: lt}
 	case "range":
 		arity(2, 2)
 		evs := args(nil)
@@ -673,7 +752,8 @@ func (g *gen) call(x *ast.CallExpr, hint ty) ev {
 // SupportedBuiltins lists the builtin functions the Go backend implements.
 func SupportedBuiltins() []string {
 	b := []string{"println", "print", "assert", "assert_eq", "abs", "min", "max", "sqrt", "pow", "len", "str",
-		"to_float", "floor", "ceil", "idiv", "floor_div", "gcd", "push", "range"}
+		"to_float", "floor", "ceil", "idiv", "floor_div", "gcd", "push", "range",
+		"int", "rat", "num", "den", "complex", "complex_f64", "c_re", "c_im", "c_conj", "c_abs2", "c_abs", "c_arg", "c_exp", "c_sqrt"}
 	sort.Strings(b)
 	return b
 }
@@ -705,11 +785,12 @@ func (g *gen) deliver(v ev, tg *target) {
 			g.w("return")
 			return
 		}
-		if !v.t.eq(g.fnRet) {
+		cv, ok := g.coerce(v, g.fnRet)
+		if !ok {
 			g.buf.WriteString("")
 			panic(cgError{fmt.Sprintf("function result type mismatch: declared %s, body yields %s", g.fnRet, v.t)})
 		}
-		g.w("return %s", v.s)
+		g.w("return %s", cv.s)
 	case tgAssign:
 		if v.t.k == kUnit {
 			if tg.rt.k == kNone {
@@ -718,7 +799,16 @@ func (g *gen) deliver(v ev, tg *target) {
 			return
 		}
 		if tg.rt.k == kNone || tg.rt.k == kUnit {
+			if tg.hint.k == kRat && v.t.k == kInt {
+				v = g.toRat(v)
+			}
 			tg.rt = v.t
+		} else if tg.rt.k == kRat && v.t.k == kInt {
+			v = g.toRat(v)
+		} else if !v.t.eq(tg.rt) {
+			panic(cgError{fmt.Sprintf("the branches of an if/match yield different types (%s and %s); annotate the binding to fix one type", tg.rt, v.t)})
+		} else if tg.rt.k == kQty {
+			tg.rt = joinQty(tg.rt, v.t)
 		}
 		g.w("%s = %s", tg.name, v.s)
 	}
@@ -813,12 +903,17 @@ func (g *gen) patCond(p ast.Pattern, subj ev, binds *[]bind) string {
 		return "true"
 	case *ast.LitPat:
 		v := g.expr(x.Value, subj.t)
+		if subj.t.k == kRat && v.t.k == kInt {
+			v = g.toRat(v)
+		}
 		if !v.t.eq(subj.t) {
 			g.fail(p, "literal pattern of type %s against %s", v.t, subj.t)
 		}
 		switch subj.t.k {
 		case kInt, kFloat, kBool, kString:
 			return fmt.Sprintf("(%s == %s)", subj.s, v.s)
+		case kRat:
+			return fmt.Sprintf("(%s.Cmp(%s) == 0)", subj.s, v.s)
 		}
 		g.fail(p, "literal pattern on %s", subj.t)
 	case *ast.OrPat:
@@ -875,7 +970,7 @@ func (g *gen) matchStmt(m *ast.MatchExpr, tg *target) {
 
 // ---- statements ----
 
-func (g *gen) declareLet(name string, te ast.TypeExpr, value ast.Expr, n ast.Node) {
+func (g *gen) declareLet(name string, te ast.TypeExpr, value ast.Expr, n ast.Node, mutable bool) {
 	hint := tNone
 	if te != nil {
 		hint = g.tyOf(te)
@@ -883,10 +978,19 @@ func (g *gen) declareLet(name string, te ast.TypeExpr, value ast.Expr, n ast.Nod
 	v := g.expr(value, hint)
 	t := v.t
 	if hint.k != kNone {
-		if !v.t.eq(hint) {
+		cv, ok := g.coerce(v, hint)
+		if !ok {
 			g.fail(n, "let %s: declared %s but value is %s", name, hint, v.t)
 		}
+		v = cv
 		t = hint
+		if hint.k == kQty {
+			t = v.t
+		}
+	}
+	if mutable && t.k == kQty {
+		// a reassignable binding can later hold a magnitude of another kind (Int vs scaled Rat)
+		t.qe = kNone
 	}
 	if g.atTop() {
 		if _, dup := g.scopes[0][name]; dup {
@@ -931,16 +1035,17 @@ func (g *gen) lvalue(e ast.Expr) (string, ty) {
 func (g *gen) stmt(n ast.Node) {
 	switch s := n.(type) {
 	case *ast.LetDecl:
-		g.declareLet(s.Name, s.Type, s.Value, n)
+		g.declareLet(s.Name, s.Type, s.Value, n, s.Mutable)
 	case *ast.ConstDecl:
-		g.declareLet(s.Name, s.Type, s.Value, n)
+		g.declareLet(s.Name, s.Type, s.Value, n, false)
 	case *ast.AssignStmt:
 		lv, lt := g.lvalue(s.Target)
 		v := g.expr(s.Value, lt)
-		if !v.t.eq(lt) {
+		cv, ok := g.coerce(v, lt)
+		if !ok {
 			g.fail(n, "assignment type mismatch: %s = %s", lt, v.t)
 		}
-		g.w("%s = %s", lv, v.s)
+		g.w("%s = %s", lv, cv.s)
 	case *ast.ReturnStmt:
 		if !g.inFn {
 			g.fail(n, "return outside a function")
@@ -953,10 +1058,11 @@ func (g *gen) stmt(n ast.Node) {
 			return
 		}
 		v := g.expr(s.Value, g.fnRet)
-		if !v.t.eq(g.fnRet) {
+		cv, ok := g.coerce(v, g.fnRet)
+		if !ok {
 			g.fail(n, "return type mismatch: declared %s, got %s", g.fnRet, v.t)
 		}
-		g.w("return %s", v.s)
+		g.w("return %s", cv.s)
 	case *ast.BreakStmt:
 		g.w("break")
 	case *ast.ContinueStmt:

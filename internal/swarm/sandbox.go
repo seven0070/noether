@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -22,6 +23,12 @@ const (
 	ModeUserNetPidPrlimit IsolationMode = "linux-userns-netns-pidns+prlimit"
 	// ModeUserNetPid: namespaces without prlimit (prlimit binary missing).
 	ModeUserNetPid IsolationMode = "linux-userns-netns-pidns"
+	// ModeBwrapFSNetPidPrlimit: bubblewrap with a MINIMAL root filesystem (read-only /usr + the
+	// one worker binary, private /work and /tmp; no /home, /workspace, /etc, /var, ...), plus
+	// user+net+pid(+ipc+uts) namespaces and prlimit caps. The strongest mode.
+	ModeBwrapFSNetPidPrlimit IsolationMode = "linux-bwrap-fs-net-pid+prlimit"
+	// ModeBwrapFSNetPid: same filesystem/namespace isolation without prlimit (binary missing).
+	ModeBwrapFSNetPid IsolationMode = "linux-bwrap-fs-net-pid"
 	// ModeBwrapPrlimit: bubblewrap (--unshare-all, read-only root) with prlimit.
 	ModeBwrapPrlimit IsolationMode = "bwrap+prlimit"
 	// ModeBwrap: bubblewrap without prlimit.
@@ -65,6 +72,12 @@ func probe(argv []string) bool {
 
 func probeMode() IsolationMode {
 	havePrlimit := fileExec(prlimitBin) && probe([]string{prlimitBin, "--as=4294967296", "--", "/bin/true"})
+	if fileExec(bwrapBin) && probe(bwrapFSArgv(os.TempDir(), "", "/bin/true")) {
+		if havePrlimit {
+			return ModeBwrapFSNetPidPrlimit
+		}
+		return ModeBwrapFSNetPid
+	}
 	if fileExec(unshareBin) && probe(unshareArgv("/bin/true")) {
 		if havePrlimit {
 			return ModeUserNetPidPrlimit
@@ -87,6 +100,69 @@ func unshareArgv(cmd ...string) []string {
 func bwrapArgv(workdir string, cmd ...string) []string {
 	a := []string{bwrapBin, "--unshare-all", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
 		"--tmpfs", "/tmp", "--bind", workdir, workdir, "--chdir", workdir, "--"}
+	return append(a, cmd...)
+}
+
+// IsBwrapFS reports whether the mode uses the minimal-rootfs bubblewrap sandbox.
+func (m IsolationMode) IsBwrapFS() bool {
+	return m == ModeBwrapFSNetPidPrlimit || m == ModeBwrapFSNetPid
+}
+
+const (
+	// sbxWork is where the private workdir is mounted (and the cwd) inside a bwrap-fs sandbox.
+	sbxWork = "/work"
+	// sbxBinDir is where the single exposed worker binary is mounted read-only.
+	sbxBinDir = "/opt/noether/bin"
+)
+
+// systemPath reports whether p lives under a system directory that bwrap-fs mounts read-only.
+func systemPath(p string) bool {
+	for _, pre := range []string{"/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/"} {
+		if strings.HasPrefix(p, pre) {
+			return true
+		}
+	}
+	return false
+}
+
+// exposedBin returns the host path of the single non-system binary that must be
+// bind-mounted for argv[0] (or "" when argv[0] is a system path / relative name).
+func exposedBin(argv0 string) string {
+	if filepath.IsAbs(argv0) && !systemPath(argv0) {
+		return argv0
+	}
+	return ""
+}
+
+// sandboxBinPath is the in-sandbox path of an exposed host binary.
+func sandboxBinPath(hostBin string) string { return sbxBinDir + "/" + filepath.Base(hostBin) }
+
+// bwrapFSArgv builds the minimal-rootfs bubblewrap command line. The sandbox root is a
+// fresh tmpfs, made read-only at the end, containing ONLY: /usr (ro) with the usual
+// /bin /lib /lib64 /sbin links, /proc, a minimal /dev, an empty /tmp tmpfs, the private
+// workdir at /work (rw, cwd), and (optionally) the single file hostBin at
+// /opt/noether/bin/<base> (ro). /home, /workspace, /etc, /var, /root... do not exist.
+// cmd[0] must already be rewritten by the caller if it is hostBin.
+func bwrapFSArgv(workdir, hostBin string, cmd ...string) []string {
+	a := []string{bwrapBin, "--unshare-user", "--unshare-net", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
+		"--die-with-parent", "--new-session", "--cap-drop", "ALL", "--ro-bind", "/usr", "/usr"}
+	for _, d := range []string{"bin", "lib", "lib64", "sbin"} {
+		st, err := os.Lstat("/" + d)
+		switch {
+		case err != nil:
+		case st.Mode()&os.ModeSymlink != 0:
+			if tgt, err := os.Readlink("/" + d); err == nil {
+				a = append(a, "--symlink", tgt, "/"+d)
+			}
+		case st.IsDir():
+			a = append(a, "--ro-bind", "/"+d, "/"+d)
+		}
+	}
+	a = append(a, "--proc", "/proc", "--dev", "/dev", "--remount-ro", "/dev", "--tmpfs", "/tmp", "--bind", workdir, sbxWork)
+	if hostBin != "" {
+		a = append(a, "--dir", sbxBinDir, "--ro-bind", hostBin, sandboxBinPath(hostBin))
+	}
+	a = append(a, "--remount-ro", "/", "--chdir", sbxWork, "--")
 	return append(a, cmd...)
 }
 
@@ -143,7 +219,14 @@ func (l *limitedBuf) Write(p []byte) (int, error) {
 // RunInSandbox runs spec.Argv inside a fresh disposable workdir under the strongest
 // available isolation, then removes the workdir and verifies it is gone.
 //
-// Primary mode: unshare --user --map-root-user --net --pid --fork, wrapped by
+// Primary mode (bwrap available): linux-bwrap-fs-net-pid+prlimit — a minimal tmpfs root
+// (read-only /usr, private /work + /tmp, ONLY the worker binary exposed at
+// /opt/noether/bin/<name>; host /home, /workspace, /etc are invisible) with user, net, pid,
+// ipc and uts namespaces and prlimit caps. In this mode Argv[0], if an absolute non-system
+// path, is bind-mounted and rewritten; other host paths in Argv are NOT visible, so pass
+// inputs via SandboxSpec.Inputs and reference them by basename (cwd is /work).
+//
+// Fallback mode: unshare --user --map-root-user --net --pid --fork, wrapped by
 // prlimit --as/--cpu. Inside, the process has no network (only a down loopback),
 // is PID 1 of its own pid namespace, and runs with the caps above.
 func RunInSandbox(spec SandboxSpec) SandboxResult {
@@ -203,12 +286,23 @@ func RunInSandbox(spec SandboxSpec) SandboxResult {
 	switch mode {
 	case ModeUserNetPidPrlimit, ModeUserNetPid:
 		argv = unshareArgv(spec.Argv...)
+	case ModeBwrapFSNetPidPrlimit, ModeBwrapFSNetPid:
+		inner := append([]string(nil), spec.Argv...)
+		hostBin := exposedBin(inner[0])
+		if hostBin != "" {
+			if !fileExec(hostBin) {
+				res.Error = "sandbox binary not executable: " + hostBin
+				return finish()
+			}
+			inner[0] = sandboxBinPath(hostBin)
+		}
+		argv = bwrapFSArgv(dir, hostBin, inner...)
 	case ModeBwrapPrlimit, ModeBwrap:
 		argv = bwrapArgv(dir, spec.Argv...)
 	default:
 		argv = append([]string(nil), spec.Argv...)
 	}
-	usePrlimit := (mode == ModeUserNetPidPrlimit || mode == ModeBwrapPrlimit || mode == ModeTempdirFallback) && fileExec(prlimitBin)
+	usePrlimit := (mode == ModeUserNetPidPrlimit || mode == ModeBwrapFSNetPidPrlimit || mode == ModeBwrapPrlimit || mode == ModeTempdirFallback) && fileExec(prlimitBin)
 	if usePrlimit {
 		pre := []string{prlimitBin}
 		if mem > 0 {
@@ -226,7 +320,9 @@ func RunInSandbox(spec SandboxSpec) SandboxResult {
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = dir
 	env := spec.Env
-	if env == nil {
+	if env == nil && mode.IsBwrapFS() {
+		env = []string{"PATH=" + sbxBinDir + ":/usr/bin:/bin", "HOME=" + sbxWork, "TMPDIR=/tmp", "LC_ALL=C"}
+	} else if env == nil {
 		env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=" + dir, "TMPDIR=" + dir, "LC_ALL=C"}
 	}
 	cmd.Env = env

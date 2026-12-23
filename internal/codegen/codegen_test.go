@@ -247,13 +247,20 @@ func TestRuntimeErrorsExitOneWithStructuredStderr(t *testing.T) {
 		{"index_oob", "fn at(xs: [Int], i: Int) -> Int { xs[i] }\nprintln(at([1,2,3], 5))\n", "", "error[E_VC_REFUTED]"},
 		{"float_div_zero", "fn d(a: Float, b: Float) -> Float { a / b }\nprintln(d(1.0f, 0.0f))\n", "", "error[E_RUNTIME_DIV_ZERO]"},
 		{"int_overflow_is_loud", "fn f(n: Int) -> Int { if n == 0 { 1 } else { 2 * f(n - 1) } }\nprintln(f(70))\n", "", "error[E_CODEGEN_INT_OVERFLOW]"},
-		{"inexact_int_div_is_loud", "println(1)\nprintln(7 / 2)\n", "1\n", "error[E_CODEGEN_RAT]"},
+		{"inexact_int_div_is_exact_rat_not_error", "println(1)\nprintln(7 / 2)\n", "", ""},
+		{"negative_dynamic_int_pow_is_loud", "fn p(n: Int) -> Int { 2 ^ n }\nprintln(1)\nprintln(p(0 - 1))\n", "1\n", "error[E_CODEGEN_RAT]"},
 	}
 	for _, c := range cases {
 		c := c
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
 			so, se, code := runGen(t, c.src)
+			if c.wantErr == "" { // Int/Int is exact Rat now: succeeds with the interpreter's output
+				if code != 0 || se != "" || so != "1\n7/2\n" {
+					t.Fatalf("exit=%d stdout=%q stderr=%q", code, so, se)
+				}
+				return
+			}
 			if code != 1 || !strings.HasPrefix(se, c.wantErr) || so != c.wantStdout {
 				t.Fatalf("exit=%d stdout=%q stderr=%q (want exit 1, stdout %q, stderr prefix %q)", code, so, se, c.wantStdout, c.wantErr)
 			}
@@ -267,7 +274,7 @@ func TestUnsupportedConstructsAreRejectedNotMiscompiled(t *testing.T) {
 		"map":          "let m = #{ a: 1 }\nprintln(m)\n",
 		"tuple":        "println((1, 2))\n",
 		"big_int":      "println(123456789012345678901234567890)\n",
-		"rat_literal":  "println(0.5)\n",
+		"sym":          "sym x\nprintln(1)\n",
 		"empty_list":   "let e = []\nprintln(e)\n",
 		"sqrt_int":     "println(sqrt(2))\n",
 		"unknown_call": "println(sum([1]))\n",

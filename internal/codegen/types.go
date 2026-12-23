@@ -16,6 +16,10 @@ const (
 	kUnit
 	kList
 	kRec
+	kRat // exact rational, Go *big.Rat (immutable by convention)
+	kCx  // Complex[Rat]: exact ComplexRat, Go noeCx
+	kCf  // Complex[Float]: ComplexFloat (IEEE-754 binary64 pair), Go noeCf
+	kQty // physical quantity: runtime value + unit tag, dimension tracked statically
 )
 
 // ty is the codegen-level static type of a supported Noether value.
@@ -23,6 +27,8 @@ type ty struct {
 	k    kind
 	elem *ty    // kList
 	name string // kRec (Noether type name)
+	dim  string // kQty: canonical dimension string (dim.Vec.String()), the static dimension
+	qe   kind   // kQty: statically known magnitude kind (kInt/kRat/kFloat) or kNone when only known dynamically
 }
 
 var (
@@ -32,6 +38,9 @@ var (
 	tBool   = ty{k: kBool}
 	tString = ty{k: kString}
 	tUnit   = ty{k: kUnit}
+	tRat    = ty{k: kRat}
+	tCx     = ty{k: kCx}
+	tCf     = ty{k: kCf}
 )
 
 func listOf(e ty) ty { return ty{k: kList, elem: &e} }
@@ -45,8 +54,45 @@ func (t ty) eq(o ty) bool {
 		return t.elem.eq(*o.elem)
 	case kRec:
 		return t.name == o.name
+	case kQty:
+		return t.dim == o.dim
 	}
 	return true
+}
+
+// hasNew reports whether values of t contain (directly or inside lists/records) any of the
+// kinds that need the extended runtime (Rat, Complex, Qty). Programs that never touch those
+// kinds keep byte-identical generated Go.
+func (t ty) hasNew(g *gen) bool { return t.hasNewDepth(g, 0) }
+
+func (t ty) hasNewDepth(g *gen, depth int) bool {
+	if depth > 16 {
+		return false
+	}
+	switch t.k {
+	case kRat, kCx, kCf, kQty:
+		return true
+	case kList:
+		return t.elem.hasNewDepth(g, depth+1)
+	case kRec:
+		if ri, ok := g.recs[t.name]; ok {
+			for _, f := range ri.fields {
+				if f.t.hasNewDepth(g, depth+1) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// joinQty merges two Qty static types of one dimension: the statically known magnitude kind
+// survives only when both sides agree.
+func joinQty(a, b ty) ty {
+	if a.k == kQty && b.k == kQty && a.qe != b.qe {
+		a.qe = kNone
+	}
+	return a
 }
 
 // String renders the Noether-side name of the type (for diagnostics).
@@ -66,6 +112,14 @@ func (t ty) String() string {
 		return "[" + t.elem.String() + "]"
 	case kRec:
 		return t.name
+	case kRat:
+		return "Rat"
+	case kCx:
+		return "Complex[Rat]"
+	case kCf:
+		return "Complex[Float]"
+	case kQty:
+		return "Qty[" + t.dim + "]"
 	}
 	return "<unknown>"
 }
@@ -87,6 +141,14 @@ func (t ty) goType(g *gen) string {
 		return "[]" + t.elem.goType(g)
 	case kRec:
 		return g.recs[t.name].goName
+	case kRat:
+		return "*noebig.Rat"
+	case kCx:
+		return "noeCx"
+	case kCf:
+		return "noeCf"
+	case kQty:
+		return "noeQty"
 	}
 	panic(fmt.Sprintf("codegen: goType of %v", t))
 }

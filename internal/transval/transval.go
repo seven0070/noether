@@ -35,8 +35,9 @@ var MaxWorkers = 4
 // Report records one bounded translation-validation check.
 type Report struct {
 	File            string           `json:"file"`
-	RefOutput       string           `json:"ref_output"`      // exact interpreter stdout
-	CompiledOutput  string           `json:"compiled_output"` // exact compiled-binary stdout
+	Modules         []string         `json:"modules,omitempty"` // source files covered by SourceSHA256 (more than one for programs with imports)
+	RefOutput       string           `json:"ref_output"`        // exact interpreter stdout
+	CompiledOutput  string           `json:"compiled_output"`   // exact compiled-binary stdout
 	RefExit         int              `json:"ref_exit"`
 	CompiledExit    int              `json:"compiled_exit"`
 	RefStderr       string           `json:"ref_stderr_class"`      // "none" | "warning" | "error"
@@ -206,6 +207,12 @@ func validateOne(noetherBin, file, outPkg string, goOverride *string) (rep Repor
 	srcBytes, err := os.ReadFile(file)
 	if err != nil {
 		return unknown("read source: %v", err)
+	}
+	// Programs with local imports are digested (and sealed) over every module of their import graph,
+	// so editing an imported file invalidates the verdict; a single file digests exactly its own bytes.
+	if bundle, mods, berr := codegen.SourceBundle(file); berr == nil {
+		srcBytes = bundle
+		rep.Modules = mods
 	}
 	rep.SourceSHA256 = sha256Hex(srcBytes)
 

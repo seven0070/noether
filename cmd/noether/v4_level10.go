@@ -13,12 +13,15 @@ import (
 
 	"noether/internal/cells"
 	"noether/internal/codegen"
+	"noether/internal/crosscheck"
 	"noether/internal/effects"
 	"noether/internal/envelope"
 	"noether/internal/kernel"
 	"noether/internal/pkgcert"
+	"noether/internal/registry"
 	"noether/internal/repair"
 	"noether/internal/rsi"
+	"noether/internal/selfhost"
 	"noether/internal/shortcuts"
 	"noether/internal/solverbridge"
 	"noether/internal/swarm"
@@ -335,6 +338,12 @@ func cmdLevel10Check(args []string) int {
 	}
 	fmt.Printf("[L4 PASS] 3-Worker Isolated Swarm (%s) verified %d/%d clean, all sandboxes cleaned\n",
 		swRep.IsolationMode, swRep.Passed, swRep.TotalTargets)
+	fsMsg, fsOK := checkHostFSIsolation(tmpDir)
+	if !fsOK {
+		fmt.Fprintf(os.Stderr, "[L4 FAIL] %s\n", fsMsg)
+		return 1
+	}
+	fmt.Printf("[L4 PASS] %s\n", fsMsg)
 
 	// L5: Real Multi-Iteration Verifier-Gated RSI Engine (on temp copies)
 	keplerCopy := filepath.Join(tmpDir, "kepler.noe")
@@ -373,6 +382,12 @@ func cmdLevel10Check(args []string) int {
 		}
 	}
 	fmt.Printf("[L6 PASS] .noe -> Go + WebAssembly built cleanly for selfcheck + rich demo (status=%s)\n", kernel.StatusChecked)
+	tvMsg, err := checkNumericAndImportTransval(selfBin, tmpDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[L6 FAIL] numeric/import translation validation: %v\n", err)
+		return 1
+	}
+	fmt.Printf("[L6 PASS] %s\n", tvMsg)
 
 	// L7: Atomic Symbol Cell Mesh + Incremental Dirty/Reused Verification
 	cm, err := cells.Analyze("bootstrap/noether_selfcheck.noe")
@@ -437,6 +452,275 @@ func cmdLevel10Check(args []string) int {
 	}
 	fmt.Printf("[L10 PASS] Batch Translation Validation (2/2 CHECKED) + Offline Proof-Carrying Package + Selfcheck Cert (%s)\n",
 		envVerdict.VerifiedStatus)
+
+	// L10 (dual verifier): Go bin/noether-verify and the independent Python 3 verifier, run as
+	// separate processes. Agreement is claimed only when both return the same definitive verdict.
+	goVerify := findVerifierBin(selfBin)
+	pyVerify := filepath.Join("tools", "verify_py", "noether_verify.py")
+	ccLines, err := runCrossChecks(selfBin, goVerify, pyVerify, tmpDir, certPath, tvPkg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[L10 FAIL] dual-verifier cross-check: %v\n", err)
+		return 1
+	}
+	for _, l := range ccLines {
+		fmt.Println(l)
+	}
+
+	// L10 (self-hosting): the .noe mini-compiler is run by the interpreter (Stage-0), compiled to a
+	// native binary by internal/codegen (Stage-1), and both must emit identical Go (fixed point).
+	shRes, err := selfhost.RunBootstrapCheck(selfBin, "bootstrap/selfhost_compiler.noe")
+	if err != nil || shRes == nil || shRes.Status != kernel.StatusChecked || !shRes.FixedPoint || !shRes.GoBytesEqual || !shRes.Stage2Matches {
+		fmt.Fprintf(os.Stderr, "[L10 FAIL] self-host bootstrap: %+v err=%v\n", shRes, err)
+		return 1
+	}
+	fmt.Printf("[L10 PASS] Self-Hosting .noe Compiler Bootstrap (status=%s): Stage-0 == Stage-1 emitted Go (fixed point, sha256=%s), Stage-2 output matches the independent reference interpreter (core-subset only, not full-language self-hosting)\n",
+		shRes.Status, shRes.EmittedSHA256[:12])
+
+	// L10 (registry): signed Ed25519 publish -> VerifyAll -> install round-trip, with the standalone
+	// verifier as a mandatory admission gate and wrong-key / tampered-blob rejection controls.
+	regMsg, err := checkRegistryRoundTrip(goVerify, tmpDir, loadedPkg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[L10 FAIL] registry: %v\n", err)
+		return 1
+	}
+	fmt.Printf("[L10 PASS] %s\n", regMsg)
 	fmt.Println("=== ALL 10 LEVELS PASSED ===")
 	return 0
+}
+
+// findVerifierBin locates the standalone minimal-TCB verifier next to the running noether binary,
+// then in ./bin.
+func findVerifierBin(selfBin string) string {
+	for _, c := range []string{filepath.Join(filepath.Dir(selfBin), "noether-verify"), filepath.Join("bin", "noether-verify")} {
+		if st, err := os.Stat(c); err == nil && !st.IsDir() {
+			return c
+		}
+	}
+	return filepath.Join("bin", "noether-verify")
+}
+
+// checkHostFSIsolation proves, by really running a process in the swarm sandbox, that host files
+// are not visible inside it. It prints the exact detected isolation mode and only claims the
+// filesystem property for the bwrap minimal-rootfs modes.
+func checkHostFSIsolation(tmpDir string) (string, bool) {
+	mode := swarm.DetectIsolationMode()
+	if !mode.IsBwrapFS() {
+		return fmt.Sprintf("isolation mode is %q (NOT the bwrap minimal-rootfs mode %q): host filesystem isolation is NOT claimed",
+			mode, swarm.ModeBwrapFSNetPidPrlimit), mode != swarm.ModeTempdirFallback
+	}
+	canary := filepath.Join(tmpDir, "host-canary.txt")
+	_ = os.WriteFile(canary, []byte("host secret"), 0o600)
+	abs, _ := filepath.Abs("go.mod")
+	probes := []string{canary, abs, "/etc/passwd", "/home", "/workspace", "/root", "/var", os.Getenv("HOME")}
+	script := "for f in \"$@\"; do if [ -n \"$f\" ] && [ -e \"$f\" ]; then echo \"LEAK:$f\"; fi; done; echo probe-done"
+	res := swarm.RunInSandbox(swarm.SandboxSpec{
+		Argv:    append([]string{"/bin/sh", "-c", script, "sh"}, probes...),
+		Timeout: 30 * time.Second,
+	})
+	if res.Error != "" || res.ExitCode != 0 || !strings.Contains(res.Stdout, "probe-done") {
+		return fmt.Sprintf("sandbox probe did not run cleanly: mode=%s exit=%d err=%q stderr=%q", res.IsolationMode, res.ExitCode, res.Error, res.Stderr), false
+	}
+	if strings.Contains(res.Stdout, "LEAK:") {
+		return fmt.Sprintf("HOST FILESYSTEM LEAK inside sandbox (%s): %s", res.IsolationMode, strings.TrimSpace(res.Stdout)), false
+	}
+	if !res.SandboxCleaned {
+		return "sandbox workdir was not cleaned", false
+	}
+	return fmt.Sprintf("host filesystem isolation holds (mode=%s): %d host probe paths (canary file, repo go.mod, /etc/passwd, /home, /workspace, /root, /var, $HOME) invisible inside the sandbox", res.IsolationMode, len(probes)), true
+}
+
+// checkNumericAndImportTransval translation-validates exact Rat / Complex / Qty programs and a
+// multi-module program with local imports (interpreter vs compiled Go binary). Results are CHECKED
+// (bounded differential testing), never PROVED.
+func checkNumericAndImportTransval(selfBin, tmpDir string) (string, error) {
+	dir := filepath.Join(tmpDir, "numeric-tv")
+	if err := os.MkdirAll(filepath.Join(dir, "lib"), 0o755); err != nil {
+		return "", err
+	}
+	put := func(name, src string) (string, error) {
+		p := filepath.Join(dir, name)
+		return p, os.WriteFile(p, []byte(src), 0o644)
+	}
+	var files []string
+	for _, f := range [][2]string{
+		{"rat.noe", "let a = 1/3\nprintln(a, a + 1/6, 7 / 2, (2/3) ^ 3, floor(7/2))\nassert_eq(a * 3, 1)\n"},
+		{"cx.noe", "let z = complex(1, 2)\nprintln(z * z, z / complex(3, 4), c_abs2(z))\n"},
+		{"qty.noe", "let d = 3 [km]\nlet t = 2 [hr]\nprintln(d / t, d + 500 [m], (d to [m]))\nassert_eq(1 [km], 1000 [m])\n"},
+	} {
+		p, err := put(f[0], f[1])
+		if err != nil {
+			return "", err
+		}
+		files = append(files, p)
+	}
+	br, err := transval.ValidateBatch(selfBin, files, filepath.Join(dir, "pkgs"))
+	if err != nil || br.OverallStatus != kernel.StatusChecked || br.Checked != 3 {
+		return "", fmt.Errorf("Rat/Complex/Qty batch: %+v err=%v", br, err)
+	}
+	for _, r := range br.Reports {
+		if !r.Equivalent || r.VerifiedStatus != kernel.StatusChecked || r.RefOutput == "" || r.RefOutput != r.CompiledOutput {
+			return "", fmt.Errorf("%s not equivalent/CHECKED: %+v", r.File, r)
+		}
+	}
+	if _, err := put("lib/ratlib.noe", "pub fn third(x: Rat) -> Rat { x / 3 }\nprintln(\"ratlib loaded\")\n"); err != nil {
+		return "", err
+	}
+	if _, err := put("mid.noe", "import \"lib/ratlib\"\npub fn sixth(x: Rat) -> Rat { third(x) / 2 }\n"); err != nil {
+		return "", err
+	}
+	mainP, err := put("main.noe", "import \"lib/ratlib\"\nimport mid\nprintln(third(1), sixth(1), third(sixth(2)))\n")
+	if err != nil {
+		return "", err
+	}
+	imp, err := transval.Validate(selfBin, mainP, filepath.Join(dir, "main.pkg.json"))
+	if err != nil || !imp.Equivalent || imp.VerifiedStatus != kernel.StatusChecked || len(imp.Modules) != 3 {
+		return "", fmt.Errorf("multi-file import program: %+v err=%v", imp, err)
+	}
+	if pkg, err := pkgcert.ReadJSON(imp.PackagePath); err != nil || pkgcert.Verify(pkg) != nil {
+		return "", fmt.Errorf("import package does not verify: %v", err)
+	}
+	return fmt.Sprintf("Rat/Complex/Qty (3/3) + local-import multi-module program (%d modules) translation-validated interpreter == compiled Go (status=%s, never PROVED)",
+		len(imp.Modules), kernel.StatusChecked), nil
+}
+
+// runCrossChecks drives internal/crosscheck over real artifacts: valid ones must be AGREED_VALID,
+// tampered ones AGREED_INVALID, and a cert using rules the Python verifier lacks must be reported
+// as PARTIAL_UNSUPPORTED (Go verdict only), never as agreement.
+func runCrossChecks(selfBin, goVerify, pyVerify, tmpDir, certPath, pkgPath string) ([]string, error) {
+	if _, err := exec.LookPath(crosscheck.PythonBin); err != nil {
+		return nil, fmt.Errorf("%s not found: the independent Python verifier cannot run (gate requires it)", crosscheck.PythonBin)
+	}
+	var out []string
+	want := func(r crosscheck.Report, err error, status string) error {
+		if err != nil || r.Status != status {
+			return fmt.Errorf("%s: want %s, got err=%v %s", r.Kind, status, err, r)
+		}
+		return nil
+	}
+	// DRAT: committed real proof, then a forged proof.
+	cnf := "discoveries/proofs/track_c/wr2_shift_0_n9.cnf"
+	drat := "discoveries/proofs/track_c/wr2_shift_0_n9.drat"
+	r, err := crosscheck.CrossCheckDRAT(goVerify, pyVerify, cnf, drat)
+	if e := want(r, err, crosscheck.StatusAgreedValid); e != nil {
+		return nil, e
+	}
+	forged := filepath.Join(tmpDir, "forged.drat")
+	_ = os.WriteFile(forged, []byte("0\n"), 0o644)
+	rf, err := crosscheck.CrossCheckDRAT(goVerify, pyVerify, cnf, forged)
+	if e := want(rf, err, crosscheck.StatusAgreedInvalid); e != nil {
+		return nil, e
+	}
+	out = append(out, fmt.Sprintf("[L10 PASS] Dual-Verifier DRAT: real proof AGREED_VALID (go=%d py=%d), forged empty-clause proof AGREED_INVALID (go=%d py=%d)",
+		r.Go.Exit, r.Python.Exit, rf.Go.Exit, rf.Python.Exit))
+
+	// cert/v1: real selfcheck cert (PROVED), then a corrupted digest.
+	rc, err := crosscheck.CrossCheckCert(goVerify, pyVerify, certPath)
+	if e := want(rc, err, crosscheck.StatusAgreedValid); e != nil {
+		return nil, e
+	}
+	raw, err := os.ReadFile(certPath)
+	if err != nil {
+		return nil, err
+	}
+	var kc kernel.Cert
+	if err := json.Unmarshal(raw, &kc); err != nil || kc.KernelDigestSHA256 == "" {
+		return nil, fmt.Errorf("cannot parse selfcheck cert: %v", err)
+	}
+	badDigest := strings.Repeat("0", 64)
+	if kc.KernelDigestSHA256 == badDigest {
+		badDigest = strings.Repeat("1", 64)
+	}
+	tamperedCert := filepath.Join(tmpDir, "tampered.cert.json")
+	_ = os.WriteFile(tamperedCert, []byte(strings.Replace(string(raw), kc.KernelDigestSHA256, badDigest, 1)), 0o644)
+	rt, err := crosscheck.CrossCheckCert(goVerify, pyVerify, tamperedCert)
+	if e := want(rt, err, crosscheck.StatusAgreedInvalid); e != nil {
+		return nil, e
+	}
+	out = append(out, fmt.Sprintf("[L10 PASS] Dual-Verifier cert/v1: selfcheck cert (%s) AGREED_VALID, corrupted-digest cert AGREED_INVALID", kc.OverallStatus))
+
+	// noether.pkg/v1: sealed translation-validation package (CHECKED), then a source-tampered copy.
+	rp, err := crosscheck.CrossCheckPkg(goVerify, pyVerify, pkgPath)
+	if e := want(rp, err, crosscheck.StatusAgreedValid); e != nil {
+		return nil, e
+	}
+	pb, err := os.ReadFile(pkgPath)
+	if err != nil {
+		return nil, err
+	}
+	tamperedPkg := filepath.Join(tmpDir, "tampered.pkg.json")
+	_ = os.WriteFile(tamperedPkg, []byte(strings.Replace(string(pb), "\"source\": \"", "\"source\": \"// tampered\\n", 1)), 0o644)
+	rpt, err := crosscheck.CrossCheckPkg(goVerify, pyVerify, tamperedPkg)
+	if e := want(rpt, err, crosscheck.StatusAgreedInvalid); e != nil {
+		return nil, e
+	}
+	out = append(out, fmt.Sprintf("[L10 PASS] Dual-Verifier noether.pkg/v1: sealed package (%s) AGREED_VALID, source-tampered package AGREED_INVALID (Go side = package structure checks + noether-verify --cert; noether-verify has no --pkg mode)", pkgStatus(pb)))
+
+	// Unsupported rules: honest abstention.
+	sosCert := filepath.Join(tmpDir, "sos.cert.json")
+	if b, err := exec.Command(selfBin, "run", "--cert="+sosCert, "examples/02_sos_and_quintic_root.noe").CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("generating SOS cert: %v\n%s", err, b)
+	}
+	ru, err := crosscheck.CrossCheckCert(goVerify, pyVerify, sosCert)
+	if err != nil || ru.Status != crosscheck.StatusPartialUnsupported || ru.Agreed || ru.Go.Exit != 0 || ru.Python.Exit != 3 {
+		return nil, fmt.Errorf("SOS cert should be PARTIAL_UNSUPPORTED (go VALID, python exit 3): err=%v %s", err, ru)
+	}
+	out = append(out, "[L10 PASS] Dual-Verifier honesty: SOS/IntervalBound cert is PARTIAL_UNSUPPORTED (Go VALID; Python exit 3 = abstained, did NOT verify it; no agreement claimed)")
+	return out, nil
+}
+
+func pkgStatus(raw []byte) string {
+	var p struct {
+		S string `json:"overall_status"`
+	}
+	_ = json.Unmarshal(raw, &p)
+	return p.S
+}
+
+// checkRegistryRoundTrip publishes a verified package to a fresh signed registry, audits it with
+// VerifyAll, installs it back, and checks that a wrong key and a tampered blob are rejected.
+func checkRegistryRoundTrip(goVerify, tmpDir string, pkg *pkgcert.Package) (string, error) {
+	regDir := filepath.Join(tmpDir, "registry")
+	reg, err := registry.Open(regDir, registry.WithVerifier(goVerify), registry.RequireExternalVerifier())
+	if err != nil {
+		return "", err
+	}
+	pub, priv, err := registry.GenerateKeypair()
+	if err != nil {
+		return "", err
+	}
+	entry, err := reg.Publish(pkg, priv)
+	if err != nil {
+		return "", fmt.Errorf("publish: %w", err)
+	}
+	rep, err := reg.VerifyAll(pub)
+	if err != nil || rep == nil || len(rep.Entries) != 1 || !rep.Entries[0].OK || len(rep.Orphans) != 0 {
+		return "", fmt.Errorf("VerifyAll: %+v err=%v", rep, err)
+	}
+	got, err := reg.Install(entry.Name, entry.Version, pub)
+	if err != nil || pkgcert.Verify(got) != nil || got.SourceSHA256 != pkg.SourceSHA256 || got.OverallStatus != pkg.OverallStatus {
+		return "", fmt.Errorf("install round-trip: %v", err)
+	}
+	otherPub, _, err := registry.GenerateKeypair()
+	if err != nil {
+		return "", err
+	}
+	if _, err := reg.Install(entry.Name, entry.Version, otherPub); err == nil {
+		return "", fmt.Errorf("install with the WRONG public key was accepted")
+	}
+	blob := filepath.Join(regDir, "blobs", entry.Digest+".pkg.json")
+	b, err := os.ReadFile(blob)
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(blob, append(b, ' '), 0o644); err != nil {
+		return "", err
+	}
+	if _, err := reg.Install(entry.Name, entry.Version, pub); err == nil {
+		return "", fmt.Errorf("install of a TAMPERED blob was accepted")
+	}
+	if _, err := reg.VerifyAll(pub); err == nil {
+		return "", fmt.Errorf("VerifyAll accepted a tampered blob")
+	}
+	return fmt.Sprintf("Registry Ed25519 round-trip: Publish(%s@%s, status=%s, key_id=%s) -> VerifyAll 1/1 OK, 0 orphans -> Install verified; wrong key and tampered blob both REJECTED (external verifier %s gates admission)",
+		entry.Name, entry.Version, entry.Status, entry.KeyID, filepath.Base(reg.Verifier())), nil
 }

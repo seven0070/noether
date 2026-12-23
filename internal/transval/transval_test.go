@@ -216,9 +216,9 @@ func TestBatchMixedVerdicts(t *testing.T) {
 	bin := noetherBin(t)
 	dir := t.TempDir()
 	ok := write(t, dir, "ok.noe", "println(1 + 2)\n")
-	// Noether prints the exact Rat 7/2; the Go backend cannot represent it and fails loudly:
-	// an honest REFUTED for this program, not a silent wrong answer.
-	rat := write(t, dir, "rat.noe", "println(7 / 2)\n")
+	// Exact Rat is supported now: 7/2 is CHECKED. The Go backend's int64 range is still loud on overflow
+	// (the interpreter has big ints): an honest REFUTED for this program, not a silent wrong answer.
+	rat := write(t, dir, "rat.noe", "println(2 ^ 70)\n")
 	// Outside the supported subset: codegen refuses, status is UNKNOWN (not REFUTED, not CHECKED).
 	lam := write(t, dir, "lambda.noe", "let f = |x: Int| x + 1\nprintln(f(1))\n")
 
