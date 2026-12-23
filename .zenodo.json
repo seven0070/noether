@@ -1,0 +1,30 @@
+{
+  "title": "Certified Candidate Three-Color Distinct-Variable Rado Numbers for x + 2y = kz (Noether v4.0.0 Artifact)",
+  "upload_type": "dataset",
+  "description": "Reproducible computational mathematics artifact containing certified candidate values for D_3(k) = R(x + 2y = kz, 3; distinct) for k in {1, 2, 3, 5, 6, 7, 8} (58, 24, 29, 85, 88, 183, 786), DIMACS CNF formulas, explicit avoiding 3-coloring witnesses, standalone Lean 4 witness exports, drat-trim-verified DRAT unsatisfiability proofs (49/49 stored repository DRAT proofs verified), live head-to-head solver benchmarks (builtin vs kissat 4.0.5 vs cadical 3.1.1), and the working manuscript. Novelty is explicitly marked unconfirmed pending independent mathematician review.",
+  "creators": [
+    {
+      "name": "Noether Project (seven0070)"
+    }
+  ],
+  "keywords": [
+    "Rado numbers",
+    "Ramsey theory",
+    "combinatorics",
+    "SAT solving",
+    "DRAT proofs",
+    "Lean 4",
+    "certified computation",
+    "drat-trim",
+    "kissat"
+  ],
+  "license": "Apache-2.0",
+  "version": "4.0.0",
+  "related_identifiers": [
+    {
+      "relation": "isSupplementTo",
+      "identifier": "https://github.com/seven0070/noether/tree/v4.0.0",
+      "scheme": "url"
+    }
+  ]
+}
