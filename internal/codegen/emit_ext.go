@@ -620,7 +620,10 @@ func (g *gen) callExt(x *ast.CallExpr, name string, args func(func(int, []ev) ty
 		}
 		return ev{}, false
 	case "steps":
-		g.fail(x, "steps() exposes the reference interpreter's internal AST step meter and has no faithful compiled equivalent")
+		if !g.stepOn || !isStepsCall(x) {
+			g.fail(x, "steps() is only supported as a let initialiser inside a function covered by the VM opcode cost model")
+		}
+		return ev{s: "noeSteps", t: tInt}, true
 	case "ilog2":
 		if len(x.Args) != 1 {
 			g.fail(x, "ilog2() expects 1 argument, got %d", len(x.Args))

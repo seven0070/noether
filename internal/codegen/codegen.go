@@ -404,6 +404,20 @@ func generate(name string, src []byte, f *ast.File) (res Result, err error) {
 		g.fns[fd.Name] = sig
 		g.fnOrder = append(g.fnOrder, fd.Name)
 	}
+	{
+		typed := map[string]bool{}
+		for nm := range g.fns {
+			typed[nm] = true
+		}
+		plan, perr := planSteps(string(src), fnDecls, typed)
+		if perr != nil {
+			g.fail(nil, "%s", perr.Error())
+		}
+		if plan != nil {
+			g.steps = plan
+			g.globals = append(g.globals, "var noeSteps int64")
+		}
+	}
 
 	// Pass 2: top-level statements -> noeMain (this also types the global bindings).
 	var theorems []string
@@ -554,6 +568,8 @@ func (g *gen) emitFn(fd *ast.FnDecl) {
 	sig := g.fns[fd.Name]
 	g.inFn = true
 	g.fnRet = sig.ret
+	g.stepOn = g.steps != nil && g.steps.inst[fd.Name]
+	g.stepDebt = 0
 	g.used = map[string]bool{}
 	for k := range g.pkg {
 		g.used[k] = true
@@ -561,6 +577,7 @@ func (g *gen) emitFn(fd *ast.FnDecl) {
 	g.scopes = []map[string]*sym{g.scopes[0], {}}
 	defer func() {
 		g.inFn = false
+		g.stepOn = false
 		g.used = g.pkg
 		g.scopes = g.scopes[:1]
 	}()
@@ -582,6 +599,7 @@ func (g *gen) emitFn(fd *ast.FnDecl) {
 	}
 	g.w("func %s(%s)%s {", sig.goName, strings.Join(params, ", "), ret)
 	g.block(fd.Body, &target{kind: tgRet})
+	g.stepAdd(1) // implicit RETURN epilogue (reached only when the body falls through)
 	if sig.ret.k != kUnit {
 		g.w("panic(\"noether: function %s ended without a value\")", fd.Name)
 	}

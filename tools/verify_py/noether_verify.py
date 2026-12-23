@@ -4027,6 +4027,8 @@ def _eval_taylor_jet(e, env, k):
         if e[1] == "-":
             return _jet_neg(_eval_taylor_jet(e[2], env, k), k)
         raise Invalid("OdeEnclosure unsupported unary op %r" % e[1])
+    if t == "neg":
+        return _jet_neg(_eval_taylor_jet(e[1], env, k), k)
     if t == "bin":
         op, l, r = e[1], e[2], e[3]
         if op == "+":

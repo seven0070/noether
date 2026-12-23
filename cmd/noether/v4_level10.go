@@ -789,8 +789,8 @@ func runCrossChecks(selfBin, goVerify, pyVerify, tmpDir, certPath, pkgPath strin
 		{"examples/08_grobner_geometry_proof.noe", "cert/v2", crosscheck.StatusAgreedValid, nil},
 		{"examples/11_navier_stokes_2d_vortex.noe", "cert/v2", crosscheck.StatusAgreedValid, nil},
 		{"examples/10_quantum_schrodinger_unitarity.noe", "cert/v2", crosscheck.StatusPartialUnsupported, []string{"QuantumCert"}},
-		{"examples/12_variational_revad_brachistochrone.noe", "cert/v2", crosscheck.StatusPartialUnsupported, []string{"OdeEnclosure"}},
-		{"examples/13_bmc_protocol_and_lia_synth.noe", "cert/v2", crosscheck.StatusPartialUnsupported, []string{"SmtUnsat"}},
+		{"examples/12_variational_revad_brachistochrone.noe", "cert/v2", crosscheck.StatusAgreedValid, nil},
+		{"examples/13_bmc_protocol_and_lia_synth.noe", "cert/v2", crosscheck.StatusPartialUnsupported, []string{"BmcCert"}},
 	}
 	nPartial := 0
 	var partialNames []string

@@ -1,0 +1,80 @@
+fn helper(x: Int) -> Int {
+  let s0 = steps()
+  let mut a = x
+  if a > 3 {
+    a = a * 2
+  }
+  let y = if a > 10 { a - 1 } else { a + 1 }
+  let s1 = steps()
+  return y + (s1 - s0)
+}
+
+fn unit_fn(n: Int) -> Unit {
+  let s0 = steps()
+  let mut i = 0
+  while i < n {
+    println(i)
+    i = i + 1
+  }
+  let s1 = steps()
+  println("unit window", s1 - s0)
+}
+
+fn nested(n: Int) -> Int {
+  let s0 = steps()
+  let mut acc = 0
+  let mut i = 0
+  while i < n {
+    if i % 2 == 0 {
+      acc = acc + i
+    } else if i % 3 == 0 {
+      acc = acc - 1
+    } else {
+      acc = acc + 2 * i
+    }
+    i = i + 1
+  }
+  let r = helper(acc)
+  let s1 = steps()
+  println("nested window", s1 - s0, r)
+  return acc
+}
+
+fn tailish(n: Int) -> Int {
+  let s0 = steps()
+  let v = [1, 2, 3]
+  let t = (n, n + 1)
+  let w = #{ a: n, b: 2 }
+  let z = -n
+  let k = len(v) + 1
+  let s1 = steps()
+  println("builtins window", s1 - s0)
+  if n > 2 {
+    k + 1
+  } else {
+    k
+  }
+}
+
+fn branchy(n: Int) -> Int {
+  let s0 = steps()
+  let mut r = 0
+  if n > 5 {
+    r = 1
+  }
+  if n > 100 {
+    r = 2
+  } else {
+    r = r + 5
+  }
+  let s1 = steps()
+  println("branchy", s1 - s0)
+  r
+}
+
+println(helper(1), helper(5), helper(50))
+unit_fn(0)
+unit_fn(4)
+println(nested(0), nested(7))
+println(tailish(1), tailish(9))
+println(branchy(1), branchy(9))

@@ -78,13 +78,17 @@ type gen struct {
 	fns        map[string]*fnSig
 	fnOrder    []string
 
-	scopes  []map[string]*sym
-	pkg     map[string]bool
-	used    map[string]bool
-	tmpN    int
-	inFn    bool
-	fnRet   ty
-	globals []string // Go "var" lines
+	scopes    []map[string]*sym
+	pkg       map[string]bool
+	used      map[string]bool
+	tmpN      int
+	inFn      bool
+	fnRet     ty
+	steps     *stepPlan // opcode cost model for the steps() meter (nil when unused)
+	stepOn    bool      // the function being emitted maintains noeSteps
+	stepDebt  int       // opcodes owed by enclosing if-then branches when a tail value returns
+	stepNoRet bool      // the value being delivered is a TAIL_CALL result: no RETURN follows
+	globals   []string  // Go "var" lines
 
 	reg     *dim.Registry      // unit/dimension registry replaying the program's dimension/unit declarations
 	dimVecs map[string]dim.Vec // canonical dimension string -> vector (for Qty static types)
@@ -902,6 +906,9 @@ func (g *gen) deliver(v ev, tg *target) {
 			g.w("_ = %s", v.s)
 		}
 	case tgRet:
+		if !g.stepNoRet {
+			g.stepAdd(g.stepDebt + 1)
+		}
 		if g.fnRet.k == kUnit || v.t.k == kUnit {
 			g.w("return")
 			return
@@ -946,7 +953,13 @@ func (g *gen) tail(e ast.Expr, tg *target) {
 		g.block(x, tg)
 		g.w("}")
 	default:
-		g.deliver(g.expr(e, tg.hint), tg)
+		g.stepAdd(stepExprCost(e))
+		if ce, ok := e.(*ast.CallExpr); ok && g.steps != nil && g.steps.tails[ce] {
+			g.stepNoRet = true
+		}
+		v := g.expr(e, tg.hint)
+		g.deliver(v, tg)
+		g.stepNoRet = false
 	}
 }
 
@@ -955,12 +968,22 @@ func (g *gen) block(b *ast.Block, tg *target) {
 		return
 	}
 	g.push()
-	for _, st := range b.Stmts {
+	var pops []int
+	tailPop, end := 0, 0
+	if g.stepOn {
+		pops, tailPop, end = stepBlockOverhead(b)
+	}
+	for i, st := range b.Stmts {
+		if g.stepOn {
+			g.stepAdd(pops[i])
+		}
 		g.stmt(st)
 	}
 	if b.Tail != nil {
+		g.stepAdd(tailPop)
 		g.tail(b.Tail, tg)
 	}
+	g.stepAdd(end)
 	g.pop()
 }
 
@@ -973,6 +996,10 @@ func (g *gen) cond(e ast.Expr) ev {
 }
 
 func (g *gen) ifStmt(ie *ast.IfExpr, tg *target) {
+	if g.stepOn {
+		g.ifStmtSteps(ie, tg)
+		return
+	}
 	c := g.cond(ie.Cond)
 	g.w("if %s {", c.s)
 	g.block(ie.Then, tg)
@@ -1203,15 +1230,34 @@ func (g *gen) lvalue(e ast.Expr) (string, ty) {
 func (g *gen) stmt(n ast.Node) {
 	switch s := n.(type) {
 	case *ast.LetDecl:
+		if g.stepOn {
+			g.stepAdd(stepExprCost(s.Value))
+		}
 		g.declareLet(s.Name, s.Type, s.Value, n, s.Mutable)
+		if g.stepOn {
+			g.stepAdd(1)
+		}
 	case *ast.SymDecl:
 		for _, nm := range s.Names {
 			symObj := g.declare(nm, tSym)
 			g.w("%s := noeSymVar(%q)", symObj.goName, nm)
 		}
 	case *ast.ConstDecl:
+		if g.stepOn {
+			g.stepAdd(stepExprCost(s.Value))
+		}
 		g.declareLet(s.Name, s.Type, s.Value, n, false)
+		if g.stepOn {
+			g.stepAdd(1)
+		}
 	case *ast.AssignStmt:
+		if g.stepOn {
+			if id, ok := s.Target.(*ast.IdentExpr); ok && g.stepLocal(id.Name) && stepSmallInc(id.Name, s.Value) {
+				g.stepAdd(1)
+			} else {
+				g.stepAdd(stepExprCost(s.Value) + 1)
+			}
+		}
 		lv, lt := g.lvalue(s.Target)
 		v := g.expr(s.Value, lt)
 		cv, ok := g.coerce(v, lt)
@@ -1222,6 +1268,15 @@ func (g *gen) stmt(n ast.Node) {
 	case *ast.ReturnStmt:
 		if !g.inFn {
 			g.fail(n, "return outside a function")
+		}
+		if g.stepOn {
+			if s.Value == nil {
+				g.stepAdd(2)
+			} else if ce, ok := s.Value.(*ast.CallExpr); ok && g.steps.tails[ce] {
+				g.stepAdd(stepExprCost(s.Value)) // TAIL_CALL replaces CALL + RETURN
+			} else {
+				g.stepAdd(stepExprCost(s.Value) + 1)
+			}
 		}
 		if s.Value == nil || g.fnRet.k == kUnit {
 			if s.Value != nil {
@@ -1246,6 +1301,10 @@ func (g *gen) stmt(n ast.Node) {
 	case *ast.ContinueStmt:
 		g.w("continue")
 	case *ast.WhileStmt:
+		if g.stepOn {
+			g.whileSteps(s)
+			return
+		}
 		var c ev
 		pre := g.capture(func() { c = g.cond(s.Cond) })
 		if pre == "" {

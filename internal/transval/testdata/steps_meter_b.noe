@@ -1,0 +1,72 @@
+
+fn leaf(x: Int) -> Int {
+  x * 2 + 1
+}
+
+fn mid(x: Int) -> Int {
+  let a = leaf(x)
+  return leaf(a)
+}
+
+fn fact(n: Int) -> Int {
+  if n <= 1 {
+    return 1
+  }
+  return n * fact(n - 1)
+}
+
+fn exprs(n: Int) -> Int {
+  let s0 = steps()
+  leaf(n)
+  leaf(n + 1)
+  println("inside")
+  let mut counter = 0
+  counter = counter + n
+  counter = n + counter
+  counter = counter - 7
+  let mut j = 10
+  j = j - 1
+  j = 3 + j
+  j = j + 100000
+  let r = mid(n)
+  let f = fact(5)
+  let s1 = steps()
+  println("exprs window", s1 - s0, r, f)
+  r
+}
+
+fn early(n: Int) -> Int {
+  let s0 = steps()
+  let mut i = 0
+  while i < 100 {
+    if i == n {
+      let s1 = steps()
+      println("early", s1 - s0)
+      return i
+    }
+    i = i + 1
+  }
+  let s1 = steps()
+  println("late", s1 - s0)
+  return -1
+}
+
+fn tailuser(n: Int) -> Int {
+  let s0 = steps()
+  let q = mid2(n)
+  let s1 = steps()
+  println("tailuser", s1 - s0, q)
+  q
+}
+
+fn mid2(x: Int) -> Int {
+  if x > 3 {
+    leaf(x)
+  } else {
+    mid(x)
+  }
+}
+
+println(exprs(3), exprs(8))
+println(early(5), early(500))
+println(tailuser(1), tailuser(9))
