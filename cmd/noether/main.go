@@ -100,7 +100,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  solve-dimacs [--mode=v2|v3|cnc] [--workers=N] [--depth=D] [--restart=glucose|luby] [--drat=<p>] [--model=<p>] [--json] [--max-conflicts=N] [--timeout=S] <file.cnf>")
 	fmt.Fprintln(os.Stderr, "  discover     --track=<a|b|c|all> --out-dir=<dir> [--mode=v3|cnc] [--workers=N] [--wlog-first-zero] [--raw]")
 	fmt.Fprintln(os.Stderr, "  oracle       <list|solve|export-lean> [flags]  (untrusted external solvers + TCB verification + Lean 4 export)")
-	fmt.Fprintln(os.Stderr, "  vade         <run|lift|audit|status|sink|flashback> [flags] (Verified Autonomous Discovery Engine)")
+	fmt.Fprintln(os.Stderr, "  vade         <run|evolve|lift|audit|status|sink|flashback> [flags] (Verified Autonomous Discovery Engine)")
 	fmt.Fprintln(os.Stderr, "  mcp          serve [flags]                     (Streamable-HTTP MCP server + Speaking Code Cockpit)")
 }
 

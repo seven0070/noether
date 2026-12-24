@@ -1,0 +1,46 @@
+{
+  "name": "vade_v5_proof_life_unexplored_3color",
+  "seed": 2026,
+  "backend": "portfolio",
+  "portfolio_backends": ["kissat", "cadical", "builtin"],
+  "cross_check": true,
+  "auto_lift": true,
+  "lean_check": true,
+  "total_energy_ms": 180000,
+  "initial_energy_ms": 30000,
+  "max_organisms": 6,
+  "max_shifts_per_organism": 5,
+  "timeout_sec": 20,
+  "lift_timeout_sec": 120,
+  "max_n": 700,
+  "skip_species": [
+    "c3_a1_b1_d1_k1_dist0",
+    "c3_a1_b1_d1_k1_dist1",
+    "c3_a1_b2_d1_k2_dist0",
+    "c3_a1_b2_d1_k2_dist1"
+  ],
+  "seed_families": [
+    {
+      "name": "r3_1x_plus_3y_shift1",
+      "colors": 3,
+      "a": 1,
+      "b": 3,
+      "d": 1,
+      "shift_step": 1,
+      "distinct": false,
+      "max_n": 700,
+      "literature_status": "candidate-novel-unconfirmed"
+    },
+    {
+      "name": "r3_2x_plus_2y_shift1",
+      "colors": 3,
+      "a": 2,
+      "b": 2,
+      "d": 1,
+      "shift_step": 1,
+      "distinct": false,
+      "max_n": 320,
+      "literature_status": "candidate-novel-unconfirmed"
+    }
+  ]
+}

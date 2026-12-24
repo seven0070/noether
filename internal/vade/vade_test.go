@@ -422,3 +422,54 @@ func TestTruthSinkAndFlashbackSaveRestoreTamper(t *testing.T) {
 		t.Fatal("expected tampered flashback snapshot to fail restore")
 	}
 }
+
+func TestProofLifeEnergyConservationAndMutation(t *testing.T) {
+	dir := t.TempDir()
+	spec := EvolveSpec{
+		Name:                 "proof_life_2color_unit",
+		Seed:                 7,
+		Backend:              "builtin",
+		TotalEnergyMs:        30000,
+		InitialEnergyMs:      6000,
+		MaxOrganisms:         4,
+		MaxShiftsPerOrganism: 4,
+		TimeoutSec:           10,
+		MaxN:                 60,
+		SeedFamilies: []FamilySpec{
+			{Name: "r2_seed", Colors: 2, A: 1, B: 1, D: 1, ShiftStep: 1, Distinct: false},
+		},
+	}
+
+	var logBuf bytes.Buffer
+	sum, err := RunEvolution(context.Background(), spec, dir, &logBuf)
+	if err != nil {
+		t.Fatalf("RunEvolution failed: %v\nLog:\n%s", err, logBuf.String())
+	}
+	if sum.TotalOrganisms < 2 {
+		t.Fatalf("expected Proof-Life to mutate and spawn offspring, got %d organisms\nLog:\n%s", sum.TotalOrganisms, logBuf.String())
+	}
+	if len(sum.MinedLaws) == 0 {
+		t.Fatalf("expected at least 1 mined linear law, got none\nLog:\n%s", logBuf.String())
+	}
+	// Strict Energy Conservation Law: TotalSpent + Reserve == TotalEnergy (since graduated/extinct recycle leftover energy).
+	if sum.TotalSpentMs+sum.ReserveEnergyMs != sum.TotalEnergyMs {
+		t.Fatalf("energy conservation violated: spent=%d + reserve=%d != total=%d",
+			sum.TotalSpentMs, sum.ReserveEnergyMs, sum.TotalEnergyMs)
+	}
+
+	// genomes.json must exist and be tracked cleanly by Flashbacks + ledger audit MUST pass!
+	if _, err := os.Stat(sum.GenomesPath); err != nil {
+		t.Fatalf("missing genomes.json: %v", err)
+	}
+	fb, err := SaveFlashback(dir, "post_evolve")
+	if err != nil {
+		t.Fatalf("SaveFlashback after evolve failed: %v", err)
+	}
+	if _, ok := fb.FileHashes["genomes.json"]; !ok {
+		t.Fatalf("expected flashback to track genomes.json: %+v", fb.FileHashes)
+	}
+	rep, err := AuditLedger(sum.LedgerPath, AuditOptions{BaseDir: dir, CheckDRAT: true})
+	if err != nil || !rep.Valid || rep.DRATChecked == 0 {
+		t.Fatalf("expected valid Proof-Life ledger audit, got rep=%+v err=%v", rep, err)
+	}
+}
