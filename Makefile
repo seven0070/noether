@@ -1,4 +1,4 @@
-.PHONY: all build verify-bin release-dist repro unit test diff-test race fmt-check check-deps demos negtests bench verify outsider-recheck distinct-rado-check qwen-baseline clean
+.PHONY: all build verify-bin wasm release-dist repro unit test diff-test race fmt-check check-deps demos negtests bench verify outsider-recheck distinct-rado-check qwen-baseline clean
 
 BIN        := bin/noether
 VERIFY_BIN := bin/noether-verify
@@ -36,6 +36,18 @@ build: verify-bin
 verify-bin:
 	@mkdir -p bin
 	CGO_ENABLED=0 go build -o $(VERIFY_BIN) ./cmd/noether-verify
+
+wasm:
+	@mkdir -p tools/noether-symbiote/wasm
+	GOOS=js GOARCH=wasm go build -trimpath -ldflags="-s -w" -o tools/noether-symbiote/wasm/noether.wasm ./cmd/noether-wasm
+	@if [ -f "$$(go env GOROOT)/lib/wasm/wasm_exec.js" ]; then \
+		cp "$$(go env GOROOT)/lib/wasm/wasm_exec.js" tools/noether-symbiote/wasm/wasm_exec.js; \
+	elif [ -f "$$(go env GOROOT)/misc/wasm/wasm_exec.js" ]; then \
+		cp "$$(go env GOROOT)/misc/wasm/wasm_exec.js" tools/noether-symbiote/wasm/wasm_exec.js; \
+	else \
+		echo "FAIL: wasm_exec.js not found under GOROOT=$$(go env GOROOT)" >&2; exit 1; \
+	fi
+	@ls -lh tools/noether-symbiote/wasm/
 
 release-dist:
 	@rm -rf dist && mkdir -p dist
