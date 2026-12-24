@@ -106,3 +106,21 @@ jobs:
           npm ci
           npm test
           npm run build
+
+  symbiote:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build Noether Wasm module (GOOS=js GOARCH=wasm)
+        run: make wasm
+      - name: Cross-compile unkernel static linux/arm64 guest overlay
+        run: bash tools/noether-symbiote/unkernel-overlay/build_overlay.sh
+      - name: Run V8 + Wasm + SQLite DO Brain + AuDHD/HSP + overlay tests
+        run: node --test tools/noether-symbiote/tests/symbiote.test.mjs
+

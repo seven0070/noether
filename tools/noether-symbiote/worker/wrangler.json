@@ -1,0 +1,32 @@
+{
+  "name": "noether-symbiote-worker",
+  "main": "index.mjs",
+  "no_bundle": true,
+  "compatibility_date": "2026-10-01",
+  "rules": [
+    {
+      "type": "CompiledWasm",
+      "globs": ["**/*.wasm"]
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "NEUROVAULT_BRAIN",
+        "class_name": "NeuroVaultBrain"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["NeuroVaultBrain"]
+    }
+  ],
+  "exports": {
+    "NeuroVaultBrain": {
+      "type": "durable-object",
+      "storage": "sqlite"
+    }
+  }
+}
