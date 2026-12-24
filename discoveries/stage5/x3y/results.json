@@ -1,0 +1,52 @@
+[
+  {
+    "k": 1,
+    "exact": 118,
+    "clauses_unsat": 7171,
+    "drat_bytes": 512880,
+    "drat_trim": "s VERIFIED",
+    "noether_verify": "VALID",
+    "elapsed_s": 2.38
+  },
+  {
+    "k": 2,
+    "exact": 81,
+    "clauses_unsat": 4983,
+    "drat_bytes": 474172,
+    "drat_trim": "s VERIFIED",
+    "noether_verify": "VALID",
+    "elapsed_s": 1.89
+  },
+  {
+    "k": 3,
+    "exact": 30,
+    "clauses_unsat": 789,
+    "drat_bytes": 63633,
+    "drat_trim": "s VERIFIED",
+    "noether_verify": "VALID",
+    "elapsed_s": 0.44
+  },
+  {
+    "k": 4,
+    "exact": 54,
+    "clauses_unsat": 2244,
+    "drat_bytes": 1502676,
+    "drat_trim": "s VERIFIED",
+    "noether_verify": "VALID",
+    "elapsed_s": 3.5
+  },
+  {
+    "k": 5,
+    "exact": 111,
+    "clauses_unsat": 7494,
+    "drat_bytes": 2597791,
+    "drat_trim": "s VERIFIED",
+    "noether_verify": "VALID",
+    "elapsed_s": 5.87
+  },
+  {
+    "k": 6,
+    "status": "BOUNDED",
+    "lower_bound": 138
+  }
+]

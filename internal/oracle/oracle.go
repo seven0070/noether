@@ -87,6 +87,7 @@ type SATOptions struct {
 	Timeout             time.Duration
 	CrossCheck          bool
 	AllowDanglingDelete bool
+	AllowFactor         bool
 	WorkDir             string
 	DRATOptions         drat.Options
 }
@@ -152,7 +153,11 @@ func RunExternalSAT(ctx context.Context, binPath, backendName, dimacsPath string
 	case strings.Contains(lower, "cadical"):
 		args = []string{"--no-binary", dimacsPath, dratPath}
 	case strings.Contains(lower, "kissat"):
-		args = []string{"--no-binary", "--factor=false", dimacsPath, dratPath}
+		if opts.AllowFactor {
+			args = []string{"--no-binary", dimacsPath, dratPath}
+		} else {
+			args = []string{"--no-binary", "--factor=false", dimacsPath, dratPath}
+		}
 	case strings.Contains(lower, "minisat"):
 		args = []string{dimacsPath, dratPath}
 	default:
@@ -225,6 +230,30 @@ func RunExternalSAT(ctx context.Context, binPath, backendName, dimacsPath string
 		}
 		dsteps, sperr := drat.ParseDRAT(bytes.NewReader(dratBytes), dnv, dopts)
 		if sperr != nil {
+			// When AllowFactor is enabled, extension variables (v > numVars) are
+			// legal DRAT but rejected by internal/drat's strict parser. Accept ONLY
+			// if an independent external checker (cake_lpr / drat-trim) verifies it.
+			if opts.AllowFactor && strings.Contains(sperr.Error(), "bad lit") {
+				cname, cok, cmsg := CrossCheckDRAT(ctx, dimacsPath, dratPath)
+				res.CrossChecker = cname
+				res.CrossCheckOK = cok
+				res.CrossCheckMsg = cmsg
+				if cok {
+					res.VerifiedByTCB = true
+					res.VerifyDetail = fmt.Sprintf("extension-variable DRAT verified by %s (outside internal/drat)", cname)
+					if !cleanup {
+						res.DRATPath = dratPath
+					}
+					if cleanup {
+						_ = os.RemoveAll(workDir)
+					}
+					return res, nil
+				}
+				if cleanup {
+					_ = os.RemoveAll(workDir)
+				}
+				return res, fmt.Errorf("oracle: REJECTED ext-var UNSAT claim from %s — %s failed (%s)", backendName, cname, cmsg)
+			}
 			if cleanup {
 				_ = os.RemoveAll(workDir)
 			}

@@ -67,6 +67,7 @@ func cmdOracleSolve(args []string) int {
 	fs.SetOutput(os.Stderr)
 	backend := fs.String("backend", "auto", "SAT backend: auto, builtin, cadical, kissat, minisat, or path")
 	crossCheck := fs.Bool("cross-check", false, "also cross-check UNSAT DRAT proof with cake_lpr or drat-trim if installed")
+	allowFactor := fs.Bool("allow-factor", false, "allow kissat --factor=true (extension vars verified via cake_lpr/drat-trim)")
 	timeoutSec := fs.Int("timeout", 60, "timeout in seconds")
 	keepDir := fs.String("work-dir", "", "optional directory to retain emitted proof.drat")
 	asJSON := fs.Bool("json", false, "emit JSON output")
@@ -148,9 +149,10 @@ func cmdOracleSolve(args []string) int {
 
 	ctx := context.Background()
 	res, err := oracle.RunExternalSAT(ctx, binPath, name, dimacsPath, oracle.SATOptions{
-		Timeout:    time.Duration(*timeoutSec) * time.Second,
-		CrossCheck: *crossCheck,
-		WorkDir:    *keepDir,
+		Timeout:     time.Duration(*timeoutSec) * time.Second,
+		CrossCheck:  *crossCheck,
+		AllowFactor: *allowFactor,
+		WorkDir:     *keepDir,
 	})
 	if res != nil {
 		printOracleResult(res, *asJSON)
