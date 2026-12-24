@@ -50,8 +50,8 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Build minimal TCB verifier
-        run: make verify-bin
+      - name: Build Noether and minimal TCB verifier
+        run: make build
       - name: Build independent drat-trim checker
         run: |
           git clone --depth 1 https://github.com/marijnheule/drat-trim /tmp/drat-trim
@@ -63,6 +63,10 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - name: Verify Stage 5 & 6 DRAT proofs and all pure-kernel Lean 4 theorems
         run: ./scripts/verify_stage5_stage6.sh
+      - name: Audit VADE v0.1 SHA-256 ledger, DRAT proofs, and auto-lifted Lean 4 theorems
+        run: |
+          ./bin/noether vade audit --ledger=discoveries/vade_v1/out/ledger.jsonl --check-drat=true --cross-check=true --check-lean=true
+          lean discoveries/vade_v1/lean/WR3_x_plus_2y_shift_bounds.lean
       - name: Test zero-dependency safe-Rust sandbox VM (noether-climb)
         working-directory: tools/noether-climb
         run: cargo test

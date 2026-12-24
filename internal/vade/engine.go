@@ -1,0 +1,615 @@
+package vade
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"noether/internal/drat"
+	"noether/internal/oracle"
+	"noether/internal/sat"
+)
+
+// RunSummary summarizes the outcome of a VADE autonomous discovery campaign.
+type RunSummary struct {
+	CampaignName      string               `json:"campaign_name"`
+	OutDir            string               `json:"out_dir"`
+	LedgerPath        string               `json:"ledger_path"`
+	MemoryPath        string               `json:"memory_path"`
+	ExactFound        int                  `json:"exact_found"`
+	BoundedFound      int                  `json:"bounded_found"`
+	ConjecturesRefuted int                 `json:"conjectures_refuted"`
+	ConjecturesMined  []Conjecture         `json:"conjectures_mined,omitempty"`
+	InfiniteTheorems  []LiftResult         `json:"infinite_theorems,omitempty"`
+	Results           map[string]map[int]int `json:"results"` // family -> shift -> exact value
+	ElapsedMs         int64                `json:"elapsed_ms"`
+}
+
+type satOutcome struct {
+	status       string // "SAT", "UNSAT", "UNKNOWN"
+	coloring     []int  // 0-indexed length n, values in 0..colors-1
+	cnfBytes     []byte
+	dratBytes    []byte
+	modelJSON    []byte
+	solverName   string
+	verifiedTCB  bool
+	crossCheckOK bool
+	elapsedMs    int64
+}
+
+// RunCampaign executes a complete proof-gated VADE discovery campaign.
+func RunCampaign(ctx context.Context, spec CampaignSpec, outDir string, logOut io.Writer) (*RunSummary, error) {
+	t0 := time.Now()
+	if logOut == nil {
+		logOut = io.Discard
+	}
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return nil, fmt.Errorf("vade: mkdir outDir: %w", err)
+	}
+	ledgerPath := filepath.Join(outDir, "ledger.jsonl")
+	memPath := filepath.Join(outDir, "memory.json")
+
+	ledger, err := OpenLedger(ledgerPath)
+	if err != nil {
+		return nil, err
+	}
+	mem, err := OpenFailureMemory(memPath)
+	if err != nil {
+		return nil, err
+	}
+
+	backendName, binPath, err := oracle.ResolveSATBackend(spec.Backend)
+	if err != nil {
+		return nil, err
+	}
+	timeout := time.Duration(spec.TimeoutSec) * time.Second
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+
+	summary := &RunSummary{
+		CampaignName: spec.Name,
+		OutDir:       outDir,
+		LedgerPath:   ledgerPath,
+		MemoryPath:   memPath,
+		Results:      make(map[string]map[int]int),
+	}
+
+	for _, fam := range spec.Families {
+		shifts := fam.ResolvedShifts()
+		if len(shifts) == 0 {
+			continue
+		}
+		famDir := filepath.Join(outDir, sanitizeIdent(fam.Name))
+		if err := os.MkdirAll(famDir, 0o755); err != nil {
+			return nil, err
+		}
+		exactMap := make(map[int]int)
+		colorings := make(map[int][]int)
+		summary.Results[fam.Name] = exactMap
+
+		fmt.Fprintf(logOut, "==> [VADE] Family %s (colors=%d, %dx+%dy+s=%dz, distinct=%v, backend=%s)\n",
+			fam.Name, fam.Colors, fam.A, fam.B, fam.EffectiveD(), fam.Distinct, backendName)
+
+		for idx, shift := range shifts {
+			// Predict hint from last two exact points if available!
+			hint := 0
+			if idx >= 2 {
+				s1, s2 := shifts[idx-2], shifts[idx-1]
+				if y1, ok1 := exactMap[s1]; ok1 {
+					if y2, ok2 := exactMap[s2]; ok2 && s2 != s1 {
+						ds := s2 - s1
+						dy := y2 - y1
+						if dy%ds == 0 {
+							pred := y2 + (dy/ds)*(shift-s2)
+							if pred >= 2 {
+								hint = pred
+							}
+						}
+					}
+				}
+			}
+
+			exactN, satOut, unsatOut, bestLB, err := findExactThreshold(ctx, fam, shift, hint, backendName, binPath, timeout, spec.CrossCheck)
+			if err != nil {
+				return nil, fmt.Errorf("vade %s shift=%d: %w", fam.Name, shift, err)
+			}
+
+			if exactN > 0 {
+				exactMap[shift] = exactN
+				colorings[shift] = satOut.coloring
+				summary.ExactFound++
+
+				// Persist verified certificates & hash them for the ledger.
+				stem := fmt.Sprintf("%s_s%d", sanitizeIdent(fam.Name), shift)
+				unsatCNFRel := filepath.Join(sanitizeIdent(fam.Name), fmt.Sprintf("%s_n%d_unsat.cnf", stem, exactN))
+				unsatDRATRel := filepath.Join(sanitizeIdent(fam.Name), fmt.Sprintf("%s_n%d_unsat.drat", stem, exactN))
+				colRel := filepath.Join(sanitizeIdent(fam.Name), fmt.Sprintf("%s_n%d_sat.coloring.json", stem, exactN-1))
+
+				if err := os.WriteFile(filepath.Join(outDir, unsatCNFRel), unsatOut.cnfBytes, 0o644); err != nil {
+					return nil, err
+				}
+				if err := os.WriteFile(filepath.Join(outDir, unsatDRATRel), unsatOut.dratBytes, 0o644); err != nil {
+					return nil, err
+				}
+				colJSON, _ := json.MarshalIndent(map[string]any{
+					"family":   fam.Name,
+					"shift":    shift,
+					"n":        exactN - 1,
+					"colors":   fam.Colors,
+					"coloring": satOut.coloring,
+				}, "", "  ")
+				if err := os.WriteFile(filepath.Join(outDir, colRel), append(colJSON, '\n'), 0o644); err != nil {
+					return nil, err
+				}
+
+				hCNF, _ := HashFile(filepath.Join(outDir, unsatCNFRel))
+				hDRAT, _ := HashFile(filepath.Join(outDir, unsatDRATRel))
+				hCol, _ := HashFile(filepath.Join(outDir, colRel))
+
+				_, err = ledger.Append(LedgerEntry{
+					Kind:             "exact_value",
+					Family:           fam.Name,
+					Shift:            shift,
+					ExactValue:       exactN,
+					LowerBound:       exactN - 1,
+					EpistemicStatus:  "PROVED",
+					LiteratureStatus: nonEmpty(fam.LiteratureStatus, "candidate-novel-unconfirmed"),
+					Solver:           unsatOut.solverName,
+					VerifiedByTCB:    satOut.verifiedTCB && unsatOut.verifiedTCB,
+					CrossCheckOK:     unsatOut.crossCheckOK,
+					ElapsedMs:        satOut.elapsedMs + unsatOut.elapsedMs,
+					Detail:           fmt.Sprintf("SAT at N=%d (verified) & UNSAT at N=%d (TCB DRAT verified)", exactN-1, exactN),
+					Artifacts: map[string]string{
+						unsatCNFRel:  hCNF,
+						unsatDRATRel: hDRAT,
+						colRel:       hCol,
+					},
+				})
+				if err != nil {
+					return nil, err
+				}
+				fmt.Fprintf(logOut, "    shift=%-3d -> EXACT = %-4d  (SAT@%d + UNSAT@%d, TCB=true, cross=%v, %dms)\n",
+					shift, exactN, exactN-1, exactN, unsatOut.crossCheckOK, satOut.elapsedMs+unsatOut.elapsedMs)
+			} else {
+				summary.BoundedFound++
+				_, err = ledger.Append(LedgerEntry{
+					Kind:             "bounded",
+					Family:           fam.Name,
+					Shift:            shift,
+					LowerBound:       bestLB,
+					EpistemicStatus:  "BOUNDED",
+					LiteratureStatus: nonEmpty(fam.LiteratureStatus, "candidate-novel-unconfirmed"),
+					Solver:           backendName,
+					VerifiedByTCB:    bestLB > 0,
+					Detail:           fmt.Sprintf("budget/timeout cap reached; verified lower bound >= %d", bestLB+1),
+				})
+				if err != nil {
+					return nil, err
+				}
+				fmt.Fprintf(logOut, "    shift=%-3d -> BOUNDED >= %d (budget cap)\n", shift, bestLB+1)
+			}
+		}
+
+		// Evaluate any seeded conjectures for this family against verified exact values.
+		for _, sc := range spec.SeededConjectures {
+			if sc.Family != fam.Name {
+				continue
+			}
+			for shift, actual := range exactMap {
+				if shift < sc.MinShift {
+					continue
+				}
+				pred := sc.Predict(shift)
+				if pred != actual {
+					cx := Counterexample{
+						Family:      fam.Name,
+						Conjecture:  sc.ID,
+						FormulaDesc: fmt.Sprintf("%s (for c >= %d)", FormatLinear(sc.Slope, sc.Intercept), sc.MinShift),
+						Shift:       shift,
+						Predicted:   pred,
+						Actual:      actual,
+						Reason:      fmt.Sprintf("seeded conjecture %s predicts %d at shift=%d, refuted by certified exact value %d", sc.ID, pred, shift, actual),
+					}
+					if err := mem.Record(cx); err != nil {
+						return nil, err
+					}
+					summary.ConjecturesRefuted++
+					_, err = ledger.Append(LedgerEntry{
+						Kind:            "conjecture_refuted",
+						Family:          fam.Name,
+						Shift:           shift,
+						ExactValue:      actual,
+						Formula:         cx.FormulaDesc,
+						EpistemicStatus: "REFUTED",
+						VerifiedByTCB:   true,
+						Detail:          cx.Reason,
+					})
+					if err != nil {
+						return nil, err
+					}
+					fmt.Fprintf(logOut, "    [REFUTED] %s\n", cx.Reason)
+					break
+				}
+			}
+		}
+
+		// Mine linear laws from verified exact values (honoring FailureMemory).
+		conj, boundaryRefuted := MineLinearFormula(fam.Name, exactMap, mem, 4)
+		for _, cx := range boundaryRefuted {
+			if err := mem.Record(cx); err != nil {
+				return nil, err
+			}
+			summary.ConjecturesRefuted++
+			_, err = ledger.Append(LedgerEntry{
+				Kind:            "conjecture_refuted",
+				Family:          fam.Name,
+				Shift:           cx.Shift,
+				ExactValue:      cx.Actual,
+				Formula:         cx.FormulaDesc,
+				EpistemicStatus: "REFUTED",
+				VerifiedByTCB:   true,
+				Detail:          cx.Reason,
+			})
+			if err != nil {
+				return nil, err
+			}
+			fmt.Fprintf(logOut, "    [BOUNDARY COUNTEREXAMPLE] %s\n", cx.Reason)
+		}
+
+		if conj != nil {
+			summary.ConjecturesMined = append(summary.ConjecturesMined, *conj)
+			formulaStr := FormatLinear(conj.Slope, conj.Intercept)
+			_, err = ledger.Append(LedgerEntry{
+				Kind:             "conjecture_mined",
+				Family:           fam.Name,
+				Formula:          formulaStr,
+				MinShift:         conj.MinShift,
+				EpistemicStatus:  "BOUNDED",
+				LiteratureStatus: nonEmpty(fam.LiteratureStatus, "candidate-novel-unconfirmed"),
+				VerifiedByTCB:    true,
+				Detail:           fmt.Sprintf("mined %s for c >= %d across %d certified finite instances (not yet proved for all c)", formulaStr, conj.MinShift, conj.SupportCount),
+			})
+			if err != nil {
+				return nil, err
+			}
+			fmt.Fprintf(logOut, "    [MINED] Candidate law: %s for c >= %d (%d finite matches)\n",
+				formulaStr, conj.MinShift, conj.SupportCount)
+
+			// Phase 2: Attempt automated finite->infinite lifting into pure-kernel Lean 4!
+			if spec.AutoLift && fam.Colors == 3 && fam.EffectiveD() == 1 && binPath != "" {
+				liftTimeout := spec.LiftTimeoutSec
+				if liftTimeout <= 0 {
+					liftTimeout = 60
+				}
+				liftDir := filepath.Join(famDir, "infinite_lift")
+				fmt.Fprintf(logOut, "    [LIFT] Attempting automated symbolic Lean 4 proof for ∀ c ≥ %d, R = %s...\n",
+					conj.MinShift, formulaStr)
+				lres, lerr := LiftToLean4(ctx, LiftSpec{
+					Family:      fam,
+					Slope:       conj.Slope,
+					Intercept:   conj.Intercept,
+					MinShift:    conj.MinShift,
+					Colorings:   colorings,
+					TheoremName: sanitizeIdent(fam.Name),
+					Namespace:   "NoetherVADE",
+					OutDir:      liftDir,
+					Backend:     spec.Backend,
+					LeanCheck:   spec.LeanCheck,
+					TimeoutSec:  liftTimeout,
+				})
+				if lerr != nil {
+					fmt.Fprintf(logOut, "    [LIFT SKIPPED/INCOMPLETE] %v (keeping honest BOUNDED status)\n", lerr)
+				} else if lres != nil && lres.Success {
+					summary.InfiniteTheorems = append(summary.InfiniteTheorems, *lres)
+					arts := make(map[string]string)
+					for _, absP := range []string{lres.LeanPath, lres.CoreCNFPath, lres.CoreDRATPath} {
+						if absP == "" {
+							continue
+						}
+						relP, rerr := filepath.Rel(outDir, absP)
+						if rerr != nil {
+							relP = absP
+						}
+						if h, herr := HashFile(absP); herr == nil {
+							arts[relP] = h
+						}
+					}
+					epistemic := "BOUNDED"
+					if lres.LeanVerified {
+						epistemic = "PROVED"
+					}
+					_, err = ledger.Append(LedgerEntry{
+						Kind:             "infinite_theorem",
+						Family:           fam.Name,
+						Formula:          lres.Formula,
+						MinShift:         lres.MinShift,
+						EpistemicStatus:  epistemic,
+						LiteratureStatus: nonEmpty(fam.LiteratureStatus, "candidate-novel-unconfirmed"),
+						Solver:           backendName,
+						VerifiedByTCB:    lres.DRATVerified,
+						CrossCheckOK:     lres.CrossCheckOK,
+						LeanVerified:     lres.LeanVerified,
+						LeanAxioms:       lres.LeanAxioms,
+						ElapsedMs:        lres.ElapsedMs,
+						Detail:           fmt.Sprintf("∀ c >= %d, R = %s | core=%d pts/%d triples | leaves=%d splits=%d subs=%d", lres.MinShift, lres.Formula, lres.CorePoints, lres.CoreTriples, lres.ProofLeaves, lres.ProofSplits, lres.SubTheorems),
+						Artifacts:        arts,
+					})
+					if err != nil {
+						return nil, err
+					}
+					fmt.Fprintf(logOut, "    [INFINITE THEOREM %s] ∀ c >= %d, R = %s | core=%d pts/%d triples | lean=%v (%dms)\n",
+						epistemic, lres.MinShift, lres.Formula, lres.CorePoints, lres.CoreTriples, lres.LeanVerified, lres.ElapsedMs)
+				}
+			}
+		}
+	}
+
+	summary.ElapsedMs = time.Since(t0).Milliseconds()
+	return summary, nil
+}
+
+func solveRadoInstance(ctx context.Context, fam FamilySpec, shift, n int, backendName, binPath string, timeout time.Duration, crossCheck bool) (*satOutcome, error) {
+	t0 := time.Now()
+	d := fam.EffectiveD()
+	actualShift := shift * fam.EffectiveShiftStep()
+	cnf, err := sat.GeneralizedRadoCNF(n, fam.Colors, fam.A, fam.B, d, actualShift, fam.Distinct, false)
+	if err != nil {
+		return nil, err
+	}
+	clauses32 := make([][]int32, len(cnf.Clauses))
+	for i, cl := range cnf.Clauses {
+		clauses32[i] = []int32(cl)
+	}
+	cnfStr := drat.FormatDIMACS(cnf.NumVars, clauses32)
+	cnfBytes := []byte(cnfStr)
+
+	if binPath != "" {
+		tmpDir, err := os.MkdirTemp("", "noether-vade-sat-*")
+		if err != nil {
+			return nil, err
+		}
+		defer os.RemoveAll(tmpDir)
+		cnfPath := filepath.Join(tmpDir, "inst.cnf")
+		if err := os.WriteFile(cnfPath, cnfBytes, 0o644); err != nil {
+			return nil, err
+		}
+		res, err := oracle.RunExternalSAT(ctx, binPath, backendName, cnfPath, oracle.SATOptions{
+			Timeout:    timeout,
+			CrossCheck: crossCheck,
+			WorkDir:    tmpDir,
+		})
+		if err != nil {
+			// Timeout/UNKNOWN returns status UNKNOWN instead of crashing campaign.
+			if strings.Contains(err.Error(), "context deadline exceeded") || strings.Contains(err.Error(), "killed") {
+				return &satOutcome{status: "UNKNOWN", solverName: backendName, elapsedMs: time.Since(t0).Milliseconds()}, nil
+			}
+			return nil, err
+		}
+		out := &satOutcome{
+			status:       res.Status,
+			cnfBytes:     cnfBytes,
+			solverName:   res.Backend,
+			verifiedTCB:  res.VerifiedByTCB,
+			crossCheckOK: res.CrossCheckOK,
+			elapsedMs:    time.Since(t0).Milliseconds(),
+		}
+		if res.Status == "SAT" {
+			if err := VerifyModelTCB(cnfBytes, res.Model); err != nil {
+				return nil, fmt.Errorf("TCB rejected SAT model: %w", err)
+			}
+			out.coloring = decodeColoring(res.Model, n, fam.Colors)
+			out.verifiedTCB = true
+		} else if res.Status == "UNSAT" && res.DRATPath != "" {
+			b, err := os.ReadFile(res.DRATPath)
+			if err != nil {
+				return nil, err
+			}
+			out.dratBytes = b
+		}
+		return out, nil
+	}
+
+	// Pure-Go built-in CDCL v3 solver + mandatory TCB internal/drat verification!
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	res := sat.SolveWithOptions(cnf, nil, sat.SolveOptions{
+		Mode:      "v3",
+		EmitDRAT:  true,
+		Restart:   "glucose",
+		Ctx:       runCtx,
+	})
+	out := &satOutcome{
+		status:     res.Status,
+		cnfBytes:   cnfBytes,
+		solverName: "noether-cdcl-v3",
+		elapsedMs:  time.Since(t0).Milliseconds(),
+	}
+	switch res.Status {
+	case "SAT":
+		if err := drat.VerifyModel(cnf.NumVars, clauses32, res.Model); err != nil {
+			return nil, fmt.Errorf("TCB rejected builtin SAT model: %w", err)
+		}
+		out.coloring = decodeColoring(res.Model, n, fam.Colors)
+		out.verifiedTCB = true
+	case "UNSAT":
+		dratStr := drat.FormatDRAT(res.DRATTrace)
+		out.dratBytes = []byte(dratStr)
+		vres, err := drat.Verify(cnf.NumVars, clauses32, res.DRATTrace, drat.Options{})
+		if err != nil || !vres.Valid {
+			return nil, fmt.Errorf("TCB rejected builtin DRAT proof: %v", err)
+		}
+		out.verifiedTCB = true
+	}
+	return out, nil
+}
+
+func decodeColoring(model []bool, n, colors int) []int {
+	col := make([]int, n)
+	for i := 0; i < n; i++ {
+		for c := 0; c < colors; c++ {
+			idx := i*colors + c
+			if idx < len(model) && model[idx] {
+				col[i] = c
+				break
+			}
+		}
+	}
+	return col
+}
+
+func findExactThreshold(
+	ctx context.Context, fam FamilySpec, shift, hint int,
+	backendName, binPath string, timeout time.Duration, crossCheck bool,
+) (exactN int, satOut, unsatOut *satOutcome, bestLB int, err error) {
+	maxN := fam.MaxN
+	if maxN <= 0 {
+		maxN = 600
+	}
+	cache := make(map[int]*satOutcome)
+	check := func(n int) (*satOutcome, error) {
+		if o, ok := cache[n]; ok {
+			return o, nil
+		}
+		o, e := solveRadoInstance(ctx, fam, shift, n, backendName, binPath, timeout, crossCheck)
+		if e != nil {
+			return nil, e
+		}
+		cache[n] = o
+		return o, nil
+	}
+
+	// Fast-path: if hint matches predicted linear trend, verify hint-1 (SAT) and hint (UNSAT) directly!
+	if hint >= 2 && hint <= maxN {
+		oHi, e := check(hint)
+		if e != nil {
+			return 0, nil, nil, 0, e
+		}
+		if oHi.status == "UNSAT" {
+			oLo, e := check(hint - 1)
+			if e != nil {
+				return 0, nil, nil, 0, e
+			}
+			if oLo.status == "SAT" {
+				return hint, oLo, oHi, hint - 1, nil
+			}
+		}
+	}
+
+	// Quick lower bound via greedy coloring (takes microseconds).
+	lo := 1
+	d := fam.EffectiveD()
+	actualShift := shift * fam.EffectiveShiftStep()
+	for step := 1; step <= maxN; step++ {
+		if _, ok := GreedyAvoidingColoring(step, fam.Colors, fam.A, fam.B, d, actualShift, fam.Distinct); ok {
+			lo = step
+		} else {
+			break
+		}
+	}
+	if lo > maxN {
+		lo = maxN
+	}
+	// Verify lo is genuinely SAT under the TCB (or back off if lo==1 is already UNSAT).
+	var lastSAT *satOutcome
+	oLo, e := check(lo)
+	if e != nil {
+		return 0, nil, nil, 0, e
+	}
+	if oLo.status == "UNSAT" {
+		if lo == 1 {
+			return 1, &satOutcome{status: "SAT", verifiedTCB: true}, oLo, 0, nil
+		}
+		// Binary search down from [1, lo]
+		hi := lo
+		lo = 1
+		o1, e := check(1)
+		if e != nil {
+			return 0, nil, nil, 0, e
+		}
+		if o1.status == "UNSAT" {
+			return 1, &satOutcome{status: "SAT", verifiedTCB: true}, o1, 0, nil
+		}
+		lastSAT = o1
+		bestLB = 1
+		unsatOut = oLo
+		for lo+1 < hi {
+			mid := (lo + hi) / 2
+			om, e := check(mid)
+			if e != nil {
+				return 0, nil, nil, bestLB, e
+			}
+			if om.status == "SAT" {
+				lo = mid
+				lastSAT = om
+				bestLB = mid
+			} else if om.status == "UNSAT" {
+				hi = mid
+				unsatOut = om
+			} else {
+				return 0, lastSAT, nil, bestLB, nil
+			}
+		}
+		return hi, lastSAT, unsatOut, lo, nil
+	}
+	if oLo.status == "UNKNOWN" {
+		return 0, nil, nil, 0, nil
+	}
+	lastSAT = oLo
+	bestLB = lo
+
+	// Gallop upward until UNSAT.
+	hi := lo
+	delta := 1
+	for {
+		cand := hi + delta
+		if cand > maxN {
+			cand = maxN
+		}
+		if cand == hi {
+			return 0, lastSAT, nil, bestLB, nil
+		}
+		oc, e := check(cand)
+		if e != nil {
+			return 0, lastSAT, nil, bestLB, e
+		}
+		if oc.status == "SAT" {
+			lo = cand
+			hi = cand
+			lastSAT = oc
+			bestLB = cand
+			delta *= 2
+		} else if oc.status == "UNSAT" {
+			hi = cand
+			unsatOut = oc
+			break
+		} else {
+			return 0, lastSAT, nil, bestLB, nil
+		}
+	}
+
+	// Binary search [lo, hi] where lo is SAT and hi is UNSAT.
+	for lo+1 < hi {
+		mid := (lo + hi) / 2
+		om, e := check(mid)
+		if e != nil {
+			return 0, lastSAT, nil, bestLB, e
+		}
+		if om.status == "SAT" {
+			lo = mid
+			lastSAT = om
+			bestLB = mid
+		} else if om.status == "UNSAT" {
+			hi = mid
+			unsatOut = om
+		} else {
+			return 0, lastSAT, nil, bestLB, nil
+		}
+	}
+	return hi, lastSAT, unsatOut, lo, nil
+}

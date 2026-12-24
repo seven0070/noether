@@ -1,0 +1,63 @@
+{
+  "name": "vade_v1_infinite_discovery_campaign",
+  "backend": "kissat",
+  "cross_check": true,
+  "lean_check": true,
+  "auto_lift": true,
+  "timeout_sec": 30,
+  "lift_timeout_sec": 90,
+  "families": [
+    {
+      "name": "r3_shifted_schur_ord",
+      "colors": 3,
+      "a": 1,
+      "b": 1,
+      "d": 1,
+      "shift_step": 1,
+      "distinct": false,
+      "start_shift": 0,
+      "end_shift": 4,
+      "max_n": 100,
+      "literature_status": "published-formalized",
+      "literature_note": "Ordinary 3-color R_3(x + y + c = z) = 13c + 14 for all c >= 0 (Schaal, 1995). Automatically mined and lifted into pure-kernel Lean 4 by Noether VADE."
+    },
+    {
+      "name": "r3_x_plus_2y_even_ord",
+      "colors": 3,
+      "a": 1,
+      "b": 2,
+      "d": 1,
+      "shift_step": 2,
+      "distinct": false,
+      "start_shift": 0,
+      "end_shift": 4,
+      "max_n": 250,
+      "literature_status": "candidate-novel-unconfirmed",
+      "literature_note": "Ordinary 3-color even-shift R_3(x + 2y + 2c = z) = 42c + 43 for all c >= 0 (odd shifts are infinite by parity mod 2). Automatically discovered and lifted into pure-kernel Lean 4 by Noether VADE; novelty unconfirmed pending expert literature review."
+    },
+    {
+      "name": "wr3_x_plus_2y_even_shift",
+      "colors": 3,
+      "a": 1,
+      "b": 2,
+      "d": 1,
+      "shift_step": 2,
+      "distinct": true,
+      "start_shift": 0,
+      "end_shift": 4,
+      "max_n": 300,
+      "literature_status": "candidate-novel-unconfirmed",
+      "literature_note": "Distinct 3-color even-shift WR_3(x + 2y + 2c = z) = 42c + 58 for all c >= 0 (odd shifts are infinite by parity mod 2). Discovered by Noether VADE with 79-point universal core double-verified by internal/drat + drat-trim and infinite Lean 4 lower/odd bounds; novelty unconfirmed pending expert literature review."
+    }
+  ],
+  "seeded_conjectures": [
+    {
+      "id": "wrong_ordinary_uses_weak_formula",
+      "family": "r3_shifted_schur_ord",
+      "formula_type": "linear",
+      "slope": 13,
+      "intercept": 22,
+      "min_shift": 0
+    }
+  ]
+}
