@@ -82,10 +82,9 @@ jobs:
           for f in discoveries/vade_v7/out/algebra/*.cert.json; do
             ./bin/noether-verify --cert "$f"
           done
-      - name: Audit Noether v7 finite WR_3(x+3y+3c=z) ledger (5 DRAT-verified values matching 93c+118)
+      - name: Audit Noether v7 infinite WR_3(x+3y+3c=z)=93c+118 ledger (DRAT, cross-check, and pure-kernel Lean 4)
         run: |
-          ./bin/noether vade audit --ledger=discoveries/vade_v7_infinite/out/ledger.jsonl --check-drat=true --cross-check=true
-          test -f discoveries/vade_v7_infinite/out/escalation_packet.json
+          ./bin/noether vade audit --ledger=discoveries/vade_v7_infinite/out/ledger.jsonl --check-drat=true --cross-check=true --check-lean=true
       - name: Test zero-dependency safe-Rust sandbox VM (noether-climb)
         working-directory: tools/noether-climb
         run: cargo test
