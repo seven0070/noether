@@ -1,5 +1,7 @@
 # Noether v3.0
 
+[![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
+
 > *"Every mathematical answer should come with evidence of why it is correct."*
 
 **Noether** (`.noe`) is a statically typed, zero-dependency language for Mathematics, Physics, Certified Combinatorial Search, and Trustworthy AI Verification. Implemented in pure **Go 1.24.3** (`CGO_ENABLED=0`, zero external modules in [`go.mod`](go.mod)), it compiles into two static `linux/amd64` binaries: the full language/solver runtime **`bin/noether`** (`14M` / `13,849,713 B`) and the isolated minimal verifier **`bin/noether-verify`** (`4.6M` / `4,771,031 B`).
