@@ -1,4 +1,4 @@
-.PHONY: all build verify-bin repro unit test diff-test race fmt-check check-deps demos negtests bench verify outsider-recheck distinct-rado-check qwen-baseline clean
+.PHONY: all build verify-bin release-dist repro unit test diff-test race fmt-check check-deps demos negtests bench verify outsider-recheck distinct-rado-check qwen-baseline clean
 
 BIN        := bin/noether
 VERIFY_BIN := bin/noether-verify
@@ -36,6 +36,18 @@ build: verify-bin
 verify-bin:
 	@mkdir -p bin
 	CGO_ENABLED=0 go build -o $(VERIFY_BIN) ./cmd/noether-verify
+
+release-dist:
+	@rm -rf dist && mkdir -p dist
+	@for target in linux/amd64 linux/arm64 darwin/arm64; do \
+		os=$${target%/*}; arch=$${target#*/}; \
+		echo "==> Cross-compiling $$os/$$arch (CGO_ENABLED=0)..."; \
+		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build -trimpath -ldflags="-s -w" -o "dist/noether-$$os-$$arch" ./cmd/noether; \
+		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build -trimpath -ldflags="-s -w" -o "dist/noether-verify-$$os-$$arch" ./cmd/noether-verify; \
+	done
+	@cd dist && sha256sum noether-linux-amd64 noether-linux-arm64 noether-darwin-arm64 noether-verify-linux-amd64 noether-verify-linux-arm64 noether-verify-darwin-arm64 > SHA256SUMS
+	@ls -lh dist/
+	@cat dist/SHA256SUMS
 
 repro: build
 	./scripts/reproduce_paper.sh

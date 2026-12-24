@@ -1,0 +1,177 @@
+{
+  "env": {
+    "timestamp_utc": "2026-12-24T06:30:44Z",
+    "os": "Linux-6.18.65-x86_64-with-glibc2.39",
+    "cpu_count": 4,
+    "go": "go version go1.27.5 linux/amd64",
+    "kissat": "4.0.5",
+    "cadical": "3.1.1",
+    "drat_trim": "installed",
+    "python3": "Python 3.12.16",
+    "sympy": "missing"
+  },
+  "race1_drat_check": [
+    {
+      "case": "r3_x2y_even_core",
+      "cnf": "discoveries/vade_v1/out/r3_x_plus_2y_even_ord/infinite_lift/core_universal.cnf",
+      "drat": "discoveries/vade_v1/out/r3_x_plus_2y_even_ord/infinite_lift/core_universal.drat",
+      "drat_bytes": 18744,
+      "noether_verify_ms": 11.69,
+      "noether_verify_ok": true,
+      "drat_trim_ms": 113.31,
+      "drat_trim_ok": true
+    },
+    {
+      "case": "r3_x3y_shift3_core",
+      "cnf": "discoveries/vade_v5/out/r3_1x_plus_3y_shift3/infinite_lift/core_universal.cnf",
+      "drat": "discoveries/vade_v5/out/r3_1x_plus_3y_shift3/infinite_lift/core_universal.drat",
+      "drat_bytes": 98249,
+      "noether_verify_ms": 46.1,
+      "noether_verify_ok": true,
+      "drat_trim_ms": 138.29,
+      "drat_trim_ok": true
+    },
+    {
+      "case": "wr3_x2y_s4_n226",
+      "cnf": "discoveries/vade_v3/out/wr3_x_plus_2y_even_shift/wr3_x_plus_2y_even_shift_s4_n226_unsat.cnf",
+      "drat": "discoveries/vade_v3/out/wr3_x_plus_2y_even_shift/wr3_x_plus_2y_even_shift_s4_n226_unsat.drat",
+      "drat_bytes": 518699,
+      "noether_verify_ms": 419.91,
+      "noether_verify_ok": true,
+      "drat_trim_ms": 329.5,
+      "drat_trim_ok": true
+    },
+    {
+      "case": "wr3_x3y_s4_n490",
+      "cnf": "discoveries/vade_v5/out/wr3_1x_plus_3y_shift3/wr3_1x_plus_3y_shift3_s4_n490_unsat.cnf",
+      "drat": "discoveries/vade_v5/out/wr3_1x_plus_3y_shift3/wr3_1x_plus_3y_shift3_s4_n490_unsat.drat",
+      "drat_bytes": 737033,
+      "noether_verify_ms": 1102.18,
+      "noether_verify_ok": true,
+      "drat_trim_ms": 419.35,
+      "drat_trim_ok": true
+    },
+    {
+      "case": "wr3_x2y_even_core_4mb",
+      "cnf": "discoveries/vade_v3/out/wr3_x_plus_2y_even_shift/infinite_lift/core_universal.cnf",
+      "drat": "discoveries/vade_v3/out/wr3_x_plus_2y_even_shift/infinite_lift/core_universal.drat",
+      "drat_bytes": 4154427,
+      "noether_verify_ms": 2007.53,
+      "noether_verify_ok": true,
+      "drat_trim_ms": 988.88,
+      "drat_trim_ok": true
+    }
+  ],
+  "race2_sat_plus_tcb": [
+    {
+      "case": "wr3_x2y_s0_n58",
+      "cnf": "discoveries/vade_v3/out/wr3_x_plus_2y_even_shift/wr3_x_plus_2y_even_shift_s0_n58_unsat.cnf",
+      "cnf_bytes": 37256,
+      "solvers": {
+        "builtin": {
+          "ms": 67.82,
+          "status": "UNSAT",
+          "verified_by_tcb": true
+        },
+        "kissat": {
+          "ms": 288.31,
+          "status": "UNSAT",
+          "verified_by_tcb": true
+        },
+        "cadical": {
+          "ms": 108.16,
+          "status": "UNSAT",
+          "verified_by_tcb": true
+        }
+      },
+      "portfolio_best_solver": "builtin",
+      "portfolio_best_ms": 67.82
+    },
+    {
+      "case": "wr3_x2y_s2_n142",
+      "cnf": "discoveries/vade_v3/out/wr3_x_plus_2y_even_shift/wr3_x_plus_2y_even_shift_s2_n142_unsat.cnf",
+      "cnf_bytes": 225318,
+      "solvers": {
+        "builtin": {
+          "ms": 363.53,
+          "status": "UNSAT",
+          "verified_by_tcb": true
+        },
+        "kissat": {
+          "ms": 377.51,
+          "status": "UNSAT",
+          "verified_by_tcb": true
+        },
+        "cadical": {
+          "ms": 301.28,
+          "status": "UNSAT",
+          "verified_by_tcb": true
+        }
+      },
+      "portfolio_best_solver": "cadical",
+      "portfolio_best_ms": 301.28
+    },
+    {
+      "case": "wr3_x2y_s4_n226",
+      "cnf": "discoveries/vade_v3/out/wr3_x_plus_2y_even_shift/wr3_x_plus_2y_even_shift_s4_n226_unsat.cnf",
+      "cnf_bytes": 576465,
+      "solvers": {
+        "builtin": {
+          "ms": 372.56,
+          "status": "UNSAT",
+          "verified_by_tcb": true
+        },
+        "kissat": {
+          "ms": 1051.11,
+          "status": "UNSAT",
+          "verified_by_tcb": true
+        },
+        "cadical": {
+          "ms": 612.01,
+          "status": "UNSAT",
+          "verified_by_tcb": true
+        }
+      },
+      "portfolio_best_solver": "builtin",
+      "portfolio_best_ms": 372.56
+    }
+  ],
+  "race3_algebra_certs": [
+    {
+      "case": "bivariate_quartic_sos",
+      "cert": "discoveries/vade_v3/out/algebra/bivariate_quartic_sos.cert.json",
+      "cert_bytes": 1194,
+      "noether_verify_ms": 5.76,
+      "valid": true,
+      "status": "PROVED",
+      "python_json_parse_only_ms": 0.0494
+    },
+    {
+      "case": "brahmagupta_fibonacci_identity",
+      "cert": "discoveries/vade_v3/out/algebra/brahmagupta_fibonacci_identity.cert.json",
+      "cert_bytes": 761,
+      "noether_verify_ms": 4.82,
+      "valid": true,
+      "status": "PROVED",
+      "python_json_parse_only_ms": 0.0545
+    },
+    {
+      "case": "freshman_dream_cube_false",
+      "cert": "discoveries/vade_v3/out/algebra/freshman_dream_cube_false.cert.json",
+      "cert_bytes": 756,
+      "noether_verify_ms": 5.56,
+      "valid": true,
+      "status": "REFUTED",
+      "python_json_parse_only_ms": 0.054
+    },
+    {
+      "case": "sharp_quadratic_rational_sos",
+      "cert": "discoveries/vade_v3/out/algebra/sharp_quadratic_rational_sos.cert.json",
+      "cert_bytes": 977,
+      "noether_verify_ms": 5.65,
+      "valid": true,
+      "status": "PROVED",
+      "python_json_parse_only_ms": 0.0596
+    }
+  ]
+}
