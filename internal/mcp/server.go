@@ -53,10 +53,12 @@ type CommandRecord struct {
 
 // Config configures a Noether MCP Server.
 type Config struct {
-	WorkspaceDir string
-	Persona      narrate.Persona
-	SpeakLocal   bool
-	CrossCheck   bool
+	WorkspaceDir       string
+	Persona            narrate.Persona
+	SpeakLocal         bool
+	CrossCheck         bool
+	MaxOutputChars     int
+	DefaultToolTimeout time.Duration
 }
 
 // Server serves Streamable-HTTP MCP JSON-RPC, SSE one-way narration, and the
@@ -65,6 +67,7 @@ type Server struct {
 	cfg    Config
 	hub    *narrate.Hub
 	mu     sync.Mutex
+	outSeq int
 	cmdSeq int
 	cmdLog []CommandRecord
 }
@@ -79,6 +82,12 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	if cfg.Persona == "" {
 		cfg.Persona = narrate.PersonaSimple
+	}
+	if cfg.MaxOutputChars <= 0 {
+		cfg.MaxOutputChars = envMaxOutputChars()
+	}
+	if cfg.DefaultToolTimeout <= 0 {
+		cfg.DefaultToolTimeout = defaultToolTimeout
 	}
 	return &Server{
 		cfg: cfg,
@@ -304,7 +313,7 @@ func (s *Server) dispatchRPC(ctx context.Context, method string, params json.Raw
 				"name":    serverName,
 				"version": serverVersion,
 			},
-			"instructions": "Noether proof-gated MCP server. Call noether_truth_sink first to load pinned TCB rules and refuted counterexamples before proposing conjectures.",
+			"instructions": "Proof-gated math MCP server. Exactly 6 tools: noether_truth_sink, noether_check_program, noether_algebra_check, noether_vade_probe, noether_ledger_audit, noether_flashback. Call noether_truth_sink first. Only frozen TCB marks PROVED/REFUTED.",
 		}, nil
 
 	case "ping":
@@ -329,13 +338,13 @@ func (s *Server) dispatchRPC(ctx context.Context, method string, params json.Raw
 				{
 					"uri":         "noether://truth-sink",
 					"name":        "Noether Pinned Truth & Failure Sink",
-					"description": "Compact pinned TCB rules, proved infinite theorems, verified frontier, and refuted counterexamples.",
+					"description": "Pinned TCB rules, proved theorems, finite frontier, and refuted counterexamples.",
 					"mimeType":    "text/plain",
 				},
 				{
 					"uri":         "noether://command-log",
 					"name":        "Noether MCP Command Log",
-					"description": "Recent MCP tool calls and their TCB verification verdicts.",
+					"description": "Recent MCP tool calls and TCB verdicts.",
 					"mimeType":    "application/json",
 				},
 			},
@@ -381,29 +390,30 @@ func mcpToolDefinitions() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "noether_truth_sink",
-			"description": "Return the Pinned Truth & Failure Sink (TCB rules, proved theorems, verified finite frontier, and refuted counterexamples) to prevent session drift.",
+			"description": "Pinned TCB rules, proved theorems, frontier, and refuted counterexamples.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"max_counterexamples": map[string]any{"type": "integer", "description": "Maximum counterexamples to include (default 32)."},
+					"max_counterexamples": map[string]any{"type": "integer"},
 				},
 			},
 		},
 		{
 			"name":        "noether_check_program",
-			"description": "Typecheck and execute a Noether (.noe) source program via the bytecode VM and return obligations, final value, and spoken narration.",
+			"description": "Typecheck and run a .noe program on the VM (returns value, obligations, spoken).",
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"source"},
 				"properties": map[string]any{
-					"name":   map[string]any{"type": "string", "description": "Optional virtual filename (e.g. snippet.noe)."},
-					"source": map[string]any{"type": "string", "description": "Noether (.noe) source code."},
+					"name":        map[string]any{"type": "string"},
+					"source":      map[string]any{"type": "string"},
+					"timeout_sec": map[string]any{"type": "integer"},
 				},
 			},
 		},
 		{
 			"name":        "noether_algebra_check",
-			"description": "Prove or refute a multivariate polynomial identity (kind='poly_eq') or verify an exact Q-SOS lower bound (kind='sos') through Noether's frozen internal/kernel, logging the .cert.json into the SHA-256 ledger.",
+			"description": "Prove/refute poly_eq or verify exact Q-SOS via frozen kernel (.cert.json in ledger).",
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"name", "kind"},
@@ -430,27 +440,28 @@ func mcpToolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "noether_vade_probe",
-			"description": "Run a TCB-verified SAT portfolio probe on a shifted linear Rado/Schur family a*x + b*y + k*c = d*z and record verified exact values and mined laws into the workspace SHA-256 ledger.",
+			"description": "TCB-verified SAT portfolio probe for a*x+b*y+k*c=d*z logged to ledger.",
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"name", "a", "b", "colors", "shifts"},
 				"properties": map[string]any{
-					"name":       map[string]any{"type": "string"},
-					"a":          map[string]any{"type": "integer"},
-					"b":          map[string]any{"type": "integer"},
-					"d":          map[string]any{"type": "integer"},
-					"shift_step": map[string]any{"type": "integer"},
-					"colors":     map[string]any{"type": "integer"},
-					"distinct":   map[string]any{"type": "boolean"},
-					"shifts":     map[string]any{"type": "array", "items": map[string]any{"type": "integer"}},
-					"max_n":      map[string]any{"type": "integer"},
-					"auto_lift":  map[string]any{"type": "boolean"},
+					"name":        map[string]any{"type": "string"},
+					"a":           map[string]any{"type": "integer"},
+					"b":           map[string]any{"type": "integer"},
+					"d":           map[string]any{"type": "integer"},
+					"shift_step":  map[string]any{"type": "integer"},
+					"colors":      map[string]any{"type": "integer"},
+					"distinct":    map[string]any{"type": "boolean"},
+					"shifts":      map[string]any{"type": "array", "items": map[string]any{"type": "integer"}},
+					"max_n":       map[string]any{"type": "integer"},
+					"auto_lift":   map[string]any{"type": "boolean"},
+					"timeout_sec": map[string]any{"type": "integer"},
 				},
 			},
 		},
 		{
 			"name":        "noether_ledger_audit",
-			"description": "Independently verify the workspace SHA-256 hash chain, every artifact digest, stored DRAT proofs (internal/drat + optional drat-trim), .cert.json kernel certs, and pure-kernel Lean 4 proofs.",
+			"description": "Audit SHA-256 chain, digests, DRAT proofs, .cert.json, and Lean 4 proofs.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -462,7 +473,7 @@ func mcpToolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "noether_flashback",
-			"description": "Save, list, or restore integrity-verified workspace flashbacks (ledger.jsonl, memory.json, genomes.json).",
+			"description": "Save, list, or restore SHA-256 workspace checkpoints.",
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"action"},
@@ -476,33 +487,49 @@ func mcpToolDefinitions() []map[string]any {
 	}
 }
 
-func toolJSONResult(v any, isErr bool) map[string]any {
+func (s *Server) toolResult(v any, isErr bool) map[string]any {
 	b, _ := json.MarshalIndent(v, "", "  ")
+	s.mu.Lock()
+	s.outSeq++
+	seq := s.outSeq
+	s.mu.Unlock()
+	text := FormatToolOutput(string(b), s.cfg.WorkspaceDir, seq, s.cfg.MaxOutputChars)
 	return map[string]any{
 		"content": []map[string]any{
-			{"type": "text", "text": string(b)},
+			{"type": "text", "text": text},
 		},
 		"isError": isErr,
 	}
 }
 
-func (s *Server) callTool(ctx context.Context, name string, args map[string]any) (any, *rpcError) {
+func (s *Server) callTool(ctx context.Context, name string, rawArgs map[string]any) (any, *rpcError) {
 	t0 := time.Now()
+	args := normalizeToolArgs(name, rawArgs)
+	timeout := resolveToolTimeout(s.cfg.DefaultToolTimeout, args)
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	// Fast pre-check: if caller context is already dead, return recovery hint immediately.
+	if callCtx.Err() == context.DeadlineExceeded {
+		s.recordCmd(name, "TIMEOUT", "deadline exceeded before start", time.Since(t0).Milliseconds(), args)
+		return s.toolResult(timeoutRecoveryError(name, timeout), true), nil
+	}
+
 	switch name {
 	case "noether_truth_sink":
 		maxCX := intArg(args, "max_counterexamples", 32)
 		sink, err := vade.BuildTruthSink(s.cfg.WorkspaceDir, maxCX)
 		if err != nil {
 			s.recordCmd(name, "ERROR", err.Error(), time.Since(t0).Milliseconds(), args)
-			return toolJSONResult(map[string]any{"error": err.Error()}, true), nil
+			return s.toolResult(map[string]any{"error": err.Error()}, true), nil
 		}
 		s.recordCmd(name, "OK", fmt.Sprintf("entries=%d", sink.LedgerEntries), time.Since(t0).Milliseconds(), args)
-		return toolJSONResult(sink, false), nil
+		return s.toolResult(sink, false), nil
 
 	case "noether_check_program":
 		src := strArg(args, "source", "")
 		if strings.TrimSpace(src) == "" {
-			return toolJSONResult(map[string]any{"error": "source is required"}, true), nil
+			return s.toolResult(missingArgError(name, "missing required parameter 'source'"), true), nil
 		}
 		fname := strArg(args, "name", "snippet.noe")
 		if !strings.HasSuffix(fname, ".noe") {
@@ -511,37 +538,59 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 		fname = filepath.Base(fname)
 		tmpDir, err := os.MkdirTemp("", "noether-mcp-run-*")
 		if err != nil {
-			return toolJSONResult(map[string]any{"error": err.Error()}, true), nil
+			return s.toolResult(map[string]any{"error": err.Error()}, true), nil
 		}
 		defer os.RemoveAll(tmpDir)
 		p := filepath.Join(tmpDir, fname)
 		if err := os.WriteFile(p, []byte(src), 0o644); err != nil {
-			return toolJSONResult(map[string]any{"error": err.Error()}, true), nil
+			return s.toolResult(map[string]any{"error": err.Error()}, true), nil
 		}
 		g, lbag := loader.Load(p)
 		if lbag != nil && lbag.HasErrors() {
 			msg := lbag.Render(g.Sources)
 			ev := s.publish("program_run", "ERROR", fname, msg, map[string]any{"file": fname})
 			s.recordCmd(name, "ERROR", msg, time.Since(t0).Milliseconds(), map[string]any{"name": fname})
-			return toolJSONResult(map[string]any{"status": "ERROR", "error": msg, "spoken": ev.Spoken}, true), nil
+			return s.toolResult(map[string]any{"status": "ERROR", "error": msg, "spoken": ev.Spoken}, true), nil
 		}
 		prog, tbag := types.CheckProgram(g, types.Options{})
 		if tbag != nil && tbag.HasErrors() {
 			msg := tbag.Render(g.Sources)
 			ev := s.publish("program_run", "ERROR", fname, msg, map[string]any{"file": fname})
 			s.recordCmd(name, "ERROR", msg, time.Since(t0).Milliseconds(), map[string]any{"name": fname})
-			return toolJSONResult(map[string]any{"status": "ERROR", "error": msg, "spoken": ev.Spoken}, true), nil
+			return s.toolResult(map[string]any{"status": "ERROR", "error": msg, "spoken": ev.Spoken}, true), nil
 		}
+		type vmOutcome struct {
+			res *vm.RunResult
+			err error
+		}
+		done := make(chan vmOutcome, 1)
 		var stdoutBuf strings.Builder
-		res, rerr := vm.Run(prog, vm.Options{
-			MaxSteps: value.DefaultMaxSteps,
-			MaxDepth: eval.DefaultMaxCallDepth,
-			Stdout:   func(line string) { stdoutBuf.WriteString(line + "\n") },
-		})
+		var stdoutMu sync.Mutex
+		go func() {
+			res, rerr := vm.Run(prog, vm.Options{
+				MaxSteps: value.DefaultMaxSteps,
+				MaxDepth: eval.DefaultMaxCallDepth,
+				Stdout: func(line string) {
+					stdoutMu.Lock()
+					stdoutBuf.WriteString(line + "\n")
+					stdoutMu.Unlock()
+				},
+			})
+			done <- vmOutcome{res: res, err: rerr}
+		}()
+		var res *vm.RunResult
+		var rerr error
+		select {
+		case o := <-done:
+			res, rerr = o.res, o.err
+		case <-callCtx.Done():
+			s.recordCmd(name, "TIMEOUT", fmt.Sprintf("exceeded %s", timeout), time.Since(t0).Milliseconds(), map[string]any{"name": fname})
+			return s.toolResult(timeoutRecoveryError(name, timeout), true), nil
+		}
 		if rerr != nil {
 			ev := s.publish("program_run", "ERROR", fname, rerr.Error(), map[string]any{"file": fname})
 			s.recordCmd(name, "ERROR", rerr.Error(), time.Since(t0).Milliseconds(), map[string]any{"name": fname})
-			return toolJSONResult(map[string]any{"status": "ERROR", "error": rerr.Error(), "spoken": ev.Spoken}, true), nil
+			return s.toolResult(map[string]any{"status": "ERROR", "error": rerr.Error(), "spoken": ev.Spoken}, true), nil
 		}
 		valStr := value.FormatRepr(res.Value)
 		provedCount := 0
@@ -550,36 +599,53 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 				provedCount++
 			}
 		}
+		stdoutMu.Lock()
+		stdoutStr := stdoutBuf.String()
+		stdoutMu.Unlock()
 		ev := s.publish("program_run", "OK", fname, fmt.Sprintf("value=%s obligations=%d", valStr, len(res.Obligations)), map[string]any{
 			"file": fname, "value": valStr, "obligations": len(res.Obligations),
 		})
 		s.recordCmd(name, "OK", fmt.Sprintf("value=%s obligations=%d", valStr, len(res.Obligations)), time.Since(t0).Milliseconds(), map[string]any{"name": fname})
-		return toolJSONResult(map[string]any{
+		return s.toolResult(map[string]any{
 			"status":      "OK",
 			"value":       valStr,
-			"stdout":      stdoutBuf.String(),
+			"stdout":      stdoutStr,
 			"obligations": len(res.Obligations),
 			"proved":      provedCount,
 			"spoken":      ev.Spoken,
 		}, false), nil
 
 	case "noether_algebra_check":
+		kind := strArg(args, "kind", "")
+		if kind != "poly_eq" && kind != "sos" {
+			return s.toolResult(missingArgError(name, "missing or invalid required parameter 'kind' (want 'poly_eq' or 'sos')"), true), nil
+		}
+		if kind == "poly_eq" && (strings.TrimSpace(strArg(args, "lhs", "")) == "" || strings.TrimSpace(strArg(args, "rhs", "")) == "") {
+			return s.toolResult(missingArgError(name, "poly_eq requires both 'lhs' and 'rhs'"), true), nil
+		}
+		if kind == "sos" && strings.TrimSpace(strArg(args, "poly", "")) == "" {
+			return s.toolResult(missingArgError(name, "sos requires 'poly'"), true), nil
+		}
 		raw, _ := json.Marshal(args)
 		var task vade.AlgebraTask
 		if err := json.Unmarshal(raw, &task); err != nil {
-			return toolJSONResult(map[string]any{"error": err.Error()}, true), nil
+			return s.toolResult(missingArgError(name, "invalid arguments: "+err.Error()), true), nil
 		}
 		if task.Name == "" {
 			task.Name = fmt.Sprintf("mcp_alg_%d", time.Now().UnixNano())
 		}
-		sum, err := vade.RunCampaign(ctx, vade.CampaignSpec{
+		sum, err := vade.RunCampaign(callCtx, vade.CampaignSpec{
 			Name:         "mcp_algebra_" + task.Name,
 			Backend:      "builtin",
 			AlgebraTasks: []vade.AlgebraTask{task},
 		}, s.cfg.WorkspaceDir, nil)
+		if callCtx.Err() == context.DeadlineExceeded {
+			s.recordCmd(name, "TIMEOUT", fmt.Sprintf("exceeded %s", timeout), time.Since(t0).Milliseconds(), args)
+			return s.toolResult(timeoutRecoveryError(name, timeout), true), nil
+		}
 		if err != nil {
 			s.recordCmd(name, "ERROR", err.Error(), time.Since(t0).Milliseconds(), args)
-			return toolJSONResult(map[string]any{"error": err.Error()}, true), nil
+			return s.toolResult(map[string]any{"error": err.Error()}, true), nil
 		}
 		var out vade.AlgebraOutcome
 		if len(sum.AlgebraOutcomes) > 0 {
@@ -587,9 +653,19 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 		}
 		ev := s.publish("algebra_cert", out.EpistemicStatus, out.Name, out.Detail, map[string]any{"goal": out.Goal})
 		s.recordCmd(name, out.EpistemicStatus, out.Detail, time.Since(t0).Milliseconds(), args)
-		return toolJSONResult(map[string]any{"outcome": out, "spoken": ev.Spoken}, false), nil
+		return s.toolResult(map[string]any{"outcome": out, "spoken": ev.Spoken}, false), nil
 
 	case "noether_vade_probe":
+		if strings.TrimSpace(strArg(args, "name", "")) == "" {
+			return s.toolResult(missingArgError(name, "missing required parameter 'name'"), true), nil
+		}
+		perInstanceSec := int(timeout / time.Second)
+		if perInstanceSec < 1 {
+			perInstanceSec = 1
+		}
+		if perInstanceSec > 20 {
+			perInstanceSec = 20
+		}
 		fam := vade.FamilySpec{
 			Name:      strArg(args, "name", "mcp_family"),
 			A:         intArg(args, "a", 1),
@@ -611,13 +687,17 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 			CrossCheck:        s.cfg.CrossCheck,
 			AutoLift:          boolArg(args, "auto_lift", false),
 			LeanCheck:         boolArg(args, "auto_lift", false),
-			TimeoutSec:        20,
+			TimeoutSec:        perInstanceSec,
 			Families:          []vade.FamilySpec{fam},
 		}
-		sum, err := vade.RunCampaign(ctx, spec, s.cfg.WorkspaceDir, nil)
+		sum, err := vade.RunCampaign(callCtx, spec, s.cfg.WorkspaceDir, nil)
+		if callCtx.Err() == context.DeadlineExceeded {
+			s.recordCmd(name, "TIMEOUT", fmt.Sprintf("exceeded %s", timeout), time.Since(t0).Milliseconds(), args)
+			return s.toolResult(timeoutRecoveryError(name, timeout), true), nil
+		}
 		if err != nil {
 			s.recordCmd(name, "ERROR", err.Error(), time.Since(t0).Milliseconds(), args)
-			return toolJSONResult(map[string]any{"error": err.Error()}, true), nil
+			return s.toolResult(map[string]any{"error": err.Error()}, true), nil
 		}
 		var spokenLines []string
 		for sh, val := range sum.Results[fam.Name] {
@@ -635,7 +715,7 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 			}
 		}
 		s.recordCmd(name, "PROVED", fmt.Sprintf("exact=%d results=%v", sum.ExactFound, sum.Results[fam.Name]), time.Since(t0).Milliseconds(), args)
-		return toolJSONResult(map[string]any{"summary": sum, "spoken": spokenLines}, false), nil
+		return s.toolResult(map[string]any{"summary": sum, "spoken": spokenLines}, false), nil
 
 	case "noether_ledger_audit":
 		ledgerPath := filepath.Join(s.cfg.WorkspaceDir, "ledger.jsonl")
@@ -647,7 +727,7 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 		})
 		if err != nil {
 			s.recordCmd(name, "ERROR", err.Error(), time.Since(t0).Milliseconds(), args)
-			return toolJSONResult(map[string]any{"error": err.Error()}, true), nil
+			return s.toolResult(map[string]any{"error": err.Error()}, true), nil
 		}
 		st := "OK"
 		if !rep.Valid {
@@ -657,36 +737,43 @@ func (s *Server) callTool(ctx context.Context, name string, args map[string]any)
 			rep.EntriesChecked, rep.ArtifactsChecked, rep.DRATChecked, rep.CertsChecked, rep.LeanChecked, len(rep.Errors))
 		ev := s.publish("ledger_audit", st, "Ledger Audit", detail, nil)
 		s.recordCmd(name, st, detail, time.Since(t0).Milliseconds(), args)
-		return toolJSONResult(map[string]any{"report": rep, "spoken": ev.Spoken}, !rep.Valid), nil
+		return s.toolResult(map[string]any{"report": rep, "spoken": ev.Spoken}, !rep.Valid), nil
 
 	case "noether_flashback":
-		action := strArg(args, "action", "list")
+		action := strArg(args, "action", "")
+		if action == "" {
+			return s.toolResult(missingArgError(name, "missing required parameter 'action'"), true), nil
+		}
 		switch action {
 		case "save":
 			meta, err := vade.SaveFlashback(s.cfg.WorkspaceDir, strArg(args, "label", "mcp_checkpoint"))
 			if err != nil {
-				return toolJSONResult(map[string]any{"error": err.Error()}, true), nil
+				return s.toolResult(map[string]any{"error": err.Error()}, true), nil
 			}
 			ev := s.publish("flashback", "OK", "Flashback saved", fmt.Sprintf("Saved %s (%d entries)", meta.ID, meta.LedgerEntries), nil)
 			s.recordCmd(name, "OK", "saved "+meta.ID, time.Since(t0).Milliseconds(), args)
-			return toolJSONResult(map[string]any{"flashback": meta, "spoken": ev.Spoken}, false), nil
+			return s.toolResult(map[string]any{"flashback": meta, "spoken": ev.Spoken}, false), nil
 		case "list":
 			list, err := vade.ListFlashbacks(s.cfg.WorkspaceDir)
 			if err != nil {
-				return toolJSONResult(map[string]any{"error": err.Error()}, true), nil
+				return s.toolResult(map[string]any{"error": err.Error()}, true), nil
 			}
 			s.recordCmd(name, "OK", fmt.Sprintf("count=%d", len(list)), time.Since(t0).Milliseconds(), args)
-			return toolJSONResult(map[string]any{"flashbacks": list}, false), nil
+			return s.toolResult(map[string]any{"flashbacks": list}, false), nil
 		case "restore":
-			meta, err := vade.RestoreFlashback(s.cfg.WorkspaceDir, strArg(args, "id", ""))
+			id := strArg(args, "id", "")
+			if id == "" {
+				return s.toolResult(missingArgError(name, "restore requires parameter 'id'"), true), nil
+			}
+			meta, err := vade.RestoreFlashback(s.cfg.WorkspaceDir, id)
 			if err != nil {
-				return toolJSONResult(map[string]any{"error": err.Error()}, true), nil
+				return s.toolResult(map[string]any{"error": err.Error()}, true), nil
 			}
 			ev := s.publish("flashback", "OK", "Flashback restored", fmt.Sprintf("Restored %s (%d entries)", meta.ID, meta.LedgerEntries), nil)
 			s.recordCmd(name, "OK", "restored "+meta.ID, time.Since(t0).Milliseconds(), args)
-			return toolJSONResult(map[string]any{"flashback": meta, "spoken": ev.Spoken}, false), nil
+			return s.toolResult(map[string]any{"flashback": meta, "spoken": ev.Spoken}, false), nil
 		default:
-			return toolJSONResult(map[string]any{"error": "action must be save, list, or restore"}, true), nil
+			return s.toolResult(missingArgError(name, fmt.Sprintf("invalid action %q (want save, list, or restore)", action)), true), nil
 		}
 
 	default:
