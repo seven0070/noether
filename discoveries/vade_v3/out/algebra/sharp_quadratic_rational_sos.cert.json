@@ -1,0 +1,40 @@
+{
+  "schema": "cert/v1",
+  "lang": "noether",
+  "source_sha256": "034632806a47ea3bb271972e05689f0cc4a18f983dac380cee8ca3a7da10422f",
+  "generated_at": "2026-12-24T04:23:03Z",
+  "overall_status": "PROVED",
+  "obligations": [
+    {
+      "id": "sharp_quadratic_rational_sos",
+      "span": {
+        "file": "vade:sharp_quadratic_rational_sos",
+        "line": 1,
+        "col": 1,
+        "end_col": 0
+      },
+      "status": "PROVED",
+      "rule": "SOS",
+      "goal": "x^2 + x*y + y^2 - x - y + 1 >= 2/3",
+      "evidence": {
+        "poly": "x^2 + x*y + y^2 - x - y + 1",
+        "lower_bound": "2/3",
+        "terms": [
+          {
+            "coeff": "1/4",
+            "poly": "2*x + y - 1"
+          },
+          {
+            "coeff": "1/12",
+            "poly": "3*y - 1"
+          }
+        ],
+        "vars": [
+          "x",
+          "y"
+        ]
+      }
+    }
+  ],
+  "kernel_digest_sha256": "157e47d182cc5109b331f977f5761a89f6dff170fdf454ca4de6b2541aa1f7a5"
+}

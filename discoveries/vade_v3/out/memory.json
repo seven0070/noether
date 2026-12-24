@@ -1,0 +1,24 @@
+{
+  "counterexamples": [
+    {
+      "family": "wr3_x_plus_2y_even_shift",
+      "conjecture_id": "false_ordinary_formula_for_distinct",
+      "formula_desc": "42*c + 43 (for c \u003e= 0)",
+      "shift": 2,
+      "predicted": 127,
+      "actual": 142,
+      "reason": "seeded conjecture false_ordinary_formula_for_distinct predicts 127 at shift=2, refuted by certified exact value 142",
+      "recorded_at": "2026-12-24T04:18:48Z"
+    },
+    {
+      "family": "freshman_dream_cube_false",
+      "conjecture_id": "freshman_dream_cube_false",
+      "formula_desc": "(x + y)^3 == x^3 + y^3",
+      "shift": 0,
+      "predicted": 0,
+      "actual": 0,
+      "reason": "refuted by kernel-verified counterexample map[x:1 y:1] (RulePolyEq)",
+      "recorded_at": "2026-12-24T04:23:03Z"
+    }
+  ]
+}

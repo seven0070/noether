@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"noether/internal/drat"
+	"noether/internal/kernel"
 )
 
 const genesisHash = "0000000000000000000000000000000000000000000000000000000000000000"
@@ -225,6 +226,7 @@ func AuditLedger(path string, opts AuditOptions) (*AuditReport, error) {
 
 	for _, e := range entries {
 		var cnfPath, dratPath, leanPath string
+		var certPaths []string
 		for rel, wantHash := range e.Artifacts {
 			full := resolve(rel)
 			gotHash, herr := HashFile(full)
@@ -244,6 +246,21 @@ func AuditLedger(path string, opts AuditOptions) (*AuditReport, error) {
 				cnfPath = full
 			case strings.HasSuffix(rel, ".lean"):
 				leanPath = full
+			case strings.HasSuffix(rel, ".cert.json"):
+				certPaths = append(certPaths, full)
+			}
+		}
+
+		for _, cp := range certPaths {
+			cert, rerr := kernel.ReadJSON(cp)
+			if rerr != nil {
+				rep.Errors = append(rep.Errors, fmt.Sprintf("seq %d cert read failed %q: %v", e.Seq, cp, rerr))
+				continue
+			}
+			if verr := kernel.Verify(cert); verr != nil {
+				rep.Errors = append(rep.Errors, fmt.Sprintf("seq %d kernel cert check failed %q: %v", e.Seq, cp, verr))
+			} else {
+				rep.CertsChecked++
 			}
 		}
 

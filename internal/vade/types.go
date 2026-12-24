@@ -62,17 +62,40 @@ func (f FamilySpec) EffectiveD() int {
 	return f.D
 }
 
+// AlgebraTask specifies a non-combinatorial algebraic/SOS conjecture for VADE
+// to prove or refute through Noether's frozen internal/kernel (RulePolyEq / RuleSOS).
+type AlgebraTask struct {
+	Name             string       `json:"name"`
+	Kind             string       `json:"kind"` // "poly_eq" | "sos"
+	Goal             string       `json:"goal,omitempty"`
+	LHS              string       `json:"lhs,omitempty"`
+	RHS              string       `json:"rhs,omitempty"`
+	Poly             string       `json:"poly,omitempty"`
+	LowerBound       string       `json:"lower_bound,omitempty"`
+	Vars             []string     `json:"vars,omitempty"`
+	SOSTerms         []SOSTermSpec `json:"sos_terms,omitempty"`
+	LiteratureStatus string       `json:"literature_status,omitempty"`
+}
+
+// SOSTermSpec mirrors kernel.SOSTerm for JSON campaign files.
+type SOSTermSpec struct {
+	Coeff string `json:"coeff"`
+	Poly  string `json:"poly"`
+}
+
 // CampaignSpec configures an autonomous VADE discovery & lifting run.
 type CampaignSpec struct {
-	Name              string       `json:"name"`
-	Backend           string       `json:"backend,omitempty"`     // "auto", "kissat", "cadical", "builtin"
-	CrossCheck        bool         `json:"cross_check,omitempty"` // run drat-trim alongside internal/drat
-	LeanCheck         bool         `json:"lean_check,omitempty"`  // kernel-check generated Lean 4 theorems
-	AutoLift          bool         `json:"auto_lift,omitempty"`   // attempt finite->infinite Lean 4 lifting
-	TimeoutSec        int          `json:"timeout_sec,omitempty"` // per-SAT-call timeout in seconds
-	LiftTimeoutSec    int          `json:"lift_timeout_sec,omitempty"`
-	Families          []FamilySpec `json:"families"`
-	SeededConjectures []Conjecture `json:"seeded_conjectures,omitempty"`
+	Name              string        `json:"name"`
+	Backend           string        `json:"backend,omitempty"`            // "auto", "portfolio", "kissat", "cadical", "builtin"
+	PortfolioBackends []string      `json:"portfolio_backends,omitempty"` // raced concurrently when Backend == "portfolio"
+	CrossCheck        bool          `json:"cross_check,omitempty"`        // run drat-trim alongside internal/drat
+	LeanCheck         bool          `json:"lean_check,omitempty"`         // kernel-check generated Lean 4 theorems
+	AutoLift          bool          `json:"auto_lift,omitempty"`          // attempt finite->infinite Lean 4 lifting
+	TimeoutSec        int           `json:"timeout_sec,omitempty"`        // per-SAT-call timeout in seconds
+	LiftTimeoutSec    int           `json:"lift_timeout_sec,omitempty"`
+	Families          []FamilySpec  `json:"families,omitempty"`
+	AlgebraTasks      []AlgebraTask `json:"algebra_tasks,omitempty"`
+	SeededConjectures []Conjecture  `json:"seeded_conjectures,omitempty"`
 }
 
 // Conjecture represents a candidate parametric formula f(s) = Slope*s + Intercept for s >= MinShift.
@@ -157,18 +180,19 @@ type AuditOptions struct {
 
 // AuditReport summarizes an independent ledger audit.
 type AuditReport struct {
-	LedgerPath        string   `json:"ledger_path"`
-	EntriesChecked    int      `json:"entries_checked"`
-	HashChainOK       bool     `json:"hash_chain_ok"`
-	ArtifactsChecked  int      `json:"artifacts_checked"`
-	DRATChecked       int      `json:"drat_checked"`
-	ModelsChecked     int      `json:"models_checked"`
-	LeanChecked       int      `json:"lean_checked"`
-	Valid             bool     `json:"valid"`
-	Errors            []string `json:"errors,omitempty"`
+	LedgerPath       string   `json:"ledger_path"`
+	EntriesChecked   int      `json:"entries_checked"`
+	HashChainOK      bool     `json:"hash_chain_ok"`
+	ArtifactsChecked int      `json:"artifacts_checked"`
+	DRATChecked      int      `json:"drat_checked"`
+	CertsChecked     int      `json:"certs_checked"`
+	ModelsChecked    int      `json:"models_checked"`
+	LeanChecked      int      `json:"lean_checked"`
+	Valid            bool     `json:"valid"`
+	Errors           []string `json:"errors,omitempty"`
 }
 
-// LiftSpec configures automated finite->infinite Lean 4 lifting for a*x + b*y + c = z.
+// LiftSpec configures automated finite->infinite Lean 4 lifting for a*x + b*y + k*c = z.
 type LiftSpec struct {
 	Family      FamilySpec       `json:"family"`
 	Slope       int              `json:"slope"`     // M in M*c + B
@@ -180,6 +204,7 @@ type LiftSpec struct {
 	Namespace   string           `json:"namespace,omitempty"`
 	OutDir      string           `json:"out_dir"`
 	Backend     string           `json:"backend,omitempty"`
+	UseLRAT     bool             `json:"use_lrat,omitempty"` // force CPS LRAT-to-Lean4 compiler even for small cores
 	LeanCheck   bool             `json:"lean_check"`
 	LeanBin     string           `json:"lean_bin,omitempty"`
 	TimeoutSec  int              `json:"timeout_sec,omitempty"`
@@ -187,22 +212,24 @@ type LiftSpec struct {
 
 // LiftResult records the verified output of an automated infinite lifting attempt.
 type LiftResult struct {
-	Success        bool             `json:"success"`
-	Formula        string           `json:"formula"`
-	MinShift       int              `json:"min_shift"`
-	Intervals      []AffineInterval `json:"intervals,omitempty"`
-	CorePoints     int              `json:"core_points"`
-	CoreTriples    int              `json:"core_triples"`
-	ProofLeaves    int              `json:"proof_leaves"`
-	ProofSplits    int              `json:"proof_splits"`
-	SubTheorems    int              `json:"sub_theorems"`
-	LeanPath       string           `json:"lean_path,omitempty"`
-	CoreCNFPath    string           `json:"core_cnf_path,omitempty"`
-	CoreDRATPath   string           `json:"core_drat_path,omitempty"`
-	LeanVerified   bool             `json:"lean_verified"`
-	LeanAxioms     string           `json:"lean_axioms,omitempty"`
-	DRATVerified   bool             `json:"drat_verified"`
-	CrossCheckOK   bool             `json:"cross_check_ok"`
-	ElapsedMs      int64            `json:"elapsed_ms"`
-	Error          string           `json:"error,omitempty"`
+	Success      bool             `json:"success"`
+	ProofEngine  string           `json:"proof_engine,omitempty"` // "direct_dpll" | "cps_lrat"
+	Formula      string           `json:"formula"`
+	MinShift     int              `json:"min_shift"`
+	Intervals    []AffineInterval `json:"intervals,omitempty"`
+	CorePoints   int              `json:"core_points"`
+	CoreTriples  int              `json:"core_triples"`
+	ProofLeaves  int              `json:"proof_leaves,omitempty"`
+	ProofSplits  int              `json:"proof_splits,omitempty"`
+	SubTheorems  int              `json:"sub_theorems,omitempty"`
+	LRATLemmas   int              `json:"lrat_lemmas,omitempty"`
+	LeanPath     string           `json:"lean_path,omitempty"`
+	CoreCNFPath  string           `json:"core_cnf_path,omitempty"`
+	CoreDRATPath string           `json:"core_drat_path,omitempty"`
+	LeanVerified bool             `json:"lean_verified"`
+	LeanAxioms   string           `json:"lean_axioms,omitempty"`
+	DRATVerified bool             `json:"drat_verified"`
+	CrossCheckOK bool             `json:"cross_check_ok"`
+	ElapsedMs    int64            `json:"elapsed_ms"`
+	Error        string           `json:"error,omitempty"`
 }

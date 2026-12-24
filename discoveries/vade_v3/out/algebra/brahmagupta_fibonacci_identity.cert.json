@@ -1,0 +1,26 @@
+{
+  "schema": "cert/v1",
+  "lang": "noether",
+  "source_sha256": "5e22889fc9e907d7fa27e7c53da2349b3fd376fbe1ccf782c78dcc9fb2a4e9a8",
+  "generated_at": "2026-12-24T04:23:03Z",
+  "overall_status": "PROVED",
+  "obligations": [
+    {
+      "id": "brahmagupta_fibonacci_identity",
+      "span": {
+        "file": "vade:brahmagupta_fibonacci_identity",
+        "line": 1,
+        "col": 1,
+        "end_col": 0
+      },
+      "status": "PROVED",
+      "rule": "PolyEq",
+      "goal": "(a^2 + b^2)*(c^2 + d^2) == (a*c - b*d)^2 + (a*d + b*c)^2",
+      "evidence": {
+        "lhs": "(a^2 + b^2)*(c^2 + d^2)",
+        "rhs": "(a*c - b*d)^2 + (a*d + b*c)^2"
+      }
+    }
+  ],
+  "kernel_digest_sha256": "e530ccb676d69f0150b08307c0a0ac4ce0da31a08140f9cd0addd8c4bf3fcd25"
+}
