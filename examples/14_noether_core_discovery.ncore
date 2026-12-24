@@ -1,0 +1,36 @@
+// Noether-Core (.ncore) Example — Proof-Native Math Discovery & Exact Algebra
+// Run:       ./bin/noether core run --out=/tmp/ncore_demo --narrate examples/14_noether_core_discovery.ncore
+// Translate: ./bin/noether translate --to=english examples/14_noether_core_discovery.ncore
+//            ./bin/noether translate --to=latex   examples/14_noether_core_discovery.ncore
+//            ./bin/noether translate --to=lean4   examples/14_noether_core_discovery.ncore
+
+workspace "ncore_demo_out"
+backend portfolio [kissat, cadical, builtin]
+cross_check true
+
+discover r2_shifted_schur {
+  equation: x + y + c = z
+  colors: 2
+  distinct: false
+  shifts: 0..4
+  max_n: 60
+  refute: 4*c + 3 for c >= 0
+  lift: none
+  literature: published-formalized
+}
+
+claim brahmagupta_fibonacci : poly_eq {
+  (a^2 + b^2)*(c^2 + d^2) == (a*c - b*d)^2 + (a*d + b*c)^2
+}
+
+claim freshman_dream_cube_false : poly_eq {
+  (x + y)^3 == x^3 + y^3
+}
+
+claim sharp_quadratic_sos : sos {
+  poly: x^2 + x*y + y^2 - x - y + 1
+  lower_bound: 2/3
+  vars: [x, y]
+  square: 1/4 * (2*x + y - 1)^2
+  square: 1/12 * (3*y - 1)^2
+}

@@ -72,6 +72,10 @@ func main() {
 		os.Exit(cmdVADE(args))
 	case "mcp":
 		os.Exit(cmdMCP(args))
+	case "core":
+		os.Exit(cmdCore(args))
+	case "translate":
+		os.Exit(cmdTranslate(args))
 	case "help", "-h", "--help":
 		usage()
 		os.Exit(0)
@@ -83,7 +87,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: noether <run|check|prove|verify-cert|test|repl|ast|fmt|doc|bench|verify-ai|export-cnf|solve-dimacs|discover|oracle|vade|mcp> [flags] [path]")
+	fmt.Fprintln(os.Stderr, "usage: noether <run|check|prove|verify-cert|test|repl|ast|fmt|doc|bench|verify-ai|export-cnf|solve-dimacs|discover|oracle|vade|mcp|core|translate> [flags] [path]")
 	fmt.Fprintln(os.Stderr, "commands:")
 	fmt.Fprintln(os.Stderr, "  run          [--engine=vm|tree] [--cert=path] [--strict] [--runtime-contracts] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json] <file.noe>")
 	fmt.Fprintln(os.Stderr, "  check        [--strict] [--runtime-contracts] [--json] <file.noe>")
@@ -102,6 +106,8 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  oracle       <list|solve|export-lean> [flags]  (untrusted external solvers + TCB verification + Lean 4 export)")
 	fmt.Fprintln(os.Stderr, "  vade         <run|evolve|lift|audit|status|sink|flashback> [flags] (Verified Autonomous Discovery Engine)")
 	fmt.Fprintln(os.Stderr, "  mcp          serve [flags]                     (Streamable-HTTP MCP server + Speaking Code Cockpit)")
+	fmt.Fprintln(os.Stderr, "  core         run [flags] <file.ncore>          (Noether-Core proof-native discovery language)")
+	fmt.Fprintln(os.Stderr, "  translate    [--to=english|latex|lean4|json|ncore] <file.ncore|ledger.jsonl>")
 }
 
 func cmdRun(args []string) int {
