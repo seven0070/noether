@@ -1,8 +1,10 @@
 pub mod ai;
+pub mod attention;
 pub mod bridge;
 pub mod capture;
 pub mod ledger;
 pub mod living;
 pub mod mcp;
+pub mod neuro_gate;
 pub mod noether_bridge;
 pub mod ots;

@@ -1,7 +1,7 @@
 import type { BrainGraph, MemoryNode } from './graph';
 import { LOBE_COLORS, SPEAKER_COLORS, SOURCE_COLORS } from './decoder';
 
-export type ColorMode = 'lobe' | 'domain' | 'speaker' | 'source' | 'era' | 'structure';
+export type ColorMode = 'lobe' | 'domain' | 'speaker' | 'source' | 'era' | 'structure' | 'attention';
 
 export function nodeHexColor(n: MemoryNode, mode: ColorMode): string {
   switch (mode) {
@@ -19,6 +19,14 @@ export function nodeHexColor(n: MemoryNode, mode: ColorMode): string {
     case 'structure': {
       const h = (n.structureId * 37) % 360;
       return `hsl(${h}, 78%, 60%)`;
+    }
+    case 'attention': {
+      const attn = Math.min(1, Math.max(0, (n.attentionScore ?? 0.35) / 3.0));
+      const load = Math.min(1, Math.max(0, n.sensoryLoad ?? 0.2));
+      // Calm high-attention = bright teal/gold; high sensory load = soft coral.
+      const hue = load >= 0.7 ? 12 : Math.round(190 - attn * 145);
+      const light = Math.round(46 + attn * 24);
+      return `hsl(${hue}, 82%, ${light}%)`;
     }
   }
 }

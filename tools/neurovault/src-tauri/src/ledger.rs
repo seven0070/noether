@@ -335,6 +335,8 @@ impl VaultStore {
              );",
         )
         .map_err(|e| format!("init schema: {}", e))?;
+        crate::attention::init_attention_schema(&conn)?;
+        crate::neuro_gate::init_cognitive_schema(&conn)?;
 
         Ok(Self {
             vault_dir,
@@ -385,15 +387,18 @@ impl VaultStore {
                 }
             }
 
-            let (last_seq, prev_hash): (i64, String) = conn
+            let (last_seq, prev_hash, prev_lobe): (i64, String, Option<u8>) = conn
                 .query_row(
-                    "SELECT seq, entry_hash FROM entries ORDER BY seq DESC LIMIT 1",
+                    "SELECT seq, entry_hash, lobe_id FROM entries ORDER BY seq DESC LIMIT 1",
                     [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| {
+                        let l: i64 = r.get(2)?;
+                        Ok((r.get(0)?, r.get(1)?, Some(l.clamp(0, 7) as u8)))
+                    },
                 )
                 .optional()
                 .map_err(|e| format!("query head hash: {}", e))?
-                .unwrap_or((0, GENESIS_HASH.to_string()));
+                .unwrap_or((0, GENESIS_HASH.to_string(), None));
 
             let mut e = Entry {
                 seq: last_seq + 1,
@@ -470,11 +475,25 @@ impl VaultStore {
                     );
                 }
             }
+            // Mandatory cognitive gate: EVERY entry passes through AuDHD + HSP analysis & Caudal attention memory.
+            crate::neuro_gate::process_ingress(&conn, &e, prev_lobe)?;
             e
         };
 
         self.write_entry_markdown(&entry)?;
         Ok(entry)
+    }
+
+    pub fn get_cognitive_trace(&self, entry_id: &str) -> Result<Option<crate::neuro_gate::CognitiveTrace>, String> {
+        self.with_conn(|c| crate::neuro_gate::load_trace(c, entry_id))
+    }
+
+    pub fn get_profile(&self) -> Result<crate::neuro_gate::CognitiveProfile, String> {
+        self.with_conn(crate::neuro_gate::load_profile)
+    }
+
+    pub fn set_profile(&self, profile: &crate::neuro_gate::CognitiveProfile) -> Result<(), String> {
+        self.with_conn(|c| crate::neuro_gate::save_profile(c, profile))
     }
 
     /// Create an immutable edited version referencing `parent_id` (original entry stays untouched).

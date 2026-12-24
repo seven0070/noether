@@ -131,6 +131,28 @@ impl McpServer {
                             "target": {"type": "string", "enum": ["english", "latex", "lean4", "ncore"]}
                         }
                     }
+                },
+                {
+                    "name": "focus_now",
+                    "description": "Ask Caudal temporal attention memory what matters right now (globally or within a topic).",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "space": {"type": "string"},
+                            "topic": {"type": "string"},
+                            "k": {"type": "integer", "minimum": 1, "maximum": 50}
+                        }
+                    }
+                },
+                {
+                    "name": "get_cognitive_gate",
+                    "description": "Inspect the active AuDHD (ADHD + Autism) + HSP cognitive gate profile and optionally an entry's trace.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "entry_id": {"type": "string"}
+                        }
+                    }
                 }
             ]
         })
@@ -190,7 +212,19 @@ impl McpServer {
                     date_to: args.get("date_to").and_then(|x| x.as_str()).map(String::from),
                     limit: args.get("limit").and_then(|x| x.as_u64()).map(|n| n as usize),
                 })?;
-                Ok(json!({ "count": hits.len(), "entries": hits }))
+                // Pass every recalled result through Caudal + AuDHD/HSP egress regulation!
+                let regulated = self
+                    .store
+                    .with_conn(|c| crate::neuro_gate::process_egress(c, hits, crate::attention::now_ms()))?;
+                Ok(json!({
+                    "count": regulated.items.len(),
+                    "entries": regulated.items,
+                    "attention_scores": regulated.attention_scores,
+                    "sensory_load": regulated.sensory_load,
+                    "calm_mode_active": regulated.calm_mode_active,
+                    "thread_recovery_hint": regulated.thread_recovery_hint,
+                    "deferred_count": regulated.deferred_count
+                }))
             }
             "get_entry" => {
                 let id = args
@@ -276,6 +310,30 @@ impl McpServer {
                     .ok_or("translate_noether requires string 'target'")?;
                 let res = translate_noether(input, target)?;
                 Ok(serde_json::to_value(res).unwrap())
+            }
+            "focus_now" => {
+                let space = args
+                    .get("space")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or(crate::attention::DEFAULT_SPACE);
+                let k = args.get("k").and_then(|x| x.as_u64()).unwrap_or(8) as usize;
+                let now = crate::attention::now_ms();
+                let items = if let Some(topic) = args.get("topic").and_then(|x| x.as_str()) {
+                    let tkey = if topic.starts_with("topic:") { topic.to_string() } else { format!("topic:{}", topic.to_ascii_lowercase()) };
+                    self.store.with_conn(|c| crate::attention::recall(c, space, "speaker:human", &[tkey], k, now))?
+                } else {
+                    self.store.with_conn(|c| crate::attention::top_active(c, space, k, now))?
+                };
+                Ok(json!({ "space": space, "items": items }))
+            }
+            "get_cognitive_gate" => {
+                let profile = self.store.get_profile()?;
+                let trace = if let Some(eid) = args.get("entry_id").and_then(|x| x.as_str()) {
+                    self.store.get_cognitive_trace(eid)?
+                } else {
+                    None
+                };
+                Ok(json!({ "profile": profile, "trace": trace }))
             }
             other => Err(format!("unknown MCP tool {:?}", other)),
         }

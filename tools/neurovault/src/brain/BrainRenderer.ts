@@ -95,6 +95,13 @@ export class BrainRenderer {
     this.fallback?.setTimeline(this.timeline);
   }
 
+  public setCalmMode(on: boolean): void {
+    const val = on ? 1.0 : 0.0;
+    if (this.nodeMat) this.nodeMat.uniforms.uCalmMode.value = val;
+    if (this.edgeMat) this.edgeMat.uniforms.uCalmMode.value = val;
+    if (this.controls) this.controls.autoRotateSpeed = on ? 0.14 : 0.45;
+  }
+
   public triggerThoughtHop(startIdx?: number, goalIdx?: number): void {
     const n = this.graph.nodes.length;
     if (n < 2) return;
@@ -222,6 +229,7 @@ export class BrainRenderer {
         uMorph: { value: 0 },
         uTimeline: { value: 1 },
         uPixelRatio: { value: dpr },
+        uCalmMode: { value: 0 },
       },
     });
     const points = new THREE.Points(nodeGeom, nodeMat);
@@ -263,6 +271,7 @@ export class BrainRenderer {
       blending: THREE.AdditiveBlending,
       uniforms: {
         uTimeline: { value: 1 },
+        uCalmMode: { value: 0 },
       },
     });
     scene.add(new THREE.LineSegments(edgeGeom, edgeMat));

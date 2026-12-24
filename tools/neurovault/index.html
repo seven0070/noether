@@ -20,6 +20,7 @@
         <input id="search-input" type="search" placeholder="Search memory..." />
         <select id="color-mode" title="Color mode">
           <option value="lobe">Brain Region (Lobe)</option>
+          <option value="attention">Attention &amp; AuDHD/HSP Gate</option>
           <option value="domain">Domain / Topic</option>
           <option value="speaker">Speaker (Human vs AI)</option>
           <option value="source">Source App</option>
@@ -31,6 +32,7 @@
           <option value="local">Local (Ollama / LM Studio)</option>
           <option value="byok">BYOK Cloud (Privacy Gate)</option>
         </select>
+        <button id="gate-btn" class="btn">AuDHD + HSP Gate</button>
         <button id="mcp-toggle" class="btn">MCP: OFF</button>
         <button id="hop-btn" class="btn">Thought Hop</button>
         <button id="verify-btn" class="btn">Verify Chain</button>
@@ -39,6 +41,25 @@
         <button id="credits-btn" class="btn" title="Attribution">Credits</button>
       </div>
     </header>
+
+    <aside id="gate-panel" class="drawer-left hidden">
+      <div class="drawer-head">
+        <div>
+          <div class="pill">Mandatory Pipeline</div>
+          <h2>AuDHD + HSP Gate &amp; Caudal</h2>
+        </div>
+        <button id="gate-close" class="btn">×</button>
+      </div>
+      <div class="meta-text">Every memory entering or leaving the brain passes through ADHD salience chunking, Autism precision/monotropism checks, HSP sensory load regulation, and Caudal half-life attention scoring.</div>
+      <label class="slider-row"><span>ADHD Salience</span><input id="w-adhd" type="range" min="0" max="1" step="0.05" value="0.75" /></label>
+      <label class="slider-row"><span>Autism Precision</span><input id="w-autism" type="range" min="0" max="1" step="0.05" value="0.80" /></label>
+      <label class="slider-row"><span>HSP Sensitivity</span><input id="w-hsp" type="range" min="0" max="1" step="0.05" value="0.80" /></label>
+      <label class="slider-row"><span>Max Focus Chunks</span><input id="w-chunks" type="number" min="1" max="8" value="4" style="width:60px;" /></label>
+      <label class="slider-row"><span>HSP Calm Mode (Soft Visuals)</span><input id="w-calm" type="checkbox" /></label>
+      <button id="gate-save" class="btn">Save Profile</button>
+      <h3 style="margin:6px 0 2px;font-size:0.86rem;">Caudal — What Matters Right Now</h3>
+      <ul id="caudal-list" class="caudal-list"></ul>
+    </aside>
 
     <footer class="hud-bottom">
       <label class="scrubber">
@@ -63,6 +84,7 @@
         <span id="insp-date" class="meta-text"></span>
       </div>
       <pre id="insp-content" class="entry-body"></pre>
+      <div id="insp-trace" class="trace-box"></div>
       <div class="tx-bar">
         <span>Translate:</span>
         <button class="btn tx-btn active" data-target="ncore">.ncore</button>
@@ -78,6 +100,7 @@
         <h3>About &amp; Open Anatomical Attribution</h3>
         <p><strong>NeuroVault</strong> is a clean-room, local-first desktop second brain built for <strong>Noether</strong>. It stores immutable SHA-256 hash-chained entries alongside plain Obsidian-compatible Markdown files.</p>
         <ul>
+          <li><strong>Caudal</strong> (Apache 2.0) — <a href="https://github.com/caudal-labs/caudal" target="_blank" rel="noreferrer">caudal-labs/caudal</a> (temporal half-life attention memory model powering "what matters right now").</li>
           <li><strong>Z-Anatomy</strong> (CC BY-SA 4.0) — <a href="https://www.z-anatomy.com/" target="_blank" rel="noreferrer">z-anatomy.com</a> (anatomical terminology &amp; lobe segmentation convention).</li>
           <li><strong>BodyParts3D</strong> (CC BY-SA 2.1 JP / CC BY-SA 4.0) — <a href="https://lifesciencedb.jp/bp3d/" target="_blank" rel="noreferrer">lifesciencedb.jp/bp3d</a> (supported segmented brain mesh input via <code>scripts/brain-mesh/sample_brain.py --input-dir</code>).</li>
           <li><strong>OpenTimestamps</strong> — optional 32-byte Merkle root proof stamping (zero note text leaves your machine).</li>

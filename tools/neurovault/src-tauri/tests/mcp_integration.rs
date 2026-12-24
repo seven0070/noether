@@ -39,7 +39,7 @@ fn mcp_end_to_end_all_tools_and_master_switch() {
     // Turn master switch ON.
     mcp.set_enabled(true);
     let tools = call(&mcp, "tools/list", None).result.unwrap();
-    assert_eq!(tools["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(tools["tools"].as_array().unwrap().len(), 9);
 
     // 1. add_memory_note forces speaker_role = assistant with assistant identity.
     let added = call(
@@ -130,6 +130,27 @@ fn mcp_end_to_end_all_tools_and_master_switch() {
     .result
     .unwrap();
     assert!(tx["structuredContent"]["output"].as_str().unwrap().contains("is at least"));
+
+    // 8. focus_now (Caudal temporal attention)
+    let fn_res = call(
+        &mcp,
+        "tools/call",
+        Some(json!({ "name": "focus_now", "arguments": { "k": 5 } })),
+    )
+    .result
+    .unwrap();
+    assert!(!fn_res["structuredContent"]["items"].as_array().unwrap().is_empty());
+
+    // 9. get_cognitive_gate (AuDHD + HSP profile & persisted entry trace)
+    let cg_res = call(
+        &mcp,
+        "tools/call",
+        Some(json!({ "name": "get_cognitive_gate", "arguments": { "entry_id": note_id } })),
+    )
+    .result
+    .unwrap();
+    assert!(cg_res["structuredContent"]["trace"]["adhd_salience"].as_f64().is_some());
+    assert!(cg_res["structuredContent"]["trace"]["sensory_load"].as_f64().is_some());
 
     // Path traversal & missing required params must return RPC error.
     assert!(call(
