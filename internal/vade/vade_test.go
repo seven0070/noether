@@ -350,3 +350,75 @@ func TestCPSLRATProofTermBuilder(t *testing.T) {
 		}
 	}
 }
+
+func TestTruthSinkAndFlashbackSaveRestoreTamper(t *testing.T) {
+	dir := t.TempDir()
+	l, err := OpenLedger(filepath.Join(dir, "ledger.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.Append(LedgerEntry{
+		Kind:            "exact_value",
+		Family:          "fam_a",
+		Shift:           0,
+		ExactValue:      5,
+		EpistemicStatus: "PROVED",
+		VerifiedByTCB:   true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Save Flashback #1 (1 entry, 0 counterexamples).
+	fb1, err := SaveFlashback(dir, "initial")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fb1.LedgerEntries != 1 {
+		t.Fatalf("expected 1 ledger entry in fb1, got %+v", fb1)
+	}
+
+	// Mutate workspace: add entry #2 + FailureMemory counterexample.
+	if _, err := l.Append(LedgerEntry{
+		Kind:            "exact_value",
+		Family:          "fam_a",
+		Shift:           1,
+		ExactValue:      9,
+		EpistemicStatus: "PROVED",
+		VerifiedByTCB:   true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mem, err := OpenFailureMemory(filepath.Join(dir, "memory.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = mem.Record(Counterexample{Family: "fam_a", FormulaDesc: "2*c + 5", Shift: 1, Predicted: 7, Actual: 9, Reason: "refuted"})
+
+	sink, err := BuildTruthSink(dir, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sink.LedgerEntries != 2 || len(sink.RefutedCounterexamples) != 1 || !strings.Contains(sink.PromptBlock, "2*c + 5") {
+		t.Fatalf("unexpected truth sink: %+v", sink)
+	}
+
+	// Restore Flashback #1 -> back to 1 entry and memory.json removed!
+	if _, err := RestoreFlashback(dir, fb1.ID); err != nil {
+		t.Fatal(err)
+	}
+	sink2, err := BuildTruthSink(dir, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sink2.LedgerEntries != 1 || len(sink2.RefutedCounterexamples) != 0 {
+		t.Fatalf("expected restored workspace to have 1 entry and 0 cx, got %+v", sink2)
+	}
+
+	// Tamper with snapshot file -> RestoreFlashback MUST reject!
+	snapLedger := filepath.Join(dir, ".flashbacks", fb1.ID, "ledger.jsonl")
+	raw, _ := os.ReadFile(snapLedger)
+	_ = os.WriteFile(snapLedger, append(raw, ' '), 0o644)
+	if _, err := RestoreFlashback(dir, fb1.ID); err == nil {
+		t.Fatal("expected tampered flashback snapshot to fail restore")
+	}
+}

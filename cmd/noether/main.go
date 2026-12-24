@@ -20,6 +20,7 @@ import (
 	"noether/internal/eval"
 	"noether/internal/kernel"
 	"noether/internal/loader"
+	"noether/internal/narrate"
 	"noether/internal/repl"
 	"noether/internal/types"
 	"noether/internal/value"
@@ -69,6 +70,8 @@ func main() {
 		os.Exit(cmdOracle(args))
 	case "vade":
 		os.Exit(cmdVADE(args))
+	case "mcp":
+		os.Exit(cmdMCP(args))
 	case "help", "-h", "--help":
 		usage()
 		os.Exit(0)
@@ -80,9 +83,9 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: noether <run|check|prove|verify-cert|test|repl|ast|fmt|doc|bench|verify-ai|export-cnf|solve-dimacs|discover|oracle|vade> [flags] [path]")
+	fmt.Fprintln(os.Stderr, "usage: noether <run|check|prove|verify-cert|test|repl|ast|fmt|doc|bench|verify-ai|export-cnf|solve-dimacs|discover|oracle|vade|mcp> [flags] [path]")
 	fmt.Fprintln(os.Stderr, "commands:")
-	fmt.Fprintln(os.Stderr, "  run          [--engine=vm|tree] [--cert=path] [--strict] [--runtime-contracts] [--json] <file.noe>")
+	fmt.Fprintln(os.Stderr, "  run          [--engine=vm|tree] [--cert=path] [--strict] [--runtime-contracts] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json] <file.noe>")
 	fmt.Fprintln(os.Stderr, "  check        [--strict] [--runtime-contracts] [--json] <file.noe>")
 	fmt.Fprintln(os.Stderr, "  prove        [--engine=vm|tree] [--cert=path] [--timeout=30] [--strict] [--json] <file.noe>")
 	fmt.Fprintln(os.Stderr, "  verify-cert  [--strict] [--json] <cert.json>")
@@ -97,7 +100,8 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  solve-dimacs [--mode=v2|v3|cnc] [--workers=N] [--depth=D] [--restart=glucose|luby] [--drat=<p>] [--model=<p>] [--json] [--max-conflicts=N] [--timeout=S] <file.cnf>")
 	fmt.Fprintln(os.Stderr, "  discover     --track=<a|b|c|all> --out-dir=<dir> [--mode=v3|cnc] [--workers=N] [--wlog-first-zero] [--raw]")
 	fmt.Fprintln(os.Stderr, "  oracle       <list|solve|export-lean> [flags]  (untrusted external solvers + TCB verification + Lean 4 export)")
-	fmt.Fprintln(os.Stderr, "  vade         <run|lift|audit|status> [flags]   (Verified Autonomous Discovery Engine + Lean 4 infinite lifter)")
+	fmt.Fprintln(os.Stderr, "  vade         <run|lift|audit|status|sink|flashback> [flags] (Verified Autonomous Discovery Engine)")
+	fmt.Fprintln(os.Stderr, "  mcp          serve [flags]                     (Streamable-HTTP MCP server + Speaking Code Cockpit)")
 }
 
 func cmdRun(args []string) int {
@@ -109,10 +113,18 @@ func cmdRun(args []string) int {
 	certPath := fs.String("cert", "", "write cert/v1 or cert/v2 JSON to path")
 	runtimeContracts := fs.Bool("runtime-contracts", false, "enable runtime contract checks")
 	strict := fs.Bool("strict", false, "treat UNKNOWN obligations as exit code 2")
+	narrateFlag := fs.Bool("narrate", false, "emit one-way spoken narration summary of execution")
+	speakFlag := fs.Bool("speak", false, "speak narration aloud via local OS TTS if available")
+	personaRaw := fs.String("persona", "simple", "narration persona: simple, referee, or researcher")
 	asJSON := fs.Bool("json", false, "output structured JSON")
 	file, err := parseFlagsAndPositional(fs, args)
 	if err != nil || file == "" {
 		fmt.Fprintln(os.Stderr, "usage: noether run [flags] <file.noe>")
+		return 2
+	}
+	persona, perr := narrate.ParsePersona(*personaRaw)
+	if perr != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", perr)
 		return 2
 	}
 	if err := validateEngine(*engine, false); err != nil {
@@ -163,8 +175,33 @@ func cmdRun(args []string) int {
 	}
 
 	if rerr != nil {
+		if *narrateFlag || *speakFlag {
+			ev := narrate.Render(persona, "program_run", "ERROR", filepath.Base(file), rerr.Error(), map[string]any{"file": filepath.Base(file)})
+			if !*asJSON {
+				fmt.Fprintf(os.Stderr, "[SPEAK:%s] %s\n", ev.Persona, ev.Spoken)
+			}
+			if *speakFlag {
+				narrate.SpeakLocal(ev.Spoken)
+			}
+		}
 		emitErr(rerr, g.Sources, *asJSON)
 		return 1
+	}
+
+	var spoken string
+	if *narrateFlag || *speakFlag {
+		ev := narrate.Render(persona, "program_run", "OK", filepath.Base(file), "", map[string]any{
+			"file":        filepath.Base(file),
+			"value":       value.FormatRepr(res.Value),
+			"obligations": len(res.Obligations),
+		})
+		spoken = ev.Spoken
+		if !*asJSON {
+			fmt.Printf("[SPEAK:%s] %s\n", ev.Persona, ev.Spoken)
+		}
+		if *speakFlag {
+			narrate.SpeakLocal(ev.Spoken)
+		}
 	}
 
 	if *asJSON {
@@ -178,6 +215,9 @@ func cmdRun(args []string) int {
 		}
 		if *certPath != "" {
 			out["cert"] = *certPath
+		}
+		if spoken != "" {
+			out["spoken"] = spoken
 		}
 		writeJSON(out)
 	}
