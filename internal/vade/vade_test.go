@@ -228,3 +228,125 @@ func TestVerifyLeanPurityRejectsCheating(t *testing.T) {
 		t.Fatal("expected native_decide to be rejected")
 	}
 }
+
+func TestRunAlgebraTasksAndCertAudit(t *testing.T) {
+	dir := t.TempDir()
+	spec := CampaignSpec{
+		Name:    "algebra_multi_domain_test",
+		Backend: "builtin",
+		AlgebraTasks: []AlgebraTask{
+			{
+				Name: "binomial_cube",
+				Kind: "poly_eq",
+				LHS:  "(x + y)^3",
+				RHS:  "x^3 + 3*x^2*y + 3*x*y^2 + y^3",
+			},
+			{
+				Name: "freshman_dream_false",
+				Kind: "poly_eq",
+				LHS:  "(x + y)^3",
+				RHS:  "x^3 + y^3",
+			},
+			{
+				Name:       "quartic_sos_bound",
+				Kind:       "sos",
+				Poly:       "x^4 - 2*x^2 + 3",
+				LowerBound: "2",
+				Vars:       []string{"x"},
+				SOSTerms: []SOSTermSpec{
+					{Coeff: "1", Poly: "x^2 - 1"},
+				},
+			},
+			{
+				Name:       "hallucinated_sos_rejected",
+				Kind:       "sos",
+				Poly:       "x^2 - 1",
+				LowerBound: "0",
+				Vars:       []string{"x"},
+				SOSTerms: []SOSTermSpec{
+					{Coeff: "1", Poly: "x"},
+				},
+			},
+		},
+	}
+
+	var logBuf bytes.Buffer
+	sum, err := RunCampaign(context.Background(), spec, dir, &logBuf)
+	if err != nil {
+		t.Fatalf("RunCampaign algebra failed: %v\n%s", err, logBuf.String())
+	}
+	if sum.AlgebraChecked != 4 || sum.AlgebraProved != 2 || sum.AlgebraRefuted != 1 {
+		t.Fatalf("unexpected algebra summary counts: checked=%d proved=%d refuted=%d outcomes=%+v",
+			sum.AlgebraChecked, sum.AlgebraProved, sum.AlgebraRefuted, sum.AlgebraOutcomes)
+	}
+	if sum.AlgebraOutcomes[3].EpistemicStatus != "UNKNOWN" || sum.AlgebraOutcomes[3].VerifiedByTCB {
+		t.Fatalf("hallucinated SOS MUST NOT pass TCB: %+v", sum.AlgebraOutcomes[3])
+	}
+
+	rep, err := AuditLedger(sum.LedgerPath, AuditOptions{BaseDir: dir, CheckDRAT: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.Valid || rep.CertsChecked != 3 {
+		t.Fatalf("expected valid ledger with 3 kernel-verified certs, got %+v", rep)
+	}
+
+	// Tamper with a .cert.json -> AuditLedger MUST catch both digest & kernel failure.
+	certFile := filepath.Join(dir, "algebra", "binomial_cube.cert.json")
+	raw, err := os.ReadFile(certFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(certFile, bytes.Replace(raw, []byte("x^3"), []byte("x^4"), 1), 0o644)
+	repBad, err := AuditLedger(sum.LedgerPath, AuditOptions{BaseDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repBad.Valid || len(repBad.Errors) == 0 {
+		t.Fatalf("expected tampered .cert.json to fail audit, got %+v", repBad)
+	}
+}
+
+func TestCPSLRATProofTermBuilder(t *testing.T) {
+	// Trivial UNSAT CNF:
+	// c1: (1 2)
+	// c2: (-1 2)
+	// c3: (1 -2)
+	// c4: (-1 -2)
+	// LRAT derivation:
+	// c5: (2)    hints: 1 2
+	// c6: (-2)   hints: 3 4
+	// c7: ()     hints: 5 6
+	allMeta := map[int]lratClauseMeta{
+		1: {lits: []int{1, 2}, origRef: "o1"},
+		2: {lits: []int{-1, 2}, origRef: "o2"},
+		3: {lits: []int{1, -2}, origRef: "o3"},
+		4: {lits: []int{-1, -2}, origRef: "o4"},
+	}
+	isDerived := map[int]bool{}
+
+	c5, err := buildCPSProofTerm([]int{2}, []int{1, 2}, allMeta, isDerived)
+	if err != nil || c5 == "" {
+		t.Fatalf("expected valid CPS term for lemma 5, got err=%v term=%q", err, c5)
+	}
+	allMeta[5] = lratClauseMeta{lits: []int{2}}
+	isDerived[5] = true
+
+	c6, err := buildCPSProofTerm([]int{-2}, []int{3, 4}, allMeta, isDerived)
+	if err != nil || c6 == "" {
+		t.Fatalf("expected valid CPS term for lemma 6, got err=%v term=%q", err, c6)
+	}
+	allMeta[6] = lratClauseMeta{lits: []int{-2}}
+	isDerived[6] = true
+
+	c7, err := buildCPSProofTerm(nil, []int{5, 6}, allMeta, isDerived)
+	if err != nil || c7 == "" {
+		t.Fatalf("expected valid CPS term for empty clause lemma 7, got err=%v term=%q", err, c7)
+	}
+	// Must be pure constructive lambda/let term with zero Classical/tactics!
+	for _, forbidden := range []string{"by ", "decide", "sorry", "Classical"} {
+		if strings.Contains(c5+c6+c7, forbidden) {
+			t.Fatalf("CPS term contains forbidden %q: %s | %s | %s", forbidden, c5, c6, c7)
+		}
+	}
+}

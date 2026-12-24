@@ -1052,7 +1052,11 @@ func LiftToLean4(ctx context.Context, spec LiftSpec) (*LiftResult, error) {
 	res.Intervals = ivs
 
 	// Step 2: Resolve external SAT backend for symbolic core extraction.
-	backendName, binPath, err := oracle.ResolveSATBackend(spec.Backend)
+	liftBackend := spec.Backend
+	if strings.EqualFold(strings.TrimSpace(liftBackend), "portfolio") {
+		liftBackend = "auto"
+	}
+	backendName, binPath, err := oracle.ResolveSATBackend(liftBackend)
 	if err != nil || binPath == "" {
 		res.Error = fmt.Sprintf("external SAT backend required for symbolic core extraction (%v)", err)
 		return res, fmt.Errorf("%s", res.Error)
@@ -1076,39 +1080,6 @@ func LiftToLean4(ctx context.Context, spec LiftSpec) (*LiftResult, error) {
 	res.DRATVerified = dratOK
 	res.CrossCheckOK = crossOK
 
-	if len(pts) > 64 || len(triples) > 256 {
-		res.Error = fmt.Sprintf("minimal core (%d pts, %d triples) exceeds QTree3/QTree4 capacity (64 pts, 256 triples)", len(pts), len(triples))
-		return res, fmt.Errorf("%s", res.Error)
-	}
-
-	// Step 3: Build backward-pruned direct pure-kernel proof tree with WLOG on (pt 0 = c0, pt 1 != c2).
-	adj := make([][]int, len(pts))
-	for tid, tr := range triples {
-		adj[tr.i] = append(adj[tr.i], tid)
-		adj[tr.j] = append(adj[tr.j], tid)
-		adj[tr.k] = append(adj[tr.k], tid)
-	}
-	builder := &dpllBuilder{
-		n:       len(pts),
-		triples: triples,
-		adj:     adj,
-		types:   make(map[int]factMeta),
-	}
-	hInit0 := builder.newHID(factMeta{isEq: true, v: 0, col: 0})
-	hInit1 := builder.newHID(factMeta{isEq: false, v: 1, col: 2})
-	dom0 := make([]uint8, len(pts))
-	for i := range dom0 {
-		dom0[i] = 7
-	}
-	dom0[0] = 1
-	dom0[1] = 3
-	rawTree := builder.build(dom0, map[int][2]int{0: {0, hInit0}}, map[[2]int]int{{1, 2}: hInit1})
-	pruned, _ := pruneProof(rawTree)
-	leaves, splits, _ := proofStats(pruned)
-	res.ProofLeaves = leaves
-	res.ProofSplits = splits
-
-	// Step 4: Emit direct pure-kernel Lean 4 source file.
 	ns := spec.Namespace
 	if ns == "" {
 		ns = "NoetherVADE"
@@ -1117,7 +1088,48 @@ func LiftToLean4(ctx context.Context, spec LiftSpec) (*LiftResult, error) {
 	if thmBase == "" {
 		thmBase = sanitizeIdent(spec.Family.Name)
 	}
-	leanSrc := emitInfiniteLean4(spec, ns, thmBase, ivs, pts, triples, builder, pruned, hInit0, hInit1, &res.SubTheorems)
+
+	var leanSrc string
+	if spec.UseLRAT || len(pts) > 64 || len(triples) > 256 {
+		// Phase 3: Break the 64-point DPLL ceiling using constructive CPS LRAT-to-Lean4!
+		res.ProofEngine = "cps_lrat"
+		src, lemmaCount, lerr := liftUpperViaLRAT(ctx, spec, ns, thmBase, ivs, pts, triples, binPath, backendName, workDir)
+		if lerr != nil {
+			res.Error = lerr.Error()
+			return res, lerr
+		}
+		res.LRATLemmas = lemmaCount
+		leanSrc = src
+	} else {
+		// Fast direct pure-kernel DPLL proof tree for compact cores (<= 64 pts, <= 256 triples).
+		res.ProofEngine = "direct_dpll"
+		adj := make([][]int, len(pts))
+		for tid, tr := range triples {
+			adj[tr.i] = append(adj[tr.i], tid)
+			adj[tr.j] = append(adj[tr.j], tid)
+			adj[tr.k] = append(adj[tr.k], tid)
+		}
+		builder := &dpllBuilder{
+			n:       len(pts),
+			triples: triples,
+			adj:     adj,
+			types:   make(map[int]factMeta),
+		}
+		hInit0 := builder.newHID(factMeta{isEq: true, v: 0, col: 0})
+		hInit1 := builder.newHID(factMeta{isEq: false, v: 1, col: 2})
+		dom0 := make([]uint8, len(pts))
+		for i := range dom0 {
+			dom0[i] = 7
+		}
+		dom0[0] = 1
+		dom0[1] = 3
+		rawTree := builder.build(dom0, map[int][2]int{0: {0, hInit0}}, map[[2]int]int{{1, 2}: hInit1})
+		pruned, _ := pruneProof(rawTree)
+		leaves, splits, _ := proofStats(pruned)
+		res.ProofLeaves = leaves
+		res.ProofSplits = splits
+		leanSrc = emitInfiniteLean4(spec, ns, thmBase, ivs, pts, triples, builder, pruned, hInit0, hInit1, &res.SubTheorems)
+	}
 	leanPath := filepath.Join(spec.OutDir, thmBase+"_exact.lean")
 	if err := os.WriteFile(leanPath, []byte(leanSrc), 0o644); err != nil {
 		res.Error = err.Error()

@@ -83,9 +83,9 @@ func cmdVADERun(args []string) int {
 		b, _ := json.MarshalIndent(summary, "", "  ")
 		fmt.Println(string(b))
 	} else {
-		fmt.Printf("DONE: campaign=%s exact=%d bounded=%d refuted=%d mined=%d infinite_theorems=%d (%dms)\n",
+		fmt.Printf("DONE: campaign=%s exact=%d bounded=%d refuted=%d mined=%d infinite_theorems=%d algebra=%d (%dms)\n",
 			summary.CampaignName, summary.ExactFound, summary.BoundedFound, summary.ConjecturesRefuted,
-			len(summary.ConjecturesMined), len(summary.InfiniteTheorems), summary.ElapsedMs)
+			len(summary.ConjecturesMined), len(summary.InfiniteTheorems), summary.AlgebraChecked, summary.ElapsedMs)
 	}
 	return 0
 }
@@ -105,6 +105,7 @@ func cmdVADELift(args []string) int {
 	litNote := fs.String("literature-note", "", "honest literature attribution note")
 	outDir := fs.String("out", "", "output directory for generated .lean and core certificates")
 	backend := fs.String("backend", "auto", "external SAT backend (auto|kissat|cadical)")
+	useLRAT := fs.Bool("use-lrat", false, "force CPS LRAT-to-Lean4 compiler even for small cores")
 	leanCheck := fs.Bool("lean-check", true, "verify generated theorem in Lean 4 pure kernel")
 	timeoutSec := fs.Int("timeout", 60, "SAT timeout in seconds")
 	asJSON := fs.Bool("json", false, "output structured JSON")
@@ -133,6 +134,7 @@ func cmdVADELift(args []string) int {
 		Namespace:   "NoetherVADE",
 		OutDir:      *outDir,
 		Backend:     *backend,
+		UseLRAT:     *useLRAT,
 		LeanCheck:   *leanCheck,
 		TimeoutSec:  *timeoutSec,
 	})
@@ -140,8 +142,13 @@ func cmdVADELift(args []string) int {
 		out, _ := json.MarshalIndent(res, "", "  ")
 		fmt.Println(string(out))
 	} else if err == nil {
-		fmt.Printf("LIFTED: ∀ c >= %d, R = %s | core=%d pts / %d triples | leaves=%d splits=%d subs=%d | lean=%v | %s\n",
-			res.MinShift, res.Formula, res.CorePoints, res.CoreTriples, res.ProofLeaves, res.ProofSplits, res.SubTheorems, res.LeanVerified, res.LeanPath)
+		if res.ProofEngine == "cps_lrat" {
+			fmt.Printf("LIFTED: ∀ c >= %d, R = %s | engine=cps_lrat | core=%d pts / %d triples | lrat_lemmas=%d | lean=%v | %s\n",
+				res.MinShift, res.Formula, res.CorePoints, res.CoreTriples, res.LRATLemmas, res.LeanVerified, res.LeanPath)
+		} else {
+			fmt.Printf("LIFTED: ∀ c >= %d, R = %s | engine=%s | core=%d pts / %d triples | leaves=%d splits=%d subs=%d | lean=%v | %s\n",
+				res.MinShift, res.Formula, res.ProofEngine, res.CorePoints, res.CoreTriples, res.ProofLeaves, res.ProofSplits, res.SubTheorems, res.LeanVerified, res.LeanPath)
+		}
 		if res.LeanAxioms != "" {
 			fmt.Println(res.LeanAxioms)
 		}
@@ -186,8 +193,8 @@ func cmdVADEAudit(args []string) int {
 		if !rep.Valid {
 			status = "INVALID"
 		}
-		fmt.Printf("%s ledger %s (entries=%d hash_chain=%v artifacts=%d drat=%d lean=%d errors=%d)\n",
-			status, rep.LedgerPath, rep.EntriesChecked, rep.HashChainOK, rep.ArtifactsChecked, rep.DRATChecked, rep.LeanChecked, len(rep.Errors))
+		fmt.Printf("%s ledger %s (entries=%d hash_chain=%v artifacts=%d drat=%d certs=%d lean=%d errors=%d)\n",
+			status, rep.LedgerPath, rep.EntriesChecked, rep.HashChainOK, rep.ArtifactsChecked, rep.DRATChecked, rep.CertsChecked, rep.LeanChecked, len(rep.Errors))
 		for _, e := range rep.Errors {
 			fmt.Fprintf(os.Stderr, "  - %s\n", e)
 		}
@@ -224,14 +231,17 @@ func cmdVADEStatus(args []string) int {
 	for _, e := range entries {
 		switch e.Kind {
 		case "exact_value":
-			fmt.Printf("  #%02d [%-8s] %-24s shift=%-3d exact=%-4d (TCB=%v cross=%v)\n",
-				e.Seq, e.EpistemicStatus, e.Family, e.Shift, e.ExactValue, e.VerifiedByTCB, e.CrossCheckOK)
+			fmt.Printf("  #%02d [%-8s] %-24s shift=%-3d exact=%-4d (solver=%s TCB=%v cross=%v)\n",
+				e.Seq, e.EpistemicStatus, e.Family, e.Shift, e.ExactValue, e.Solver, e.VerifiedByTCB, e.CrossCheckOK)
 		case "infinite_theorem":
 			fmt.Printf("  #%02d [%-8s] %-24s INFINITE: ∀ c >= %d, R = %s (lean=%v)\n",
 				e.Seq, e.EpistemicStatus, e.Family, e.MinShift, e.Formula, e.LeanVerified)
 		case "conjecture_refuted":
 			fmt.Printf("  #%02d [%-8s] %-24s REFUTED %s (shift=%d actual=%d)\n",
 				e.Seq, e.EpistemicStatus, e.Family, e.Formula, e.Shift, e.ExactValue)
+		case "algebra_cert":
+			fmt.Printf("  #%02d [%-8s] %-24s ALGEBRA: %s (TCB=%v)\n",
+				e.Seq, e.EpistemicStatus, e.Family, e.Formula, e.VerifiedByTCB)
 		default:
 			fmt.Printf("  #%02d [%-8s] %-24s %s: %s\n",
 				e.Seq, e.EpistemicStatus, e.Family, e.Kind, e.Detail)

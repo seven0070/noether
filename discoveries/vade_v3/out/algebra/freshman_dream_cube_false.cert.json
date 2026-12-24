@@ -1,0 +1,30 @@
+{
+  "schema": "cert/v1",
+  "lang": "noether",
+  "source_sha256": "5c003c403eb2d42a1e44e8e5596bcafb2ab86e381664f56105693e91a67613ad",
+  "generated_at": "2026-12-24T04:23:03Z",
+  "overall_status": "REFUTED",
+  "obligations": [
+    {
+      "id": "freshman_dream_cube_false",
+      "span": {
+        "file": "vade:freshman_dream_cube_false",
+        "line": 1,
+        "col": 1,
+        "end_col": 0
+      },
+      "status": "REFUTED",
+      "rule": "PolyEq",
+      "goal": "(x + y)^3 == x^3 + y^3",
+      "evidence": {
+        "lhs": "(x + y)^3",
+        "rhs": "x^3 + y^3",
+        "witness": {
+          "x": "1",
+          "y": "1"
+        }
+      }
+    }
+  ],
+  "kernel_digest_sha256": "308ff2b58d3ee387db4b4a9d7cfefee98757f49392c2ed5e16324f0e3b07e896"
+}

@@ -1,0 +1,95 @@
+{
+  "name": "vade_phase3_multi_domain_and_lrat",
+  "backend": "portfolio",
+  "portfolio_backends": ["kissat", "cadical", "builtin"],
+  "cross_check": true,
+  "lean_check": true,
+  "auto_lift": true,
+  "timeout_sec": 30,
+  "lift_timeout_sec": 180,
+  "families": [
+    {
+      "name": "wr3_x_plus_2y_even_shift",
+      "colors": 3,
+      "a": 1,
+      "b": 2,
+      "d": 1,
+      "shift_step": 2,
+      "distinct": true,
+      "start_shift": 0,
+      "end_shift": 4,
+      "max_n": 300,
+      "literature_status": "candidate-novel-unconfirmed",
+      "literature_note": "Candidate novel (unconfirmed): 3-color distinct-variable even-shifted x + 2y + 2c = z = 42c + 58 for all c >= 0; not found in Chang-De Loera-Wesley 2022, Towell 2026, or Sario 2026."
+    }
+  ],
+  "seeded_conjectures": [
+    {
+      "id": "false_ordinary_formula_for_distinct",
+      "family": "wr3_x_plus_2y_even_shift",
+      "formula_type": "linear",
+      "slope": 42,
+      "intercept": 43,
+      "min_shift": 0
+    }
+  ],
+  "algebra_tasks": [
+    {
+      "name": "brahmagupta_fibonacci_identity",
+      "kind": "poly_eq",
+      "goal": "(a^2 + b^2)*(c^2 + d^2) == (a*c - b*d)^2 + (a*d + b*c)^2",
+      "lhs": "(a^2 + b^2)*(c^2 + d^2)",
+      "rhs": "(a*c - b*d)^2 + (a*d + b*c)^2",
+      "literature_status": "published-formalized"
+    },
+    {
+      "name": "freshman_dream_cube_false",
+      "kind": "poly_eq",
+      "goal": "(x + y)^3 == x^3 + y^3",
+      "lhs": "(x + y)^3",
+      "rhs": "x^3 + y^3",
+      "literature_status": "counterexample-refuted"
+    },
+    {
+      "name": "sharp_quadratic_rational_sos",
+      "kind": "sos",
+      "goal": "x^2 + x*y + y^2 - x - y + 1 >= 2/3",
+      "poly": "x^2 + x*y + y^2 - x - y + 1",
+      "lower_bound": "2/3",
+      "vars": ["x", "y"],
+      "sos_terms": [
+        {"coeff": "1/4", "poly": "2*x + y - 1"},
+        {"coeff": "1/12", "poly": "3*y - 1"}
+      ],
+      "literature_status": "verified-algebra"
+    },
+    {
+      "name": "bivariate_quartic_sos",
+      "kind": "sos",
+      "goal": "2*x^4 + 2*y^4 + x^2*y^2 - 4*x^2*y - 4*x*y^2 + 4*x^2 + 4*y^2 - 4*x*y + 3 >= 3",
+      "poly": "2*x^4 + 2*y^4 + x^2*y^2 - 4*x^2*y - 4*x*y^2 + 4*x^2 + 4*y^2 - 4*x*y + 3",
+      "lower_bound": "3",
+      "vars": ["x", "y"],
+      "sos_terms": [
+        {"coeff": "2", "poly": "x^2 - y"},
+        {"coeff": "2", "poly": "y^2 - x"},
+        {"coeff": "2", "poly": "x - y"},
+        {"coeff": "1", "poly": "x*y"}
+      ],
+      "literature_status": "verified-algebra"
+    },
+    {
+      "name": "hallucinated_sos_bound_rejected",
+      "kind": "sos",
+      "goal": "x^2 + x*y + y^2 - x - y + 1 >= 1",
+      "poly": "x^2 + x*y + y^2 - x - y + 1",
+      "lower_bound": "1",
+      "vars": ["x", "y"],
+      "sos_terms": [
+        {"coeff": "1/4", "poly": "2*x + y - 1"},
+        {"coeff": "1/12", "poly": "3*y - 1"}
+      ],
+      "literature_status": "rejected-hallucination"
+    }
+  ]
+}

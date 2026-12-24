@@ -67,6 +67,12 @@ jobs:
         run: |
           ./bin/noether vade audit --ledger=discoveries/vade_v1/out/ledger.jsonl --check-drat=true --cross-check=true --check-lean=true
           lean discoveries/vade_v1/lean/WR3_x_plus_2y_shift_bounds.lean
+      - name: Audit VADE Phase 3 multi-domain ledger (DRAT, kernel certs, and CPS LRAT Lean 4 infinite theorem)
+        run: |
+          ./bin/noether vade audit --ledger=discoveries/vade_v3/out/ledger.jsonl --check-drat=true --cross-check=true --check-lean=true
+          for f in discoveries/vade_v3/out/algebra/*.cert.json; do
+            ./bin/noether-verify --cert "$f"
+          done
       - name: Test zero-dependency safe-Rust sandbox VM (noether-climb)
         working-directory: tools/noether-climb
         run: cargo test

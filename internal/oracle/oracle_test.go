@@ -122,3 +122,40 @@ func TestExportLean4Rado(t *testing.T) {
 		t.Fatalf("expected invalid Rado coloring to be rejected")
 	}
 }
+
+func TestRunSATPortfolio(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. UNSAT instance (pigeonhole / simple contradiction) raced across portfolio.
+	unsatCNF := filepath.Join(dir, "unsat.cnf")
+	if err := os.WriteFile(unsatCNF, []byte("p cnf 2 4\n1 2 0\n-1 2 0\n1 -2 0\n-1 -2 0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resU, err := RunSATPortfolio(context.Background(), unsatCNF, []string{"kissat", "cadical", "builtin"}, SATOptions{
+		WorkDir: filepath.Join(dir, "race_u"),
+	})
+	if err != nil {
+		t.Fatalf("portfolio UNSAT failed: %v", err)
+	}
+	if resU.Winner == nil || resU.Winner.Status != "UNSAT" || !resU.Winner.VerifiedByTCB {
+		t.Fatalf("expected TCB-verified UNSAT winner, got %+v", resU)
+	}
+	if len(resU.Attempts) == 0 {
+		t.Fatalf("expected at least 1 portfolio attempt telemetry entry")
+	}
+
+	// 2. SAT instance raced across portfolio.
+	satCNF := filepath.Join(dir, "sat.cnf")
+	if err := os.WriteFile(satCNF, []byte("p cnf 2 2\n1 2 0\n-1 2 0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resS, err := RunSATPortfolio(context.Background(), satCNF, []string{"builtin", "kissat", "cadical"}, SATOptions{
+		WorkDir: filepath.Join(dir, "race_s"),
+	})
+	if err != nil {
+		t.Fatalf("portfolio SAT failed: %v", err)
+	}
+	if resS.Winner == nil || resS.Winner.Status != "SAT" || !resS.Winner.VerifiedByTCB {
+		t.Fatalf("expected TCB-verified SAT winner, got %+v", resS)
+	}
+}

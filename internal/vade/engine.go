@@ -17,17 +17,21 @@ import (
 
 // RunSummary summarizes the outcome of a VADE autonomous discovery campaign.
 type RunSummary struct {
-	CampaignName      string               `json:"campaign_name"`
-	OutDir            string               `json:"out_dir"`
-	LedgerPath        string               `json:"ledger_path"`
-	MemoryPath        string               `json:"memory_path"`
-	ExactFound        int                  `json:"exact_found"`
-	BoundedFound      int                  `json:"bounded_found"`
-	ConjecturesRefuted int                 `json:"conjectures_refuted"`
-	ConjecturesMined  []Conjecture         `json:"conjectures_mined,omitempty"`
-	InfiniteTheorems  []LiftResult         `json:"infinite_theorems,omitempty"`
-	Results           map[string]map[int]int `json:"results"` // family -> shift -> exact value
-	ElapsedMs         int64                `json:"elapsed_ms"`
+	CampaignName       string                 `json:"campaign_name"`
+	OutDir             string                 `json:"out_dir"`
+	LedgerPath         string                 `json:"ledger_path"`
+	MemoryPath         string                 `json:"memory_path"`
+	ExactFound         int                    `json:"exact_found"`
+	BoundedFound       int                    `json:"bounded_found"`
+	ConjecturesRefuted int                    `json:"conjectures_refuted"`
+	AlgebraChecked     int                    `json:"algebra_checked,omitempty"`
+	AlgebraProved      int                    `json:"algebra_proved,omitempty"`
+	AlgebraRefuted     int                    `json:"algebra_refuted,omitempty"`
+	ConjecturesMined   []Conjecture           `json:"conjectures_mined,omitempty"`
+	InfiniteTheorems   []LiftResult           `json:"infinite_theorems,omitempty"`
+	AlgebraOutcomes    []AlgebraOutcome       `json:"algebra_outcomes,omitempty"`
+	Results            map[string]map[int]int `json:"results"` // family -> shift -> exact value
+	ElapsedMs          int64                  `json:"elapsed_ms"`
 }
 
 type satOutcome struct {
@@ -63,9 +67,20 @@ func RunCampaign(ctx context.Context, spec CampaignSpec, outDir string, logOut i
 		return nil, err
 	}
 
-	backendName, binPath, err := oracle.ResolveSATBackend(spec.Backend)
-	if err != nil {
-		return nil, err
+	usePortfolio := strings.EqualFold(strings.TrimSpace(spec.Backend), "portfolio")
+	var backendName, binPath string
+	if usePortfolio {
+		backendName = "portfolio"
+		// Resolve an external backend if available for automated symbolic lifting.
+		if _, extBin, rerr := oracle.ResolveSATBackend("auto"); rerr == nil {
+			binPath = extBin
+		}
+	} else {
+		var rerr error
+		backendName, binPath, rerr = oracle.ResolveSATBackend(spec.Backend)
+		if rerr != nil {
+			return nil, rerr
+		}
 	}
 	timeout := time.Duration(spec.TimeoutSec) * time.Second
 	if timeout <= 0 {
@@ -115,7 +130,7 @@ func RunCampaign(ctx context.Context, spec CampaignSpec, outDir string, logOut i
 				}
 			}
 
-			exactN, satOut, unsatOut, bestLB, err := findExactThreshold(ctx, fam, shift, hint, backendName, binPath, timeout, spec.CrossCheck)
+			exactN, satOut, unsatOut, bestLB, err := findExactThreshold(ctx, fam, shift, hint, backendName, binPath, spec.PortfolioBackends, timeout, spec.CrossCheck)
 			if err != nil {
 				return nil, fmt.Errorf("vade %s shift=%d: %w", fam.Name, shift, err)
 			}
@@ -164,7 +179,7 @@ func RunCampaign(ctx context.Context, spec CampaignSpec, outDir string, logOut i
 					VerifiedByTCB:    satOut.verifiedTCB && unsatOut.verifiedTCB,
 					CrossCheckOK:     unsatOut.crossCheckOK,
 					ElapsedMs:        satOut.elapsedMs + unsatOut.elapsedMs,
-					Detail:           fmt.Sprintf("SAT at N=%d (verified) & UNSAT at N=%d (TCB DRAT verified)", exactN-1, exactN),
+					Detail:           fmt.Sprintf("SAT at N=%d (verified, solver=%s) & UNSAT at N=%d (TCB DRAT verified, solver=%s)", exactN-1, satOut.solverName, exactN, unsatOut.solverName),
 					Artifacts: map[string]string{
 						unsatCNFRel:  hCNF,
 						unsatDRATRel: hDRAT,
@@ -174,8 +189,8 @@ func RunCampaign(ctx context.Context, spec CampaignSpec, outDir string, logOut i
 				if err != nil {
 					return nil, err
 				}
-				fmt.Fprintf(logOut, "    shift=%-3d -> EXACT = %-4d  (SAT@%d + UNSAT@%d, TCB=true, cross=%v, %dms)\n",
-					shift, exactN, exactN-1, exactN, unsatOut.crossCheckOK, satOut.elapsedMs+unsatOut.elapsedMs)
+				fmt.Fprintf(logOut, "    shift=%-3d -> EXACT = %-4d  (SAT@%d[%s] + UNSAT@%d[%s], TCB=true, cross=%v, %dms)\n",
+					shift, exactN, exactN-1, satOut.solverName, exactN, unsatOut.solverName, unsatOut.crossCheckOK, satOut.elapsedMs+unsatOut.elapsedMs)
 			} else {
 				summary.BoundedFound++
 				_, err = ledger.Append(LedgerEntry{
@@ -281,7 +296,7 @@ func RunCampaign(ctx context.Context, spec CampaignSpec, outDir string, logOut i
 			fmt.Fprintf(logOut, "    [MINED] Candidate law: %s for c >= %d (%d finite matches)\n",
 				formulaStr, conj.MinShift, conj.SupportCount)
 
-			// Phase 2: Attempt automated finite->infinite lifting into pure-kernel Lean 4!
+			// Phase 2/3: Attempt automated finite->infinite lifting into pure-kernel Lean 4!
 			if spec.AutoLift && fam.Colors == 3 && fam.EffectiveD() == 1 && binPath != "" {
 				liftTimeout := spec.LiftTimeoutSec
 				if liftTimeout <= 0 {
@@ -324,6 +339,12 @@ func RunCampaign(ctx context.Context, spec CampaignSpec, outDir string, logOut i
 					if lres.LeanVerified {
 						epistemic = "PROVED"
 					}
+					detail := fmt.Sprintf("∀ c >= %d, R = %s | engine=%s | core=%d pts/%d triples | leaves=%d splits=%d subs=%d",
+						lres.MinShift, lres.Formula, lres.ProofEngine, lres.CorePoints, lres.CoreTriples, lres.ProofLeaves, lres.ProofSplits, lres.SubTheorems)
+					if lres.ProofEngine == "cps_lrat" {
+						detail = fmt.Sprintf("∀ c >= %d, R = %s | engine=cps_lrat | core=%d pts/%d triples | lrat_lemmas=%d",
+							lres.MinShift, lres.Formula, lres.CorePoints, lres.CoreTriples, lres.LRATLemmas)
+					}
 					_, err = ledger.Append(LedgerEntry{
 						Kind:             "infinite_theorem",
 						Family:           fam.Name,
@@ -337,16 +358,71 @@ func RunCampaign(ctx context.Context, spec CampaignSpec, outDir string, logOut i
 						LeanVerified:     lres.LeanVerified,
 						LeanAxioms:       lres.LeanAxioms,
 						ElapsedMs:        lres.ElapsedMs,
-						Detail:           fmt.Sprintf("∀ c >= %d, R = %s | core=%d pts/%d triples | leaves=%d splits=%d subs=%d", lres.MinShift, lres.Formula, lres.CorePoints, lres.CoreTriples, lres.ProofLeaves, lres.ProofSplits, lres.SubTheorems),
+						Detail:           detail,
 						Artifacts:        arts,
 					})
 					if err != nil {
 						return nil, err
 					}
-					fmt.Fprintf(logOut, "    [INFINITE THEOREM %s] ∀ c >= %d, R = %s | core=%d pts/%d triples | lean=%v (%dms)\n",
-						epistemic, lres.MinShift, lres.Formula, lres.CorePoints, lres.CoreTriples, lres.LeanVerified, lres.ElapsedMs)
+					fmt.Fprintf(logOut, "    [INFINITE THEOREM %s] ∀ c >= %d, R = %s | engine=%s | core=%d pts/%d triples | lean=%v (%dms)\n",
+						epistemic, lres.MinShift, lres.Formula, lres.ProofEngine, lres.CorePoints, lres.CoreTriples, lres.LeanVerified, lres.ElapsedMs)
 				}
 			}
+		}
+	}
+
+	// Phase 3 Multi-Domain: Algebraic polynomial identities & exact Q-SOS certificates via frozen internal/kernel.
+	if len(spec.AlgebraTasks) > 0 {
+		algDir := filepath.Join(outDir, "algebra")
+		if err := os.MkdirAll(algDir, 0o755); err != nil {
+			return nil, err
+		}
+		fmt.Fprintf(logOut, "==> [VADE] Multi-Domain Algebra/SOS Verification (%d tasks via frozen internal/kernel)\n", len(spec.AlgebraTasks))
+		for _, task := range spec.AlgebraTasks {
+			ares, aerr := RunAlgebraTask(task, algDir)
+			if aerr != nil {
+				return nil, fmt.Errorf("vade algebra task %s: %w", task.Name, aerr)
+			}
+			summary.AlgebraChecked++
+			summary.AlgebraOutcomes = append(summary.AlgebraOutcomes, *ares)
+			if ares.EpistemicStatus == "PROVED" {
+				summary.AlgebraProved++
+			} else if ares.EpistemicStatus == "REFUTED" {
+				summary.AlgebraRefuted++
+				summary.ConjecturesRefuted++
+				_ = mem.Record(Counterexample{
+					Family:      task.Name,
+					Conjecture:  task.Name,
+					FormulaDesc: ares.Goal,
+					Reason:      ares.Detail,
+				})
+			}
+			arts := make(map[string]string)
+			if ares.CertPath != "" {
+				relP, rerr := filepath.Rel(outDir, ares.CertPath)
+				if rerr != nil {
+					relP = ares.CertPath
+				}
+				if h, herr := HashFile(ares.CertPath); herr == nil {
+					arts[relP] = h
+				}
+			}
+			_, err = ledger.Append(LedgerEntry{
+				Kind:             "algebra_cert",
+				Family:           task.Name,
+				Formula:          ares.Goal,
+				EpistemicStatus:  ares.EpistemicStatus,
+				LiteratureStatus: nonEmpty(task.LiteratureStatus, "verified-algebra"),
+				Solver:           "noether-kernel",
+				VerifiedByTCB:    ares.VerifiedByTCB,
+				ElapsedMs:        ares.ElapsedMs,
+				Detail:           ares.Detail,
+				Artifacts:        arts,
+			})
+			if err != nil {
+				return nil, err
+			}
+			fmt.Fprintf(logOut, "    [ALGEBRA %-7s] %-24s %s (%dms)\n", ares.EpistemicStatus, task.Name, ares.Detail, ares.ElapsedMs)
 		}
 	}
 
@@ -354,7 +430,7 @@ func RunCampaign(ctx context.Context, spec CampaignSpec, outDir string, logOut i
 	return summary, nil
 }
 
-func solveRadoInstance(ctx context.Context, fam FamilySpec, shift, n int, backendName, binPath string, timeout time.Duration, crossCheck bool) (*satOutcome, error) {
+func solveRadoInstance(ctx context.Context, fam FamilySpec, shift, n int, backendName, binPath string, portfolioBackends []string, timeout time.Duration, crossCheck bool) (*satOutcome, error) {
 	t0 := time.Now()
 	d := fam.EffectiveD()
 	actualShift := shift * fam.EffectiveShiftStep()
@@ -368,6 +444,49 @@ func solveRadoInstance(ctx context.Context, fam FamilySpec, shift, n int, backen
 	}
 	cnfStr := drat.FormatDIMACS(cnf.NumVars, clauses32)
 	cnfBytes := []byte(cnfStr)
+
+	if backendName == "portfolio" {
+		tmpDir, err := os.MkdirTemp("", "noether-vade-portfolio-*")
+		if err != nil {
+			return nil, err
+		}
+		defer os.RemoveAll(tmpDir)
+		cnfPath := filepath.Join(tmpDir, "inst.cnf")
+		if err := os.WriteFile(cnfPath, cnfBytes, 0o644); err != nil {
+			return nil, err
+		}
+		pres, err := oracle.RunSATPortfolio(ctx, cnfPath, portfolioBackends, oracle.SATOptions{
+			Timeout:    timeout,
+			CrossCheck: crossCheck,
+			WorkDir:    tmpDir,
+		})
+		if err != nil || pres == nil || pres.Winner == nil {
+			return &satOutcome{status: "UNKNOWN", solverName: "portfolio", elapsedMs: time.Since(t0).Milliseconds()}, nil
+		}
+		res := pres.Winner
+		out := &satOutcome{
+			status:       res.Status,
+			cnfBytes:     cnfBytes,
+			solverName:   "portfolio:" + res.Backend,
+			verifiedTCB:  res.VerifiedByTCB,
+			crossCheckOK: res.CrossCheckOK,
+			elapsedMs:    time.Since(t0).Milliseconds(),
+		}
+		if res.Status == "SAT" {
+			if err := VerifyModelTCB(cnfBytes, res.Model); err != nil {
+				return nil, fmt.Errorf("TCB rejected portfolio SAT model: %w", err)
+			}
+			out.coloring = decodeColoring(res.Model, n, fam.Colors)
+			out.verifiedTCB = true
+		} else if res.Status == "UNSAT" && res.DRATPath != "" {
+			b, err := os.ReadFile(res.DRATPath)
+			if err != nil {
+				return nil, err
+			}
+			out.dratBytes = b
+		}
+		return out, nil
+	}
 
 	if binPath != "" {
 		tmpDir, err := os.MkdirTemp("", "noether-vade-sat-*")
@@ -419,10 +538,10 @@ func solveRadoInstance(ctx context.Context, fam FamilySpec, shift, n int, backen
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	res := sat.SolveWithOptions(cnf, nil, sat.SolveOptions{
-		Mode:      "v3",
-		EmitDRAT:  true,
-		Restart:   "glucose",
-		Ctx:       runCtx,
+		Mode:     "v3",
+		EmitDRAT: true,
+		Restart:  "glucose",
+		Ctx:      runCtx,
 	})
 	out := &satOutcome{
 		status:     res.Status,
@@ -465,7 +584,7 @@ func decodeColoring(model []bool, n, colors int) []int {
 
 func findExactThreshold(
 	ctx context.Context, fam FamilySpec, shift, hint int,
-	backendName, binPath string, timeout time.Duration, crossCheck bool,
+	backendName, binPath string, portfolioBackends []string, timeout time.Duration, crossCheck bool,
 ) (exactN int, satOut, unsatOut *satOutcome, bestLB int, err error) {
 	maxN := fam.MaxN
 	if maxN <= 0 {
@@ -476,7 +595,7 @@ func findExactThreshold(
 		if o, ok := cache[n]; ok {
 			return o, nil
 		}
-		o, e := solveRadoInstance(ctx, fam, shift, n, backendName, binPath, timeout, crossCheck)
+		o, e := solveRadoInstance(ctx, fam, shift, n, backendName, binPath, portfolioBackends, timeout, crossCheck)
 		if e != nil {
 			return nil, e
 		}
