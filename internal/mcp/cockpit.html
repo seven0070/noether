@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Noether — Speaking Code &amp; Black Widow MCP Cockpit</title>
+<style>
+  :root {
+    --bg: #0b0f17; --panel: #131a26; --border: #243045;
+    --text: #e6edf7; --muted: #8b9bb4; --accent: #38bdf8;
+    --proved: #34d399; --refuted: #f87171; --bounded: #fbbf24; --unknown: #a78bfa;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 20px; border-bottom: 1px solid var(--border); background: var(--panel); }
+  header h1 { margin: 0; font-size: 16px; letter-spacing: 0.4px; }
+  .pill { font-size: 12px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
+  .pill.live { border-color: var(--proved); color: var(--proved); }
+  .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  button, select, input { background: #0f1622; color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; font-size: 13px; }
+  button { cursor: pointer; }
+  button.primary { background: #0ea5e9; color: #051018; border-color: #38bdf8; font-weight: 600; }
+  button:hover { filter: brightness(1.1); }
+  main { display: grid; grid-template-columns: 1.4fr 1fr; gap: 16px; padding: 16px 20px; max-width: 1400px; margin: 0 auto; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+  .card h2 { margin: 0; font-size: 14px; color: var(--accent); text-transform: uppercase; letter-spacing: 0.6px; }
+  .feed { display: flex; flex-direction: column; gap: 8px; max-height: 68vh; overflow-y: auto; }
+  .ev { border: 1px solid var(--border); border-left: 4px solid var(--accent); border-radius: 8px; padding: 10px 12px; background: #0e1420; }
+  .ev.PROVED { border-left-color: var(--proved); }
+  .ev.REFUTED { border-left-color: var(--refuted); }
+  .ev.BOUNDED { border-left-color: var(--bounded); }
+  .ev.UNKNOWN, .ev.ERROR { border-left-color: var(--unknown); }
+  .ev-head { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); margin-bottom: 4px; }
+  .ev-spoken { font-size: 14px; line-height: 1.45; }
+  .ev-detail { font-size: 12px; color: var(--muted); margin-top: 4px; font-family: ui-monospace, monospace; word-break: break-word; }
+  pre { margin: 0; padding: 10px; background: #090d14; border: 1px solid var(--border); border-radius: 8px; font-size: 12px; line-height: 1.45; max-height: 44vh; overflow: auto; white-space: pre-wrap; color: #cbd5e1; }
+  .row { display: flex; gap: 8px; align-items: center; }
+</style>
+</head>
+<body>
+<header>
+  <div class="row">
+    <h1>Noether — Speaking Code &amp; MCP Cockpit</h1>
+    <span id="conn" class="pill">connecting...</span>
+  </div>
+  <div class="controls">
+    <button id="toggleVoice" class="primary">Enable Voice</button>
+    <select id="persona">
+      <option value="simple">Persona: Simple Words</option>
+      <option value="referee">Persona: Strict Referee</option>
+      <option value="researcher">Persona: Lab Researcher</option>
+    </select>
+    <select id="voiceSelect"><option value="">Default Browser Voice</option></select>
+    <label class="pill">Rate <input id="rate" type="range" min="0.7" max="1.5" step="0.05" value="1.05" style="width:72px;vertical-align:middle;"></label>
+    <button id="testSpeak">Test Voice</button>
+  </div>
+</header>
+<main>
+  <section class="card">
+    <h2>Live One-Way Narration Stream (Code Speaks)</h2>
+    <div id="feed" class="feed"></div>
+  </section>
+  <section class="card">
+    <h2>Pinned Truth &amp; Failure Sink</h2>
+    <div class="row">
+      <input id="fbLabel" placeholder="flashback label..." style="flex:1">
+      <button id="saveFb">Save Flashback</button>
+      <button id="refreshSink">Refresh</button>
+    </div>
+    <pre id="sink">Loading pinned truth sink...</pre>
+    <h2>MCP Endpoint</h2>
+    <pre id="mcpInfo"></pre>
+  </section>
+</main>
+<script>
+let voiceEnabled = false;
+const conn = document.getElementById('conn');
+const feed = document.getElementById('feed');
+const sinkEl = document.getElementById('sink');
+const personaEl = document.getElementById('persona');
+const voiceSelect = document.getElementById('voiceSelect');
+const rateEl = document.getElementById('rate');
+const toggleBtn = document.getElementById('toggleVoice');
+
+document.getElementById('mcpInfo').textContent =
+  'Streamable HTTP MCP URL: ' + location.origin + '/mcp\n' +
+  'One-Way Narration SSE:   ' + location.origin + '/events/narrate\n' +
+  'Pinned Truth Sink JSON:  ' + location.origin + '/api/sink';
+
+function loadVoices() {
+  if (!('speechSynthesis' in window)) return;
+  const vs = window.speechSynthesis.getVoices();
+  const prev = voiceSelect.value;
+  voiceSelect.innerHTML = '<option value="">Default Browser Voice</option>';
+  vs.forEach((v, i) => {
+    const opt = document.createElement('option');
+    opt.value = v.name;
+    opt.textContent = v.name + ' (' + v.lang + ')';
+    voiceSelect.appendChild(opt);
+  });
+  if (prev) voiceSelect.value = prev;
+}
+if ('speechSynthesis' in window) {
+  loadVoices();
+  window.speechSynthesis.onvoiceschanged = loadVoices;
+}
+
+function speak(text) {
+  if (!voiceEnabled || !('speechSynthesis' in window) || !text) return;
+  const u = new SpeechSynthesisUtterance(text);
+  u.rate = parseFloat(rateEl.value || '1.05');
+  const chosen = window.speechSynthesis.getVoices().find(v => v.name === voiceSelect.value);
+  if (chosen) u.voice = chosen;
+  window.speechSynthesis.speak(u);
+}
+
+toggleBtn.onclick = () => {
+  voiceEnabled = !voiceEnabled;
+  toggleBtn.textContent = voiceEnabled ? 'Voice: ON (Mute)' : 'Enable Voice';
+  if (!voiceEnabled && 'speechSynthesis' in window) window.speechSynthesis.cancel();
+};
+
+document.getElementById('testSpeak').onclick = () => {
+  voiceEnabled = true;
+  toggleBtn.textContent = 'Voice: ON (Mute)';
+  speak('Noether speaking code is live. Every mathematical verdict is checked by the frozen kernel.');
+};
+
+personaEl.onchange = async () => {
+  await fetch('/api/persona', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({persona: personaEl.value})
+  });
+};
+
+async function refreshSink() {
+  try {
+    const r = await fetch('/api/sink');
+    const j = await r.json();
+    sinkEl.textContent = j.prompt_block || JSON.stringify(j, null, 2);
+  } catch (e) {
+    sinkEl.textContent = 'Error loading truth sink: ' + e;
+  }
+}
+document.getElementById('refreshSink').onclick = refreshSink;
+
+document.getElementById('saveFb').onclick = async () => {
+  const label = document.getElementById('fbLabel').value.trim() || 'manual_checkpoint';
+  await fetch('/api/flashback/save', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({label})
+  });
+  document.getElementById('fbLabel').value = '';
+  refreshSink();
+};
+
+function appendEvent(ev, shouldSpeak) {
+  const div = document.createElement('div');
+  div.className = 'ev ' + (ev.status || '');
+  div.innerHTML =
+    '<div class="ev-head"><span>#' + ev.seq + ' · ' + ev.kind + ' · <b>' + ev.status + '</b> (' + ev.persona + ')</span><span>' + (ev.timestamp || '') + '</span></div>' +
+    '<div class="ev-spoken"></div>' +
+    (ev.detail ? '<div class="ev-detail"></div>' : '');
+  div.querySelector('.ev-spoken').textContent = ev.spoken || ev.title || '';
+  if (ev.detail) div.querySelector('.ev-detail').textContent = ev.detail;
+  feed.prepend(div);
+  if (shouldSpeak) speak(ev.spoken);
+}
+
+const es = new EventSource('/events/narrate');
+es.onopen = () => { conn.textContent = 'LIVE'; conn.className = 'pill live'; };
+es.onerror = () => { conn.textContent = 'reconnecting...'; conn.className = 'pill'; };
+es.addEventListener('history', (e) => {
+  const ev = JSON.parse(e.data);
+  appendEvent(ev, false);
+});
+es.addEventListener('narrate', (e) => {
+  const ev = JSON.parse(e.data);
+  appendEvent(ev, true);
+  refreshSink();
+});
+refreshSink();
+</script>
+</body>
+</html>

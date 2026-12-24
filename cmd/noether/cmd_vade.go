@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"noether/internal/narrate"
 	"noether/internal/vade"
 )
 
@@ -27,6 +28,10 @@ func cmdVADE(args []string) int {
 		return cmdVADEAudit(rest)
 	case "status":
 		return cmdVADEStatus(rest)
+	case "sink":
+		return cmdVADESink(rest)
+	case "flashback":
+		return cmdVADEFlashback(rest)
 	case "help", "-h", "--help":
 		vadeUsage()
 		return 0
@@ -38,12 +43,14 @@ func cmdVADE(args []string) int {
 }
 
 func vadeUsage() {
-	fmt.Fprintln(os.Stderr, "usage: noether vade <run|lift|audit|status> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: noether vade <run|lift|audit|status|sink|flashback> [flags]")
 	fmt.Fprintln(os.Stderr, "subcommands:")
-	fmt.Fprintln(os.Stderr, "  run    --campaign=<spec.json> --out=<dir> [--json]")
-	fmt.Fprintln(os.Stderr, "  lift   --name=<id> --a=1 --b=1 --colors=3 [--distinct=true|false] --slope=M --intercept=B --min-shift=C0 --out=<dir> [--backend=auto] [--lean-check] [--json]")
-	fmt.Fprintln(os.Stderr, "  audit  --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--json]")
-	fmt.Fprintln(os.Stderr, "  status --ledger=<path/ledger.jsonl> [--json]")
+	fmt.Fprintln(os.Stderr, "  run       --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
+	fmt.Fprintln(os.Stderr, "  lift      --name=<id> --a=1 --b=1 --colors=3 [--distinct=true|false] --slope=M --intercept=B --min-shift=C0 --out=<dir> [--backend=auto] [--use-lrat] [--lean-check] [--json]")
+	fmt.Fprintln(os.Stderr, "  audit     --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
+	fmt.Fprintln(os.Stderr, "  status    --ledger=<path/ledger.jsonl> [--json]")
+	fmt.Fprintln(os.Stderr, "  sink      --workspace=<dir> [--max-cx=32] [--json]")
+	fmt.Fprintln(os.Stderr, "  flashback <save|list|restore> --workspace=<dir> [--label=<text>] [--id=<snapshot-id>] [--json]")
 }
 
 func cmdVADERun(args []string) int {
@@ -51,6 +58,9 @@ func cmdVADERun(args []string) int {
 	fs.SetOutput(os.Stderr)
 	campaignPath := fs.String("campaign", "", "path to campaign JSON specification")
 	outDir := fs.String("out", "", "output directory for ledger, memory, and verified artifacts")
+	narrateFlag := fs.Bool("narrate", false, "emit one-way spoken narration lines for verified discoveries")
+	speakFlag := fs.Bool("speak", false, "speak narration aloud via local OS TTS if available")
+	personaRaw := fs.String("persona", "simple", "narration persona (simple|referee|researcher)")
 	asJSON := fs.Bool("json", false, "output structured JSON summary")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -58,6 +68,11 @@ func cmdVADERun(args []string) int {
 	if *campaignPath == "" || *outDir == "" {
 		fmt.Fprintln(os.Stderr, "error: --campaign and --out are required")
 		vadeUsage()
+		return 2
+	}
+	persona, perr := narrate.ParsePersona(*personaRaw)
+	if perr != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", perr)
 		return 2
 	}
 	data, err := os.ReadFile(*campaignPath)
@@ -78,6 +93,26 @@ func cmdVADERun(args []string) int {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "vade run failed: %v\n", err)
 		return 1
+	}
+	if *narrateFlag || *speakFlag {
+		for _, th := range summary.InfiniteTheorems {
+			if th.LeanVerified {
+				ev := narrate.Render(persona, "infinite_theorem", "PROVED", th.Formula, "", map[string]any{
+					"formula": th.Formula, "min_shift": th.MinShift, "engine": th.ProofEngine, "literature_status": "candidate-novel-unconfirmed",
+				})
+				fmt.Fprintf(logOut, "[SPEAK:%s] %s\n", ev.Persona, ev.Spoken)
+				if *speakFlag {
+					narrate.SpeakLocal(ev.Spoken)
+				}
+			}
+		}
+		for _, ao := range summary.AlgebraOutcomes {
+			ev := narrate.Render(persona, "algebra_cert", ao.EpistemicStatus, ao.Name, ao.Detail, map[string]any{"goal": ao.Goal})
+			fmt.Fprintf(logOut, "[SPEAK:%s] %s\n", ev.Persona, ev.Spoken)
+			if *speakFlag {
+				narrate.SpeakLocal(ev.Spoken)
+			}
+		}
 	}
 	if *asJSON {
 		b, _ := json.MarshalIndent(summary, "", "  ")
@@ -167,12 +202,20 @@ func cmdVADEAudit(args []string) int {
 	checkDRAT := fs.Bool("check-drat", true, "re-verify every stored DRAT proof with internal/drat")
 	crossCheck := fs.Bool("cross-check", false, "also cross-check DRAT proofs with drat-trim")
 	checkLean := fs.Bool("check-lean", false, "re-verify stored Lean 4 proofs in pure kernel")
+	narrateFlag := fs.Bool("narrate", false, "emit one-way spoken narration summary of audit")
+	speakFlag := fs.Bool("speak", false, "speak audit result aloud via local OS TTS if available")
+	personaRaw := fs.String("persona", "simple", "narration persona (simple|referee|researcher)")
 	asJSON := fs.Bool("json", false, "output structured JSON")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if *ledgerPath == "" {
 		fmt.Fprintln(os.Stderr, "error: --ledger is required")
+		return 2
+	}
+	persona, perr := narrate.ParsePersona(*personaRaw)
+	if perr != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", perr)
 		return 2
 	}
 	rep, err := vade.AuditLedger(*ledgerPath, vade.AuditOptions{
@@ -184,6 +227,21 @@ func cmdVADEAudit(args []string) int {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "vade audit error: %v\n", err)
 		return 1
+	}
+	detail := fmt.Sprintf("entries=%d artifacts=%d drat=%d certs=%d lean=%d errors=%d",
+		rep.EntriesChecked, rep.ArtifactsChecked, rep.DRATChecked, rep.CertsChecked, rep.LeanChecked, len(rep.Errors))
+	if *narrateFlag || *speakFlag {
+		st := "OK"
+		if !rep.Valid {
+			st = "ERROR"
+		}
+		ev := narrate.Render(persona, "ledger_audit", st, "Ledger Audit", detail, nil)
+		if !*asJSON {
+			fmt.Printf("[SPEAK:%s] %s\n", ev.Persona, ev.Spoken)
+		}
+		if *speakFlag {
+			narrate.SpeakLocal(ev.Spoken)
+		}
 	}
 	if *asJSON {
 		b, _ := json.MarshalIndent(rep, "", "  ")
@@ -248,4 +306,103 @@ func cmdVADEStatus(args []string) int {
 		}
 	}
 	return 0
+}
+
+func cmdVADESink(args []string) int {
+	fs := flag.NewFlagSet("vade sink", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	workspace := fs.String("workspace", "", "VADE workspace directory containing ledger.jsonl / memory.json")
+	maxCX := fs.Int("max-cx", 32, "maximum counterexamples to pin")
+	asJSON := fs.Bool("json", false, "output structured JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *workspace == "" {
+		fmt.Fprintln(os.Stderr, "error: --workspace is required")
+		return 2
+	}
+	sink, err := vade.BuildTruthSink(*workspace, *maxCX)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "vade sink error: %v\n", err)
+		return 1
+	}
+	if *asJSON {
+		b, _ := json.MarshalIndent(sink, "", "  ")
+		fmt.Println(string(b))
+	} else {
+		fmt.Print(sink.PromptBlock)
+	}
+	return 0
+}
+
+func cmdVADEFlashback(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: noether vade flashback <save|list|restore> --workspace=<dir> [--label=<text>] [--id=<id>] [--json]")
+		return 2
+	}
+	action := args[0]
+	fs := flag.NewFlagSet("vade flashback", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	workspace := fs.String("workspace", "", "VADE workspace directory")
+	label := fs.String("label", "checkpoint", "label for save")
+	id := fs.String("id", "", "flashback ID for restore")
+	asJSON := fs.Bool("json", false, "output structured JSON")
+	if err := fs.Parse(args[1:]); err != nil {
+		return 2
+	}
+	if *workspace == "" {
+		fmt.Fprintln(os.Stderr, "error: --workspace is required")
+		return 2
+	}
+	switch action {
+	case "save":
+		meta, err := vade.SaveFlashback(*workspace, *label)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "flashback save error: %v\n", err)
+			return 1
+		}
+		if *asJSON {
+			b, _ := json.MarshalIndent(meta, "", "  ")
+			fmt.Println(string(b))
+		} else {
+			fmt.Printf("SAVED flashback %s (label=%q entries=%d counterexamples=%d)\n", meta.ID, meta.Label, meta.LedgerEntries, meta.Counterexamples)
+		}
+		return 0
+	case "list":
+		list, err := vade.ListFlashbacks(*workspace)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "flashback list error: %v\n", err)
+			return 1
+		}
+		if *asJSON {
+			b, _ := json.MarshalIndent(list, "", "  ")
+			fmt.Println(string(b))
+		} else {
+			fmt.Printf("Flashbacks in %s (%d):\n", *workspace, len(list))
+			for _, m := range list {
+				fmt.Printf("  %s  label=%-20s entries=%-3d cx=%d\n", m.ID, m.Label, m.LedgerEntries, m.Counterexamples)
+			}
+		}
+		return 0
+	case "restore":
+		if *id == "" {
+			fmt.Fprintln(os.Stderr, "error: --id is required for restore")
+			return 2
+		}
+		meta, err := vade.RestoreFlashback(*workspace, *id)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "flashback restore error: %v\n", err)
+			return 1
+		}
+		if *asJSON {
+			b, _ := json.MarshalIndent(meta, "", "  ")
+			fmt.Println(string(b))
+		} else {
+			fmt.Printf("RESTORED flashback %s (label=%q entries=%d counterexamples=%d)\n", meta.ID, meta.Label, meta.LedgerEntries, meta.Counterexamples)
+		}
+		return 0
+	default:
+		fmt.Fprintf(os.Stderr, "unknown flashback action %q (want save|list|restore)\n", action)
+		return 2
+	}
 }
