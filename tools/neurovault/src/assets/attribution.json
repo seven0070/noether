@@ -1,0 +1,196 @@
+{
+  "asset": "brain_20k.bin",
+  "points": 20000,
+  "bytes_per_point": 8,
+  "total_bytes": 160000,
+  "format": "<hhhBB (int16 x,y,z / 32767, uint8 lobe_id, uint8 structure_id)",
+  "source_mode": "procedural_anatomical_atlas",
+  "attribution": [
+    {
+      "name": "Z-Anatomy",
+      "license": "CC BY-SA 4.0",
+      "url": "https://www.z-anatomy.com/",
+      "note": "Anatomical terminology & lobe segmentation convention for mesh sampling."
+    },
+    {
+      "name": "BodyParts3D",
+      "license": "CC BY-SA 2.1 JP / CC BY-SA 4.0",
+      "url": "https://lifesciencedb.jp/bp3d/",
+      "note": "Supported segmented brain mesh source via --input-dir."
+    }
+  ],
+  "lobes": [
+    {
+      "id": 0,
+      "name": "Prefrontal",
+      "noether_role": "Infinite Lean 4 Theorems & Conjectures"
+    },
+    {
+      "id": 1,
+      "name": "Frontal",
+      "noether_role": "Combinatorics (Ramsey, van der Waerden, Rado)"
+    },
+    {
+      "id": 2,
+      "name": "Parietal",
+      "noether_role": "Algebra & Autonomous Q-SOS Synthesis"
+    },
+    {
+      "id": 3,
+      "name": "Occipital",
+      "noether_role": "Visual Graph & Noether-Core Translation"
+    },
+    {
+      "id": 4,
+      "name": "Temporal",
+      "noether_role": "Living Files, Notes & Conversations"
+    },
+    {
+      "id": 5,
+      "name": "Limbic",
+      "noether_role": "Failure Memory & Counterexample Refutations"
+    },
+    {
+      "id": 6,
+      "name": "Cerebellum",
+      "noether_role": "Frozen TCB Verification (DRAT / Kernel)"
+    },
+    {
+      "id": 7,
+      "name": "Brainstem",
+      "noether_role": "SHA-256 Ledger Genesis & OpenTimestamps"
+    }
+  ],
+  "structures": [
+    {
+      "id": 0,
+      "name": "Orbitofrontal Cortex",
+      "lobe_id": 0
+    },
+    {
+      "id": 1,
+      "name": "Dorsolateral Prefrontal",
+      "lobe_id": 0
+    },
+    {
+      "id": 2,
+      "name": "Anterior Prefrontal Pole",
+      "lobe_id": 0
+    },
+    {
+      "id": 3,
+      "name": "Superior Frontal Gyrus",
+      "lobe_id": 1
+    },
+    {
+      "id": 4,
+      "name": "Middle Frontal Gyrus",
+      "lobe_id": 1
+    },
+    {
+      "id": 5,
+      "name": "Precentral Motor Strip",
+      "lobe_id": 1
+    },
+    {
+      "id": 6,
+      "name": "Postcentral Sensory Gyrus",
+      "lobe_id": 2
+    },
+    {
+      "id": 7,
+      "name": "Superior Parietal Lobule",
+      "lobe_id": 2
+    },
+    {
+      "id": 8,
+      "name": "Intraparietal Sulcus",
+      "lobe_id": 2
+    },
+    {
+      "id": 9,
+      "name": "Primary Visual Cortex (V1)",
+      "lobe_id": 3
+    },
+    {
+      "id": 10,
+      "name": "Cuneus",
+      "lobe_id": 3
+    },
+    {
+      "id": 11,
+      "name": "Lateral Occipital Gyrus",
+      "lobe_id": 3
+    },
+    {
+      "id": 12,
+      "name": "Superior Temporal Gyrus",
+      "lobe_id": 4
+    },
+    {
+      "id": 13,
+      "name": "Middle Temporal Gyrus",
+      "lobe_id": 4
+    },
+    {
+      "id": 14,
+      "name": "Temporal Pole",
+      "lobe_id": 4
+    },
+    {
+      "id": 15,
+      "name": "Hippocampus",
+      "lobe_id": 5
+    },
+    {
+      "id": 16,
+      "name": "Amygdala",
+      "lobe_id": 5
+    },
+    {
+      "id": 17,
+      "name": "Cingulate Cortex",
+      "lobe_id": 5
+    },
+    {
+      "id": 18,
+      "name": "Cerebellar Hemisphere L",
+      "lobe_id": 6
+    },
+    {
+      "id": 19,
+      "name": "Cerebellar Hemisphere R",
+      "lobe_id": 6
+    },
+    {
+      "id": 20,
+      "name": "Cerebellar Vermis",
+      "lobe_id": 6
+    },
+    {
+      "id": 21,
+      "name": "Midbrain",
+      "lobe_id": 7
+    },
+    {
+      "id": 22,
+      "name": "Pons",
+      "lobe_id": 7
+    },
+    {
+      "id": 23,
+      "name": "Medulla Oblongata",
+      "lobe_id": 7
+    }
+  ],
+  "lobe_point_counts": {
+    "0": 2396,
+    "1": 2545,
+    "2": 2353,
+    "3": 2138,
+    "4": 2379,
+    "5": 1600,
+    "6": 3597,
+    "7": 2992
+  }
+}
