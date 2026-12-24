@@ -60,24 +60,28 @@ jobs:
           \`\`\`
 
           ### Highlights
-          - **Noether-Core (\`.ncore\`) & Deterministic Lossless Translator** (\`noether core run\`, \`noether translate --to=english|latex|lean4|json|ncore\`): first-class discovery language covering \`discover\`, \`discover_ramsey\`, \`discover_vdw\`, \`evolve\`, and \`claim : poly_eq|sos|sos_synth\`.
-          - **Multi-Domain Autonomous Discovery**:
-            - Autonomous exact \`Q-SOS\` synthesis (\`sos_synth\` via pure-stdlib \`math/big\` Gram-matrix LDLᵀ + exact zero-row propagation, certified by frozen \`internal/kernel\` \`RuleSOS\`).
-            - Native Graph Ramsey \`R(r,s)\` (\`R(3,3)=6\`, \`R(3,4)=9\`) and van der Waerden \`W(k; colors)\` (\`W(3;2)=9\`) discovery with TCB-verified colorings and \`drat-trim\`-audited proofs.
-          - **Adaptive 3-Tier Compute Escalation** (\`backend adaptive\`): Tier 0 pure-Go \`builtin\` → Tier 1 concurrent \`kissat\`/\`cadical\`/\`builtin\` portfolio → Tier 2 \`escalation_packet.json\` exposed via \`noether://escalation-packet\` and \`/api/escalation\` (0 bytes added to MCP \`tools/list\`).
-          - **\`QTree 6\` CPS LRAT-to-Lean4 Compiler**: dynamically emits \`QTree 5\` (≤ 1,024 triples) or \`QTree 6\` (up to **4,096 triples** — 4× capacity). Live test on \`WR_3(x + 3y + 3c = z)\` verified all 5 finite exact values matching \`93c + 118\` (\`118, 211, 304, 397, 490\`, \`drat-trim\` verified) and honestly escalated its 7,046-triple universal core to Tier 2 as \`BOUNDED\`.
-          - **Black Widow MCP Web + Oppi-Grade Hardening + Speaking Code + Proof-Life** (\`noether mcp serve\`, \`noether vade sink|flashback|evolve\`).
-          - **5 Pure-Kernel Lean 4.37.1 Infinite Theorems** (zero \`sorry\`, zero \`native_decide\`, axioms strictly \`[propext, Classical.choice, Quot.sound]\`):
+          - **6 Pure-Kernel Lean 4.37.1 Infinite Theorems** (zero \`sorry\`, zero \`native_decide\`, axioms strictly \`[propext, Classical.choice, Quot.sound]\`):
             - \`∀ c ≥ 1, WR_3(x + y + c = z) = 13c + 22\` (*Boza–Marín–Revuelta–Sanz 2016/2019*)
             - \`∀ c ≥ 0, R_3(x + y + c = z) = 13c + 14\` (*Schaal 1995*)
             - \`∀ c ≥ 0, R_3(x + 2y + 2c = z) = 42c + 43\` (*candidate-novel-unconfirmed*)
             - \`∀ c ≥ 0, WR_3(x + 2y + 2c = z) = 42c + 58\` (*candidate-novel-unconfirmed*, CPS LRAT 79 pts / 679 triples / 8,640 lemmas)
             - \`∀ c ≥ 0, R_3(x + 3y + 3c = z) = 93c + 94\` (*candidate-novel-unconfirmed*, autonomously discovered by Proof-Life)
+            - **NEW:** \`∀ c ≥ 0, WR_3(x + 3y + 3c = z) = 93c + 118\` (*candidate-novel-unconfirmed*, pruned from 7,531 → 3,521 active triples / 280 affine pts / 7,783 CPS LRAT lemmas via dynamic \`QTree 5–8\` + chunked depth-4 subtrees)
+          - **Upgraded \`QTree 5–8\` CPS LRAT-to-Lean4 Lifter** (up to **65,536 triples** — 16× previous capacity), automatic LRAT-core triple pruning, and chunked depth-4 subtree elaboration.
+          - **NeuroVault ("Noether's Brain", \`tools/neurovault/\`)**: local-first Rust/SQLite FTS5/Obsidian vault + 20,000-point 3D anatomical brain visualizer + clean-room Caudal temporal attention decay + mandatory **AuDHD & HSP** cognitive gate + MCP server.
+          - **Symbiote Noether & Mutant Super-Linux (\`cmd/noether-wasm/\`, \`cmd/noether-mutant/\`, \`tools/noether-symbiote/\`)**:
+            - \`noether.wasm\` (7.1 MB) running Noether's frozen TCB verifiers, \`.ncore\` translator, and ledger auditor natively in V8.
+            - Cloudflare \`workerd\` V8 worker + SQLite \`NeuroVaultBrain\` Durable Object (SHA-256 chain + Caudal + AuDHD/HSP gate + Mutant swarm coordinator + \`/api/mcp\`).
+            - Static \`CGO_ENABLED=0 linux/arm64\` guest overlay for \`pithings/unkernel\` with \`noether-mutant\` (TCB-gated \`admit\`/quarantine, atomic \`evolve\`/rollback, SHA-256 \`audit\`).
+          - **Noether-Mastered \`N×N\` Mega Swarm (\`tools/noether-symbiote/megaswarm/\`)**: \`noether-mutant mega-plan\` auto-defines \`N\` (default 10, up to 64), spawns \`N\` real V8 isolates (\`worker_threads\`, shared \`noether.wasm\`) + \`N\` Super-Linux mutant roots, monitored by \`N\` separate or 1 combined Linux monitor(s) with fair boot-barrier work-stealing.
+          - **Wired \`abstra-strat\` (\`tools/abstra-strat/\`)**: real Rust \`stitch-core\` creative abstraction + sandboxed strategic judgment (Nim minimax / OpenSpiel adapter) + DGM self-modification gate bridged via immutable \`src/noether_bridge.py\` to \`noether-verify\`, \`noether-mutant\`, and the Mega Swarm.
+          - **5/5 Live GitHub Actions CI Jobs**: \`test\`, \`drat-lean-and-climb\`, \`neurovault\`, \`symbiote\`, and \`abstra-strat\`.
+          - Zero external Go dependencies; frozen TCB (\`internal/drat/\`, \`internal/sat/rup/\`, \`internal/kernel/\`, \`cmd/noether-verify/\`) unchanged.
           EOF
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
           else
             gh release create "$TAG" dist/* \
-              --title "Noether ${TAG} — Noether-Core, Multi-Domain Discovery, 3-Tier Escalation & QTree 6" \
+              --title "Noether ${TAG} — Infinite Lean 4 Theorem, AuDHD/HSP Brain, Symbiote Mutant Super-Linux, Mega Swarm & abstra-strat" \
               --notes-file /tmp/release-notes.md
           fi
