@@ -12,10 +12,14 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: Zero external Go dependencies check
+        run: make check-deps
       - name: Build
         run: make build
       - name: Unit tests
         run: go test -count=1 ./internal/... ./cmd/...
+      - name: TCB purity and size gates
+        run: go test -count=1 -run 'TestDRATTCBBoundAndStdlibOnly|TestNoetherVerifyImportPurity' ./tests/...
       - name: Discovery pair check
         run: ./scripts/validate_discovery_pair.sh
       - name: Repeated certified search
@@ -38,3 +42,27 @@ jobs:
         run: ./scripts/research_loop.sh
       - name: Qwen baseline fixture gate
         run: ./scripts/qwen_baseline.sh
+
+  drat-lean-and-climb:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build minimal TCB verifier
+        run: make verify-bin
+      - name: Build independent drat-trim checker
+        run: |
+          git clone --depth 1 https://github.com/marijnheule/drat-trim /tmp/drat-trim
+          gcc -O2 /tmp/drat-trim/drat-trim.c -o /tmp/drat-trim/drat-trim
+          sudo install -m 0755 /tmp/drat-trim/drat-trim /usr/local/bin/drat-trim
+      - name: Install Lean 4.37.1 via elan
+        run: |
+          curl -sSf https://elan.lean-lang.org/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.37.1
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Verify Stage 5 & 6 DRAT proofs and all pure-kernel Lean 4 theorems
+        run: ./scripts/verify_stage5_stage6.sh
+      - name: Test zero-dependency safe-Rust sandbox VM (noether-climb)
+        working-directory: tools/noether-climb
+        run: cargo test
