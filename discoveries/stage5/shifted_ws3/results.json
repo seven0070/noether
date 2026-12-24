@@ -1,0 +1,68 @@
+[
+  {
+    "c": 11,
+    "predicted": 165,
+    "exact": 165,
+    "matches_13c_plus_22": true,
+    "clauses_unsat": 18216,
+    "kissat_ms": 487.56,
+    "drat_bytes": 1554676,
+    "drat_trim": "s VERIFIED",
+    "noether_verify": "VALID"
+  },
+  {
+    "c": 12,
+    "predicted": 178,
+    "exact": 178,
+    "matches_13c_plus_22": true,
+    "clauses_unsat": 21130,
+    "kissat_ms": 586.49,
+    "drat_bytes": 1866799,
+    "drat_trim": "s VERIFIED",
+    "noether_verify": "VALID"
+  },
+  {
+    "c": 13,
+    "predicted": 191,
+    "exact": 191,
+    "matches_13c_plus_22": true,
+    "clauses_unsat": 24260,
+    "kissat_ms": 586.5,
+    "drat_bytes": 1615004,
+    "drat_trim": "s VERIFIED",
+    "noether_verify": "VALID"
+  },
+  {
+    "c": 14,
+    "predicted": 204,
+    "exact": 204,
+    "matches_13c_plus_22": true,
+    "clauses_unsat": 27606,
+    "kissat_ms": 611.2,
+    "drat_bytes": 1983210,
+    "drat_trim": "s VERIFIED",
+    "noether_verify": "VALID"
+  },
+  {
+    "c": 15,
+    "predicted": 217,
+    "exact": 217,
+    "matches_13c_plus_22": true,
+    "clauses_unsat": 31168,
+    "kissat_ms": 692.56,
+    "drat_bytes": 2102562,
+    "drat_trim": "s VERIFIED",
+    "noether_verify": "VALID"
+  },
+  {
+    "c": 20,
+    "predicted": 282,
+    "exact": 282,
+    "matches_13c_plus_22": true,
+    "clauses_unsat": 52218,
+    "kissat_ms": 1347.56,
+    "drat_bytes": 3928151,
+    "drat_trim": "s VERIFIED",
+    "noether_verify": "VALID"
+  }
+]
