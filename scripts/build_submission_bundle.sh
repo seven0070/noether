@@ -36,16 +36,8 @@ cp "${ROOT}/discoveries/autonomous/proofs/"*.cnf "${OUT_DIR}/proofs/"
 cp "${ROOT}/discoveries/autonomous/proofs/"*.drat "${OUT_DIR}/proofs/"
 cp "${ROOT}/discoveries/autonomous/proofs/"*.model.json "${OUT_DIR}/proofs/"
 
-# Export independently verified standalone Lean 4 witness theorems for all 7 finite cases.
-for pair in "1:57" "2:23" "3:28" "5:84" "6:87" "7:182" "8:785"; do
-  k="${pair%%:*}"
-  n="${pair##*:}"
-  "${NOETHER}" oracle export-lean \
-    --model "${ROOT}/discoveries/autonomous/proofs/family-3color-x-2y-${k}z_n${n}.model.json" \
-    --n "${n}" --colors 3 --eq "1,2,${k},0" --distinct=true \
-    --name "d3_k${k}_n${n}" \
-    --out "${OUT_DIR}/lean/d3_k${k}_n${n}.lean"
-done
+# Include committed pure-kernel Lean 4.37.1 proofs (zero native_decide, zero sorry).
+cp "${ROOT}/discoveries/autonomous/lean/"*.lean "${OUT_DIR}/lean/"
 
 cat > "${OUT_DIR}/README.md" <<EOF
 # Certified Candidate 3-Color Distinct-Variable Rado Numbers — Artifact (${VERSION})

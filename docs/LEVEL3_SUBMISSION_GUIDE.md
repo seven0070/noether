@@ -80,6 +80,7 @@ Suggested recipients (authors of the directly related literature recorded in [`d
 - [x] Live external solver validation (`kissat 4.0.5`, `cadical 3.1.1`)
 - [x] Independent DIMACS reconstruction + self-tests (`scripts/check_distinct_rado.sh`)
 - [x] Lean 4 export of all 7 finite witnesses (`lean/d3_k*.lean`)
-- [x] Lean 4 type-checking verified in **Lean 4.37.1** (6/7 pure kernel `by decide`: `k=1` 9.2s, `k=2` 1.5s, `k=3` 2.1s, `k=5` 11.6s, `k=6` 11.9s, `k=7` 57.9s; `k=8, n=785` `by native_decide` 1.6s, explicitly labeled)
+- [x] Lean 4 type-checking verified in **Lean 4.37.1 — 8/8 PURE KERNEL** (ZERO `native_decide`, ZERO `sorry`, axioms strictly `[propext, Classical.choice, Quot.sound]` for the `omega` proofs): `d3_k1_n57` (`9.2s`), `d3_k2_n23` (`1.5s`), `d3_k3_n28` (`2.1s`), `d3_k5_n84` (`11.6s`), `d3_k6_n87` (`11.9s`), `d3_k7_n182` (`57.9s`), **`d3_k8_n785` 9-interval `omega` (`4.2s`)**, and **`r3_k8_n421` ordinary 6-interval `omega` (`1.6s`)**
+- [x] Ordinary $R_3(x + 2y = 8z) = 422$ independently verified (`kissat 4.0.5` + `bin/noether-verify` `396ms` + `drat-trim` `0.64s` + pure-kernel Lean 4 `r3_k8_n421.lean`)
 - [ ] Zenodo archive uploaded & DOI minted (human step)
 - [ ] Researcher confirmation of novelty received (human step)
