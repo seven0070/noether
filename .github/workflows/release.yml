@@ -32,6 +32,7 @@ jobs:
         run: |
           (cd dist && sha256sum -c SHA256SUMS)
           ./dist/noether-verify-linux-amd64 --cert discoveries/vade_v3/out/algebra/sharp_quadratic_rational_sos.cert.json
+          ./dist/noether-verify-linux-amd64 --cert discoveries/vade_v7/out/algebra/quartic_auto.cert.json
       - name: Publish GitHub Release with static binaries and SHA256SUMS
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -59,10 +60,13 @@ jobs:
           \`\`\`
 
           ### Highlights
-          - **Black Widow MCP Web + Oppi-Grade Hardening** (\`noether mcp serve\`, \`noether vade sink\`, \`noether vade flashback\`): 6 proof-gated tools, **2,531 bytes** total schema + instructions, progress-bar stripping, \`1/3 head + 2/3 tail\` truncation with spill-to-file hints, LLM argument alias normalization, and hard per-call timeout recovery hints.
-          - **One-Way 'Code Speaks' Narration Engine** (\`--narrate\`, \`--speak\`, \`--persona=simple|referee|researcher\`, embedded Web Speech API cockpit at \`GET /\`, and optional external \`tools/voice-personaplex/\` adapter).
-          - **Proof-Life Evolutionary VADE** (\`noether vade evolve\`): exact millisecond compute-energy conservation, TCB-verified-only rewards, extinction & recycling, and parity adaptation.
-          - **Reproducible Head-to-Head Benchmarks** (\`benchmarks/head_to_head/BENCHMARKS.md\`).
+          - **Noether-Core (\`.ncore\`) & Deterministic Lossless Translator** (\`noether core run\`, \`noether translate --to=english|latex|lean4|json|ncore\`): first-class discovery language covering \`discover\`, \`discover_ramsey\`, \`discover_vdw\`, \`evolve\`, and \`claim : poly_eq|sos|sos_synth\`.
+          - **Multi-Domain Autonomous Discovery**:
+            - Autonomous exact \`Q-SOS\` synthesis (\`sos_synth\` via pure-stdlib \`math/big\` Gram-matrix LDLᵀ + exact zero-row propagation, certified by frozen \`internal/kernel\` \`RuleSOS\`).
+            - Native Graph Ramsey \`R(r,s)\` (\`R(3,3)=6\`, \`R(3,4)=9\`) and van der Waerden \`W(k; colors)\` (\`W(3;2)=9\`) discovery with TCB-verified colorings and \`drat-trim\`-audited proofs.
+          - **Adaptive 3-Tier Compute Escalation** (\`backend adaptive\`): Tier 0 pure-Go \`builtin\` → Tier 1 concurrent \`kissat\`/\`cadical\`/\`builtin\` portfolio → Tier 2 \`escalation_packet.json\` exposed via \`noether://escalation-packet\` and \`/api/escalation\` (0 bytes added to MCP \`tools/list\`).
+          - **\`QTree 6\` CPS LRAT-to-Lean4 Compiler**: dynamically emits \`QTree 5\` (≤ 1,024 triples) or \`QTree 6\` (up to **4,096 triples** — 4× capacity). Live test on \`WR_3(x + 3y + 3c = z)\` verified all 5 finite exact values matching \`93c + 118\` (\`118, 211, 304, 397, 490\`, \`drat-trim\` verified) and honestly escalated its 7,046-triple universal core to Tier 2 as \`BOUNDED\`.
+          - **Black Widow MCP Web + Oppi-Grade Hardening + Speaking Code + Proof-Life** (\`noether mcp serve\`, \`noether vade sink|flashback|evolve\`).
           - **5 Pure-Kernel Lean 4.37.1 Infinite Theorems** (zero \`sorry\`, zero \`native_decide\`, axioms strictly \`[propext, Classical.choice, Quot.sound]\`):
             - \`∀ c ≥ 1, WR_3(x + y + c = z) = 13c + 22\` (*Boza–Marín–Revuelta–Sanz 2016/2019*)
             - \`∀ c ≥ 0, R_3(x + y + c = z) = 13c + 14\` (*Schaal 1995*)
@@ -74,6 +78,6 @@ jobs:
             gh release upload "$TAG" dist/* --clobber
           else
             gh release create "$TAG" dist/* \
-              --title "Noether ${TAG} — Black Widow MCP, Proof-Life, Speaking Code & 5 Pure-Kernel Lean 4 Infinite Theorems" \
+              --title "Noether ${TAG} — Noether-Core, Multi-Domain Discovery, 3-Tier Escalation & QTree 6" \
               --notes-file /tmp/release-notes.md
           fi
