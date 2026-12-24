@@ -200,3 +200,132 @@ func TestMutantSwarmPlan(t *testing.T) {
 		t.Fatalf("unexpected swarm plan: %+v", plan)
 	}
 }
+
+func TestMutantMegaPlan(t *testing.T) {
+	root := t.TempDir()
+	if code, _, errOut := runCLI(t, "init", "--root", root); code != 0 {
+		t.Fatalf("init failed: %s", errOut)
+	}
+
+	// 1. Auto-defined N = 10 (--n 0), separate monitor mode, 20 tasks -> 2 each.
+	code, out, errOut := runCLI(t, "mega-plan", "--root", root, "--family", "wr3_x_plus_3y_3c", "--n", "0", "--tasks", "20", "--monitor-mode", "separate", "--json")
+	if code != 0 {
+		t.Fatalf("mega-plan auto failed (%d): %s %s", code, out, errOut)
+	}
+	var autoPlan MegaSwarmPlan
+	if err := json.Unmarshal([]byte(out), &autoPlan); err != nil {
+		t.Fatalf("parse mega plan: %v", err)
+	}
+	if autoPlan.Master != "noether" {
+		t.Fatalf("expected master=noether, got %q", autoPlan.Master)
+	}
+	if autoPlan.N != 10 || len(autoPlan.Assignments) != 10 {
+		t.Fatalf("expected auto N=10, got n=%d len=%d", autoPlan.N, len(autoPlan.Assignments))
+	}
+	if autoPlan.MonitorMode != "separate" || autoPlan.MonitorCount != 10 {
+		t.Fatalf("expected separate monitor_count=10, got mode=%s count=%d", autoPlan.MonitorMode, autoPlan.MonitorCount)
+	}
+	if autoPlan.TotalTasks != 20 {
+		t.Fatalf("expected total_tasks=20, got %d", autoPlan.TotalTasks)
+	}
+	seenMonitors := make(map[string]bool)
+	seenTasks := make(map[int]bool)
+	for i, a := range autoPlan.Assignments {
+		if a.Index != i || a.AgentID != "agent-"+string(rune('0'+i)) {
+			// Verify formatted agent_id for i in [0..9]
+			t.Fatalf("unexpected agent identity at %d: %+v", i, a)
+		}
+		if a.V8IsolateID == "" || a.LinuxRootSuffix != a.AgentID {
+			t.Fatalf("unexpected isolate/root suffix at %d: %+v", i, a)
+		}
+		if seenMonitors[a.MonitorID] {
+			t.Fatalf("duplicate monitor_id %q in separate mode", a.MonitorID)
+		}
+		seenMonitors[a.MonitorID] = true
+		if len(a.Tasks) != 2 {
+			t.Fatalf("expected 2 round-robin tasks for agent %d, got %d", i, len(a.Tasks))
+		}
+		for _, ts := range a.Tasks {
+			if ts.TaskIndex%autoPlan.N != i {
+				t.Fatalf("task %d assigned to wrong agent %d", ts.TaskIndex, i)
+			}
+			if !strings.HasPrefix(ts.TaskID, autoPlan.PlanID+"-t") || ts.AssignmentHex == "" {
+				t.Fatalf("invalid task slice %+v", ts)
+			}
+			seenTasks[ts.TaskIndex] = true
+		}
+	}
+	if len(seenTasks) != 20 {
+		t.Fatalf("expected 20 distinct task indices, got %d", len(seenTasks))
+	}
+
+	// 2. Explicit --n 4 and combined monitor mode.
+	code, out, errOut = runCLI(t, "mega-plan", "--root", root, "--family", "ramsey_r33", "--n", "4", "--monitor-mode", "combined", "--json")
+	if code != 0 {
+		t.Fatalf("mega-plan explicit n=4 failed (%d): %s %s", code, out, errOut)
+	}
+	var combinedPlan MegaSwarmPlan
+	if err := json.Unmarshal([]byte(out), &combinedPlan); err != nil {
+		t.Fatalf("parse combined mega plan: %v", err)
+	}
+	if combinedPlan.N != 4 || len(combinedPlan.Assignments) != 4 || combinedPlan.TotalTasks != 4 {
+		t.Fatalf("expected N=4 TotalTasks=4, got %+v", combinedPlan)
+	}
+	if combinedPlan.MonitorMode != "combined" || combinedPlan.MonitorCount != 1 {
+		t.Fatalf("expected combined monitor_count=1, got mode=%s count=%d", combinedPlan.MonitorMode, combinedPlan.MonitorCount)
+	}
+	for _, a := range combinedPlan.Assignments {
+		if a.MonitorID != "monitor-combined" {
+			t.Fatalf("expected monitor-combined, got %q", a.MonitorID)
+		}
+		if len(a.Tasks) != 1 {
+			t.Fatalf("expected 1 task per agent when tasks defaults to N, got %d", len(a.Tasks))
+		}
+	}
+
+	// 3. --mega flag honors genome.WorkerConcurrency clamped to [10, 16].
+	g, err := loadGenome(root)
+	if err != nil {
+		t.Fatalf("loadGenome: %v", err)
+	}
+	g.WorkerConcurrency = 14
+	if err := saveGenome(root, g); err != nil {
+		t.Fatalf("saveGenome: %v", err)
+	}
+	code, out, errOut = runCLI(t, "mega-plan", "--root", root, "--family", "mega_fam", "--mega", "--json")
+	if code != 0 {
+		t.Fatalf("mega-plan --mega failed (%d): %s %s", code, out, errOut)
+	}
+	var megaSized MegaSwarmPlan
+	if err := json.Unmarshal([]byte(out), &megaSized); err != nil {
+		t.Fatalf("parse mega sized plan: %v", err)
+	}
+	if megaSized.N != 14 {
+		t.Fatalf("expected --mega to pick N=14 from WorkerConcurrency, got %d", megaSized.N)
+	}
+
+	// 4. Invalid --monitor-mode exits with code 2.
+	code, _, _ = runCLI(t, "mega-plan", "--root", root, "--family", "wr3_x_plus_3y_3c", "--monitor-mode", "invalid")
+	if code != 2 {
+		t.Fatalf("expected exit 2 on invalid --monitor-mode, got %d", code)
+	}
+
+	// 5. Clean audit passes after mega-plan and ledger includes MEGA_PLAN entries.
+	code, out, errOut = runCLI(t, "audit", "--root", root, "--json")
+	if code != 0 {
+		t.Fatalf("expected clean audit after mega-plan, got %d: %s %s", code, out, errOut)
+	}
+	entries, err := readLedger(root)
+	if err != nil {
+		t.Fatalf("readLedger: %v", err)
+	}
+	megaCount := 0
+	for _, e := range entries {
+		if e.Action == "MEGA_PLAN" {
+			megaCount++
+		}
+	}
+	if megaCount != 3 {
+		t.Fatalf("expected 3 MEGA_PLAN ledger entries, got %d", megaCount)
+	}
+}
