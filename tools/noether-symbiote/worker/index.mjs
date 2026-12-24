@@ -43,6 +43,8 @@ async function handleMCP(rpc, env, wasm) {
           { name: "focus_now", description: "Query Caudal decayed attention focus regulated by AuDHD/HSP profile." },
           { name: "search_memory", description: "Search hash-chained brain memory with HSP Calm Mode regulation." },
           { name: "verify_brain_chain", description: "Recompute and verify the entire Durable Object SHA-256 hash chain." },
+          { name: "mutant_dispatch", description: "Dispatch a cube-and-conquer swarm task into the Mutant Super-Linux DO coordinator." },
+          { name: "mutant_status", description: "Read latest registered Mutant genome or a specific swarm task status." },
         ],
       },
     };
@@ -71,6 +73,14 @@ async function handleMCP(rpc, env, wasm) {
       out = await (await stub.fetch("https://brain/search", { method: "POST", body: JSON.stringify(args) })).json();
     } else if (tool === "verify_brain_chain") {
       out = await (await stub.fetch("https://brain/verify")).json();
+    } else if (tool === "mutant_dispatch") {
+      out = await (await stub.fetch("https://brain/mutant/dispatch", { method: "POST", body: JSON.stringify(args) })).json();
+    } else if (tool === "mutant_status") {
+      if (args.task_id) {
+        out = await (await stub.fetch(`https://brain/mutant/task/${encodeURIComponent(args.task_id)}`)).json();
+      } else {
+        out = await (await stub.fetch("https://brain/mutant/genome")).json();
+      }
     } else {
       return { jsonrpc: "2.0", id, error: { code: -32601, message: `unknown tool: ${tool}` } };
     }
@@ -141,6 +151,50 @@ export default {
           method,
           headers: request.headers,
           body: method === "GET" || method === "HEAD" ? undefined : await request.text(),
+        });
+        const data = await doRes.text();
+        return new Response(data, {
+          status: doRes.status,
+          headers: { "content-type": "application/json; charset=utf-8", ...CORS_HEADERS },
+        });
+      }
+
+      if (path.startsWith("/api/mutant/")) {
+        const brainName = url.searchParams.get("brain") || "main";
+        const stub = getBrainStub(env, brainName);
+        const sub = path.slice("/api".length);
+        let rawBody;
+
+        if (method !== "GET" && method !== "HEAD") {
+          rawBody = await request.text();
+          // Wasm TCB pre-verification gate when a cube result includes a cert or DRAT proof.
+          if (method === "POST" && sub === "/mutant/result" && rawBody) {
+            const payload = JSON.parse(rawBody);
+            if (payload.cert) {
+              const wasm = await initNoetherWasm(noetherWasmModule);
+              const vr = wasm.verifyCert(payload.cert);
+              if (!vr.valid) {
+                return json({ error: "Wasm TCB cert check failed", detail: vr.error }, 422);
+              }
+              payload.proof_digest = payload.proof_digest || vr.digest || "";
+              payload.status = "VERIFIED";
+              rawBody = JSON.stringify(payload);
+            } else if (payload.cnf && payload.drat) {
+              const wasm = await initNoetherWasm(noetherWasmModule);
+              const vr = wasm.verifyDRAT(payload.cnf, payload.drat);
+              if (!vr.valid) {
+                return json({ error: "Wasm TCB DRAT check failed", detail: vr.error }, 422);
+              }
+              payload.status = "VERIFIED";
+              rawBody = JSON.stringify(payload);
+            }
+          }
+        }
+
+        const doRes = await stub.fetch(`https://brain${sub}${url.search}`, {
+          method,
+          headers: request.headers,
+          body: rawBody,
         });
         const data = await doRes.text();
         return new Response(data, {

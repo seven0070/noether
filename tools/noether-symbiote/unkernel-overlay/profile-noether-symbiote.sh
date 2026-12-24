@@ -14,7 +14,7 @@ if [ -d /mnt/noether/usr/local/bin ]; then
 fi
 
 if [ -t 1 ] && [ -z "${NOETHER_SYMBIOTE_QUIET:-}" ]; then
-  printf '\n[Symbiote Noether] Proof-carrying guest overlay attached.\n'
-  printf '  Commands: noether | noether-verify | noether-gate status\n'
-  printf '  Philosophy: Every mathematical answer comes with evidence of why it is correct.\n\n'
+  printf '\n[Symbiote Noether — Mutant Super-Linux] Proof-carrying guest overlay attached.\n'
+  printf '  Commands: noether | noether-verify | noether-gate status | super-linux status\n'
+  printf '  Mutant:   every admitted proof and evolved genome is TCB-gated with atomic rollback.\n\n'
 fi

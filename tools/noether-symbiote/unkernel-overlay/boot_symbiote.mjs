@@ -50,11 +50,14 @@ vm.onOutput((bytes) => process.stdout.write(bytes));
 const bootstrap = [
   "ln -sf /mnt/noether/usr/local/bin/noether /usr/local/bin/noether",
   "ln -sf /mnt/noether/usr/local/bin/noether-verify /usr/local/bin/noether-verify",
+  "ln -sf /mnt/noether/usr/local/bin/noether-mutant /usr/local/bin/noether-mutant",
   "ln -sf /mnt/noether/usr/local/bin/noether-gate /usr/local/bin/noether-gate",
+  "ln -sf /mnt/noether/usr/local/bin/super-linux /usr/local/bin/super-linux",
   "cp /mnt/noether/etc/profile.d/noether-symbiote.sh /etc/profile.d/noether-symbiote.sh",
   brainUrl ? `export SYMBIOTE_BRAIN_URL='${brainUrl.replace(/'/g, "'\\''")}'` : "",
   ". /etc/profile.d/noether-symbiote.sh",
   "noether-gate status",
+  "super-linux boot",
 ]
   .filter(Boolean)
   .join("; ");
