@@ -29,6 +29,18 @@ func idx5Str(n int) string {
 		qName[(n>>8)&3], qName[(n>>6)&3], qName[(n>>4)&3], qName[(n>>2)&3], qName[n&3])
 }
 
+func idx6Str(n int) string {
+	return fmt.Sprintf("(.i6 %s %s %s %s %s %s)",
+		qName[(n>>10)&3], qName[(n>>8)&3], qName[(n>>6)&3], qName[(n>>4)&3], qName[(n>>2)&3], qName[n&3])
+}
+
+func qtreeIdxStr(depth, n int) string {
+	if depth >= 6 {
+		return idx6Str(n)
+	}
+	return idx5Str(n)
+}
+
 func lratLitNegType(lit int) string {
 	if lit > 0 {
 		return fmt.Sprintf("¬P %d", lit)
@@ -50,7 +62,7 @@ func lratClauseType(lits []int) string {
 // buildWLOGSymbolicCNF writes a WLOG-broken CNF (pt 0 = c0, pt 1 != c2) and
 // returns exact 1-indexed clause metadata mapping every original clause ID to
 // its Lean 4 domain hypothesis term (zero large Orig structures!).
-func buildWLOGSymbolicCNF(path string, numPts int, triples []symTriple) (map[int]lratClauseMeta, error) {
+func buildWLOGSymbolicCNF(path string, numPts int, triples []symTriple, treeDepth int) (map[int]lratClauseMeta, error) {
 	meta := make(map[int]lratClauseMeta)
 	var clauses [][]int
 	add := func(lits []int, ref string) {
@@ -67,10 +79,10 @@ func buildWLOGSymbolicCNF(path string, numPts int, triples []symTriple) (map[int
 		add([]int{-v1, -v2}, fmt.Sprintf("(hE.am12 %d)", i))
 	}
 
-	// 2. Forbidden triple clauses mapped directly to (hE.tr (idx5 tid)).{1, 2.1, 2.2}.
+	// 2. Forbidden triple clauses mapped directly to (hE.tr (idx{5,6} tid)).{1, 2.1, 2.2}.
 	proj := [3]string{"1", "2.1", "2.2"}
 	for tid, tr := range triples {
-		tRef := idx5Str(tid)
+		tRef := qtreeIdxStr(treeDepth, tid)
 		for c := 0; c < 3; c++ {
 			if tr.i == tr.j {
 				// Diagonal ordinary triple (a, a, k)
@@ -273,8 +285,12 @@ func liftUpperViaLRAT(
 	ivs []AffineInterval, pts []affPt, triples []symTriple,
 	binPath, backendName, workDir string,
 ) (leanSrc string, lemmaCount int, err error) {
+	if len(triples) > 4096 {
+		return "", 0, fmt.Errorf("vade lrat lift: %d triples exceeds QTree6 capacity (4096)", len(triples))
+	}
+	treeDepth := 5
 	if len(triples) > 1024 {
-		return "", 0, fmt.Errorf("vade lrat lift: %d triples exceeds QTree5 capacity (1024)", len(triples))
+		treeDepth = 6
 	}
 	dtPath, derr := exec.LookPath("drat-trim")
 	if derr != nil {
@@ -282,7 +298,7 @@ func liftUpperViaLRAT(
 	}
 
 	wlogCNF := filepath.Join(workDir, "core_wlog.cnf")
-	origMeta, err := buildWLOGSymbolicCNF(wlogCNF, len(pts), triples)
+	origMeta, err := buildWLOGSymbolicCNF(wlogCNF, len(pts), triples, treeDepth)
 	if err != nil {
 		return "", 0, err
 	}
@@ -499,15 +515,27 @@ func emitLRATInfiniteLean4(
 		return sb.String()
 	}
 
-	// Build QTree 5 (1024 slots) of Nat triples (a, b, k)!
-	tripleTerms := make([]string, 0, 1024)
+	// Build QTree 5 (1,024 slots) or QTree 6 (4,096 slots) of Nat triples (a, b, k)!
+	treeDepth := 5
+	treeCap := 1024
+	idxType := "Idx5"
+	getFn := "get5"
+	allGetFn := "all_get5"
+	if len(triples) > 1024 {
+		treeDepth = 6
+		treeCap = 4096
+		idxType = "Idx6"
+		getFn = "get6"
+		allGetFn = "all_get6"
+	}
+	tripleTerms := make([]string, 0, treeCap)
 	for _, tr := range triples {
 		tripleTerms = append(tripleTerms, fmt.Sprintf("(%d, %d, %d)", tr.i, tr.j, tr.k))
 	}
-	for len(tripleTerms) < 1024 {
+	for len(tripleTerms) < treeCap {
 		tripleTerms = append(tripleTerms, tripleTerms[0])
 	}
-	ttreeExpr := buildQTreeLean(5, tripleTerms, tripleTerms[0])
+	ttreeExpr := buildQTreeLean(treeDepth, tripleTerms, tripleTerms[0])
 
 	ptLines := make([]string, len(pts))
 	for i, p := range pts {
@@ -680,8 +708,50 @@ private theorem distinctAlways_sound (p1 p2 : Nat × Nat) (c : Nat) (hc : c ≥ 
 `, c0, c0, c0, c0, c0, c0, c0, c0, c0, c0, c0, c0)
 	}
 
-	fmt.Fprintf(&sb, `
-inductive Q4 where | q0 | q1 | q2 | q3 deriving DecidableEq
+	var qtreeDef string
+	if treeDepth == 6 {
+		qtreeDef = `inductive Q4 where | q0 | q1 | q2 | q3 deriving DecidableEq
+inductive Idx6 where | i6 (a b c d e f : Q4) deriving DecidableEq
+
+inductive QTree (α : Type) : Nat → Type where
+  | leaf (v : α) : QTree α 0
+  | node {d : Nat} (t0 t1 t2 t3 : QTree α d) : QTree α (d + 1)
+
+def QTree.get1 {α : Type} {d : Nat} (t : QTree α (d + 1)) (q : Q4) : QTree α d :=
+  match t, q with
+  | .node t0 _ _ _, .q0 => t0
+  | .node _ t1 _ _, .q1 => t1
+  | .node _ _ t2 _, .q2 => t2
+  | .node _ _ _ t3, .q3 => t3
+
+def QTree.get6 {α : Type} (t : QTree α 6) (i : Idx6) : α :=
+  match i with
+  | .i6 a b c d e f => match (((((t.get1 a).get1 b).get1 c).get1 d).get1 e).get1 f with | .leaf v => v
+
+def QTree.all {α : Type} : {d : Nat} → QTree α d → (α → Bool) → Bool
+  | 0, .leaf v, p => p v
+  | _ + 1, .node t0 t1 t2 t3, p => t0.all p && t1.all p && t2.all p && t3.all p
+
+private theorem QTree.all_get1 {α : Type} {d : Nat} (t : QTree α (d + 1)) (p : α → Bool) (q : Q4)
+    (h : t.all p = true) : (t.get1 q).all p = true := by
+  cases t
+  simp only [QTree.all, Bool.and_eq_true] at h
+  cases q <;> simp [QTree.get1, h]
+
+private theorem QTree.all_get6 {α : Type} (t : QTree α 6) (p : α → Bool) (i : Idx6)
+    (h : t.all p = true) : p (t.get6 i) = true := by
+  rcases i with ⟨a, b, c, d, e, f⟩
+  have h1 := QTree.all_get1 t p a h
+  have h2 := QTree.all_get1 _ p b h1
+  have h3 := QTree.all_get1 _ p c h2
+  have h4 := QTree.all_get1 _ p d h3
+  have h5 := QTree.all_get1 _ p e h4
+  have h6 := QTree.all_get1 _ p f h5
+  dsimp only [QTree.get6]
+  cases hleaf : (((((t.get1 a).get1 b).get1 c).get1 d).get1 e).get1 f with
+  | leaf v => rw [hleaf] at h6; exact h6`
+	} else {
+		qtreeDef = `inductive Q4 where | q0 | q1 | q2 | q3 deriving DecidableEq
 inductive Idx5 where | i5 (a b c d e : Q4) deriving DecidableEq
 
 inductive QTree (α : Type) : Nat → Type where
@@ -719,7 +789,11 @@ private theorem QTree.all_get5 {α : Type} (t : QTree α 5) (p : α → Bool) (i
   have h5 := QTree.all_get1 _ p e h4
   dsimp only [QTree.get5]
   cases hleaf : ((((t.get1 a).get1 b).get1 c).get1 d).get1 e with
-  | leaf v => rw [hleaf] at h5; exact h5
+  | leaf v => rw [hleaf] at h5; exact h5`
+	}
+
+	fmt.Fprintf(&sb, `
+%s
 
 def tripleValidQ (t : Nat × Nat × Nat) : Bool :=
   let (i, j, k) := t
@@ -729,18 +803,18 @@ def tripleValidQ (t : Nat × Nat × Nat) : Bool :=
   ptInBoundsSpec pi && ptInBoundsSpec pj && ptInBoundsSpec pk &&
   (%d * pi.1 + %d * pj.1 + %d == pk.1) && (%d * pi.2 + %d * pj.2 == pk.2)%s
 
-def tripleTree : QTree (Nat × Nat × Nat) 5 :=
+def tripleTree : QTree (Nat × Nat × Nat) %d :=
   %s
 
 theorem tripleTree_valid : tripleTree.all tripleValidQ = true := by decide
 
 private theorem tripleTree_no_mono (c : Nat) (hc : c ≥ %d) (col : Nat → Fin 3)
-    (hAvoid : NoMonoShift c (%s) col) (tid : Idx5) :
-    let (i, j, k) := tripleTree.get5 tid
+    (hAvoid : NoMonoShift c (%s) col) (tid : %s) :
+    let (i, j, k) := tripleTree.%s tid
     ¬ (col (evalPt (getPt i) c) = col (evalPt (getPt j) c) ∧
        col (evalPt (getPt j) c) = col (evalPt (getPt k) c)) := by
-  have hvalid := QTree.all_get5 tripleTree tripleValidQ tid tripleTree_valid
-  rcases ht : tripleTree.get5 tid with ⟨i, j, k⟩
+  have hvalid := QTree.%s tripleTree tripleValidQ tid tripleTree_valid
+  rcases ht : tripleTree.%s tid with ⟨i, j, k⟩
   rw [ht] at hvalid
   unfold tripleValidQ at hvalid
   simp only [Bool.and_eq_true, beq_iff_eq] at hvalid
@@ -761,7 +835,7 @@ private structure CoreEnv (P : Nat → Prop) : Prop where
   am01 : ∀ i, P (3*i+1) → P (3*i+2) → False
   am02 : ∀ i, P (3*i+1) → P (3*i+3) → False
   am12 : ∀ i, P (3*i+2) → P (3*i+3) → False
-  tr : ∀ tid : Idx5, let (a, b, k) := tripleTree.get5 tid;
+  tr : ∀ tid : %s, let (a, b, k) := tripleTree.%s tid;
     (P (3*a+1) → P (3*b+1) → P (3*k+1) → False) ∧
     (P (3*a+2) → P (3*b+2) → P (3*k+2) → False) ∧
     (P (3*a+3) → P (3*b+3) → P (3*k+3) → False)
@@ -852,13 +926,13 @@ theorem %s_upper (c : Nat) (hc : c ≥ %d) :
     have e1 : (3 * i + 2 - 1) / 3 = i := by omega
     have e2 : (3 * i + 3 - 1) / 3 = i := by omega
     rw [e1] at h1; rw [e2] at h2; omega
-  have hTr : ∀ tid : Idx5, let (a, b, k) := tripleTree.get5 tid;
+  have hTr : ∀ tid : %s, let (a, b, k) := tripleTree.%s tid;
       (P (3*a+1) → P (3*b+1) → P (3*k+1) → False) ∧
       (P (3*a+2) → P (3*b+2) → P (3*k+2) → False) ∧
       (P (3*a+3) → P (3*b+3) → P (3*k+3) → False) := by
     intro tid
     have hnm := tripleTree_no_mono c hc col' hAvoid' tid
-    rcases ht : tripleTree.get5 tid with ⟨a, b, k⟩
+    rcases ht : tripleTree.%s tid with ⟨a, b, k⟩
     rw [ht] at hnm
     refine ⟨?_, ?_, ?_⟩
     · intro ha hb hk; dsimp only [P] at ha hb hk
@@ -896,14 +970,18 @@ theorem %s_exact (c : Nat) (hc : c ≥ %d) :
 
 end %s
 `,
+		qtreeDef,
 		f.A, f.B, step, f.A, f.B, distinctCheckSpec,
-		ttreeExpr,
-		c0, upperExpr,
+		treeDepth, ttreeExpr,
+		c0, upperExpr, idxType, getFn,
+		allGetFn, getFn,
 		tripleUnpack,
 		distinctProofLines,
 		f.A, f.B, shiftTerm, f.A, f.B, step, extraSimp, distinctApply,
+		idxType, getFn,
 		lratDecls,
 		thmBase, c0, upperExpr, upperExpr, distinctIntro, distinctIntro,
+		idxType, getFn, getFn,
 		finalCID,
 		thmBase, c0, lowerExpr, upperExpr, thmBase, thmBase, ns,
 	)

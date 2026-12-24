@@ -18,13 +18,28 @@ import (
 
 // Program is the parsed AST of a `.ncore` source file.
 type Program struct {
-	Workspace  string          `json:"workspace,omitempty"`
-	Backend    string          `json:"backend,omitempty"`
-	Portfolio  []string        `json:"portfolio,omitempty"`
-	CrossCheck bool            `json:"cross_check,omitempty"`
-	Discovers  []DiscoverBlock `json:"discovers,omitempty"`
-	Evolves    []EvolveBlock   `json:"evolves,omitempty"`
-	Claims     []ClaimBlock    `json:"claims,omitempty"`
+	Workspace      string               `json:"workspace,omitempty"`
+	Backend        string               `json:"backend,omitempty"`
+	Portfolio      []string             `json:"portfolio,omitempty"`
+	CrossCheck     bool                 `json:"cross_check,omitempty"`
+	Discovers      []DiscoverBlock      `json:"discovers,omitempty"`
+	Combinatorials []CombinatorialBlock `json:"combinatorials,omitempty"`
+	Evolves        []EvolveBlock        `json:"evolves,omitempty"`
+	Claims         []ClaimBlock         `json:"claims,omitempty"`
+}
+
+// CombinatorialBlock defines a native Graph Ramsey R(r,s) or van der Waerden
+// W(k; colors) / W(k_1,...,k_r) threshold discovery block.
+type CombinatorialBlock struct {
+	Name             string `json:"name"`
+	Kind             string `json:"kind"` // "graph_ramsey" | "vdw"
+	R                int    `json:"r,omitempty"`
+	S                int    `json:"s,omitempty"`
+	Colors           int    `json:"colors,omitempty"`
+	K                int    `json:"k,omitempty"`
+	Ks               []int  `json:"ks,omitempty"`
+	MaxN             int    `json:"max_n,omitempty"`
+	LiteratureStatus string `json:"literature_status,omitempty"`
 }
 
 // DiscoverBlock defines a shifted linear Rado/Schur discovery family.
@@ -61,10 +76,11 @@ type EvolveBlock struct {
 	Population      []vade.FamilySpec `json:"population,omitempty"`
 }
 
-// ClaimBlock defines a direct exact algebra (`poly_eq`) or rational SOS (`sos`) claim.
+// ClaimBlock defines a direct exact algebra (`poly_eq`), rational SOS (`sos`),
+// or autonomous rational SOS synthesis (`sos_synth`) claim.
 type ClaimBlock struct {
 	Name       string             `json:"name"`
-	Kind       string             `json:"kind"` // "poly_eq" | "sos"
+	Kind       string             `json:"kind"` // "poly_eq" | "sos" | "sos_synth"
 	LHS        string             `json:"lhs,omitempty"`
 	RHS        string             `json:"rhs,omitempty"`
 	Poly       string             `json:"poly,omitempty"`
@@ -73,8 +89,9 @@ type ClaimBlock struct {
 	SOSTerms   []vade.SOSTermSpec `json:"sos_terms,omitempty"`
 }
 
-// ToCampaignSpec compiles all `discover` and `claim` blocks into an executable
-// vade.CampaignSpec (zero behavior lost compared to hand-written JSON).
+// ToCampaignSpec compiles all `discover`, `discover_ramsey`, `discover_vdw`,
+// and `claim` blocks into an executable vade.CampaignSpec (zero behavior lost
+// compared to hand-written JSON).
 func (p *Program) ToCampaignSpec(name string) vade.CampaignSpec {
 	if name == "" {
 		name = "ncore_campaign"
@@ -83,13 +100,15 @@ func (p *Program) ToCampaignSpec(name string) vade.CampaignSpec {
 	if backend == "" {
 		backend = "portfolio"
 	}
+	adaptive := backend == "adaptive"
 	portfolio := p.Portfolio
-	if len(portfolio) == 0 && backend == "portfolio" {
+	if len(portfolio) == 0 && (backend == "portfolio" || adaptive) {
 		portfolio = []string{"kissat", "cadical", "builtin"}
 	}
 	spec := vade.CampaignSpec{
 		Name:              name,
 		Backend:           backend,
+		AdaptiveTier:      adaptive,
 		PortfolioBackends: portfolio,
 		CrossCheck:        p.CrossCheck,
 		TimeoutSec:        30,
@@ -126,6 +145,19 @@ func (p *Program) ToCampaignSpec(name string) vade.CampaignSpec {
 		if d.LeanCheck {
 			spec.LeanCheck = true
 		}
+	}
+	for _, cb := range p.Combinatorials {
+		spec.CombinatorialTasks = append(spec.CombinatorialTasks, vade.CombinatorialTask{
+			Name:             cb.Name,
+			Kind:             cb.Kind,
+			R:                cb.R,
+			S:                cb.S,
+			Colors:           cb.Colors,
+			K:                cb.K,
+			Ks:               append([]int(nil), cb.Ks...),
+			MaxN:             cb.MaxN,
+			LiteratureStatus: cb.LiteratureStatus,
+		})
 	}
 	for _, c := range p.Claims {
 		task := vade.AlgebraTask{

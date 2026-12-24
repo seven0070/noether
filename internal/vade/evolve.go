@@ -383,7 +383,7 @@ func RunEvolution(ctx context.Context, spec EvolveSpec, outDir string, logOut io
 
 		p0 := time.Now()
 		exactN, satOut, unsatOut, bestLB, err := findExactThreshold(
-			ctx, fam, shift, hint, backendName, binPath, spec.PortfolioBackends, probeTimeout, spec.CrossCheck,
+			ctx, fam, shift, hint, backendName == "adaptive", DefaultTier0Budget, backendName, binPath, spec.PortfolioBackends, probeTimeout, spec.CrossCheck,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("vade evolve %s shift=%d: %w", best.ID, shift, err)

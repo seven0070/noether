@@ -68,7 +68,7 @@ func cmdCore(args []string) int {
 		"workspace": ws,
 	}
 
-	if len(prog.Discovers) > 0 || len(prog.Claims) > 0 {
+	if len(prog.Discovers) > 0 || len(prog.Combinatorials) > 0 || len(prog.Claims) > 0 {
 		sum, err := vade.RunCampaign(context.Background(), prog.ToCampaignSpec(name), ws, logOut)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "core campaign failed: %v\n", err)
@@ -76,6 +76,13 @@ func cmdCore(args []string) int {
 		}
 		result["campaign"] = sum
 		if *narrateFlag || *speakFlag {
+			for _, co := range sum.CombinatorialOutcomes {
+				ev := narrate.Render(persona, co.Kind, co.EpistemicStatus, co.Name, co.Detail, map[string]any{"exact_value": co.ExactValue, "solver": co.Solver})
+				fmt.Fprintf(logOut, "[SPEAK:%s] %s\n", ev.Persona, ev.Spoken)
+				if *speakFlag {
+					narrate.SpeakLocal(ev.Spoken)
+				}
+			}
 			for _, ao := range sum.AlgebraOutcomes {
 				ev := narrate.Render(persona, "algebra_cert", ao.EpistemicStatus, ao.Name, ao.Detail, map[string]any{"goal": ao.Goal})
 				fmt.Fprintf(logOut, "[SPEAK:%s] %s\n", ev.Persona, ev.Spoken)
@@ -93,6 +100,9 @@ func cmdCore(args []string) int {
 						narrate.SpeakLocal(ev.Spoken)
 					}
 				}
+			}
+			if sum.EscalationPacketPath != "" {
+				fmt.Fprintf(logOut, "[ESCALATION TIER 2] %s\n", sum.EscalationPacketPath)
 			}
 		}
 	}

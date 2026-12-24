@@ -1,0 +1,24 @@
+{
+  "formula": "W(3; 2)",
+  "kind": "vdw",
+  "model": [
+    false,
+    true,
+    false,
+    true,
+    true,
+    false,
+    true,
+    false,
+    false,
+    true,
+    false,
+    true,
+    true,
+    false,
+    true,
+    false
+  ],
+  "n": 8,
+  "name": "vdw_2_3"
+}

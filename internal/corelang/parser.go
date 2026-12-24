@@ -14,9 +14,11 @@ var (
 	reEq          = regexp.MustCompile(`^\s*(?:(\d+)\s*\*?\s*)?x\s*\+\s*(?:(\d+)\s*\*?\s*)?y(?:\s*\+\s*(?:(\d+)\s*\*?\s*)?[cs])?\s*=\s*(?:(\d+)\s*\*?\s*)?z\s*$`)
 	reRefute      = regexp.MustCompile(`^\s*(?:(\d+)\s*\*?\s*)?c(?:\s*([+-])\s*(\d+))?\s+for\s+c\s*>=\s*(\d+)\s*$`)
 	reSOSSquare   = regexp.MustCompile(`^\s*([^\s*]+)\s*\*\s*\((.+)\)\s*\^\s*2\s*$`)
-	reDiscoverHdr = regexp.MustCompile(`^discover\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{$`)
-	reEvolveHdr   = regexp.MustCompile(`^evolve\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{$`)
-	reClaimHdr    = regexp.MustCompile(`^claim\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(poly_eq|sos)\s*\{$`)
+	reDiscoverHdr       = regexp.MustCompile(`^discover\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{$`)
+	reDiscoverRamseyHdr = regexp.MustCompile(`^discover_ramsey\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{$`)
+	reDiscoverVDWHdr    = regexp.MustCompile(`^discover_vdw\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{$`)
+	reEvolveHdr         = regexp.MustCompile(`^evolve\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{$`)
+	reClaimHdr          = regexp.MustCompile(`^claim\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(poly_eq|sos|sos_synth)\s*\{$`)
 )
 
 // ParseFile reads and parses a `.ncore` source file.
@@ -73,6 +75,24 @@ func Parse(src string) (*Program, error) {
 		}
 
 		// Block headers.
+		if m := reDiscoverRamseyHdr.FindStringSubmatch(line); m != nil {
+			block, nextI, err := parseCombinatorialBlock(m[1], "graph_ramsey", lines, i+1)
+			if err != nil {
+				return nil, err
+			}
+			prog.Combinatorials = append(prog.Combinatorials, block)
+			i = nextI
+			continue
+		}
+		if m := reDiscoverVDWHdr.FindStringSubmatch(line); m != nil {
+			block, nextI, err := parseCombinatorialBlock(m[1], "vdw", lines, i+1)
+			if err != nil {
+				return nil, err
+			}
+			prog.Combinatorials = append(prog.Combinatorials, block)
+			i = nextI
+			continue
+		}
 		if m := reDiscoverHdr.FindStringSubmatch(line); m != nil {
 			block, nextI, err := parseDiscoverBlock(m[1], lines, i+1)
 			if err != nil {
@@ -200,6 +220,76 @@ func parseDiscoverBlock(name string, lines []string, start int) (DiscoverBlock, 
 	return blk, len(lines), fmt.Errorf("unclosed discover block %q", name)
 }
 
+func parseCombinatorialBlock(name, kind string, lines []string, start int) (CombinatorialBlock, int, error) {
+	blk := CombinatorialBlock{
+		Name: name,
+		Kind: kind,
+	}
+	for i := start; i < len(lines); i++ {
+		line := stripComment(lines[i])
+		if line == "" {
+			continue
+		}
+		if line == "}" {
+			if kind == "graph_ramsey" && (blk.R < 2 || blk.S < 2) {
+				return blk, i, fmt.Errorf("discover_ramsey %s requires 'r: >=2' and 's: >=2'", name)
+			}
+			if kind == "vdw" && len(blk.Ks) == 0 && (blk.Colors < 1 || blk.K < 2) {
+				return blk, i, fmt.Errorf("discover_vdw %s requires 'colors: >=1' and 'k: >=2' (or 'ks: [...]')", name)
+			}
+			return blk, i, nil
+		}
+		lineNo := i + 1
+		key, val, ok := splitKV(line)
+		if !ok {
+			return blk, i, fmt.Errorf("line %d: expected 'key: value' inside %s %s, got %q", lineNo, kind, name, line)
+		}
+		switch key {
+		case "r":
+			n, err := strconv.Atoi(val)
+			if err != nil || n < 2 {
+				return blk, i, fmt.Errorf("line %d: invalid r %q", lineNo, val)
+			}
+			blk.R = n
+		case "s":
+			n, err := strconv.Atoi(val)
+			if err != nil || n < 2 {
+				return blk, i, fmt.Errorf("line %d: invalid s %q", lineNo, val)
+			}
+			blk.S = n
+		case "colors":
+			n, err := strconv.Atoi(val)
+			if err != nil || n < 1 {
+				return blk, i, fmt.Errorf("line %d: invalid colors %q", lineNo, val)
+			}
+			blk.Colors = n
+		case "k":
+			n, err := strconv.Atoi(val)
+			if err != nil || n < 2 {
+				return blk, i, fmt.Errorf("line %d: invalid k %q", lineNo, val)
+			}
+			blk.K = n
+		case "ks":
+			list, err := parseIntList(val)
+			if err != nil || len(list) == 0 {
+				return blk, i, fmt.Errorf("line %d: invalid ks list %q", lineNo, val)
+			}
+			blk.Ks = list
+		case "max_n":
+			n, err := strconv.Atoi(val)
+			if err != nil || n < 1 {
+				return blk, i, fmt.Errorf("line %d: invalid max_n %q", lineNo, val)
+			}
+			blk.MaxN = n
+		case "literature":
+			blk.LiteratureStatus = strings.Trim(val, `"'`)
+		default:
+			return blk, i, fmt.Errorf("line %d: unknown %s key %q", lineNo, kind, key)
+		}
+	}
+	return blk, len(lines), fmt.Errorf("unclosed %s block %q", kind, name)
+}
+
 func parseEvolveBlock(name string, lines []string, start int) (EvolveBlock, int, error) {
 	blk := EvolveBlock{
 		Name:            name,
@@ -307,8 +397,8 @@ func parseClaimBlock(name, kind string, lines []string, start int) (ClaimBlock, 
 			if kind == "poly_eq" && (blk.LHS == "" || blk.RHS == "") {
 				return blk, i, fmt.Errorf("claim %s (poly_eq) requires 'lhs == rhs'", name)
 			}
-			if kind == "sos" && blk.Poly == "" {
-				return blk, i, fmt.Errorf("claim %s (sos) requires 'poly: ...'", name)
+			if (kind == "sos" || kind == "sos_synth") && blk.Poly == "" {
+				return blk, i, fmt.Errorf("claim %s (%s) requires 'poly: ...'", name, kind)
 			}
 			return blk, i, nil
 		}

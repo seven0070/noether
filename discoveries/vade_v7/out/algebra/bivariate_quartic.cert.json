@@ -1,0 +1,40 @@
+{
+  "schema": "cert/v1",
+  "lang": "noether",
+  "source_sha256": "87c9284790fa5016ad15394596ab504b0dabf50beb32b7fcfad25c870c2df1b0",
+  "generated_at": "2026-12-24T07:43:12Z",
+  "overall_status": "PROVED",
+  "obligations": [
+    {
+      "id": "bivariate_quartic",
+      "span": {
+        "file": "vade:bivariate_quartic",
+        "line": 1,
+        "col": 1,
+        "end_col": 0
+      },
+      "status": "PROVED",
+      "rule": "SOS",
+      "goal": "x^4 + y^4 - 2*x^2*y^2 + x^2 - 2*x*y + y^2 + 3 >= 3",
+      "evidence": {
+        "poly": "x^4 + y^4 - 2*x^2*y^2 + x^2 - 2*x*y + y^2 + 3",
+        "lower_bound": "3",
+        "terms": [
+          {
+            "coeff": "1",
+            "poly": "-x + y"
+          },
+          {
+            "coeff": "1",
+            "poly": "-x^2 + y^2"
+          }
+        ],
+        "vars": [
+          "x",
+          "y"
+        ]
+      }
+    }
+  ],
+  "kernel_digest_sha256": "bce9d5d8cc4550f30d0b677326e4096621ddb4e6a0b73574ad93148a597d9f20"
+}
