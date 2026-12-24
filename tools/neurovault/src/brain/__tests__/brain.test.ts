@@ -60,4 +60,17 @@ describe('NeuroVault 3D Brain Visualizer', () => {
     expect(path[0]).toBe(0);
     expect(path[path.length - 1]).toBe(4);
   });
+
+  it('maps attention color mode differently for calm high-attention vs high sensory load', async () => {
+    const { nodeHexColor } = await import('../Fallback2DRenderer');
+    const base = {
+      id: 'x', title: 't', content: 'c', speakerRole: 'human' as const, source: 'note',
+      lobeId: 0, structureId: 0, timestampUtc: '2026-12-24T00:00:00Z', tags: [],
+      parentIdx: -1, x: 0, y: 0, z: 0, birth: 0, lock: 0.2, era: 0.5,
+    };
+    const calm = nodeHexColor({ ...base, attentionScore: 2.5, sensoryLoad: 0.2 }, 'attention');
+    const loud = nodeHexColor({ ...base, attentionScore: 2.5, sensoryLoad: 0.9 }, 'attention');
+    expect(calm).not.toBe(loud);
+    expect(loud).toContain('hsl(12,');
+  });
 });

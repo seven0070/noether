@@ -104,7 +104,38 @@ async fn handle_graph(State(st): State<Arc<BridgeState>>) -> Result<Json<Value>,
         .store
         .list_edges()
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
-    Ok(Json(json!({ "entries": entries, "edges": edges })))
+    let (traces, active, profile) = st
+        .store
+        .with_conn(|c| {
+            let tr = crate::neuro_gate::load_all_traces(c)?;
+            let act = crate::attention::top_active(c, crate::attention::DEFAULT_SPACE, 256, crate::attention::now_ms())?;
+            let prof = crate::neuro_gate::load_profile(c)?;
+            Ok((tr, act, prof))
+        })
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
+
+    let mut attn_map = std::collections::BTreeMap::new();
+    for item in active {
+        if let Some(eid) = item.id.strip_prefix("entry:") {
+            attn_map.insert(eid.to_string(), item.score);
+        }
+    }
+    let enriched: Vec<Value> = entries
+        .into_iter()
+        .map(|e| {
+            let mut v = serde_json::to_value(&e).unwrap();
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("attention_score".into(), json!(attn_map.get(&e.id).copied().unwrap_or(0.0)));
+                if let Some(t) = traces.get(&e.id) {
+                    obj.insert("sensory_load".into(), json!(t.sensory_load));
+                    obj.insert("adhd_salience".into(), json!(t.adhd_salience));
+                    obj.insert("calm_mode_recommended".into(), json!(t.calm_mode_recommended));
+                }
+            }
+            v
+        })
+        .collect();
+    Ok(Json(json!({ "entries": enriched, "edges": edges, "profile": profile })))
 }
 
 async fn handle_entry(
@@ -114,6 +145,64 @@ async fn handle_entry(
     match st.store.get_entry(&id, true) {
         Ok(Some(ev)) => Ok(Json(serde_json::to_value(ev).unwrap())),
         Ok(None) => Err((StatusCode::NOT_FOUND, Json(json!({ "error": "entry not found" })))),
+        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e })))),
+    }
+}
+
+async fn handle_attention_now(State(st): State<Arc<BridgeState>>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let items = st
+        .store
+        .with_conn(|c| crate::attention::top_active(c, crate::attention::DEFAULT_SPACE, 12, crate::attention::now_ms()))
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
+    Ok(Json(json!({ "space": crate::attention::DEFAULT_SPACE, "items": items })))
+}
+
+#[derive(Debug, Deserialize)]
+struct AttentionEventsReq {
+    #[serde(default)]
+    space: Option<String>,
+    #[serde(default)]
+    half_life_sec: Option<f64>,
+    events: Vec<crate::attention::AttentionEvent>,
+}
+
+async fn handle_attention_events(
+    State(st): State<Arc<BridgeState>>,
+    Json(req): Json<AttentionEventsReq>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let space = req.space.unwrap_or_else(|| crate::attention::DEFAULT_SPACE.to_string());
+    let hl = req.half_life_sec.unwrap_or(crate::attention::DEFAULT_HALF_LIFE_SEC);
+    st.store
+        .with_conn(|c| crate::attention::record_events(c, &space, &req.events, hl))
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
+    Ok(Json(json!({ "ok": true, "recorded": req.events.len() })))
+}
+
+async fn handle_get_profile(State(st): State<Arc<BridgeState>>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let prof = st
+        .store
+        .get_profile()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
+    Ok(Json(serde_json::to_value(prof).unwrap()))
+}
+
+async fn handle_set_profile(
+    State(st): State<Arc<BridgeState>>,
+    Json(prof): Json<crate::neuro_gate::CognitiveProfile>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    st.store
+        .set_profile(&prof)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
+    Ok(Json(serde_json::to_value(prof).unwrap()))
+}
+
+async fn handle_get_trace(
+    State(st): State<Arc<BridgeState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    match st.store.get_cognitive_trace(&id) {
+        Ok(Some(t)) => Ok(Json(serde_json::to_value(t).unwrap())),
+        Ok(None) => Err((StatusCode::NOT_FOUND, Json(json!({ "error": "trace not found" })))),
         Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e })))),
     }
 }
@@ -210,6 +299,10 @@ pub fn build_router(state: Arc<BridgeState>) -> Router {
         .route("/api/capture", post(handle_capture))
         .route("/api/graph", get(handle_graph))
         .route("/api/entries/:id", get(handle_entry))
+        .route("/api/attention/now", get(handle_attention_now))
+        .route("/api/attention/events", post(handle_attention_events))
+        .route("/api/cognitive/profile", get(handle_get_profile).post(handle_set_profile))
+        .route("/api/cognitive/trace/:id", get(handle_get_trace))
         .route("/api/verify", post(handle_verify))
         .route("/api/translate", post(handle_translate))
         .route("/api/privacy/preview", post(handle_privacy_preview))

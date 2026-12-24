@@ -217,6 +217,100 @@ async function boot(): Promise<void> {
     }
   });
 
+  // AuDHD + HSP Gate & Caudal Focus panel wiring.
+  const gatePanel = document.getElementById('gate-panel')!;
+  const caudalList = document.getElementById('caudal-list')!;
+  const calmCheck = document.getElementById('w-calm') as HTMLInputElement;
+  const traceEl = document.getElementById('insp-trace')!;
+
+  const refreshCaudal = async () => {
+    caudalList.innerHTML = '';
+    let items: Array<{ id: string; score: number }> = [];
+    try {
+      const r = await fetch(`${BRIDGE_BASE}/api/attention/now`);
+      if (r.ok) {
+        const d = (await r.json()) as { items: Array<{ id: string; score: number }> };
+        items = d.items;
+      }
+    } catch {
+      // Offline preview scores from top demo nodes.
+      items = graph.nodes.slice(0, 6).map((n, i) => ({ id: n.title, score: 2.4 - i * 0.28 }));
+    }
+    for (const it of items.slice(0, 6)) {
+      const li = document.createElement('li');
+      const name = document.createElement('span');
+      name.textContent = it.id;
+      const sc = document.createElement('span');
+      sc.className = 'pill';
+      sc.textContent = it.score.toFixed(2);
+      li.appendChild(name);
+      li.appendChild(sc);
+      li.addEventListener('click', () => renderer.triggerThoughtHop());
+      caudalList.appendChild(li);
+    }
+  };
+
+  document.getElementById('gate-btn')!.addEventListener('click', () => {
+    gatePanel.classList.toggle('hidden');
+    if (!gatePanel.classList.contains('hidden')) void refreshCaudal();
+  });
+  document.getElementById('gate-close')!.addEventListener('click', () => gatePanel.classList.add('hidden'));
+  calmCheck.addEventListener('change', () => renderer.setCalmMode(calmCheck.checked));
+  document.getElementById('gate-save')!.addEventListener('click', async () => {
+    const profile = {
+      adhd_salience_weight: parseFloat((document.getElementById('w-adhd') as HTMLInputElement).value),
+      autism_precision_weight: parseFloat((document.getElementById('w-autism') as HTMLInputElement).value),
+      hsp_sensitivity_weight: parseFloat((document.getElementById('w-hsp') as HTMLInputElement).value),
+      max_chunks: parseInt((document.getElementById('w-chunks') as HTMLInputElement).value, 10) || 4,
+      sensory_load_cap: 0.7,
+      calm_mode: calmCheck.checked,
+      base_half_life_sec: 3600,
+    };
+    renderer.setCalmMode(profile.calm_mode);
+    try {
+      await fetch(`${BRIDGE_BASE}/api/cognitive/profile`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(profile),
+      });
+      statusEl.textContent = `Saved AuDHD + HSP profile (Calm Mode: ${profile.calm_mode ? 'ON' : 'OFF'}, max chunks: ${profile.max_chunks})`;
+    } catch {
+      statusEl.textContent = `Applied AuDHD + HSP profile locally (Calm Mode: ${profile.calm_mode ? 'ON' : 'OFF'})`;
+    }
+  });
+
+  // Update trace card whenever a node is clicked.
+  canvas.addEventListener('click', async () => {
+    if (!selectedNode) return;
+    try {
+      const r = await fetch(`${BRIDGE_BASE}/api/cognitive/trace/${encodeURIComponent(selectedNode.id)}`);
+      if (r.ok) {
+        const t = (await r.json()) as {
+          adhd_salience: number;
+          working_memory_chunks: string[];
+          context_switch: boolean;
+          ambiguity_flags: string[];
+          sensory_load: number;
+          calm_mode_recommended: boolean;
+          caudal_intensity: number;
+        };
+        traceEl.textContent =
+          `AuDHD + HSP Gate Trace — ADHD salience: ${t.adhd_salience.toFixed(2)} | ` +
+          `Caudal intensity: ${t.caudal_intensity.toFixed(2)} | ` +
+          `HSP sensory load: ${t.sensory_load.toFixed(2)}${t.calm_mode_recommended ? ' (Calm Mode recommended)' : ''} | ` +
+          `Context switch: ${t.context_switch ? 'YES' : 'no'} | ` +
+          `Ambiguity flags: ${t.ambiguity_flags.length ? t.ambiguity_flags.join(', ') : 'none'}`;
+        return;
+      }
+    } catch {
+      // Offline preview trace summary.
+    }
+    traceEl.textContent =
+      `AuDHD + HSP Gate (local preview) — ADHD chunks: ${selectedNode.tags.length} | ` +
+      `Lobe: ${LOBE_NAMES[selectedNode.lobeId]} | Speaker: ${selectedNode.speakerRole} | ` +
+      `Calm Mode: ${calmCheck.checked ? 'ON' : 'OFF'}`;
+  });
+
   const creditsModal = document.getElementById('credits-modal')!;
   document.getElementById('credits-btn')!.addEventListener('click', () => creditsModal.classList.remove('hidden'));
   document.getElementById('credits-close')!.addEventListener('click', () => creditsModal.classList.add('hidden'));

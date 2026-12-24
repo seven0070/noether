@@ -17,6 +17,9 @@ export interface MemoryNode {
   birth: number;
   lock: number;
   era: number;
+  attentionScore?: number;
+  sensoryLoad?: number;
+  adhdSalience?: number;
 }
 
 export interface GraphEdge {
