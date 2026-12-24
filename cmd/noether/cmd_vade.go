@@ -22,6 +22,8 @@ func cmdVADE(args []string) int {
 	switch sub {
 	case "run":
 		return cmdVADERun(rest)
+	case "evolve":
+		return cmdVADEEvolve(rest)
 	case "lift":
 		return cmdVADELift(rest)
 	case "audit":
@@ -43,9 +45,10 @@ func cmdVADE(args []string) int {
 }
 
 func vadeUsage() {
-	fmt.Fprintln(os.Stderr, "usage: noether vade <run|lift|audit|status|sink|flashback> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|audit|status|sink|flashback> [flags]")
 	fmt.Fprintln(os.Stderr, "subcommands:")
 	fmt.Fprintln(os.Stderr, "  run       --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
+	fmt.Fprintln(os.Stderr, "  evolve    --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  lift      --name=<id> --a=1 --b=1 --colors=3 [--distinct=true|false] --slope=M --intercept=B --min-shift=C0 --out=<dir> [--backend=auto] [--use-lrat] [--lean-check] [--json]")
 	fmt.Fprintln(os.Stderr, "  audit     --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  status    --ledger=<path/ledger.jsonl> [--json]")
@@ -405,4 +408,69 @@ func cmdVADEFlashback(args []string) int {
 		fmt.Fprintf(os.Stderr, "unknown flashback action %q (want save|list|restore)\n", action)
 		return 2
 	}
+}
+
+func cmdVADEEvolve(args []string) int {
+	fs := flag.NewFlagSet("vade evolve", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	specPath := fs.String("spec", "", "path to Proof-Life EvolveSpec JSON file")
+	outDir := fs.String("out", "", "output directory for ledger, memory, genomes, and verified Lean/DRAT proofs")
+	narrateFlag := fs.Bool("narrate", false, "emit one-way spoken narration lines for discoveries")
+	speakFlag := fs.Bool("speak", false, "speak narration aloud via local OS TTS if available")
+	personaRaw := fs.String("persona", "simple", "narration persona (simple|referee|researcher)")
+	asJSON := fs.Bool("json", false, "output structured JSON summary")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *specPath == "" || *outDir == "" {
+		fmt.Fprintln(os.Stderr, "error: --spec and --out are required")
+		vadeUsage()
+		return 2
+	}
+	persona, perr := narrate.ParsePersona(*personaRaw)
+	if perr != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", perr)
+		return 2
+	}
+	data, err := os.ReadFile(*specPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error reading evolve spec %q: %v\n", *specPath, err)
+		return 1
+	}
+	var spec vade.EvolveSpec
+	if err := json.Unmarshal(data, &spec); err != nil {
+		fmt.Fprintf(os.Stderr, "error parsing evolve spec %q: %v\n", *specPath, err)
+		return 1
+	}
+	logOut := os.Stdout
+	if *asJSON {
+		logOut = os.Stderr
+	}
+	sum, err := vade.RunEvolution(context.Background(), spec, *outDir, logOut)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "vade evolve failed: %v\n", err)
+		return 1
+	}
+	if *narrateFlag || *speakFlag {
+		for _, th := range sum.InfiniteTheorems {
+			if th.LeanVerified {
+				ev := narrate.Render(persona, "infinite_theorem", "PROVED", th.Formula, "", map[string]any{
+					"formula": th.Formula, "min_shift": th.MinShift, "engine": th.ProofEngine, "literature_status": "candidate-novel-unconfirmed",
+				})
+				fmt.Fprintf(logOut, "[SPEAK:%s] %s\n", ev.Persona, ev.Spoken)
+				if *speakFlag {
+					narrate.SpeakLocal(ev.Spoken)
+				}
+			}
+		}
+	}
+	if *asJSON {
+		b, _ := json.MarshalIndent(sum, "", "  ")
+		fmt.Println(string(b))
+	} else {
+		fmt.Printf("EVOLVE DONE: campaign=%s ticks=%d organisms=%d (proved=%d extinct=%d) infinite_theorems=%d energy_spent=%dms reserve=%dms (%dms)\n",
+			sum.CampaignName, sum.Ticks, sum.TotalOrganisms, sum.ProvedOrganisms, sum.ExtinctOrganisms,
+			len(sum.InfiniteTheorems), sum.TotalSpentMs, sum.ReserveEnergyMs, sum.ElapsedMs)
+	}
+	return 0
 }

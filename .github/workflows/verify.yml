@@ -73,6 +73,9 @@ jobs:
           for f in discoveries/vade_v3/out/algebra/*.cert.json; do
             ./bin/noether-verify --cert "$f"
           done
+      - name: Audit Noether v5 Proof-Life evolutionary discovery ledger and new Lean 4 infinite theorem
+        run: |
+          ./bin/noether vade audit --ledger=discoveries/vade_v5/out/ledger.jsonl --check-drat=true --cross-check=true --check-lean=true
       - name: Test zero-dependency safe-Rust sandbox VM (noether-climb)
         working-directory: tools/noether-climb
         run: cargo test

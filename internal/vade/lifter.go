@@ -468,10 +468,22 @@ func extractMinimalSymbolicCore(ctx context.Context, spec LiftSpec, binPath, bac
 	}
 
 	// Fast greedy point minimization using proof-free UNSAT probes (final core is TCB+drat-trim verified below).
+	// Strictly bounded by greedyDeadline so large grids never blow past LiftSpec.TimeoutSec!
+	greedyBudget := timeout / 2
+	if greedyBudget < 10*time.Second {
+		greedyBudget = 10 * time.Second
+	}
+	greedyDeadline := time.Now().Add(greedyBudget)
 	tryCNF := filepath.Join(workDir, "sym_try.cnf")
 	for pass := 0; pass < 2; pass++ {
+		if time.Now().After(greedyDeadline) || ctx.Err() != nil {
+			break
+		}
 		removedAny := false
 		for i := len(active) - 1; i >= 0; i-- {
+			if time.Now().After(greedyDeadline) || ctx.Err() != nil {
+				break
+			}
 			cand := make([]affPt, 0, len(active)-1)
 			cand = append(cand, active[:i]...)
 			cand = append(cand, active[i+1:]...)
@@ -479,7 +491,7 @@ func extractMinimalSymbolicCore(ctx context.Context, spec LiftSpec, binPath, bac
 			if err := writeSymbolicCNF(tryCNF, len(cand), spec.Family.Colors, cTriples, false, 0, 1); err != nil {
 				continue
 			}
-			if isUnsatFast(ctx, binPath, backendName, tryCNF, 3*time.Second) {
+			if isUnsatFast(ctx, binPath, backendName, tryCNF, 2*time.Second) {
 				active = cand
 				removedAny = true
 			}
