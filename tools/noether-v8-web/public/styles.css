@@ -569,6 +569,75 @@ body.calm-mode .isolate-grid {
   gap: 6px;
 }
 
+.scanner-row {
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.text-input {
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 6px 10px;
+  font-family: var(--mono);
+  font-size: 12px;
+  width: 145px;
+}
+
+.divider {
+  width: 1px;
+  height: 22px;
+  background: var(--border);
+  margin: 0 2px;
+}
+
+.iso-card.is-unused {
+  border-style: dashed;
+  border-color: rgba(142, 160, 181, 0.5);
+}
+
+.iso-card.is-pinned {
+  border-color: rgba(56, 189, 248, 0.55);
+}
+
+.iso-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.tag-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-family: var(--mono);
+  font-size: 10px;
+}
+
+.tag {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--muted);
+  border: 1px solid var(--border);
+}
+
+.tag-unused {
+  color: var(--warn);
+  border-color: rgba(245, 158, 11, 0.38);
+}
+
+.tag-leased {
+  color: var(--accent);
+  border-color: rgba(56, 189, 248, 0.38);
+}
+
+.tag-pinned {
+  color: var(--ok);
+  border-color: rgba(34, 197, 94, 0.38);
+}
+
 /* Audit Log */
 .log-wrap {
   max-height: 290px;

@@ -88,6 +88,38 @@
           </button>
         </div>
 
+        <div class="control-row scanner-row">
+          <label class="field-inline" for="idleThresholdSelect">
+            <span>Idle &ge;</span>
+            <select id="idleThresholdSelect">
+              <option value="0">0s (all idle)</option>
+              <option value="5000" selected>5s</option>
+              <option value="30000">30s</option>
+              <option value="60000">60s</option>
+            </select>
+          </label>
+          <button type="button" class="btn" id="scanUnusedBtn">Scan Unused</button>
+          <button type="button" class="btn btn-warn" id="reclaimUnusedBtn" title="Checkpoints and terminates unused/orphaned isolates, keeping 1 warm">
+            Reclaim Unused (keep 1)
+          </button>
+          <button type="button" class="btn btn-ghost" id="autoScanBtn" aria-pressed="false">
+            Auto-Scan: Off
+          </button>
+          <span class="divider" aria-hidden="true"></span>
+          <input
+            type="text"
+            id="ownerNameInput"
+            class="text-input"
+            placeholder="session-alpha"
+            value="session-alpha"
+            aria-label="Sandbox owner name"
+          />
+          <button type="button" class="btn btn-accent" id="acquireSandboxBtn">
+            Acquire (Reuse Unused)
+          </button>
+          <span class="badge badge-muted mono" id="scannerSummaryBadge">unused: 0 · reused: 0 · reclaimed: 0</span>
+        </div>
+
         <div class="metrics">
           <div class="metric">
             <span class="metric-label">Tasks</span>
@@ -100,6 +132,14 @@
           <div class="metric">
             <span class="metric-label">Quarantined</span>
             <span class="metric-value mono warn-text" id="metricQuarantined">0</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Unused / Pool</span>
+            <span class="metric-value mono" id="metricUnused">0 / 0</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Reused / Reclaimed</span>
+            <span class="metric-value mono" id="metricPoolTotals">0 / 0</span>
           </div>
           <div class="metric">
             <span class="metric-label">Last Swarm</span>

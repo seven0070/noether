@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import { createServer } from "../server.mjs";
 import { WebV8IsolateEngine } from "../public/engine.mjs";
+import { CloudflareSandboxAdapter } from "../cloudflare_sandbox_adapter.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = path.resolve(__dirname, "..");
@@ -187,9 +188,162 @@ test("WebV8IsolateEngine runs real Wasm in 6 V8 isolates with fair work-stealing
   }
 });
 
+test("unused-isolate scanner classifies, reuses, guards booting isolates, and checkpoints before reclaim", async () => {
+  const wasmBytes = fs.readFileSync(path.join(WASM_DIR, "noether.wasm"));
+  const wasmExecSource = fs.readFileSync(path.join(WASM_DIR, "wasm_exec.js"), "utf8");
+  const workerSource = fs.readFileSync(WORKER_SRC_PATH, "utf8");
+  const wasmModule = await WebAssembly.compile(wasmBytes);
+
+  const engine = new WebV8IsolateEngine({
+    wasmModule,
+    wasmExecSource,
+    workerFactory: makeNodeWorkerAdapter(workerSource),
+    idleAfterMs: 5000,
+    bootGraceMs: 15_000,
+  });
+
+  try {
+    await engine.spawn(4);
+
+    // Initially all 4 isolates have never run a task -> unused_never_run.
+    const initialScan = engine.scanUnusedIsolates();
+    assert.equal(initialScan.total, 4);
+    assert.equal(initialScan.unusedNeverRunIds.length, 4);
+    assert.equal(initialScan.reusableIds.length, 4);
+    assert.equal(initialScan.orphanedIds.length, 0);
+
+    // acquireSandbox must REUSE an unused isolate instead of spawning a 5th one.
+    const leaseA = await engine.acquireSandbox("session-alpha");
+    assert.equal(leaseA.reused, true);
+    assert.equal(leaseA.reuseCount, 1);
+    assert.equal(engine.getActiveIsolates().length, 4);
+
+    // Acquiring the same owner again reuses the exact same isolate.
+    const leaseA2 = await engine.acquireSandbox("session-alpha");
+    assert.equal(leaseA2.reused, true);
+    assert.equal(leaseA2.isolateId, leaseA.isolateId);
+    assert.equal(leaseA2.reuseCount, 2);
+
+    // Pin v8-1 (keepAlive) so scanner treats it as active.
+    assert.equal(engine.setPinned("v8-1", true), true);
+
+    // Simulate a booting isolate inside grace window (must NOT be flagged orphaned)
+    // and one errored isolate (must be flagged orphaned).
+    const r2 = engine.isolates.get("v8-2");
+    r2.state = "booting";
+    r2.createdAt = Date.now() - 1000;
+    const r3 = engine.isolates.get("v8-3");
+    r3.state = "error";
+    r3.error = "simulated crash";
+
+    const midScan = engine.scanUnusedIsolates();
+    assert.ok(midScan.activeIds.includes(leaseA.isolateId), "leased isolate should be active");
+    assert.ok(midScan.activeIds.includes("v8-1"), "pinned isolate should be active");
+    assert.ok(midScan.activeIds.includes("v8-2"), "booting isolate within grace window must not be torn down");
+    assert.deepEqual(midScan.orphanedIds, ["v8-3"]);
+
+    // Restore v8-2 to idle (having run 1 task, idle 10s ago) and release alpha.
+    r2.state = "ready";
+    r2.tasksRun = 1;
+    r2.lastActiveAt = Date.now() - 10_000;
+    assert.equal(engine.releaseSandbox(leaseA.isolateId), true);
+    const alphaRec = engine.isolates.get(leaseA.isolateId);
+    alphaRec.tasksRun = 1;
+    alphaRec.lastActiveAt = Date.now() - 10_000;
+
+    // Reclaim unused + orphaned, keeping 1 warm isolate and checkpointing before kill.
+    const reclaim = engine.reclaimUnusedIsolates({ idleAfterMs: 5000, maxKeepWarm: 1 });
+    assert.equal(reclaim.keptWarmIds.length, 1);
+    assert.ok(reclaim.reclaimedIds.includes("v8-3"), "orphaned isolate must be reclaimed");
+    assert.equal(reclaim.reclaimedIds.length, 2, "expected orphaned + 1 idle isolate reclaimed");
+    assert.equal(reclaim.checkpoints.length, 2);
+    assert.equal(engine.isolates.get("v8-1").state, "ready", "pinned isolate must survive reclaim");
+
+    const chain = await engine.verifyAuditChain();
+    assert.equal(chain.valid, true);
+  } finally {
+    engine.terminateAll();
+  }
+});
+
+test("CloudflareSandboxAdapter matches v1.0 Durable Object + Files + enableInternet:false contract", async () => {
+  const destroyed = [];
+  const stubs = new Map();
+  const ns = {
+    getByName(name) {
+      const stub = {
+        name,
+        async destroy() {
+          destroyed.push(name);
+        },
+      };
+      stubs.set(name, stub);
+      return stub;
+    },
+  };
+
+  let written = null;
+  let startedOpts = null;
+  let execArgs = null;
+  class MockFiles {
+    constructor(container) {
+      this.container = container;
+    }
+    async writeFile(p, content) {
+      written = { path: p, content };
+    }
+  }
+  const container = {
+    running: false,
+    images: { sandbox: "cloudflare/sandbox:test" },
+    start(opts) {
+      startedOpts = opts;
+      this.running = true;
+    },
+    async exec(cmd, opts) {
+      execArgs = { cmd, opts };
+      return {
+        async output() {
+          return { exitCode: 0, stdout: new TextEncoder().encode("ok\n") };
+        },
+      };
+    },
+  };
+
+  const adapter = new CloudflareSandboxAdapter({
+    sandboxNamespace: ns,
+    FilesClass: MockFiles,
+    idleAfterMs: 5000,
+    enableInternet: false,
+  });
+
+  const run = await adapter.runInContainer({ container, script: "echo ok\n" });
+  assert.equal(run.exitCode, 0);
+  assert.equal(run.stdout, "ok\n");
+  assert.equal(startedOpts.enableInternet, false);
+  assert.equal(written.path, "/workspace/task.sh");
+  assert.deepEqual(execArgs.cmd, ["sh", "task.sh"]);
+
+  const a1 = adapter.acquire("user-1", { now: 1000 });
+  assert.equal(a1.reused, false);
+  adapter.release("user-1", { now: 2000 });
+
+  // Second owner reuses the released unused sandbox instead of creating a new DO stub.
+  const a2 = adapter.acquire("user-2", { now: 3000 });
+  assert.equal(a2.reused, true);
+  assert.equal(stubs.size, 1);
+
+  adapter.release("user-1", { now: 4000 });
+  const rec = await adapter.reclaimUnused({ now: 10_000, idleAfterMs: 5000, maxKeepWarm: 0 });
+  assert.equal(rec.reclaimed.length, 1);
+  assert.equal(destroyed.length, 1);
+  assert.equal(adapter.checkpoints.length, 1);
+});
+
 test("all web V8 isolate JS modules pass node --check", () => {
   const files = [
     path.join(WEB_ROOT, "server.mjs"),
+    path.join(WEB_ROOT, "cloudflare_sandbox_adapter.mjs"),
     path.join(WEB_ROOT, "public", "engine.mjs"),
     path.join(WEB_ROOT, "public", "isolate_worker.mjs"),
     path.join(WEB_ROOT, "public", "app.mjs"),

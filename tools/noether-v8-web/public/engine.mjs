@@ -32,14 +32,22 @@ export class WebV8IsolateEngine {
     this.wasmModule = options.wasmModule || null;
     this.wasmExecSource = options.wasmExecSource || null;
     this.pingTimeoutMs = options.pingTimeoutMs || 5000;
+    this.defaultIdleAfterMs = options.idleAfterMs ?? 30_000;
+    this.bootGraceMs = options.bootGraceMs ?? 15_000;
 
     this.onStateChange = options.onStateChange || (() => {});
     this.onTaskResult = options.onTaskResult || (() => {});
     this.onLog = options.onLog || (() => {});
+    this.onScan = options.onScan || (() => {});
 
     this.isolates = new Map();
+    this.checkpoints = [];
     this.nextSeq = 0;
     this.pingSeq = 0;
+    this.reusedTotal = 0;
+    this.reclaimedTotal = 0;
+    this.lastScan = null;
+    this._scannerTimer = null;
     this.pendingPings = new Map();
     this.pendingSingle = new Map();
     this.auditLog = [];
@@ -77,19 +85,81 @@ export class WebV8IsolateEngine {
     );
   }
 
+  _classifyIsolate(rec, now = Date.now(), idleAfterMs = this.defaultIdleAfterMs, includeNeverUsed = true, includeOrphans = true) {
+    const idleMs = Math.max(0, now - (rec.lastActiveAt || rec.createdAt || now));
+    if (rec.state === "terminated") {
+      return { classification: "terminated", unused: false, idleMs, reason: "already terminated" };
+    }
+    if (rec.state === "error") {
+      return {
+        classification: "orphaned",
+        unused: includeOrphans,
+        idleMs,
+        reason: rec.error ? `error: ${rec.error}` : "errored isolate",
+      };
+    }
+    // Never tear down a booting isolate inside its boot grace window
+    // (lesson from cloudflare/sandbox-sdk#928).
+    if (rec.state === "booting") {
+      const bootAgeMs = Math.max(0, now - (rec.createdAt || now));
+      if (bootAgeMs < this.bootGraceMs) {
+        return { classification: "active", unused: false, idleMs, reason: "booting within grace window" };
+      }
+      return {
+        classification: "orphaned",
+        unused: includeOrphans,
+        idleMs: bootAgeMs,
+        reason: `stuck booting > ${this.bootGraceMs}ms`,
+      };
+    }
+    if (rec.busy || rec.state === "working") {
+      return { classification: "active", unused: false, idleMs, reason: "executing task" };
+    }
+    if (rec.pinned) {
+      return { classification: "active", unused: false, idleMs, reason: "pinned (keepAlive)" };
+    }
+    if (rec.ownerId) {
+      return { classification: "active", unused: false, idleMs, reason: `leased to ${rec.ownerId}` };
+    }
+    if (includeNeverUsed && rec.tasksRun === 0) {
+      return { classification: "unused_never_run", unused: true, idleMs, reason: "never ran a task" };
+    }
+    if (idleMs >= idleAfterMs) {
+      return {
+        classification: "unused_idle",
+        unused: true,
+        idleMs,
+        reason: `idle ${idleMs}ms >= ${idleAfterMs}ms`,
+      };
+    }
+    return { classification: "active", unused: false, idleMs, reason: `recently active (${idleMs}ms ago)` };
+  }
+
   snapshot() {
-    return Array.from(this.isolates.values()).map((rec) => ({
-      isolateId: rec.isolateId,
-      state: rec.state,
-      bootMs: rec.bootMs,
-      tasksRun: rec.tasksRun,
-      verifiedCount: rec.verifiedCount,
-      quarantinedCount: rec.quarantinedCount,
-      lastLatencyMs: rec.lastLatencyMs,
-      monitorId: rec.monitorId,
-      lastHeartbeat: rec.lastHeartbeat,
-      error: rec.error,
-    }));
+    const now = Date.now();
+    return Array.from(this.isolates.values()).map((rec) => {
+      const info = this._classifyIsolate(rec, now, this.defaultIdleAfterMs, true, true);
+      return {
+        isolateId: rec.isolateId,
+        state: rec.state,
+        bootMs: rec.bootMs,
+        tasksRun: rec.tasksRun,
+        verifiedCount: rec.verifiedCount,
+        quarantinedCount: rec.quarantinedCount,
+        lastLatencyMs: rec.lastLatencyMs,
+        monitorId: rec.monitorId,
+        lastHeartbeat: rec.lastHeartbeat,
+        error: rec.error,
+        ownerId: rec.ownerId || null,
+        leased: Boolean(rec.ownerId),
+        pinned: Boolean(rec.pinned),
+        reuseCount: rec.reuseCount || 0,
+        idleMs: info.idleMs,
+        unused: info.unused,
+        classification: info.classification,
+        classificationReason: info.reason,
+      };
+    });
   }
 
   _emitState() {
@@ -189,6 +259,7 @@ export class WebV8IsolateEngine {
       rejectBoot = reject;
     });
 
+    const now = Date.now();
     const rec = {
       isolateId,
       index: idx,
@@ -202,6 +273,12 @@ export class WebV8IsolateEngine {
       monitorId: `monitor-${idx}`,
       lastHeartbeat: null,
       error: null,
+      createdAt: now,
+      lastActiveAt: now,
+      ownerId: null,
+      leasedAt: null,
+      pinned: false,
+      reuseCount: 0,
       busy: false,
       ready: false,
       bootSettled: false,
@@ -221,6 +298,7 @@ export class WebV8IsolateEngine {
           rec.bootSettled = true;
           rec.bootMs = Number(msg.bootMs || 0);
           rec.state = "ready";
+          rec.lastActiveAt = Date.now();
           rec._resolveBoot(rec);
         } else if (rec.state !== "terminated") {
           rec.state = "ready";
@@ -234,6 +312,7 @@ export class WebV8IsolateEngine {
 
       if (msg.type === "task_result") {
         rec.busy = false;
+        rec.lastActiveAt = Date.now();
         rec.tasksRun = Number(msg.tasksRun ?? rec.tasksRun + 1);
         rec.verifiedCount = Number(msg.verifiedCount ?? rec.verifiedCount);
         rec.quarantinedCount = Number(msg.quarantinedCount ?? rec.quarantinedCount);
@@ -327,6 +406,8 @@ export class WebV8IsolateEngine {
       // Ignore already-terminated workers.
     }
     rec.state = "terminated";
+    rec.ownerId = null;
+    rec.leasedAt = null;
     rec.ready = false;
     rec.busy = false;
     this._emitState();
@@ -340,6 +421,7 @@ export class WebV8IsolateEngine {
   }
 
   terminateAll() {
+    this.stopIdleScanner();
     for (const id of Array.from(this.isolates.keys())) {
       const rec = this.isolates.get(id);
       if (rec && rec.state !== "terminated") {
@@ -349,6 +431,8 @@ export class WebV8IsolateEngine {
           // Ignore already-terminated workers.
         }
         rec.state = "terminated";
+        rec.ownerId = null;
+        rec.leasedAt = null;
         rec.ready = false;
         rec.busy = false;
       }
@@ -542,5 +626,303 @@ export class WebV8IsolateEngine {
       elapsedMs: Date.now() - t0,
       results,
     };
+  }
+
+  scanUnusedIsolates({
+    now = Date.now(),
+    idleAfterMs = this.defaultIdleAfterMs,
+    includeNeverUsed = true,
+    includeOrphans = true,
+    log = true,
+  } = {}) {
+    const activeIds = [];
+    const unusedNeverRunIds = [];
+    const unusedIdleIds = [];
+    const orphanedIds = [];
+    const pinnedIds = [];
+    const entries = [];
+
+    for (const rec of this.isolates.values()) {
+      const info = this._classifyIsolate(rec, now, idleAfterMs, includeNeverUsed, includeOrphans);
+      if (rec.pinned && rec.state !== "terminated") pinnedIds.push(rec.isolateId);
+      if (info.classification === "active") activeIds.push(rec.isolateId);
+      else if (info.classification === "unused_never_run") unusedNeverRunIds.push(rec.isolateId);
+      else if (info.classification === "unused_idle") unusedIdleIds.push(rec.isolateId);
+      else if (info.classification === "orphaned") orphanedIds.push(rec.isolateId);
+
+      if (rec.state !== "terminated") {
+        entries.push({
+          isolateId: rec.isolateId,
+          state: rec.state,
+          classification: info.classification,
+          unused: info.unused,
+          idleMs: info.idleMs,
+          tasksRun: rec.tasksRun,
+          ownerId: rec.ownerId || null,
+          pinned: Boolean(rec.pinned),
+          reuseCount: rec.reuseCount || 0,
+          reason: info.reason,
+        });
+      }
+    }
+
+    // Reusable pool: prefer never-run isolates first, then longest-idle isolates.
+    const idleSorted = unusedIdleIds.slice().sort((a, b) => {
+      const ra = this.isolates.get(a);
+      const rb = this.isolates.get(b);
+      return (ra?.lastActiveAt || 0) - (rb?.lastActiveAt || 0);
+    });
+    const reusableIds = [...unusedNeverRunIds, ...idleSorted];
+    const reclaimableIds = [
+      ...(includeOrphans ? orphanedIds : []),
+      ...reusableIds,
+    ];
+
+    const report = {
+      scannedAt: new Date(now).toISOString(),
+      idleAfterMs,
+      total: entries.length,
+      activeIds,
+      pinnedIds,
+      unusedNeverRunIds,
+      unusedIdleIds,
+      orphanedIds,
+      reusableIds,
+      reclaimableIds,
+      reusedTotal: this.reusedTotal,
+      reclaimedTotal: this.reclaimedTotal,
+      entries,
+    };
+
+    this.lastScan = report;
+    this.onScan(report);
+    if (log) {
+      this._appendLog({
+        type: "SCAN",
+        ok: true,
+        summary: `Scanned ${entries.length} isolates: ${reusableIds.length} unused, ${orphanedIds.length} orphaned, ${activeIds.length} active`,
+      });
+    }
+    return report;
+  }
+
+  setPinned(isolateId, pinned) {
+    const rec = this.isolates.get(isolateId);
+    if (!rec || rec.state === "terminated") return false;
+    rec.pinned = Boolean(pinned);
+    this._emitState();
+    this._appendLog({
+      type: rec.pinned ? "PIN" : "UNPIN",
+      isolateId,
+      ok: true,
+      summary: rec.pinned ? `Pinned ${isolateId} (keepAlive)` : `Unpinned ${isolateId}`,
+    });
+    return true;
+  }
+
+  releaseSandbox(isolateId) {
+    const rec = this.isolates.get(isolateId);
+    if (!rec || rec.state === "terminated") return false;
+    const prevOwner = rec.ownerId;
+    rec.ownerId = null;
+    rec.leasedAt = null;
+    rec.lastActiveAt = Date.now();
+    this._emitState();
+    this._appendLog({
+      type: "RELEASE",
+      isolateId,
+      ok: true,
+      summary: prevOwner ? `Released ${isolateId} from ${prevOwner}` : `Released ${isolateId} to unused pool`,
+    });
+    return true;
+  }
+
+  // Acquire a named V8 isolate sandbox (modeled on cloudflare/sandbox-sdk getByName):
+  // reuses an existing matching or unused isolate BEFORE spawning a new one.
+  async acquireSandbox(ownerId, { idleAfterMs = 0, allowSpawn = true, now = Date.now() } = {}) {
+    const name = String(ownerId || "").trim();
+    if (!name) {
+      throw new Error("Sandbox owner name must be non-empty");
+    }
+
+    // 1. Reuse if this owner already holds a healthy isolate.
+    for (const rec of this.isolates.values()) {
+      if (rec.ownerId === name && rec.state !== "terminated" && rec.state !== "error") {
+        rec.lastActiveAt = now;
+        rec.reuseCount += 1;
+        this.reusedTotal += 1;
+        this._emitState();
+        await this._appendLog({
+          type: "REUSE",
+          isolateId: rec.isolateId,
+          ok: true,
+          summary: `Reused ${rec.isolateId} for owner "${name}" (reuse #${rec.reuseCount})`,
+        });
+        return { reused: true, isolateId: rec.isolateId, ownerId: name, reuseCount: rec.reuseCount };
+      }
+    }
+
+    // 2. Scan pool for unused isolates and reuse the best candidate (zero cold compile/boot).
+    const scan = this.scanUnusedIsolates({
+      now,
+      idleAfterMs,
+      includeNeverUsed: true,
+      includeOrphans: false,
+      log: false,
+    });
+    if (scan.reusableIds.length > 0) {
+      const targetId = scan.reusableIds[0];
+      const rec = this.isolates.get(targetId);
+      if (rec && rec.state !== "terminated" && rec.state !== "error") {
+        rec.ownerId = name;
+        rec.leasedAt = now;
+        rec.lastActiveAt = now;
+        rec.reuseCount += 1;
+        this.reusedTotal += 1;
+        this._emitState();
+        await this._appendLog({
+          type: "REUSE",
+          isolateId: rec.isolateId,
+          ok: true,
+          summary: `Reused unused ${rec.isolateId} for owner "${name}" (reuse #${rec.reuseCount})`,
+        });
+        return { reused: true, isolateId: rec.isolateId, ownerId: name, reuseCount: rec.reuseCount };
+      }
+    }
+
+    // 3. No unused isolate available -> spawn a new one if allowed.
+    if (!allowSpawn) {
+      throw new Error(`No unused V8 isolates available for owner "${name}"`);
+    }
+    const before = new Set(this.isolates.keys());
+    await this.spawnOne();
+    const created = Array.from(this.isolates.values()).find((r) => !before.has(r.isolateId));
+    if (!created) {
+      throw new Error("Failed to acquire newly spawned isolate");
+    }
+    created.ownerId = name;
+    created.leasedAt = Date.now();
+    created.lastActiveAt = created.leasedAt;
+    this._emitState();
+    await this._appendLog({
+      type: "LEASE",
+      isolateId: created.isolateId,
+      ok: true,
+      summary: `Leased new ${created.isolateId} to owner "${name}"`,
+    });
+    return { reused: false, isolateId: created.isolateId, ownerId: name, reuseCount: 0 };
+  }
+
+  // Reclaim unused and orphaned isolates, saving a checkpoint snapshot first
+  // (analogous to cloudflare/sandbox-sdk DirectoryBackup before teardown).
+  reclaimUnusedIsolates({
+    now = Date.now(),
+    idleAfterMs = this.defaultIdleAfterMs,
+    maxKeepWarm = 0,
+    includeNeverUsed = true,
+    includeOrphans = true,
+    dryRun = false,
+  } = {}) {
+    const scan = this.scanUnusedIsolates({
+      now,
+      idleAfterMs,
+      includeNeverUsed,
+      includeOrphans,
+      log: false,
+    });
+    const warmLimit = Math.max(0, Math.floor(Number(maxKeepWarm) || 0));
+    // Prefer keeping already-warm idle isolates (or lowest-seq unused isolates) up to maxKeepWarm.
+    const keptWarm = scan.reusableIds.slice(0, warmLimit);
+    const keepSet = new Set(keptWarm);
+
+    const toReclaim = [
+      ...(includeOrphans ? scan.orphanedIds : []),
+      ...scan.reusableIds.filter((id) => !keepSet.has(id)),
+    ];
+
+    const reclaimedIds = [];
+    const createdCheckpoints = [];
+
+    if (!dryRun) {
+      for (const id of toReclaim) {
+        const rec = this.isolates.get(id);
+        if (!rec || rec.state === "terminated") continue;
+        const info = this._classifyIsolate(rec, now, idleAfterMs, includeNeverUsed, includeOrphans);
+        const cp = {
+          isolateId: rec.isolateId,
+          state: rec.state,
+          classification: info.classification,
+          reason: info.reason,
+          tasksRun: rec.tasksRun,
+          verifiedCount: rec.verifiedCount,
+          quarantinedCount: rec.quarantinedCount,
+          reuseCount: rec.reuseCount || 0,
+          idleMs: info.idleMs,
+          checkpointedAt: new Date(now).toISOString(),
+        };
+        this.checkpoints.push(cp);
+        createdCheckpoints.push(cp);
+
+        try {
+          rec.worker.terminate();
+        } catch {
+          // Ignore already-terminated workers.
+        }
+        rec.state = "terminated";
+        rec.ownerId = null;
+        rec.leasedAt = null;
+        rec.ready = false;
+        rec.busy = false;
+        reclaimedIds.push(id);
+        this.reclaimedTotal += 1;
+      }
+      this._emitState();
+    }
+
+    this._appendLog({
+      type: dryRun ? "SCAN" : "RECLAIM",
+      ok: true,
+      summary: dryRun
+        ? `Dry-run scan: ${toReclaim.length} reclaimable, keeping ${keptWarm.length} warm`
+        : `Reclaimed ${reclaimedIds.length} unused/orphaned isolates (kept ${keptWarm.length} warm)`,
+    });
+
+    return {
+      dryRun,
+      scan,
+      reclaimedIds: dryRun ? toReclaim : reclaimedIds,
+      keptWarmIds: keptWarm,
+      checkpoints: createdCheckpoints,
+      reclaimedTotal: this.reclaimedTotal,
+    };
+  }
+
+  startIdleScanner({
+    intervalMs = 5000,
+    idleAfterMs = this.defaultIdleAfterMs,
+    maxKeepWarm = 1,
+    autoReclaim = false,
+  } = {}) {
+    this.stopIdleScanner();
+    const every = Math.max(250, Math.floor(Number(intervalMs) || 5000));
+    this._scannerTimer = setInterval(() => {
+      if (this.isolates.size === 0) return;
+      if (autoReclaim) {
+        this.reclaimUnusedIsolates({ idleAfterMs, maxKeepWarm, dryRun: false });
+      } else {
+        this.scanUnusedIsolates({ idleAfterMs, log: false });
+      }
+    }, every);
+    if (typeof this._scannerTimer.unref === "function") {
+      this._scannerTimer.unref();
+    }
+    return true;
+  }
+
+  stopIdleScanner() {
+    if (this._scannerTimer) {
+      clearInterval(this._scannerTimer);
+      this._scannerTimer = null;
+    }
   }
 }
