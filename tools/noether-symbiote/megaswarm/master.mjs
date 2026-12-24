@@ -282,6 +282,7 @@ export class NoetherMegaSwarm {
       resolveAllBooted = resolve;
     });
     let bootedCount = 0;
+    let dispatchEnabled = false;
 
     let resolveAllTasks;
     const allTasksPromise = new Promise((resolve) => {
@@ -342,10 +343,14 @@ export class NoetherMegaSwarm {
       if (overflowQueue.length > 0) {
         return overflowQueue.shift();
       }
-      // Work-stealing: take from the peer with the largest pending queue.
+      // Work-stealing: take from crashed peers or peers that already started (>= 1 task run),
+      // so fast isolates never starve a healthy peer of its initial assigned task.
       let donor = null;
       for (const other of agentRecords) {
-        if (other.agentId === record.agentId) continue;
+        if (other.agentId === record.agentId || other.queue.length === 0) continue;
+        const canSteal =
+          other.crashed || (other.bootSettled && other.stats.tasksRun >= 1);
+        if (!canSteal) continue;
         if (!donor || other.queue.length > donor.queue.length) {
           donor = other;
         }
@@ -357,7 +362,13 @@ export class NoetherMegaSwarm {
     };
 
     const dispatchNext = (record) => {
-      if (shuttingDown || record.crashed || record.busy || !record.ready) {
+      if (
+        !dispatchEnabled ||
+        shuttingDown ||
+        record.crashed ||
+        record.busy ||
+        !record.ready
+      ) {
         return;
       }
       const nextTask = claimNextTask(record);
@@ -613,7 +624,7 @@ export class NoetherMegaSwarm {
 
         worker.on("exit", (code) => {
           record.exited = true;
-          if (!shuttingDown && !record.shutdownAcked && code !== 0) {
+          if (!shuttingDown && !record.shutdownAcked) {
             handleWorkerFailure(record, `worker exited unexpectedly with code ${code}`);
           } else {
             markBooted(record);
@@ -636,11 +647,15 @@ export class NoetherMegaSwarm {
         pingTimeoutMs: this.pingTimeoutMs,
       });
 
-      // 7. Wait for all workers to finish booting (and all tasks if tasksTotal > 0).
+      // 7. Wait for all workers to finish booting BEFORE dispatching so fast
+      //    isolates cannot starve slower peers of their initial tasks.
       if (assignments.length === 0) {
         resolveAllBooted();
       }
       await allBootedPromise;
+
+      dispatchEnabled = true;
+      dispatchAllIdle();
 
       if (tasksTotal === 0) {
         resolveAllTasks();
