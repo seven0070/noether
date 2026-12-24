@@ -20,9 +20,18 @@ const el = {
   metricTasks: document.getElementById("metricTasks"),
   metricVerified: document.getElementById("metricVerified"),
   metricQuarantined: document.getElementById("metricQuarantined"),
+  metricUnused: document.getElementById("metricUnused"),
+  metricPoolTotals: document.getElementById("metricPoolTotals"),
   metricElapsed: document.getElementById("metricElapsed"),
   metricMonitors: document.getElementById("metricMonitors"),
   metricChain: document.getElementById("metricChain"),
+  idleThresholdSelect: document.getElementById("idleThresholdSelect"),
+  scanUnusedBtn: document.getElementById("scanUnusedBtn"),
+  reclaimUnusedBtn: document.getElementById("reclaimUnusedBtn"),
+  autoScanBtn: document.getElementById("autoScanBtn"),
+  ownerNameInput: document.getElementById("ownerNameInput"),
+  acquireSandboxBtn: document.getElementById("acquireSandboxBtn"),
+  scannerSummaryBadge: document.getElementById("scannerSummaryBadge"),
   fixtureStatus: document.getElementById("fixtureStatus"),
   fixtureSelect: document.getElementById("fixtureSelect"),
   targetIsolateSelect: document.getElementById("targetIsolateSelect"),
@@ -40,7 +49,13 @@ const el = {
 let fixtures = null;
 let monitorMode = "separate";
 let busyAction = false;
+let autoScanEnabled = false;
 let logRowsRendered = 0;
+
+function formatIdle(ms) {
+  if (!Number.isFinite(ms) || ms < 1000) return `${Math.max(0, Math.round(ms || 0))}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
 
 function setStatus(text, kind = "idle") {
   el.engineStatusText.textContent = text;
@@ -56,6 +71,9 @@ function setBusy(flag) {
     el.pingAllBtn,
     el.runMixedSwarmBtn,
     el.runTamperStressBtn,
+    el.scanUnusedBtn,
+    el.reclaimUnusedBtn,
+    el.acquireSandboxBtn,
     el.dispatchBtn,
   ];
   for (const btn of controls) btn.disabled = flag;
@@ -86,10 +104,19 @@ function tamperCertText(rawJson) {
   return JSON.stringify(obj, null, 2);
 }
 
+function updateScannerMetrics(snapshot) {
+  const live = snapshot.filter((s) => s.state !== "terminated");
+  const unused = live.filter((s) => s.unused).length;
+  el.metricUnused.textContent = `${unused} / ${live.length}`;
+  el.metricPoolTotals.textContent = `${engine.reusedTotal} / ${engine.reclaimedTotal}`;
+  el.scannerSummaryBadge.textContent = `unused: ${unused} · reused: ${engine.reusedTotal} · reclaimed: ${engine.reclaimedTotal}`;
+}
+
 function renderIsolates(snapshot) {
   const active = snapshot.filter((s) => s.state !== "terminated" && s.state !== "error");
   el.activeCountBadge.textContent = `N = ${active.length}`;
   el.gridSummary.textContent = `${active.length} active · ${snapshot.length} total · max 16`;
+  updateScannerMetrics(snapshot);
 
   // Keep target dropdown synced with active isolates.
   const prevTarget = el.targetIsolateSelect.value;
@@ -112,13 +139,31 @@ function renderIsolates(snapshot) {
   el.isolateGrid.innerHTML = snapshot
     .map((iso) => {
       const hb = iso.lastHeartbeat ? iso.lastHeartbeat.slice(11, 19) : "—";
-      const canKill = iso.state !== "terminated";
+      const canAct = iso.state !== "terminated";
+      const cardCls = [
+        "iso-card",
+        `state-${escapeHtml(iso.state)}`,
+        iso.unused ? "is-unused" : "",
+        iso.pinned ? "is-pinned" : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
+      const tags = [];
+      if (iso.classification && iso.classification !== "terminated") {
+        const tCls = iso.unused ? "tag-unused" : iso.leased ? "tag-leased" : "";
+        tags.push(`<span class="tag ${tCls}">${escapeHtml(iso.classification)}</span>`);
+      }
+      if (iso.ownerId) tags.push(`<span class="tag tag-leased">owner:${escapeHtml(iso.ownerId)}</span>`);
+      if (iso.pinned) tags.push(`<span class="tag tag-pinned">pinned</span>`);
+      if (iso.reuseCount > 0) tags.push(`<span class="tag">reused:${iso.reuseCount}</span>`);
+
       return `
-        <article class="iso-card state-${escapeHtml(iso.state)}" data-isolate="${escapeHtml(iso.isolateId)}">
+        <article class="${cardCls}" data-isolate="${escapeHtml(iso.isolateId)}">
           <div class="iso-top">
             <span class="iso-id">${escapeHtml(iso.isolateId)}</span>
             <span class="pill pill-${escapeHtml(iso.state)}">${escapeHtml(iso.state)}</span>
           </div>
+          <div class="tag-row">${tags.join("")}</div>
           <div class="iso-stats">
             <div class="iso-stat"><span>Tasks</span><span>${iso.tasksRun}</span></div>
             <div class="iso-stat"><span>Valid</span><span class="ok-text">${iso.verifiedCount}</span></div>
@@ -126,15 +171,30 @@ function renderIsolates(snapshot) {
           </div>
           <div class="iso-meta">
             <span>boot ${iso.bootMs}ms</span>
-            <span>last ${iso.lastLatencyMs}ms</span>
+            <span>idle ${formatIdle(iso.idleMs)}</span>
           </div>
           <div class="iso-foot">
             <span class="mono muted" style="font-size:11px;">${escapeHtml(iso.monitorId)} · ${hb}</span>
+          </div>
+          <div class="iso-actions">
+            <button
+              type="button"
+              class="btn btn-sm pin-btn"
+              data-pin-id="${escapeHtml(iso.isolateId)}"
+              data-pinned="${iso.pinned ? "1" : "0"}"
+              ${canAct ? "" : "disabled"}
+            >${iso.pinned ? "Unpin" : "Pin"}</button>
+            <button
+              type="button"
+              class="btn btn-sm release-btn"
+              data-release-id="${escapeHtml(iso.isolateId)}"
+              ${canAct && iso.leased ? "" : "disabled"}
+            >Release</button>
             <button
               type="button"
               class="btn btn-danger btn-sm kill-btn"
               data-kill-id="${escapeHtml(iso.isolateId)}"
-              ${canKill ? "" : "disabled"}
+              ${canAct ? "" : "disabled"}
             >Kill</button>
           </div>
           ${iso.error ? `<div class="mono danger-text" style="font-size:11px;">${escapeHtml(iso.error)}</div>` : ""}
@@ -149,9 +209,13 @@ function appendAuditRow(entry) {
   }
   logRowsRendered += 1;
   const cls =
-    entry.type === "VERIFIED" || entry.type === "SPAWN" || entry.type === "SPAWN_ONE"
+    entry.type === "VERIFIED" ||
+    entry.type === "SPAWN" ||
+    entry.type === "SPAWN_ONE" ||
+    entry.type === "REUSE" ||
+    entry.type === "LEASE"
       ? "ok-text"
-      : entry.type === "QUARANTINED"
+      : entry.type === "QUARANTINED" || entry.type === "RECLAIM"
       ? "warn-text"
       : entry.type === "ERROR" || entry.type === "FAILED"
       ? "danger-text"
@@ -324,12 +388,91 @@ el.monCombinedBtn.addEventListener("click", () => {
 });
 
 el.isolateGrid.addEventListener("click", (event) => {
-  const btn = event.target.closest(".kill-btn");
-  if (!btn) return;
-  const id = btn.getAttribute("data-kill-id");
-  if (id) {
-    engine.terminateOne(id);
-    setStatus(`Terminated ${id}`, "ready");
+  const killBtn = event.target.closest(".kill-btn");
+  if (killBtn) {
+    const id = killBtn.getAttribute("data-kill-id");
+    if (id) {
+      engine.terminateOne(id);
+      setStatus(`Terminated ${id}`, "ready");
+    }
+    return;
+  }
+  const pinBtn = event.target.closest(".pin-btn");
+  if (pinBtn) {
+    const id = pinBtn.getAttribute("data-pin-id");
+    const nextPinned = pinBtn.getAttribute("data-pinned") !== "1";
+    if (id) {
+      engine.setPinned(id, nextPinned);
+      setStatus(nextPinned ? `Pinned ${id} (keepAlive)` : `Unpinned ${id}`, "ready");
+    }
+    return;
+  }
+  const releaseBtn = event.target.closest(".release-btn");
+  if (releaseBtn) {
+    const id = releaseBtn.getAttribute("data-release-id");
+    if (id) {
+      engine.releaseSandbox(id);
+      setStatus(`Released ${id} to unused pool`, "ready");
+    }
+  }
+});
+
+el.scanUnusedBtn.addEventListener("click", () => {
+  const idleAfterMs = Number(el.idleThresholdSelect.value) || 0;
+  const report = engine.scanUnusedIsolates({ idleAfterMs });
+  el.resultOutput.textContent = JSON.stringify(report, null, 2);
+  renderIsolates(engine.snapshot());
+  setStatus(
+    `Scan: ${report.reusableIds.length} unused, ${report.orphanedIds.length} orphaned, ${report.activeIds.length} active`,
+    "ready"
+  );
+});
+
+el.reclaimUnusedBtn.addEventListener("click", () => {
+  const idleAfterMs = Number(el.idleThresholdSelect.value) || 0;
+  const res = engine.reclaimUnusedIsolates({ idleAfterMs, maxKeepWarm: 1 });
+  el.resultOutput.textContent = JSON.stringify(res, null, 2);
+  setStatus(
+    `Reclaimed ${res.reclaimedIds.length} unused/orphaned isolates (kept ${res.keptWarmIds.length} warm)`,
+    "ready"
+  );
+});
+
+el.autoScanBtn.addEventListener("click", () => {
+  autoScanEnabled = !autoScanEnabled;
+  el.autoScanBtn.setAttribute("aria-pressed", String(autoScanEnabled));
+  el.autoScanBtn.textContent = autoScanEnabled ? "Auto-Scan: On (5s)" : "Auto-Scan: Off";
+  if (autoScanEnabled) {
+    const idleAfterMs = Number(el.idleThresholdSelect.value) || 5000;
+    engine.startIdleScanner({ intervalMs: 5000, idleAfterMs, maxKeepWarm: 1, autoReclaim: false });
+    setStatus("Auto-scanner enabled (5s interval)", "ready");
+  } else {
+    engine.stopIdleScanner();
+    setStatus("Auto-scanner disabled", "idle");
+  }
+});
+
+el.acquireSandboxBtn.addEventListener("click", async () => {
+  if (busyAction) return;
+  setBusy(true);
+  try {
+    const owner = (el.ownerNameInput.value || "session-alpha").trim();
+    const idleAfterMs = Number(el.idleThresholdSelect.value) || 0;
+    const res = await engine.acquireSandbox(owner, { idleAfterMs });
+    el.wasmBadge.textContent = "noether.wasm: compiled (shared)";
+    el.wasmBadge.className = "badge badge-ok";
+    el.resultOutput.textContent = JSON.stringify(res, null, 2);
+    setStatus(
+      res.reused
+        ? `Reused unused ${res.isolateId} for "${owner}" (reuse #${res.reuseCount})`
+        : `Spawned & leased ${res.isolateId} to "${owner}"`,
+      "ready"
+    );
+  } catch (err) {
+    setStatus(`Acquire failed: ${err?.message || err}`, "error");
+    el.resultOutput.textContent = JSON.stringify({ error: err?.message || String(err) }, null, 2);
+  } finally {
+    setBusy(false);
   }
 });
 

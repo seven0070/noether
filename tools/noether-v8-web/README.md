@@ -29,6 +29,11 @@ Open `http://localhost:8080` (or set `PORT=9090` / `HOST=127.0.0.1`).
 - **Real repository fixtures:** `/api/fixtures` serves `quartic_auto.cert.json`, `ramsey_r33` (`CNF` + `DRAT`), `15_v7_multi_domain_discovery.ncore`, and `discoveries/vade_v7/out/ledger.jsonl`.
 - **Interactive tamper test:** Edit `lower_bound` in one click and verify real Wasm rejection & quarantine.
 - **Calm Mode:** Toggle reduced motion, muted contrast, and wider spacing.
+- **Unused-isolate scanner & reuse pool (modeled on `cloudflare/sandbox-sdk` v1.0):**
+  - `scanUnusedIsolates()` classifies every isolate as `active`, `unused_never_run`, `unused_idle`, or `orphaned` (never tearing down a booting isolate inside its boot grace window — applying the `cloudflare/sandbox-sdk#928` safety lesson).
+  - `acquireSandbox(ownerId)` reuses an existing matching or unused V8 isolate **before** spawning a new one (`getByName`-style routing with zero cold Wasm instantiation).
+  - `reclaimUnusedIsolates({ maxKeepWarm })` checkpoints final stats metadata (`DirectoryBackup`-style) before terminating unused/orphaned isolates.
+  - `cloudflare_sandbox_adapter.mjs` provides an optional zero-dep ESM adapter matching the real `@cloudflare/sandbox` v1.0 `DurableObject` + `this.ctx.container.start({ enableInternet: false })` + `Files` contract for Linux sandbox tasks (distinct from browser Web Worker / Cloudflare Dynamic Worker V8 isolates).
 
 ## Cloud Run Deployment
 
