@@ -1,0 +1,14 @@
+{
+  "counterexamples": [
+    {
+      "family": "r3_shifted_schur_ord",
+      "conjecture_id": "wrong_ordinary_uses_weak_formula",
+      "formula_desc": "13*c + 22 (for c \u003e= 0)",
+      "shift": 1,
+      "predicted": 35,
+      "actual": 27,
+      "reason": "seeded conjecture wrong_ordinary_uses_weak_formula predicts 35 at shift=1, refuted by certified exact value 27",
+      "recorded_at": "2026-12-24T03:35:44Z"
+    }
+  ]
+}
