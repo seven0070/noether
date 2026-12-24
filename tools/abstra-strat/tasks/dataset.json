@@ -1,0 +1,140 @@
+{
+  "name": "abstra-strat-list-algebra-v1",
+  "description": "12 algorithmic list-transformation tasks (8 train, 4 held-out) sharing reusable affine (2x+1) and square (x*x) sub-patterns.",
+  "train": [
+    {
+      "id": "train_affine_map",
+      "description": "Map 2*v + 1 over list x",
+      "tags": ["affine", "map"],
+      "cases": [
+        {"input": [0, 1, 2, 3], "output": [1, 3, 5, 7]},
+        {"input": [-2, 4, 5], "output": [-3, 9, 11]},
+        {"input": [], "output": []}
+      ],
+      "reference": "(map (lam (+ (* 2 $0) 1)) x)"
+    },
+    {
+      "id": "train_affine_sum",
+      "description": "Sum of 2*v + 1 for v in x",
+      "tags": ["affine", "map", "sum"],
+      "cases": [
+        {"input": [1, 2, 3], "output": 15},
+        {"input": [0, 5], "output": 12},
+        {"input": [], "output": 0}
+      ],
+      "reference": "(sum (map (lam (+ (* 2 $0) 1)) x))"
+    },
+    {
+      "id": "train_affine_rev",
+      "description": "Reverse of map (2*v + 1) over x",
+      "tags": ["affine", "map", "rev"],
+      "cases": [
+        {"input": [1, 2, 3], "output": [7, 5, 3]},
+        {"input": [0, 4], "output": [9, 1]},
+        {"input": [], "output": []}
+      ],
+      "reference": "(rev (map (lam (+ (* 2 $0) 1)) x))"
+    },
+    {
+      "id": "train_affine_filter_gt0",
+      "description": "Map 2*v + 1 over positive elements of x",
+      "tags": ["affine", "map", "filter", "gt0"],
+      "cases": [
+        {"input": [-3, 0, 1, 2], "output": [3, 5]},
+        {"input": [-1, -2], "output": []},
+        {"input": [3, 4], "output": [7, 9]}
+      ],
+      "reference": "(map (lam (+ (* 2 $0) 1)) (filter gt0 x))"
+    },
+    {
+      "id": "train_sq_map",
+      "description": "Square every element of x",
+      "tags": ["square", "map"],
+      "cases": [
+        {"input": [1, 2, 3, 4], "output": [1, 4, 9, 16]},
+        {"input": [-2, 0, 5], "output": [4, 0, 25]},
+        {"input": [], "output": []}
+      ],
+      "reference": "(map (lam (* $0 $0)) x)"
+    },
+    {
+      "id": "train_sq_sum",
+      "description": "Sum of squares of x",
+      "tags": ["square", "map", "sum"],
+      "cases": [
+        {"input": [1, 2, 3], "output": 14},
+        {"input": [-3, 4], "output": 25},
+        {"input": [], "output": 0}
+      ],
+      "reference": "(sum (map (lam (* $0 $0)) x))"
+    },
+    {
+      "id": "train_sq_filter_even",
+      "description": "Squares of even elements in x",
+      "tags": ["square", "map", "filter", "even"],
+      "cases": [
+        {"input": [1, 2, 3, 4, 5], "output": [4, 16]},
+        {"input": [1, 3, 5], "output": []},
+        {"input": [-2, 0, 6], "output": [4, 0, 36]}
+      ],
+      "reference": "(map (lam (* $0 $0)) (filter even x))"
+    },
+    {
+      "id": "train_sq_rev_sum",
+      "description": "Sum of reversed squares of x",
+      "tags": ["square", "map", "rev", "sum"],
+      "cases": [
+        {"input": [2, 3], "output": 13},
+        {"input": [1, 4, 2], "output": 21},
+        {"input": [], "output": 0}
+      ],
+      "reference": "(sum (rev (map (lam (* $0 $0)) x)))"
+    }
+  ],
+  "held_out": [
+    {
+      "id": "holdout_affine_even_sum",
+      "description": "Sum of 2*v + 1 over even elements of x",
+      "tags": ["affine", "map", "filter", "even", "sum"],
+      "cases": [
+        {"input": [1, 2, 3, 4], "output": 14},
+        {"input": [0, 5, 6], "output": 14},
+        {"input": [1, 3], "output": 0}
+      ],
+      "reference": "(sum (map (lam (+ (* 2 $0) 1)) (filter even x)))"
+    },
+    {
+      "id": "holdout_affine_len_gt0",
+      "description": "Count of mapped 2*v + 1 over positive elements",
+      "tags": ["affine", "map", "filter", "gt0", "len"],
+      "cases": [
+        {"input": [-2, 0, 1, 5], "output": 2},
+        {"input": [-1, 0], "output": 0},
+        {"input": [1, 2, 3], "output": 3}
+      ],
+      "reference": "(len (map (lam (+ (* 2 $0) 1)) (filter gt0 x)))"
+    },
+    {
+      "id": "holdout_sq_gt0_sum",
+      "description": "Sum of squares of positive elements in x",
+      "tags": ["square", "map", "filter", "gt0", "sum"],
+      "cases": [
+        {"input": [-3, 0, 2, 4], "output": 20},
+        {"input": [-5, -1], "output": 0},
+        {"input": [1, 2, 3], "output": 14}
+      ],
+      "reference": "(sum (map (lam (* $0 $0)) (filter gt0 x)))"
+    },
+    {
+      "id": "holdout_sq_affine_sum",
+      "description": "Sum of (2*(v*v) + 1) over x (composes both square and affine abstractions)",
+      "tags": ["square", "affine", "map", "sum", "compose"],
+      "cases": [
+        {"input": [1, 2, 3], "output": 31},
+        {"input": [0, 2], "output": 10},
+        {"input": [], "output": 0}
+      ],
+      "reference": "(sum (map (lam (+ (* 2 (* $0 $0)) 1)) x))"
+    }
+  ]
+}
