@@ -316,6 +316,35 @@ export class BrainStorageEngine {
         profile_json TEXT NOT NULL
       )
     `);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS mutant_genomes (
+        generation INTEGER PRIMARY KEY,
+        genome_hash TEXT NOT NULL,
+        genome_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      )
+    `);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS mutant_tasks (
+        task_id TEXT PRIMARY KEY,
+        family TEXT NOT NULL,
+        total_cubes INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      )
+    `);
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS mutant_cubes (
+        task_id TEXT NOT NULL,
+        cube_index INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        proof_digest TEXT NOT NULL,
+        worker_id TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (task_id, cube_index)
+      )
+    `);
     this.initialized = true;
   }
 
@@ -608,6 +637,183 @@ export class BrainStorageEngine {
       items: sliced.map((e) => ({ ...e, trace: this.getTrace(e.id) })),
       deferred_count: Math.max(0, matched.length - sliced.length),
       calm_mode_active: profile.calm_mode,
+    };
+  }
+
+  async registerGenome(genome) {
+    this.init();
+    if (!genome || typeof genome.genome_hash !== "string" || !genome.genome_hash) {
+      throw new Error("genome.genome_hash is required");
+    }
+    const generation = Number.isInteger(genome.generation) ? genome.generation : 0;
+    const created_at =
+      typeof genome.updated_at === "string" && genome.updated_at
+        ? genome.updated_at
+        : new Date().toISOString();
+
+    this.sql.exec(
+      `INSERT INTO mutant_genomes (generation, genome_hash, genome_json, created_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(generation) DO UPDATE SET
+         genome_hash = excluded.genome_hash,
+         genome_json = excluded.genome_json,
+         created_at = excluded.created_at`,
+      generation,
+      genome.genome_hash,
+      JSON.stringify(genome),
+      created_at
+    );
+
+    const { entry, trace } = await this.appendEntry({
+      topic: "mutant-genome",
+      speaker_role: "assistant",
+      source: "noether-mutant",
+      content: `PROVED mutant genome gen=${generation} hash=${genome.genome_hash.slice(0, 12)} symmetry=${genome.symmetry_mode || "wlog-lex"} fitness=${genome.fitness ?? 1.0}`,
+    });
+
+    return { genome, entry, trace };
+  }
+
+  getLatestGenome() {
+    this.init();
+    const rows = rowsOf(
+      this.sql.exec(
+        "SELECT generation, genome_hash, genome_json, created_at FROM mutant_genomes ORDER BY generation DESC LIMIT 1"
+      )
+    );
+    if (rows.length === 0) return null;
+    try {
+      return JSON.parse(rows[0].genome_json);
+    } catch {
+      return null;
+    }
+  }
+
+  async dispatchSwarmTask({ task_id, family, cubes, payload = {} } = {}) {
+    this.init();
+    if (!task_id || !family) {
+      throw new Error("task_id and family are required");
+    }
+    const total_cubes = Math.max(1, Math.floor(Number(cubes) || 1));
+    const created_at = new Date().toISOString();
+
+    this.sql.exec(
+      `INSERT INTO mutant_tasks (task_id, family, total_cubes, status, payload_json, created_at)
+       VALUES (?, ?, ?, 'DISPATCHED', ?, ?)
+       ON CONFLICT(task_id) DO UPDATE SET
+         family = excluded.family,
+         total_cubes = excluded.total_cubes,
+         status = 'DISPATCHED',
+         payload_json = excluded.payload_json`,
+      String(task_id),
+      String(family),
+      total_cubes,
+      JSON.stringify(payload),
+      created_at
+    );
+
+    const { entry, trace } = await this.appendEntry({
+      topic: "mutant-swarm",
+      speaker_role: "assistant",
+      source: "noether-mutant",
+      content: `Dispatched cube-and-conquer task ${task_id} for family ${family} (${total_cubes} cubes).`,
+    });
+
+    return { task: this.getSwarmTask(String(task_id)), entry, trace };
+  }
+
+  async submitCubeResult({
+    task_id,
+    cube_index,
+    status,
+    proof_digest = "",
+    worker_id = "worker",
+  } = {}) {
+    this.init();
+    if (!task_id || !Number.isInteger(cube_index) || cube_index < 0) {
+      throw new Error("task_id and non-negative integer cube_index are required");
+    }
+    const taskRows = rowsOf(
+      this.sql.exec("SELECT total_cubes, family FROM mutant_tasks WHERE task_id = ?", String(task_id))
+    );
+    if (taskRows.length === 0) {
+      throw new Error(`task not found: ${task_id}`);
+    }
+    const total = Number(taskRows[0].total_cubes);
+    const normStatus = String(status || "VERIFIED").toUpperCase();
+    const updated_at = new Date().toISOString();
+
+    this.sql.exec(
+      `INSERT INTO mutant_cubes (task_id, cube_index, status, proof_digest, worker_id, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(task_id, cube_index) DO UPDATE SET
+         status = excluded.status,
+         proof_digest = excluded.proof_digest,
+         worker_id = excluded.worker_id,
+         updated_at = excluded.updated_at`,
+      String(task_id),
+      cube_index,
+      normStatus,
+      String(proof_digest),
+      String(worker_id),
+      updated_at
+    );
+
+    const verifiedRows = rowsOf(
+      this.sql.exec(
+        "SELECT COUNT(*) AS cnt FROM mutant_cubes WHERE task_id = ? AND status = 'VERIFIED'",
+        String(task_id)
+      )
+    );
+    const verifiedCount = verifiedRows.length > 0 ? Number(verifiedRows[0].cnt) : 0;
+    if (verifiedCount >= total) {
+      this.sql.exec(
+        "UPDATE mutant_tasks SET status = 'COMPLETE' WHERE task_id = ?",
+        String(task_id)
+      );
+      await this.appendEntry({
+        topic: "mutant-swarm",
+        speaker_role: "assistant",
+        source: "noether-mutant",
+        content: `PROVED swarm task ${task_id} (${taskRows[0].family}) COMPLETE: ${verifiedCount}/${total} cubes verified.`,
+      });
+    }
+
+    return this.getSwarmTask(String(task_id));
+  }
+
+  getSwarmTask(taskId) {
+    this.init();
+    const rows = rowsOf(
+      this.sql.exec(
+        "SELECT task_id, family, total_cubes, status, payload_json, created_at FROM mutant_tasks WHERE task_id = ?",
+        String(taskId)
+      )
+    );
+    if (rows.length === 0) return null;
+    const t = rows[0];
+    const cubes = rowsOf(
+      this.sql.exec(
+        "SELECT cube_index, status, proof_digest, worker_id, updated_at FROM mutant_cubes WHERE task_id = ? ORDER BY cube_index ASC",
+        String(taskId)
+      )
+    );
+    const verified_count = cubes.filter((c) => c.status === "VERIFIED").length;
+    let payload = {};
+    try {
+      payload = JSON.parse(t.payload_json);
+    } catch {
+      payload = {};
+    }
+    return {
+      task_id: t.task_id,
+      family: t.family,
+      total_cubes: Number(t.total_cubes),
+      verified_count,
+      status: t.status,
+      payload,
+      created_at: t.created_at,
+      cubes,
     };
   }
 }

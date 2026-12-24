@@ -57,6 +57,29 @@ export class NeuroVaultBrain extends DurableObject {
         if (!entry) return Response.json({ error: "entry not found" }, { status: 404 });
         return Response.json({ entry, trace: this.engine.getTrace(id) });
       }
+      if (method === "POST" && url.pathname === "/mutant/genome") {
+        const genome = await request.json();
+        return Response.json(await this.engine.registerGenome(genome), { status: 201 });
+      }
+      if (method === "GET" && url.pathname === "/mutant/genome") {
+        const latest = this.engine.getLatestGenome();
+        if (!latest) return Response.json({ error: "no genome registered" }, { status: 404 });
+        return Response.json(latest);
+      }
+      if (method === "POST" && url.pathname === "/mutant/dispatch") {
+        const body = await request.json();
+        return Response.json(await this.engine.dispatchSwarmTask(body), { status: 201 });
+      }
+      if (method === "POST" && url.pathname === "/mutant/result") {
+        const body = await request.json();
+        return Response.json(await this.engine.submitCubeResult(body));
+      }
+      if (method === "GET" && url.pathname.startsWith("/mutant/task/")) {
+        const taskId = decodeURIComponent(url.pathname.slice("/mutant/task/".length));
+        const task = this.engine.getSwarmTask(taskId);
+        if (!task) return Response.json({ error: "task not found" }, { status: 404 });
+        return Response.json(task);
+      }
       return Response.json({ error: "not found" }, { status: 404 });
     } catch (err) {
       return Response.json(

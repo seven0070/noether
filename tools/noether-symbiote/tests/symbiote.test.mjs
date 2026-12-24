@@ -250,10 +250,64 @@ test("Mandatory AuDHD + HSP cognitive gate regulates chunks, transitions, ambigu
   assert.equal(direct.calm_mode_recommended, false);
 });
 
+test("Mutant genome registry and cube-and-conquer swarm coordinator flow through AuDHD/HSP gate", async () => {
+  const sql = createSqliteAdapter();
+  const engine = new BrainStorageEngine(sql);
+
+  const gRes = await engine.registerGenome({
+    generation: 2,
+    genome_hash: "a".repeat(64),
+    symmetry_mode: "canon-orbit",
+    cube_depth: 4,
+    worker_concurrency: 4,
+    fitness: 1.97,
+  });
+  assert.equal(gRes.trace.extracted_rules.length >= 1, true);
+  assert.equal(engine.getLatestGenome().generation, 2);
+  assert.equal(engine.getLatestGenome().symmetry_mode, "canon-orbit");
+
+  const dRes = await engine.dispatchSwarmTask({
+    task_id: "swarm-test-001",
+    family: "wr3_x_plus_3y_3c",
+    cubes: 2,
+    payload: { genome_hash: "a".repeat(64) },
+  });
+  assert.equal(dRes.task.status, "DISPATCHED");
+  assert.equal(dRes.task.verified_count, 0);
+
+  const c0 = await engine.submitCubeResult({
+    task_id: "swarm-test-001",
+    cube_index: 0,
+    status: "VERIFIED",
+    proof_digest: "b".repeat(64),
+    worker_id: "unkernel-node-0",
+  });
+  assert.equal(c0.status, "DISPATCHED");
+  assert.equal(c0.verified_count, 1);
+
+  const c1 = await engine.submitCubeResult({
+    task_id: "swarm-test-001",
+    cube_index: 1,
+    status: "VERIFIED",
+    proof_digest: "c".repeat(64),
+    worker_id: "unkernel-node-1",
+  });
+  assert.equal(c1.status, "COMPLETE");
+  assert.equal(c1.verified_count, 2);
+
+  const chain = await engine.verifyChain();
+  assert.equal(chain.valid, true);
+  assert.equal(chain.entries, 3);
+});
+
 test("unkernel overlay POSIX scripts, worker ESM syntax, and wrangler.json are valid", () => {
   execFileSync("sh", [
     "-n",
     resolve(SYMBIOTE_ROOT, "unkernel-overlay/noether-gate.sh"),
+  ]);
+  execFileSync("sh", [
+    "-n",
+    resolve(SYMBIOTE_ROOT, "unkernel-overlay/super-linux.sh"),
   ]);
   execFileSync("sh", [
     "-n",

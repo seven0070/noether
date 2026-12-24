@@ -52,7 +52,12 @@ Routes:
 - `GET|POST /api/brain/profile`
 - `GET /api/brain/trace/:id`
 - `POST /api/brain/search`
-- `POST /api/mcp`
+- `POST /api/mutant/genome` (register evolved genome through AuDHD/HSP gate)
+- `GET /api/mutant/genome` (latest registered genome)
+- `POST /api/mutant/dispatch` (dispatch cube-and-conquer swarm task)
+- `POST /api/mutant/result` (submit cube result; Wasm-verifies attached `cert` or `cnf`+`drat`)
+- `GET /api/mutant/task/:id` (task & cube status)
+- `POST /api/mcp` (includes `mutant_dispatch` and `mutant_status`)
 
 ### 4. Build and boot the `unkernel` guest overlay
 ```bash
@@ -67,7 +72,21 @@ noether-gate status
 noether-gate run /path/to/program.ncore
 noether-gate audit /path/to/ledger.jsonl
 noether-gate verify-certs /path/to/certs
+
+# Mutant Super-Linux supervisor (TCB-gated user-space layer on unmodified unkernel Linux)
+super-linux status
+super-linux admit-cert /path/to/quartic_auto.cert.json
+super-linux admit-drat /path/to/file.cnf /path/to/file.drat
+super-linux evolve --cert /path/to/quartic_auto.cert.json --generations 3
+super-linux audit
+super-linux swarm-plan wr3_x_plus_3y_3c 4
 ```
+
+### 5. Mutant Super-Linux — Honest Scope
+The "mutant" does **not** patch or rewrite Linux kernel C code (`pithings/unkernel` stays completely unmodified) and does **not** magically create supercomputer hardware. Instead, it turns the Linux guest into a **self-checking, proof-gated "Super Linux" user-space overlay**:
+- **Quarantine-before-admission:** invalid or tampered certificates and DRAT proofs are quarantined and logged (exit `1`), never promoted into `/var/noether/verified/`.
+- **Atomic TCB-gated evolution:** `noether-mutant evolve` mutates runtime hyperparameters (`cube_depth`, `symmetry_mode`, `worker_concurrency`, `hsp_sensory_cap`, `caudal_half_life_sec`), verifies against Noether's frozen TCB, and performs an atomic rollback if verification fails or fitness regresses.
+- **Cube-and-conquer swarm planning:** `swarm-plan` emits deterministic task slices coordinated by the `workerd` `NeuroVaultBrain` SQLite Durable Object, with Wasm pre-verification on submitted proofs and SHA-256 hash-chain auditing.
 
 ## Attribution & Credits
 - **Caudal temporal attention pattern:** clean-room half-life decay formula inspired by [`caudal-labs/caudal`](https://github.com/caudal-labs/caudal) (Apache 2.0).
