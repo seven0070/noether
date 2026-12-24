@@ -1,0 +1,15 @@
+// Noether v7.0 — QTree 6 Infinite Lifting Attempt on WR_3(x + 3y + 3c = z)
+// Target candidate: forall c >= 0, WR_3(x + 3y + 3c = z) = 93c + 118
+workspace "discoveries/vade_v7_infinite/out"
+backend portfolio [kissat, cadical, builtin]
+cross_check true
+
+discover wr3_1x_plus_3y_shift3 {
+  equation: x + 3*y + 3*c = z
+  colors: 3
+  distinct: true
+  shifts: 0..4
+  max_n: 600
+  lift: auto lean4
+  literature: candidate-novel-unconfirmed
+}
