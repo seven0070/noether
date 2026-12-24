@@ -1,0 +1,18 @@
+{
+  "formula": "R(3, 3)",
+  "kind": "graph_ramsey",
+  "model": [
+    false,
+    true,
+    false,
+    true,
+    false,
+    true,
+    true,
+    true,
+    false,
+    false
+  ],
+  "n": 5,
+  "name": "ramsey_r33"
+}

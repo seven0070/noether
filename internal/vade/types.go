@@ -83,19 +83,37 @@ type SOSTermSpec struct {
 	Poly  string `json:"poly"`
 }
 
+// CombinatorialTask specifies a native Graph Ramsey R(r,s) or van der Waerden
+// W(k; colors) / W(k_1, ..., k_r) threshold discovery task executed through
+// Noether's SAT encoders, adaptive solver escalation, and frozen DRAT/model TCB.
+type CombinatorialTask struct {
+	Name             string `json:"name"`
+	Kind             string `json:"kind"` // "graph_ramsey" | "vdw"
+	R                int    `json:"r,omitempty"`
+	S                int    `json:"s,omitempty"`
+	Colors           int    `json:"colors,omitempty"`
+	K                int    `json:"k,omitempty"`
+	Ks               []int  `json:"ks,omitempty"`
+	MaxN             int    `json:"max_n,omitempty"`
+	LiteratureStatus string `json:"literature_status,omitempty"`
+}
+
 // CampaignSpec configures an autonomous VADE discovery & lifting run.
 type CampaignSpec struct {
-	Name              string        `json:"name"`
-	Backend           string        `json:"backend,omitempty"`            // "auto", "portfolio", "kissat", "cadical", "builtin"
-	PortfolioBackends []string      `json:"portfolio_backends,omitempty"` // raced concurrently when Backend == "portfolio"
-	CrossCheck        bool          `json:"cross_check,omitempty"`        // run drat-trim alongside internal/drat
-	LeanCheck         bool          `json:"lean_check,omitempty"`         // kernel-check generated Lean 4 theorems
-	AutoLift          bool          `json:"auto_lift,omitempty"`          // attempt finite->infinite Lean 4 lifting
-	TimeoutSec        int           `json:"timeout_sec,omitempty"`        // per-SAT-call timeout in seconds
-	LiftTimeoutSec    int           `json:"lift_timeout_sec,omitempty"`
-	Families          []FamilySpec  `json:"families,omitempty"`
-	AlgebraTasks      []AlgebraTask `json:"algebra_tasks,omitempty"`
-	SeededConjectures []Conjecture  `json:"seeded_conjectures,omitempty"`
+	Name               string              `json:"name"`
+	Backend            string              `json:"backend,omitempty"`            // "auto", "adaptive", "portfolio", "kissat", "cadical", "builtin"
+	AdaptiveTier       bool                `json:"adaptive_tier,omitempty"`      // enable Tier 0 (builtin) -> Tier 1 (portfolio) -> Tier 2 (escalation packet)
+	Tier0BudgetMs      int                 `json:"tier0_budget_ms,omitempty"`    // Tier 0 pure-Go budget before escalating to Tier 1 (default 500ms)
+	PortfolioBackends  []string            `json:"portfolio_backends,omitempty"` // raced concurrently when Backend == "portfolio" or Tier 1
+	CrossCheck         bool                `json:"cross_check,omitempty"`        // run drat-trim alongside internal/drat
+	LeanCheck          bool                `json:"lean_check,omitempty"`         // kernel-check generated Lean 4 theorems
+	AutoLift           bool                `json:"auto_lift,omitempty"`          // attempt finite->infinite Lean 4 lifting
+	TimeoutSec         int                 `json:"timeout_sec,omitempty"`        // per-SAT-call timeout in seconds
+	LiftTimeoutSec     int                 `json:"lift_timeout_sec,omitempty"`
+	Families           []FamilySpec        `json:"families,omitempty"`
+	CombinatorialTasks []CombinatorialTask `json:"combinatorial_tasks,omitempty"`
+	AlgebraTasks       []AlgebraTask       `json:"algebra_tasks,omitempty"`
+	SeededConjectures  []Conjecture        `json:"seeded_conjectures,omitempty"`
 }
 
 // Conjecture represents a candidate parametric formula f(s) = Slope*s + Intercept for s >= MinShift.

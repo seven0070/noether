@@ -1,0 +1,44 @@
+// Noether v7.0 — Multi-Domain Autonomous Discovery Showcase
+// Combines:
+//   - Pillar 1A: Autonomous exact Q-SOS inequality synthesis & refutation
+//   - Pillar 1B: Native Graph Ramsey R(r,s) & van der Waerden W(k; colors)
+//   - Pillar 2:  Adaptive 3-Tier Compute Escalation (Tier 0 -> Tier 1 -> Tier 2)
+workspace "discoveries/vade_v7/out"
+backend adaptive
+cross_check true
+
+discover_ramsey ramsey_r33 {
+  r: 3
+  s: 3
+  max_n: 10
+  literature: verified-combinatorics
+}
+
+discover_ramsey ramsey_r34 {
+  r: 3
+  s: 4
+  max_n: 12
+  literature: verified-combinatorics
+}
+
+discover_vdw vdw_2_3 {
+  colors: 2
+  k: 3
+  max_n: 15
+  literature: verified-combinatorics
+}
+
+claim quartic_auto : sos_synth {
+  poly: x^4 - 4*x^3 + 6*x^2 - 4*x + 5
+  lower_bound: auto
+}
+
+claim bivariate_quartic : sos_synth {
+  poly: x^4 + y^4 - 2*x^2*y^2 + x^2 - 2*x*y + y^2 + 3
+  lower_bound: 3
+}
+
+claim false_ineq : sos_synth {
+  poly: x^2 - 6*x + 5
+  lower_bound: 0
+}

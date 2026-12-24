@@ -172,6 +172,61 @@ func RunAlgebraTask(task AlgebraTask, outDir string) (*AlgebraOutcome, error) {
 		res.ElapsedMs = time.Since(t0).Milliseconds()
 		return res, nil
 
+	case "sos_synth":
+		sr := SynthesizeSOS(task.Poly, task.LowerBound, task.Vars)
+		if sr.refuted {
+			res.Goal = fmt.Sprintf("%s >= %s", task.Poly, sr.lowerBound.RatString())
+			res.EpistemicStatus = "REFUTED"
+			res.VerifiedByTCB = true
+			res.Detail = sr.reason
+			res.ElapsedMs = time.Since(t0).Milliseconds()
+			return res, nil
+		}
+		if sr.found {
+			lbStr := sr.lowerBound.RatString()
+			goal := task.Goal
+			if goal == "" || strings.Contains(strings.ToLower(goal), "auto") {
+				goal = fmt.Sprintf("%s >= %s", task.Poly, lbStr)
+			}
+			res.Goal = goal
+			ev := kernel.SOSEvidence{
+				Poly:       task.Poly,
+				LowerBound: lbStr,
+				Terms:      sr.terms,
+				Vars:       sr.vars,
+			}
+			ob, err := kernel.NewObligation(sanitizeIdent(task.Name), span, kernel.StatusProved, kernel.RuleSOS, goal, ev)
+			if err == nil {
+				cert := kernel.FinalizeCert(sha256String(goal), []kernel.Obligation{ob})
+				if verr := kernel.Verify(cert); verr == nil {
+					certPath := filepath.Join(outDir, sanitizeIdent(task.Name)+".cert.json")
+					if werr := kernel.WriteJSON(certPath, cert); werr != nil {
+						return nil, werr
+					}
+					res.EpistemicStatus = "PROVED"
+					res.VerifiedByTCB = true
+					res.CertPath = certPath
+					res.Detail = fmt.Sprintf("%s; certified by internal/kernel (RuleSOS)", sr.reason)
+					res.ElapsedMs = time.Since(t0).Milliseconds()
+					return res, nil
+				} else {
+					res.EpistemicStatus = "UNKNOWN"
+					res.Detail = fmt.Sprintf("synthesized SOS rejected by internal/kernel: %v", verr)
+					res.ElapsedMs = time.Since(t0).Milliseconds()
+					return res, nil
+				}
+			}
+			res.EpistemicStatus = "UNKNOWN"
+			res.Detail = fmt.Sprintf("failed to construct synthesized SOS obligation: %v", err)
+			res.ElapsedMs = time.Since(t0).Milliseconds()
+			return res, nil
+		}
+		res.Goal = fmt.Sprintf("%s >= %s", task.Poly, task.LowerBound)
+		res.EpistemicStatus = "UNKNOWN"
+		res.Detail = sr.reason
+		res.ElapsedMs = time.Since(t0).Milliseconds()
+		return res, nil
+
 	default:
 		return nil, fmt.Errorf("vade algebra: unsupported task kind %q", task.Kind)
 	}

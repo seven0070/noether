@@ -183,3 +183,63 @@ claim sharp_quad : sos {
 		t.Fatalf("unexpected ledger ncore translation (err=%v):\n%s", err, nc)
 	}
 }
+
+func TestV7NCoreRoundTripAndTranslate(t *testing.T) {
+	src := `
+workspace "v7_ws"
+backend adaptive
+cross_check true
+
+discover_ramsey ramsey_r33 {
+  r: 3
+  s: 3
+  max_n: 10
+  literature: verified-combinatorics
+}
+
+discover_vdw vdw_2_3 {
+  colors: 2
+  k: 3
+  max_n: 15
+}
+
+discover_vdw vdw_asym {
+  ks: [3, 4]
+  max_n: 25
+}
+
+claim quartic_auto : sos_synth {
+  poly: x^4 - 4*x^3 + 6*x^2 - 4*x + 5
+  lower_bound: auto
+  vars: [x]
+}
+`
+	prog, err := Parse(src)
+	if err != nil {
+		t.Fatalf("Parse v7 failed: %v", err)
+	}
+	if prog.Backend != "adaptive" || len(prog.Combinatorials) != 3 || len(prog.Claims) != 1 {
+		t.Fatalf("unexpected v7 AST: %+v", prog)
+	}
+	canon, err := TranslateProgram(prog, "ncore")
+	if err != nil {
+		t.Fatalf("TranslateProgram(ncore) failed: %v", err)
+	}
+	prog2, err := Parse(canon)
+	if err != nil {
+		t.Fatalf("re-parse canonical v7 .ncore failed: %v\n%s", err, canon)
+	}
+	if !reflect.DeepEqual(prog, prog2) {
+		t.Fatalf("v7 round-trip AST mismatch:\norig=%+v\ngot =%+v", prog, prog2)
+	}
+	cspec := prog.ToCampaignSpec("v7_test")
+	if !cspec.AdaptiveTier || len(cspec.CombinatorialTasks) != 3 || cspec.AlgebraTasks[0].Kind != "sos_synth" {
+		t.Fatalf("unexpected compiled CampaignSpec: %+v", cspec)
+	}
+	for _, target := range []string{"english", "latex", "lean4", "json"} {
+		out, terr := TranslateProgram(prog, target)
+		if terr != nil || strings.TrimSpace(out) == "" {
+			t.Fatalf("TranslateProgram(%s) failed: %v", target, terr)
+		}
+	}
+}

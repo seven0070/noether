@@ -1,0 +1,14 @@
+{
+  "counterexamples": [
+    {
+      "family": "false_ineq",
+      "conjecture_id": "false_ineq",
+      "formula_desc": "x^2 - 6*x + 5 \u003e= 0",
+      "shift": 0,
+      "predicted": 0,
+      "actual": 0,
+      "reason": "refuted by exact rational counterexample map[x:2]: p = -3 \u003c 0",
+      "recorded_at": "2026-12-24T07:43:12Z"
+    }
+  ]
+}

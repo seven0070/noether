@@ -78,15 +78,35 @@ func toEnglish(p *Program) string {
 				vade.FormatLinear(r.Slope, r.Intercept), r.MinShift)
 		}
 	}
+	for _, cb := range p.Combinatorials {
+		if cb.Kind == "graph_ramsey" {
+			fmt.Fprintf(&sb, "- Discover Graph Ramsey %s: find the exact threshold R(%d, %d) (up to N = %d) with TCB-verified SAT coloring and UNSAT DRAT proof.\n",
+				cb.Name, cb.R, cb.S, cb.MaxN)
+		} else if len(cb.Ks) > 0 {
+			fmt.Fprintf(&sb, "- Discover van der Waerden %s: find the exact asymmetric threshold W(%s) (up to N = %d) with TCB-verified SAT coloring and UNSAT DRAT proof.\n",
+				cb.Name, joinInts(cb.Ks, ", "), cb.MaxN)
+		} else {
+			fmt.Fprintf(&sb, "- Discover van der Waerden %s: find the exact threshold W(%d; %d) (up to N = %d) with TCB-verified SAT coloring and UNSAT DRAT proof.\n",
+				cb.Name, cb.K, cb.Colors, cb.MaxN)
+		}
+	}
 	for _, e := range p.Evolves {
 		fmt.Fprintf(&sb, "- Evolve %s (Proof-Life): start with %d seeded families under a strict %d ms compute-energy pool (max %d organisms).\n",
 			e.Name, len(e.Population), e.TotalEnergyMs, e.MaxOrganisms)
 	}
 	for _, c := range p.Claims {
-		if c.Kind == "poly_eq" {
+		switch c.Kind {
+		case "poly_eq":
 			fmt.Fprintf(&sb, "- Algebraic claim %s: check whether %s equals %s everywhere (or find a counterexample).\n",
 				c.Name, c.LHS, c.RHS)
-		} else {
+		case "sos_synth":
+			lb := c.LowerBound
+			if lb == "" {
+				lb = "auto"
+			}
+			fmt.Fprintf(&sb, "- Autonomous SOS synthesis %s: discover exact rational squares certifying %s >= %s (or refute with a counterexample).\n",
+				c.Name, c.Poly, lb)
+		default:
 			lb := c.LowerBound
 			if lb == "" {
 				lb = "0"
@@ -115,16 +135,33 @@ func toLaTeX(p *Program) string {
 		}
 		sb.WriteString("\\\\\n")
 	}
+	for _, cb := range p.Combinatorials {
+		if cb.Kind == "graph_ramsey" {
+			fmt.Fprintf(&sb, "\\text{%s}:\\quad R(%d, %d)\\\\\n", latexEscape(cb.Name), cb.R, cb.S)
+		} else if len(cb.Ks) > 0 {
+			fmt.Fprintf(&sb, "\\text{%s}:\\quad W(%s)\\\\\n", latexEscape(cb.Name), joinInts(cb.Ks, ", "))
+		} else {
+			fmt.Fprintf(&sb, "\\text{%s}:\\quad W(%d; %d)\\\\\n", latexEscape(cb.Name), cb.K, cb.Colors)
+		}
+	}
 	for _, e := range p.Evolves {
 		fmt.Fprintf(&sb, "\\text{Proof-Life } %s:\\quad E_{\\text{total}} = %d\\,\\text{ms},\\; N_{\\max} = %d\\\\\n",
 			latexEscape(e.Name), e.TotalEnergyMs, e.MaxOrganisms)
 	}
 	for _, c := range p.Claims {
-		if c.Kind == "poly_eq" {
+		switch c.Kind {
+		case "poly_eq":
 			lhs := strings.ReplaceAll(c.LHS, "*", " ")
 			rhs := strings.ReplaceAll(c.RHS, "*", " ")
 			fmt.Fprintf(&sb, "\\text{%s}:\\quad %s = %s\\\\\n", latexEscape(c.Name), lhs, rhs)
-		} else {
+		case "sos_synth":
+			lb := c.LowerBound
+			if lb == "" {
+				lb = "L^*"
+			}
+			fmt.Fprintf(&sb, "\\text{%s}:\\quad %s \\ge %s \\quad (\\text{autonomous } \\mathbb{Q}\\text{-SOS})\\\\\n",
+				latexEscape(c.Name), strings.ReplaceAll(c.Poly, "*", ""), lb)
+		default:
 			lb := c.LowerBound
 			if lb == "" {
 				lb = "0"
@@ -152,11 +189,27 @@ func toLean4(p *Program) string {
 			fmt.Fprintf(&sb, "-- Evaluate shifts: %d..%d (lift=%v)\n\n", d.StartShift, d.EndShift, d.AutoLift)
 		}
 	}
+	for _, cb := range p.Combinatorials {
+		if cb.Kind == "graph_ramsey" {
+			fmt.Fprintf(&sb, "-- Graph Ramsey %s: R(%d, %d) (max_n=%d)\n\n", cb.Name, cb.R, cb.S, cb.MaxN)
+		} else if len(cb.Ks) > 0 {
+			fmt.Fprintf(&sb, "-- van der Waerden %s: W(%s) (max_n=%d)\n\n", cb.Name, joinInts(cb.Ks, ", "), cb.MaxN)
+		} else {
+			fmt.Fprintf(&sb, "-- van der Waerden %s: W(%d; %d) (max_n=%d)\n\n", cb.Name, cb.K, cb.Colors, cb.MaxN)
+		}
+	}
 	for _, c := range p.Claims {
-		if c.Kind == "poly_eq" {
+		switch c.Kind {
+		case "poly_eq":
 			fmt.Fprintf(&sb, "-- Claim %s (RulePolyEq): %s = %s\n", c.Name, c.LHS, c.RHS)
 			fmt.Fprintf(&sb, "def %s_statement : Prop := (%s) = (%s)\n\n", c.Name, c.LHS, c.RHS)
-		} else {
+		case "sos_synth":
+			lb := c.LowerBound
+			if lb == "" {
+				lb = "auto"
+			}
+			fmt.Fprintf(&sb, "-- Claim %s (autonomous Q-SOS -> RuleSOS): %s >= %s\n\n", c.Name, c.Poly, lb)
+		default:
 			lb := c.LowerBound
 			if lb == "" {
 				lb = "0"
@@ -215,6 +268,32 @@ func toCanonicalNCore(p *Program) string {
 		}
 		if d.LiteratureStatus != "" {
 			fmt.Fprintf(&sb, "  literature: %s\n", d.LiteratureStatus)
+		}
+		sb.WriteString("}\n")
+	}
+
+	for _, cb := range p.Combinatorials {
+		if sb.Len() > 0 {
+			sb.WriteString("\n")
+		}
+		if cb.Kind == "graph_ramsey" {
+			fmt.Fprintf(&sb, "discover_ramsey %s {\n", cb.Name)
+			fmt.Fprintf(&sb, "  r: %d\n", cb.R)
+			fmt.Fprintf(&sb, "  s: %d\n", cb.S)
+		} else {
+			fmt.Fprintf(&sb, "discover_vdw %s {\n", cb.Name)
+			if len(cb.Ks) > 0 {
+				fmt.Fprintf(&sb, "  ks: [%s]\n", joinInts(cb.Ks, ", "))
+			} else {
+				fmt.Fprintf(&sb, "  colors: %d\n", cb.Colors)
+				fmt.Fprintf(&sb, "  k: %d\n", cb.K)
+			}
+		}
+		if cb.MaxN > 0 {
+			fmt.Fprintf(&sb, "  max_n: %d\n", cb.MaxN)
+		}
+		if cb.LiteratureStatus != "" {
+			fmt.Fprintf(&sb, "  literature: %s\n", cb.LiteratureStatus)
 		}
 		sb.WriteString("}\n")
 	}
@@ -293,6 +372,9 @@ func TranslateLedger(ledgerPath, target string) (string, error) {
 			case "exact_value":
 				fmt.Fprintf(&sb, "- #%02d [%s] %s at shift %d has exact threshold %d (solver: %s, TCB verified: %v).\n",
 					e.Seq, e.EpistemicStatus, e.Family, e.Shift, e.ExactValue, e.Solver, e.VerifiedByTCB)
+			case "graph_ramsey", "vdw":
+				fmt.Fprintf(&sb, "- #%02d [%s] Combinatorial theorem %s: %s = %d (solver: %s, TCB verified: %v).\n",
+					e.Seq, e.EpistemicStatus, e.Family, e.Formula, e.ExactValue, e.Solver, e.VerifiedByTCB)
 			case "infinite_theorem":
 				fmt.Fprintf(&sb, "- #%02d [%s] Infinite theorem for %s: for all c >= %d, the exact value is %s (Lean 4 verified: %v, novelty: %s).\n",
 					e.Seq, e.EpistemicStatus, e.Family, e.MinShift, e.Formula, e.LeanVerified, e.LiteratureStatus)
@@ -317,6 +399,9 @@ func TranslateLedger(ledgerPath, target string) (string, error) {
 			case "exact_value":
 				fmt.Fprintf(&sb, "  \\item [\\textbf{%s}] \\texttt{%s}, $c=%d$: exact threshold $%d$.\n",
 					e.EpistemicStatus, latexEscape(e.Family), e.Shift, e.ExactValue)
+			case "graph_ramsey", "vdw":
+				fmt.Fprintf(&sb, "  \\item [\\textbf{%s}] \\texttt{%s}: $%s = %d$.\n",
+					e.EpistemicStatus, latexEscape(e.Family), e.Formula, e.ExactValue)
 			case "infinite_theorem":
 				fmt.Fprintf(&sb, "  \\item [\\textbf{%s}] \\texttt{%s}: $\\forall c \\ge %d,\\; %s$ (Lean 4 verified, \\emph{%s}).\n",
 					e.EpistemicStatus, latexEscape(e.Family), e.MinShift, strings.ReplaceAll(e.Formula, "*", ""), latexEscape(e.LiteratureStatus))
@@ -341,6 +426,9 @@ func TranslateLedger(ledgerPath, target string) (string, error) {
 			case "infinite_theorem":
 				fmt.Fprintf(&sb, "[%s] theorem %s: forall c >= %d, %s  // lean=%v status=%s\n",
 					e.EpistemicStatus, e.Family, e.MinShift, e.Formula, e.LeanVerified, e.LiteratureStatus)
+			case "graph_ramsey", "vdw":
+				fmt.Fprintf(&sb, "[%s] fact %s: %s = %d  // solver=%s\n",
+					e.EpistemicStatus, e.Family, e.Formula, e.ExactValue, e.Solver)
 			case "exact_value":
 				fmt.Fprintf(&sb, "[%s] fact %s(c=%d) = %d  // solver=%s\n",
 					e.EpistemicStatus, e.Family, e.Shift, e.ExactValue, e.Solver)

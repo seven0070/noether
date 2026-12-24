@@ -105,6 +105,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/mcp", s.handleMCP)
 	mux.HandleFunc("/events/narrate", s.handleNarrateSSE)
 	mux.HandleFunc("/api/sink", s.handleSinkAPI)
+	mux.HandleFunc("/api/escalation", s.handleEscalationAPI)
 	mux.HandleFunc("/api/log", s.handleLogAPI)
 	mux.HandleFunc("/api/persona", s.handlePersonaAPI)
 	mux.HandleFunc("/api/flashback/save", s.handleFlashbackSaveAPI)
@@ -191,6 +192,20 @@ func (s *Server) handleSinkAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeHTTPJSON(w, http.StatusOK, sink)
+}
+
+func (s *Server) escalationPacketJSON() string {
+	pktPath := filepath.Join(s.cfg.WorkspaceDir, "escalation_packet.json")
+	if data, err := os.ReadFile(pktPath); err == nil {
+		return string(data)
+	}
+	return `{"schema":"noether-escalation/v1","status":"clear","stuck_tasks":[]}`
+}
+
+func (s *Server) handleEscalationAPI(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(s.escalationPacketJSON()))
 }
 
 func (s *Server) handleLogAPI(w http.ResponseWriter, r *http.Request) {
@@ -342,6 +357,12 @@ func (s *Server) dispatchRPC(ctx context.Context, method string, params json.Raw
 					"mimeType":    "text/plain",
 				},
 				{
+					"uri":         "noether://escalation-packet",
+					"name":        "Noether Tier 2 Escalation Packet",
+					"description": "Stuck BOUNDED/UNKNOWN/lift tasks handed off from Tier 1 for frontier AI assistance.",
+					"mimeType":    "application/json",
+				},
+				{
 					"uri":         "noether://command-log",
 					"name":        "Noether MCP Command Log",
 					"description": "Recent MCP tool calls and TCB verdicts.",
@@ -366,6 +387,12 @@ func (s *Server) dispatchRPC(ctx context.Context, method string, params json.Raw
 			return map[string]any{
 				"contents": []map[string]any{
 					{"uri": p.URI, "mimeType": "text/plain", "text": sink.PromptBlock},
+				},
+			}, nil
+		case "noether://escalation-packet":
+			return map[string]any{
+				"contents": []map[string]any{
+					{"uri": p.URI, "mimeType": "application/json", "text": s.escalationPacketJSON()},
 				},
 			}, nil
 		case "noether://command-log":

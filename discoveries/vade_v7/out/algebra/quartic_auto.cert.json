@@ -1,0 +1,35 @@
+{
+  "schema": "cert/v1",
+  "lang": "noether",
+  "source_sha256": "1a5d62a585def7ae27dae3c79294f0934e718d2545d52e5c006c4c86ba8c40d8",
+  "generated_at": "2026-12-24T07:43:12Z",
+  "overall_status": "PROVED",
+  "obligations": [
+    {
+      "id": "quartic_auto",
+      "span": {
+        "file": "vade:quartic_auto",
+        "line": 1,
+        "col": 1,
+        "end_col": 0
+      },
+      "status": "PROVED",
+      "rule": "SOS",
+      "goal": "x^4 - 4*x^3 + 6*x^2 - 4*x + 5 >= 4",
+      "evidence": {
+        "poly": "x^4 - 4*x^3 + 6*x^2 - 4*x + 5",
+        "lower_bound": "4",
+        "terms": [
+          {
+            "coeff": "1",
+            "poly": "x^2 - 2*x + 1"
+          }
+        ],
+        "vars": [
+          "x"
+        ]
+      }
+    }
+  ],
+  "kernel_digest_sha256": "4288fcfc9ef8507602a3bc85f1f66782de9fe092d8459a904602d1d7eb960a99"
+}

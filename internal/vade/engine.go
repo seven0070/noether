@@ -10,28 +10,31 @@ import (
 	"strings"
 	"time"
 
-	"noether/internal/drat"
 	"noether/internal/oracle"
 	"noether/internal/sat"
 )
 
 // RunSummary summarizes the outcome of a VADE autonomous discovery campaign.
 type RunSummary struct {
-	CampaignName       string                 `json:"campaign_name"`
-	OutDir             string                 `json:"out_dir"`
-	LedgerPath         string                 `json:"ledger_path"`
-	MemoryPath         string                 `json:"memory_path"`
-	ExactFound         int                    `json:"exact_found"`
-	BoundedFound       int                    `json:"bounded_found"`
-	ConjecturesRefuted int                    `json:"conjectures_refuted"`
-	AlgebraChecked     int                    `json:"algebra_checked,omitempty"`
-	AlgebraProved      int                    `json:"algebra_proved,omitempty"`
-	AlgebraRefuted     int                    `json:"algebra_refuted,omitempty"`
-	ConjecturesMined   []Conjecture           `json:"conjectures_mined,omitempty"`
-	InfiniteTheorems   []LiftResult           `json:"infinite_theorems,omitempty"`
-	AlgebraOutcomes    []AlgebraOutcome       `json:"algebra_outcomes,omitempty"`
-	Results            map[string]map[int]int `json:"results"` // family -> shift -> exact value
-	ElapsedMs          int64                  `json:"elapsed_ms"`
+	CampaignName          string                 `json:"campaign_name"`
+	OutDir                string                 `json:"out_dir"`
+	LedgerPath            string                 `json:"ledger_path"`
+	MemoryPath            string                 `json:"memory_path"`
+	EscalationPacketPath  string                 `json:"escalation_packet_path,omitempty"`
+	ExactFound            int                    `json:"exact_found"`
+	BoundedFound          int                    `json:"bounded_found"`
+	ConjecturesRefuted    int                    `json:"conjectures_refuted"`
+	CombinatorialExact    int                    `json:"combinatorial_exact,omitempty"`
+	CombinatorialBounded  int                    `json:"combinatorial_bounded,omitempty"`
+	AlgebraChecked        int                    `json:"algebra_checked,omitempty"`
+	AlgebraProved         int                    `json:"algebra_proved,omitempty"`
+	AlgebraRefuted        int                    `json:"algebra_refuted,omitempty"`
+	ConjecturesMined      []Conjecture           `json:"conjectures_mined,omitempty"`
+	InfiniteTheorems      []LiftResult           `json:"infinite_theorems,omitempty"`
+	CombinatorialOutcomes []CombinatorialOutcome `json:"combinatorial_outcomes,omitempty"`
+	AlgebraOutcomes       []AlgebraOutcome       `json:"algebra_outcomes,omitempty"`
+	Results               map[string]map[int]int `json:"results"` // family -> shift -> exact value
+	ElapsedMs             int64                  `json:"elapsed_ms"`
 }
 
 type satOutcome struct {
@@ -67,15 +70,26 @@ func RunCampaign(ctx context.Context, spec CampaignSpec, outDir string, logOut i
 		return nil, err
 	}
 
+	useAdaptive := spec.AdaptiveTier || strings.EqualFold(strings.TrimSpace(spec.Backend), "adaptive")
 	usePortfolio := strings.EqualFold(strings.TrimSpace(spec.Backend), "portfolio")
+	tier0Budget := DefaultTier0Budget
+	if spec.Tier0BudgetMs > 0 {
+		tier0Budget = time.Duration(spec.Tier0BudgetMs) * time.Millisecond
+	}
 	var backendName, binPath string
-	if usePortfolio {
+	switch {
+	case useAdaptive:
+		backendName = "adaptive"
+		if _, extBin, rerr := oracle.ResolveSATBackend("auto"); rerr == nil {
+			binPath = extBin
+		}
+	case usePortfolio:
 		backendName = "portfolio"
 		// Resolve an external backend if available for automated symbolic lifting.
 		if _, extBin, rerr := oracle.ResolveSATBackend("auto"); rerr == nil {
 			binPath = extBin
 		}
-	} else {
+	default:
 		var rerr error
 		backendName, binPath, rerr = oracle.ResolveSATBackend(spec.Backend)
 		if rerr != nil {
@@ -86,6 +100,8 @@ func RunCampaign(ctx context.Context, spec CampaignSpec, outDir string, logOut i
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
+
+	var stuckTasks []StuckTask
 
 	summary := &RunSummary{
 		CampaignName: spec.Name,
@@ -130,7 +146,7 @@ func RunCampaign(ctx context.Context, spec CampaignSpec, outDir string, logOut i
 				}
 			}
 
-			exactN, satOut, unsatOut, bestLB, err := findExactThreshold(ctx, fam, shift, hint, backendName, binPath, spec.PortfolioBackends, timeout, spec.CrossCheck)
+			exactN, satOut, unsatOut, bestLB, err := findExactThreshold(ctx, fam, shift, hint, useAdaptive, tier0Budget, backendName, binPath, spec.PortfolioBackends, timeout, spec.CrossCheck)
 			if err != nil {
 				return nil, fmt.Errorf("vade %s shift=%d: %w", fam.Name, shift, err)
 			}
@@ -193,6 +209,14 @@ func RunCampaign(ctx context.Context, spec CampaignSpec, outDir string, logOut i
 					shift, exactN, exactN-1, satOut.solverName, exactN, unsatOut.solverName, unsatOut.crossCheckOK, satOut.elapsedMs+unsatOut.elapsedMs)
 			} else {
 				summary.BoundedFound++
+				stuckTasks = append(stuckTasks, StuckTask{
+					Name:              fmt.Sprintf("%s_s%d", fam.Name, shift),
+					Kind:              "rado",
+					Status:            "BOUNDED",
+					BestLowerBound:    bestLB + 1,
+					Detail:            fmt.Sprintf("budget/timeout cap reached; verified lower bound >= %d", bestLB+1),
+					SuggestedMCPCalls: []string{"noether_truth_sink", "noether_discover_rado"},
+				})
 				_, err = ledger.Append(LedgerEntry{
 					Kind:             "bounded",
 					Family:           fam.Name,
@@ -320,6 +344,13 @@ func RunCampaign(ctx context.Context, spec CampaignSpec, outDir string, logOut i
 				})
 				if lerr != nil {
 					fmt.Fprintf(logOut, "    [LIFT SKIPPED/INCOMPLETE] %v (keeping honest BOUNDED status)\n", lerr)
+					stuckTasks = append(stuckTasks, StuckTask{
+						Name:              fam.Name,
+						Kind:              "lift",
+						Status:            "BOUNDED",
+						Detail:            fmt.Sprintf("infinite lift failed: %v", lerr),
+						SuggestedMCPCalls: []string{"noether_truth_sink", "noether_check_lean"},
+					})
 				} else if lres != nil && lres.Success {
 					summary.InfiniteTheorems = append(summary.InfiniteTheorems, *lres)
 					arts := make(map[string]string)
@@ -371,6 +402,52 @@ func RunCampaign(ctx context.Context, spec CampaignSpec, outDir string, logOut i
 		}
 	}
 
+	// Pillar 1B Multi-Domain: Native Graph Ramsey R(r,s) & van der Waerden W(k; colors) discovery.
+	if len(spec.CombinatorialTasks) > 0 {
+		fmt.Fprintf(logOut, "==> [VADE] Multi-Domain Combinatorics Discovery (%d tasks, backend=%s)\n", len(spec.CombinatorialTasks), backendName)
+		for _, ctask := range spec.CombinatorialTasks {
+			cres, cerr := RunCombinatorialTask(ctx, ctask, outDir, useAdaptive, tier0Budget, backendName, binPath, spec.PortfolioBackends, timeout, spec.CrossCheck)
+			if cerr != nil {
+				return nil, fmt.Errorf("vade combinatorics task %s: %w", ctask.Name, cerr)
+			}
+			summary.CombinatorialOutcomes = append(summary.CombinatorialOutcomes, *cres)
+			if cres.EpistemicStatus == "PROVED" {
+				summary.CombinatorialExact++
+				summary.ExactFound++
+			} else {
+				summary.CombinatorialBounded++
+				summary.BoundedFound++
+				stuckTasks = append(stuckTasks, StuckTask{
+					Name:              ctask.Name,
+					Kind:              ctask.Kind,
+					Status:            cres.EpistemicStatus,
+					BestLowerBound:    cres.LowerBound + 1,
+					Detail:            cres.Detail,
+					SuggestedMCPCalls: []string{"noether_truth_sink", "noether_solve_dimacs"},
+				})
+			}
+			_, err = ledger.Append(LedgerEntry{
+				Kind:             ctask.Kind,
+				Family:           ctask.Name,
+				ExactValue:       cres.ExactValue,
+				LowerBound:       cres.LowerBound,
+				Formula:          formatCombinatorialFormula(ctask),
+				EpistemicStatus:  cres.EpistemicStatus,
+				LiteratureStatus: nonEmpty(ctask.LiteratureStatus, "verified-combinatorics"),
+				Solver:           cres.Solver,
+				VerifiedByTCB:    cres.VerifiedByTCB,
+				CrossCheckOK:     cres.CrossCheckOK,
+				ElapsedMs:        cres.ElapsedMs,
+				Detail:           cres.Detail,
+				Artifacts:        cres.Artifacts,
+			})
+			if err != nil {
+				return nil, err
+			}
+			fmt.Fprintf(logOut, "    [COMB %-7s] %-24s %s (%dms)\n", cres.EpistemicStatus, ctask.Name, cres.Detail, cres.ElapsedMs)
+		}
+	}
+
 	// Phase 3 Multi-Domain: Algebraic polynomial identities & exact Q-SOS certificates via frozen internal/kernel.
 	if len(spec.AlgebraTasks) > 0 {
 		algDir := filepath.Join(outDir, "algebra")
@@ -395,6 +472,14 @@ func RunCampaign(ctx context.Context, spec CampaignSpec, outDir string, logOut i
 					Conjecture:  task.Name,
 					FormulaDesc: ares.Goal,
 					Reason:      ares.Detail,
+				})
+			} else {
+				stuckTasks = append(stuckTasks, StuckTask{
+					Name:              task.Name,
+					Kind:              task.Kind,
+					Status:            ares.EpistemicStatus,
+					Detail:            ares.Detail,
+					SuggestedMCPCalls: []string{"noether_truth_sink", "noether_verify_cert"},
 				})
 			}
 			arts := make(map[string]string)
@@ -426,144 +511,41 @@ func RunCampaign(ctx context.Context, spec CampaignSpec, outDir string, logOut i
 		}
 	}
 
+	// Tier 2 Escalation: if any task hit a BOUNDED/UNKNOWN/lift wall, emit escalation_packet.json
+	// so external frontier AI agents on `noether mcp serve` can pick up where Tier 1 stopped.
+	if len(stuckTasks) > 0 {
+		if pktPath, perr := WriteEscalationPacket(spec.Name, outDir, stuckTasks, mem); perr == nil && pktPath != "" {
+			summary.EscalationPacketPath = pktPath
+			fmt.Fprintf(logOut, "==> [VADE TIER 2] Emitted MCP Escalation Packet (%d stuck tasks): %s\n", len(stuckTasks), pktPath)
+		}
+	}
+
 	summary.ElapsedMs = time.Since(t0).Milliseconds()
 	return summary, nil
 }
 
-func solveRadoInstance(ctx context.Context, fam FamilySpec, shift, n int, backendName, binPath string, portfolioBackends []string, timeout time.Duration, crossCheck bool) (*satOutcome, error) {
-	t0 := time.Now()
+func solveRadoInstance(ctx context.Context, fam FamilySpec, shift, n int, adaptive bool, tier0Budget time.Duration, backendName, binPath string, portfolioBackends []string, timeout time.Duration, crossCheck bool) (*satOutcome, error) {
 	d := fam.EffectiveD()
 	actualShift := shift * fam.EffectiveShiftStep()
 	cnf, err := sat.GeneralizedRadoCNF(n, fam.Colors, fam.A, fam.B, d, actualShift, fam.Distinct, false)
 	if err != nil {
 		return nil, err
 	}
-	clauses32 := make([][]int32, len(cnf.Clauses))
-	for i, cl := range cnf.Clauses {
-		clauses32[i] = []int32(cl)
+	res, err := SolveCNFWithEscalation(ctx, cnf, adaptive, tier0Budget, backendName, binPath, portfolioBackends, timeout, crossCheck)
+	if err != nil {
+		return nil, err
 	}
-	cnfStr := drat.FormatDIMACS(cnf.NumVars, clauses32)
-	cnfBytes := []byte(cnfStr)
-
-	if backendName == "portfolio" {
-		tmpDir, err := os.MkdirTemp("", "noether-vade-portfolio-*")
-		if err != nil {
-			return nil, err
-		}
-		defer os.RemoveAll(tmpDir)
-		cnfPath := filepath.Join(tmpDir, "inst.cnf")
-		if err := os.WriteFile(cnfPath, cnfBytes, 0o644); err != nil {
-			return nil, err
-		}
-		pres, err := oracle.RunSATPortfolio(ctx, cnfPath, portfolioBackends, oracle.SATOptions{
-			Timeout:    timeout,
-			CrossCheck: crossCheck,
-			WorkDir:    tmpDir,
-		})
-		if err != nil || pres == nil || pres.Winner == nil {
-			return &satOutcome{status: "UNKNOWN", solverName: "portfolio", elapsedMs: time.Since(t0).Milliseconds()}, nil
-		}
-		res := pres.Winner
-		out := &satOutcome{
-			status:       res.Status,
-			cnfBytes:     cnfBytes,
-			solverName:   "portfolio:" + res.Backend,
-			verifiedTCB:  res.VerifiedByTCB,
-			crossCheckOK: res.CrossCheckOK,
-			elapsedMs:    time.Since(t0).Milliseconds(),
-		}
-		if res.Status == "SAT" {
-			if err := VerifyModelTCB(cnfBytes, res.Model); err != nil {
-				return nil, fmt.Errorf("TCB rejected portfolio SAT model: %w", err)
-			}
-			out.coloring = decodeColoring(res.Model, n, fam.Colors)
-			out.verifiedTCB = true
-		} else if res.Status == "UNSAT" && res.DRATPath != "" {
-			b, err := os.ReadFile(res.DRATPath)
-			if err != nil {
-				return nil, err
-			}
-			out.dratBytes = b
-		}
-		return out, nil
-	}
-
-	if binPath != "" {
-		tmpDir, err := os.MkdirTemp("", "noether-vade-sat-*")
-		if err != nil {
-			return nil, err
-		}
-		defer os.RemoveAll(tmpDir)
-		cnfPath := filepath.Join(tmpDir, "inst.cnf")
-		if err := os.WriteFile(cnfPath, cnfBytes, 0o644); err != nil {
-			return nil, err
-		}
-		res, err := oracle.RunExternalSAT(ctx, binPath, backendName, cnfPath, oracle.SATOptions{
-			Timeout:    timeout,
-			CrossCheck: crossCheck,
-			WorkDir:    tmpDir,
-		})
-		if err != nil {
-			// Timeout/UNKNOWN returns status UNKNOWN instead of crashing campaign.
-			if strings.Contains(err.Error(), "context deadline exceeded") || strings.Contains(err.Error(), "killed") {
-				return &satOutcome{status: "UNKNOWN", solverName: backendName, elapsedMs: time.Since(t0).Milliseconds()}, nil
-			}
-			return nil, err
-		}
-		out := &satOutcome{
-			status:       res.Status,
-			cnfBytes:     cnfBytes,
-			solverName:   res.Backend,
-			verifiedTCB:  res.VerifiedByTCB,
-			crossCheckOK: res.CrossCheckOK,
-			elapsedMs:    time.Since(t0).Milliseconds(),
-		}
-		if res.Status == "SAT" {
-			if err := VerifyModelTCB(cnfBytes, res.Model); err != nil {
-				return nil, fmt.Errorf("TCB rejected SAT model: %w", err)
-			}
-			out.coloring = decodeColoring(res.Model, n, fam.Colors)
-			out.verifiedTCB = true
-		} else if res.Status == "UNSAT" && res.DRATPath != "" {
-			b, err := os.ReadFile(res.DRATPath)
-			if err != nil {
-				return nil, err
-			}
-			out.dratBytes = b
-		}
-		return out, nil
-	}
-
-	// Pure-Go built-in CDCL v3 solver + mandatory TCB internal/drat verification!
-	runCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	res := sat.SolveWithOptions(cnf, nil, sat.SolveOptions{
-		Mode:     "v3",
-		EmitDRAT: true,
-		Restart:  "glucose",
-		Ctx:      runCtx,
-	})
 	out := &satOutcome{
-		status:     res.Status,
-		cnfBytes:   cnfBytes,
-		solverName: "noether-cdcl-v3",
-		elapsedMs:  time.Since(t0).Milliseconds(),
+		status:       res.Status,
+		cnfBytes:     res.CNFBytes,
+		dratBytes:    res.DRATBytes,
+		solverName:   res.SolverName,
+		verifiedTCB:  res.VerifiedTCB,
+		crossCheckOK: res.CrossCheckOK,
+		elapsedMs:    res.ElapsedMs,
 	}
-	switch res.Status {
-	case "SAT":
-		if err := drat.VerifyModel(cnf.NumVars, clauses32, res.Model); err != nil {
-			return nil, fmt.Errorf("TCB rejected builtin SAT model: %w", err)
-		}
+	if res.Status == "SAT" {
 		out.coloring = decodeColoring(res.Model, n, fam.Colors)
-		out.verifiedTCB = true
-	case "UNSAT":
-		dratStr := drat.FormatDRAT(res.DRATTrace)
-		out.dratBytes = []byte(dratStr)
-		vres, err := drat.Verify(cnf.NumVars, clauses32, res.DRATTrace, drat.Options{})
-		if err != nil || !vres.Valid {
-			return nil, fmt.Errorf("TCB rejected builtin DRAT proof: %v", err)
-		}
-		out.verifiedTCB = true
 	}
 	return out, nil
 }
@@ -583,7 +565,7 @@ func decodeColoring(model []bool, n, colors int) []int {
 }
 
 func findExactThreshold(
-	ctx context.Context, fam FamilySpec, shift, hint int,
+	ctx context.Context, fam FamilySpec, shift, hint int, adaptive bool, tier0Budget time.Duration,
 	backendName, binPath string, portfolioBackends []string, timeout time.Duration, crossCheck bool,
 ) (exactN int, satOut, unsatOut *satOutcome, bestLB int, err error) {
 	maxN := fam.MaxN
@@ -595,7 +577,7 @@ func findExactThreshold(
 		if o, ok := cache[n]; ok {
 			return o, nil
 		}
-		o, e := solveRadoInstance(ctx, fam, shift, n, backendName, binPath, portfolioBackends, timeout, crossCheck)
+		o, e := solveRadoInstance(ctx, fam, shift, n, adaptive, tier0Budget, backendName, binPath, portfolioBackends, timeout, crossCheck)
 		if e != nil {
 			return nil, e
 		}

@@ -1,0 +1,308 @@
+package vade
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"noether/internal/drat"
+	"noether/internal/oracle"
+	"noether/internal/sat"
+)
+
+// DefaultTier0Budget is the default fast pure-Go budget before escalating to Tier 1 portfolio.
+const DefaultTier0Budget = 500 * time.Millisecond
+
+// StuckTask records a single task that remained BOUNDED/UNKNOWN after Tier 1
+// or failed to lift, ready for handoff to a frontier AI agent via MCP (Tier 2).
+type StuckTask struct {
+	Name              string   `json:"name"`
+	Kind              string   `json:"kind"` // "rado" | "graph_ramsey" | "vdw" | "sos_synth" | "algebra" | "lift"
+	Status            string   `json:"status"`
+	BestLowerBound    int      `json:"best_lower_bound,omitempty"`
+	Detail            string   `json:"detail"`
+	SuggestedMCPCalls []string `json:"suggested_mcp_calls"`
+}
+
+// TruthSinkSummary captures compact counts from BuildTruthSink for Tier 2 packets.
+type TruthSinkSummary struct {
+	ProvedFinite   int `json:"proved_finite"`
+	ProvedInfinite int `json:"proved_infinite"`
+	Refuted        int `json:"refuted"`
+	Bounded        int `json:"bounded"`
+	TotalEntries   int `json:"total_entries"`
+}
+
+// EscalationPacket is emitted to <outDir>/escalation_packet.json whenever any
+// task hits a Tier 1 wall (BOUNDED/UNKNOWN or failed lift). External frontier
+// AI agents connected via `noether mcp serve` read `noether://escalation-packet`.
+type EscalationPacket struct {
+	Schema             string           `json:"schema"`
+	CampaignName       string           `json:"campaign_name"`
+	GeneratedAt        string           `json:"generated_at"`
+	HighestTierReached int              `json:"highest_tier_reached"`
+	StuckTasks         []StuckTask      `json:"stuck_tasks"`
+	TruthSinkSummary   TruthSinkSummary `json:"truth_sink_summary"`
+	FailureMemoryCount int              `json:"failure_memory_count"`
+	RecentRefutations  []Counterexample `json:"recent_refutations,omitempty"`
+	MCPInstructions    string           `json:"mcp_instructions"`
+}
+
+// RawSATOutcome holds the TCB-verified result of solving any CNF instance.
+type RawSATOutcome struct {
+	Status       string // "SAT" | "UNSAT" | "UNKNOWN"
+	Tier         int    // 0 = pure-Go builtin, 1 = concurrent portfolio/external
+	Model        []bool
+	CNFBytes     []byte
+	DRATBytes    []byte
+	SolverName   string
+	VerifiedTCB  bool
+	CrossCheckOK bool
+	ElapsedMs    int64
+}
+
+// SolveCNFWithEscalation runs the adaptive Tier 0 -> Tier 1 escalation loop on
+// an arbitrary sat.CNF instance and verifies every SAT model and UNSAT DRAT proof
+// through Noether's frozen TCB (internal/drat + optional drat-trim cross-check).
+func SolveCNFWithEscalation(
+	ctx context.Context,
+	cnf sat.CNF,
+	adaptive bool,
+	tier0Budget time.Duration,
+	backendName, binPath string,
+	portfolioBackends []string,
+	timeout time.Duration,
+	crossCheck bool,
+) (*RawSATOutcome, error) {
+	t0 := time.Now()
+	clauses32 := make([][]int32, len(cnf.Clauses))
+	for i, cl := range cnf.Clauses {
+		clauses32[i] = []int32(cl)
+	}
+	cnfBytes := []byte(drat.FormatDIMACS(cnf.NumVars, clauses32))
+
+	runBuiltin := func(budget time.Duration, tier int, label string) (*RawSATOutcome, error) {
+		runCtx, cancel := context.WithTimeout(ctx, budget)
+		defer cancel()
+		res := sat.SolveWithOptions(cnf, nil, sat.SolveOptions{
+			Mode:     "v3",
+			EmitDRAT: true,
+			Restart:  "glucose",
+			Ctx:      runCtx,
+		})
+		out := &RawSATOutcome{
+			Status:     res.Status,
+			Tier:       tier,
+			CNFBytes:   cnfBytes,
+			SolverName: label,
+			ElapsedMs:  time.Since(t0).Milliseconds(),
+		}
+		switch res.Status {
+		case "SAT":
+			if err := drat.VerifyModel(cnf.NumVars, clauses32, res.Model); err != nil {
+				return nil, fmt.Errorf("TCB rejected builtin SAT model: %w", err)
+			}
+			out.Model = res.Model
+			out.VerifiedTCB = true
+		case "UNSAT":
+			dratStr := drat.FormatDRAT(res.DRATTrace)
+			out.DRATBytes = []byte(dratStr)
+			vres, err := drat.Verify(cnf.NumVars, clauses32, res.DRATTrace, drat.Options{})
+			if err != nil || !vres.Valid {
+				return nil, fmt.Errorf("TCB rejected builtin DRAT proof: %v", err)
+			}
+			out.VerifiedTCB = true
+		}
+		return out, nil
+	}
+
+	// Tier 0: Fast pure-Go local solve (zero external process spawn, zero API cost).
+	if adaptive || backendName == "adaptive" {
+		if tier0Budget <= 0 {
+			tier0Budget = DefaultTier0Budget
+		}
+		if tier0Budget > timeout {
+			tier0Budget = timeout
+		}
+		out0, err := runBuiltin(tier0Budget, 0, "tier0:builtin")
+		if err != nil {
+			return nil, err
+		}
+		if out0.Status == "SAT" || out0.Status == "UNSAT" {
+			return out0, nil
+		}
+		// Escalate to Tier 1 concurrent portfolio (kissat + cadical + builtin).
+		if len(portfolioBackends) == 0 {
+			portfolioBackends = []string{"kissat", "cadical", "builtin"}
+		}
+		pout, perr := runPortfolioCNF(ctx, cnfBytes, portfolioBackends, timeout, crossCheck, t0)
+		if perr != nil {
+			return nil, perr
+		}
+		pout.Tier = 1
+		if !strings.HasPrefix(pout.SolverName, "tier1:") {
+			pout.SolverName = "tier1:" + pout.SolverName
+		}
+		return pout, nil
+	}
+
+	// Explicit portfolio backend.
+	if backendName == "portfolio" {
+		if len(portfolioBackends) == 0 {
+			portfolioBackends = []string{"kissat", "cadical", "builtin"}
+		}
+		return runPortfolioCNF(ctx, cnfBytes, portfolioBackends, timeout, crossCheck, t0)
+	}
+
+	// Explicit external backend.
+	if binPath != "" {
+		tmpDir, err := os.MkdirTemp("", "noether-vade-sat-*")
+		if err != nil {
+			return nil, err
+		}
+		defer os.RemoveAll(tmpDir)
+		cnfPath := filepath.Join(tmpDir, "inst.cnf")
+		if err := os.WriteFile(cnfPath, cnfBytes, 0o644); err != nil {
+			return nil, err
+		}
+		res, err := oracle.RunExternalSAT(ctx, binPath, backendName, cnfPath, oracle.SATOptions{
+			Timeout:    timeout,
+			CrossCheck: crossCheck,
+			WorkDir:    tmpDir,
+		})
+		if err != nil {
+			if strings.Contains(err.Error(), "context deadline exceeded") || strings.Contains(err.Error(), "killed") {
+				return &RawSATOutcome{Status: "UNKNOWN", Tier: 1, CNFBytes: cnfBytes, SolverName: backendName, ElapsedMs: time.Since(t0).Milliseconds()}, nil
+			}
+			return nil, err
+		}
+		out := &RawSATOutcome{
+			Status:       res.Status,
+			Tier:         1,
+			CNFBytes:     cnfBytes,
+			SolverName:   res.Backend,
+			VerifiedTCB:  res.VerifiedByTCB,
+			CrossCheckOK: res.CrossCheckOK,
+			ElapsedMs:    time.Since(t0).Milliseconds(),
+		}
+		if res.Status == "SAT" {
+			if err := VerifyModelTCB(cnfBytes, res.Model); err != nil {
+				return nil, fmt.Errorf("TCB rejected SAT model: %w", err)
+			}
+			out.Model = res.Model
+			out.VerifiedTCB = true
+		} else if res.Status == "UNSAT" && res.DRATPath != "" {
+			b, err := os.ReadFile(res.DRATPath)
+			if err != nil {
+				return nil, err
+			}
+			out.DRATBytes = b
+		}
+		return out, nil
+	}
+
+	// Explicit pure-Go builtin.
+	return runBuiltin(timeout, 0, "noether-cdcl-v3")
+}
+
+func runPortfolioCNF(ctx context.Context, cnfBytes []byte, portfolioBackends []string, timeout time.Duration, crossCheck bool, t0 time.Time) (*RawSATOutcome, error) {
+	tmpDir, err := os.MkdirTemp("", "noether-vade-portfolio-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(tmpDir)
+	cnfPath := filepath.Join(tmpDir, "inst.cnf")
+	if err := os.WriteFile(cnfPath, cnfBytes, 0o644); err != nil {
+		return nil, err
+	}
+	pres, err := oracle.RunSATPortfolio(ctx, cnfPath, portfolioBackends, oracle.SATOptions{
+		Timeout:    timeout,
+		CrossCheck: crossCheck,
+		WorkDir:    tmpDir,
+	})
+	if err != nil || pres == nil || pres.Winner == nil {
+		return &RawSATOutcome{Status: "UNKNOWN", Tier: 1, CNFBytes: cnfBytes, SolverName: "portfolio", ElapsedMs: time.Since(t0).Milliseconds()}, nil
+	}
+	res := pres.Winner
+	out := &RawSATOutcome{
+		Status:       res.Status,
+		Tier:         1,
+		CNFBytes:     cnfBytes,
+		SolverName:   "portfolio:" + res.Backend,
+		VerifiedTCB:  res.VerifiedByTCB,
+		CrossCheckOK: res.CrossCheckOK,
+		ElapsedMs:    time.Since(t0).Milliseconds(),
+	}
+	if res.Status == "SAT" {
+		if err := VerifyModelTCB(cnfBytes, res.Model); err != nil {
+			return nil, fmt.Errorf("TCB rejected portfolio SAT model: %w", err)
+		}
+		out.Model = res.Model
+		out.VerifiedTCB = true
+	} else if res.Status == "UNSAT" && res.DRATPath != "" {
+		b, err := os.ReadFile(res.DRATPath)
+		if err != nil {
+			return nil, err
+		}
+		out.DRATBytes = b
+	}
+	return out, nil
+}
+
+// WriteEscalationPacket builds and persists <outDir>/escalation_packet.json
+// when Tier 1 hits one or more BOUNDED/UNKNOWN/lift walls.
+func WriteEscalationPacket(campaignName, outDir string, stuck []StuckTask, mem *FailureMemory) (string, error) {
+	if len(stuck) == 0 {
+		return "", nil
+	}
+	var sinkSum TruthSinkSummary
+	if sink, err := BuildTruthSink(outDir, 32); err == nil && sink != nil {
+		finiteCount := 0
+		for _, m := range sink.ProvedExact {
+			finiteCount += len(m)
+		}
+		sinkSum = TruthSinkSummary{
+			ProvedFinite:   finiteCount,
+			ProvedInfinite: len(sink.ProvedInfinite),
+			Refuted:        len(sink.RefutedCounterexamples),
+			Bounded:        len(stuck),
+			TotalEntries:   sink.LedgerEntries,
+		}
+	}
+	var memCount int
+	var recent []Counterexample
+	if mem != nil {
+		list := mem.All()
+		memCount = len(list)
+		if len(list) > 10 {
+			recent = append([]Counterexample(nil), list[len(list)-10:]...)
+		} else {
+			recent = append([]Counterexample(nil), list...)
+		}
+	}
+
+	pkt := EscalationPacket{
+		Schema:             "noether-escalation/v1",
+		CampaignName:       campaignName,
+		GeneratedAt:        time.Now().UTC().Format(time.RFC3339),
+		HighestTierReached: 2,
+		StuckTasks:         stuck,
+		TruthSinkSummary:   sinkSum,
+		FailureMemoryCount: memCount,
+		RecentRefutations:  recent,
+		MCPInstructions:    "Connect an external frontier AI agent to `noether mcp serve`, read resource `noether://escalation-packet` and `noether://truth-sink`, propose tighter bounds, lemmas, or counterexamples, and submit every candidate through Noether's TCB tools (no untrusted claim enters ledger.jsonl).",
+	}
+	data, err := json.MarshalIndent(pkt, "", "  ")
+	if err != nil {
+		return "", fmt.Errorf("vade escalate: marshal packet: %w", err)
+	}
+	pktPath := filepath.Join(outDir, "escalation_packet.json")
+	if err := os.WriteFile(pktPath, append(data, '\n'), 0o644); err != nil {
+		return "", fmt.Errorf("vade escalate: write %q: %w", pktPath, err)
+	}
+	return pktPath, nil
+}
