@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Noether Web V8 Isolate Engine</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="status-dot" id="globalStatusDot" aria-hidden="true"></span>
+        <div>
+          <h1>Noether Web V8 Isolate Engine</h1>
+          <p class="subtitle">Real Web Worker V8 isolates · single-compile <code>noether.wasm</code></p>
+        </div>
+      </div>
+
+      <div class="badges">
+        <span class="badge badge-info" id="activeCountBadge">N = 0</span>
+        <span class="badge badge-muted" id="wasmBadge">noether.wasm: idle</span>
+        <button
+          type="button"
+          class="badge badge-warn badge-btn"
+          id="sandboxBadgeBtn"
+          aria-expanded="false"
+          aria-controls="sandboxNotice"
+          title="V8 Sandbox write-only threat model"
+        >
+          V8 Sandbox: write-only
+        </button>
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm"
+          id="calmModeBtn"
+          aria-pressed="false"
+        >
+          Calm Mode
+        </button>
+      </div>
+    </header>
+
+    <section class="notice hidden" id="sandboxNotice" role="note">
+      <strong>Threat-Model Honesty (Chromium V8 Sandbox):</strong>
+      Each Web Worker runs in a real V8 Isolate (separate heap, event loop, zero DOM/cookie/localStorage access, V8 memory-write cage).
+      The V8 Sandbox enforces <em>write-only</em> memory isolation inside the 64-bit V8 address space—side-channel <em>reads</em> (e.g. Spectre) remain outside its guarantee.
+      Keep server-side secrets out-of-process.
+    </section>
+
+    <main class="layout">
+      <!-- Swarm Control Panel -->
+      <section class="panel panel-controls" aria-labelledby="controlsTitle">
+        <div class="panel-head">
+          <h2 id="controlsTitle">Swarm Control</h2>
+          <span class="mono muted" id="engineStatusText">Ready to compile &amp; spawn</span>
+        </div>
+
+        <div class="control-row">
+          <label class="field-inline" for="isolateCountSelect">
+            <span>Isolates (N)</span>
+            <select id="isolateCountSelect">
+              <option value="1">1</option>
+              <option value="4" selected>4</option>
+              <option value="10">10</option>
+              <option value="16">16</option>
+            </select>
+          </label>
+          <button type="button" class="btn btn-primary" id="spawnBtn">Spawn Isolates</button>
+          <button type="button" class="btn" id="spawnOneBtn">+1 Isolate</button>
+          <button type="button" class="btn btn-danger" id="terminateAllBtn">Terminate All</button>
+        </div>
+
+        <div class="control-row">
+          <div class="segmented" role="group" aria-label="Monitor mode">
+            <button type="button" class="seg-btn active" data-monitor="separate" id="monSeparateBtn">
+              Separate (N)
+            </button>
+            <button type="button" class="seg-btn" data-monitor="combined" id="monCombinedBtn">
+              Combined (1)
+            </button>
+          </div>
+          <button type="button" class="btn" id="pingAllBtn">Ping Monitors</button>
+          <button type="button" class="btn btn-accent" id="runMixedSwarmBtn">
+            20-Task Mixed Mega Swarm
+          </button>
+          <button type="button" class="btn btn-warn" id="runTamperStressBtn">
+            Tamper Attack Stress Test
+          </button>
+        </div>
+
+        <div class="metrics">
+          <div class="metric">
+            <span class="metric-label">Tasks</span>
+            <span class="metric-value mono" id="metricTasks">0 / 0</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Verified</span>
+            <span class="metric-value mono ok-text" id="metricVerified">0</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Quarantined</span>
+            <span class="metric-value mono warn-text" id="metricQuarantined">0</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Last Swarm</span>
+            <span class="metric-value mono" id="metricElapsed">—</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Monitors</span>
+            <span class="metric-value mono" id="metricMonitors">—</span>
+          </div>
+          <div class="metric">
+            <span class="metric-label">Audit Chain</span>
+            <span class="metric-value mono ok-text" id="metricChain">0 entries</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Interactive Playground -->
+      <section class="panel panel-playground" aria-labelledby="playgroundTitle">
+        <div class="panel-head">
+          <h2 id="playgroundTitle">Interactive Isolate Dispatch</h2>
+          <span class="mono muted" id="fixtureStatus">Loading repo fixtures…</span>
+        </div>
+
+        <div class="control-row">
+          <label class="field-inline" for="fixtureSelect">
+            <span>Fixture</span>
+            <select id="fixtureSelect">
+              <option value="quartic_auto">quartic_auto (SOS Cert)</option>
+              <option value="ramsey_r33">ramsey_r33 (DRAT UNSAT)</option>
+              <option value="ncore_v7">ncore_v7 (Translate)</option>
+              <option value="ledger_v7">ledger_v7 (Ledger Audit)</option>
+            </select>
+          </label>
+          <label class="field-inline" for="targetIsolateSelect">
+            <span>Target</span>
+            <select id="targetIsolateSelect">
+              <option value="">No active isolates</option>
+            </select>
+          </label>
+          <button type="button" class="btn btn-warn" id="tamperBtn">Tamper lower_bound</button>
+          <button type="button" class="btn btn-primary" id="dispatchBtn">Dispatch</button>
+        </div>
+
+        <div class="playground-grid">
+          <div class="editor-wrap">
+            <label class="label-small" for="payloadEditor">Payload</label>
+            <textarea id="payloadEditor" class="code-box" spellcheck="false"></textarea>
+          </div>
+          <div class="editor-wrap">
+            <label class="label-small" for="resultOutput">Isolate JSON Output</label>
+            <pre id="resultOutput" class="code-box output-box">{ "status": "idle" }</pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- Live V8 Isolate Grid -->
+      <section class="panel panel-grid" aria-labelledby="gridTitle">
+        <div class="panel-head">
+          <h2 id="gridTitle">Live V8 Isolate Grid</h2>
+          <span class="mono muted" id="gridSummary">0 active · max 16</span>
+        </div>
+        <div class="isolate-grid" id="isolateGrid">
+          <div class="empty-state">
+            Click <strong>Spawn Isolates</strong> to compile <code>noether.wasm</code> once and boot real Web Worker V8 isolates.
+          </div>
+        </div>
+      </section>
+
+      <!-- SHA-256 Hash-Chained Audit Log -->
+      <section class="panel panel-log" aria-labelledby="logTitle">
+        <div class="panel-head">
+          <h2 id="logTitle">SHA-256 Hash-Chained Audit Log</h2>
+          <div class="head-actions">
+            <span class="badge badge-ok mono" id="headHashBadge">head: genesis</span>
+            <button type="button" class="btn btn-sm" id="verifyChainBtn">Verify Chain</button>
+          </div>
+        </div>
+        <div class="log-wrap">
+          <table class="log-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Type</th>
+                <th>Isolate</th>
+                <th>Task</th>
+                <th>Summary</th>
+                <th>SHA-256</th>
+              </tr>
+            </thead>
+            <tbody id="auditLogBody">
+              <tr>
+                <td colspan="6" class="empty-row">No events recorded yet.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <script type="module" src="./app.mjs"></script>
+  </body>
+</html>

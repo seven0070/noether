@@ -128,6 +128,8 @@ jobs:
         run: node --test tools/noether-symbiote/tests/symbiote.test.mjs
       - name: Run Noether-Mastered 10x10 Mega Swarm tests
         run: node --test tools/noether-symbiote/tests/megaswarm.test.mjs
+      - name: Run Noether Web V8 Isolate Engine tests
+        run: node --test tools/noether-v8-web/tests/v8_engine.test.mjs
 
   abstra-strat:
     runs-on: ubuntu-latest
