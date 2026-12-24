@@ -122,6 +122,10 @@ jobs:
         run: bash tools/noether-symbiote/unkernel-overlay/build_overlay.sh
       - name: Test Mutant Super-Linux supervisor (cmd/noether-mutant)
         run: go test -count=1 ./cmd/noether-mutant
+      - name: Build Mutant Super-Linux CLI (bin/noether-mutant)
+        run: CGO_ENABLED=0 go build -o bin/noether-mutant ./cmd/noether-mutant
       - name: Run V8 + Wasm + SQLite DO Brain + AuDHD/HSP + overlay tests
         run: node --test tools/noether-symbiote/tests/symbiote.test.mjs
+      - name: Run Noether-Mastered 10x10 Mega Swarm tests
+        run: node --test tools/noether-symbiote/tests/megaswarm.test.mjs
 
