@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>NeuroVault — Noether's Brain</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <canvas id="brain-canvas"></canvas>
+
+    <header class="hud-top">
+      <div class="brand">
+        <span class="pulse-dot"></span>
+        <strong>NeuroVault</strong>
+        <span class="sub">Noether's Brain</span>
+        <span id="renderer-badge" class="badge">WebGL</span>
+      </div>
+      <div class="controls">
+        <input id="search-input" type="search" placeholder="Search memory..." />
+        <select id="color-mode" title="Color mode">
+          <option value="lobe">Brain Region (Lobe)</option>
+          <option value="domain">Domain / Topic</option>
+          <option value="speaker">Speaker (Human vs AI)</option>
+          <option value="source">Source App</option>
+          <option value="era">Era / Timeline</option>
+          <option value="structure">Structure Detail</option>
+        </select>
+        <select id="ai-mode" title="AI operating mode">
+          <option value="no_ai">No AI (0 tokens)</option>
+          <option value="local">Local (Ollama / LM Studio)</option>
+          <option value="byok">BYOK Cloud (Privacy Gate)</option>
+        </select>
+        <button id="mcp-toggle" class="btn">MCP: OFF</button>
+        <button id="hop-btn" class="btn">Thought Hop</button>
+        <button id="verify-btn" class="btn">Verify Chain</button>
+        <button id="privacy-btn" class="btn">Privacy Gate</button>
+        <button id="theme-btn" class="btn" title="Toggle theme">Theme</button>
+        <button id="credits-btn" class="btn" title="Attribution">Credits</button>
+      </div>
+    </header>
+
+    <footer class="hud-bottom">
+      <label class="scrubber">
+        <span>Growth Timeline</span>
+        <input id="timeline" type="range" min="0" max="1" step="0.005" value="1" />
+        <span id="node-count">0 nodes</span>
+      </label>
+      <div id="status-line" class="status-line">Local-first • Zero telemetry • All capture toggles off by default</div>
+    </footer>
+
+    <aside id="inspector" class="drawer hidden">
+      <div class="drawer-head">
+        <div>
+          <div id="insp-lobe" class="pill">Lobe</div>
+          <h2 id="insp-title">Memory Node</h2>
+        </div>
+        <button id="insp-close" class="btn">×</button>
+      </div>
+      <div class="meta-row">
+        <span id="insp-speaker" class="pill">speaker</span>
+        <span id="insp-source" class="pill">source</span>
+        <span id="insp-date" class="meta-text"></span>
+      </div>
+      <pre id="insp-content" class="entry-body"></pre>
+      <div class="tx-bar">
+        <span>Translate:</span>
+        <button class="btn tx-btn active" data-target="ncore">.ncore</button>
+        <button class="btn tx-btn" data-target="english">English</button>
+        <button class="btn tx-btn" data-target="latex">LaTeX</button>
+        <button class="btn tx-btn" data-target="lean4">Lean 4</button>
+      </div>
+      <pre id="insp-translation" class="tx-body"></pre>
+    </aside>
+
+    <div id="credits-modal" class="modal hidden">
+      <div class="modal-card">
+        <h3>About &amp; Open Anatomical Attribution</h3>
+        <p><strong>NeuroVault</strong> is a clean-room, local-first desktop second brain built for <strong>Noether</strong>. It stores immutable SHA-256 hash-chained entries alongside plain Obsidian-compatible Markdown files.</p>
+        <ul>
+          <li><strong>Z-Anatomy</strong> (CC BY-SA 4.0) — <a href="https://www.z-anatomy.com/" target="_blank" rel="noreferrer">z-anatomy.com</a> (anatomical terminology &amp; lobe segmentation convention).</li>
+          <li><strong>BodyParts3D</strong> (CC BY-SA 2.1 JP / CC BY-SA 4.0) — <a href="https://lifesciencedb.jp/bp3d/" target="_blank" rel="noreferrer">lifesciencedb.jp/bp3d</a> (supported segmented brain mesh input via <code>scripts/brain-mesh/sample_brain.py --input-dir</code>).</li>
+          <li><strong>OpenTimestamps</strong> — optional 32-byte Merkle root proof stamping (zero note text leaves your machine).</li>
+        </ul>
+        <button id="credits-close" class="btn">Close</button>
+      </div>
+    </div>
+
+    <div id="privacy-modal" class="modal hidden">
+      <div class="modal-card">
+        <h3>Privacy Gate — Local PII Scrubber Preview</h3>
+        <p>Before any passage is sent to a BYOK cloud model, emails, phone numbers, and flagged names are redacted locally and require explicit approval.</p>
+        <textarea id="privacy-input" rows="3" placeholder="Paste text to preview local PII redaction...">Contact Alice Smith at alice@example.com or 555-123-4567 about R(3,3)=6.</textarea>
+        <button id="privacy-run" class="btn">Preview Redaction Diff</button>
+        <pre id="privacy-output" class="tx-body"></pre>
+        <button id="privacy-close" class="btn">Close</button>
+      </div>
+    </div>
+
+    <div id="hover-tip" class="hover-tip hidden"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

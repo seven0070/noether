@@ -1,0 +1,251 @@
+:root {
+  --bg: #050814;
+  --bg-grad: radial-gradient(circle at 50% 42%, #111936 0%, #050814 70%);
+  --panel: rgba(12, 18, 36, 0.82);
+  --border: rgba(148, 163, 184, 0.22);
+  --text: #e2e8f0;
+  --muted: #94a3b8;
+  --accent: #6366f1;
+}
+
+[data-theme='light'] {
+  --bg: #f1f5f9;
+  --bg-grad: radial-gradient(circle at 50% 42%, #ffffff 0%, #e2e8f0 75%);
+  --panel: rgba(255, 255, 255, 0.88);
+  --border: rgba(15, 23, 42, 0.14);
+  --text: #0f172a;
+  --muted: #475569;
+  --accent: #4f46e5;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg-grad);
+  color: var(--text);
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+}
+
+#brain-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.hud-top,
+.hud-bottom {
+  position: fixed;
+  left: 16px;
+  right: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  backdrop-filter: blur(12px);
+  z-index: 10;
+}
+
+.hud-top {
+  top: 14px;
+  flex-wrap: wrap;
+}
+
+.hud-bottom {
+  bottom: 14px;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pulse-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #22c55e;
+  box-shadow: 0 0 10px #22c55e;
+}
+
+.sub {
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.badge,
+.pill {
+  font-size: 0.72rem;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: rgba(99, 102, 241, 0.16);
+  color: var(--text);
+}
+
+.controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+input[type='search'],
+select,
+.btn,
+textarea {
+  background: rgba(15, 23, 42, 0.45);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 5px 9px;
+  font-size: 0.8rem;
+}
+
+[data-theme='light'] input[type='search'],
+[data-theme='light'] select,
+[data-theme='light'] .btn,
+[data-theme='light'] textarea {
+  background: rgba(255, 255, 255, 0.9);
+}
+
+.btn {
+  cursor: pointer;
+}
+
+.btn.active,
+.btn:hover {
+  border-color: var(--accent);
+}
+
+.scrubber {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.82rem;
+}
+
+.scrubber input[type='range'] {
+  width: 240px;
+}
+
+.status-line {
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.drawer {
+  position: fixed;
+  top: 76px;
+  right: 16px;
+  bottom: 72px;
+  width: min(400px, calc(100vw - 32px));
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 16px;
+  backdrop-filter: blur(14px);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow: auto;
+  z-index: 20;
+}
+
+.drawer-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.drawer-head h2 {
+  margin: 6px 0 0;
+  font-size: 1.05rem;
+}
+
+.meta-row,
+.tx-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.meta-text {
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+.entry-body,
+.tx-body {
+  margin: 0;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: rgba(2, 6, 23, 0.45);
+  color: var(--text);
+  font-size: 0.78rem;
+  white-space: pre-wrap;
+  max-height: 220px;
+  overflow: auto;
+}
+
+[data-theme='light'] .entry-body,
+[data-theme='light'] .tx-body {
+  background: rgba(241, 245, 249, 0.9);
+}
+
+.modal {
+  position: fixed;
+  inset: 0;
+  background: rgba(2, 6, 23, 0.65);
+  display: grid;
+  place-items: center;
+  z-index: 40;
+}
+
+.modal-card {
+  width: min(520px, calc(100vw - 32px));
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 20px;
+  backdrop-filter: blur(14px);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.modal-card a {
+  color: #818cf8;
+}
+
+.hover-tip {
+  position: fixed;
+  pointer-events: none;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  font-size: 0.74rem;
+  z-index: 30;
+}
+
+.hidden {
+  display: none !important;
+}

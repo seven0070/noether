@@ -89,3 +89,20 @@ jobs:
       - name: Test zero-dependency safe-Rust sandbox VM (noether-climb)
         working-directory: tools/noether-climb
         run: cargo test
+
+  neurovault:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Verify NeuroVault Rust ledger, FTS5, capture, MCP, privacy gate, and OTS tests
+        working-directory: tools/neurovault/src-tauri
+        run: cargo test
+      - name: Verify NeuroVault 3D brain binary decoder, graph, BFS, and production Vite build
+        working-directory: tools/neurovault
+        run: |
+          npm ci
+          npm test
+          npm run build
