@@ -95,6 +95,40 @@ type SwarmPlan struct {
 	CubeSpecs  []CubeSpec `json:"cube_specs"`
 }
 
+// SwarmTaskSlice describes one deterministic task unit assigned to a mega-swarm agent.
+type SwarmTaskSlice struct {
+	TaskID        string `json:"task_id"`
+	TaskIndex     int    `json:"task_index"`
+	AssignmentHex string `json:"assignment_hex"`
+	SymmetryMode  string `json:"symmetry_mode"`
+	CubeDepth     int    `json:"cube_depth"`
+}
+
+// AgentAssignment describes one V8 isolate / Linux root agent and its assigned tasks.
+type AgentAssignment struct {
+	AgentID         string           `json:"agent_id"`
+	Index           int              `json:"index"`
+	V8IsolateID     string           `json:"v8_isolate_id"`
+	LinuxRootSuffix string           `json:"linux_root_suffix"`
+	MonitorID       string           `json:"monitor_id"`
+	Tasks           []SwarmTaskSlice `json:"tasks"`
+}
+
+// MegaSwarmPlan is emitted by `mega-plan` for Noether-mastered N-agent dispatch.
+type MegaSwarmPlan struct {
+	PlanID       string            `json:"plan_id"`
+	Master       string            `json:"master"`
+	N            int               `json:"n"`
+	Family       string            `json:"family"`
+	MonitorMode  string            `json:"monitor_mode"`
+	MonitorCount int               `json:"monitor_count"`
+	TotalTasks   int               `json:"total_tasks"`
+	GenomeHash   string            `json:"genome_hash"`
+	Generation   int               `json:"generation"`
+	CreatedAt    string            `json:"created_at"`
+	Assignments  []AgentAssignment `json:"assignments"`
+}
+
 type statusReport struct {
 	Root        string  `json:"root"`
 	Generation  int     `json:"generation"`
@@ -159,6 +193,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cmdStatus(rest, stdout, stderr)
 	case "swarm-plan":
 		return cmdSwarmPlan(rest, stdout, stderr)
+	case "mega-plan":
+		return cmdMegaPlan(rest, stdout, stderr)
 	case "version":
 		fmt.Fprintln(stdout, "noether-mutant 0.1.0 (symbiote super-linux supervisor)")
 		return exitOK
@@ -177,6 +213,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  noether-mutant audit      [--root <dir>] [--json]")
 	fmt.Fprintln(w, "  noether-mutant status     [--root <dir>] [--json]")
 	fmt.Fprintln(w, "  noether-mutant swarm-plan [--root <dir>] --family <name> [--cubes K] [--json]")
+	fmt.Fprintln(w, "  noether-mutant mega-plan  [--root <dir>] --family <name> [--n N] [--mega] [--tasks T] [--monitor-mode <separate|combined>] [--json]")
 }
 
 func sha256Bytes(b []byte) string {
@@ -938,6 +975,129 @@ func cmdSwarmPlan(args []string, stdout, stderr io.Writer) int {
 		CreatedAt:  time.Now().UTC().Format(time.RFC3339),
 		CubeSpecs:  specs,
 	}
+	if *jsonOut {
+		writeJSON(stdout, plan)
+	} else {
+		writeJSON(stdout, plan)
+	}
+	return exitOK
+}
+
+func cmdMegaPlan(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("mega-plan", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	root := fs.String("root", defaultRoot, "mutant root directory")
+	family := fs.String("family", "", "problem family name (e.g. wr3_x_plus_3y_3c)")
+	nFlag := fs.Int("n", 0, "number of agents (0 = auto-defined by Noether in [2, 16])")
+	mega := fs.Bool("mega", false, "enable mega-swarm concurrency sizing from genome")
+	tasksFlag := fs.Int("tasks", 0, "total tasks to divide across N agents (<= 0 defaults to N)")
+	monitorMode := fs.String("monitor-mode", "separate", "monitor mode: separate or combined")
+	jsonOut := fs.Bool("json", false, "emit JSON output")
+	if err := fs.Parse(args); err != nil {
+		return exitUsage
+	}
+	if strings.TrimSpace(*family) == "" {
+		fmt.Fprintln(stderr, "error: --family is required")
+		return exitUsage
+	}
+	if *nFlag < 0 || *nFlag > 64 {
+		fmt.Fprintln(stderr, "error: --n must be 0 (auto) or between 1 and 64")
+		return exitUsage
+	}
+	if *monitorMode != "separate" && *monitorMode != "combined" {
+		fmt.Fprintf(stderr, "error: invalid --monitor-mode %q (must be \"separate\" or \"combined\")\n", *monitorMode)
+		return exitUsage
+	}
+
+	if err := ensureDirs(*root); err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return exitReject
+	}
+	g, err := loadGenome(*root)
+	if err != nil {
+		gg := genesisGenome()
+		g = &gg
+		if err := saveGenome(*root, g); err != nil {
+			fmt.Fprintf(stderr, "error: save genesis genome: %v\n", err)
+			return exitReject
+		}
+	}
+
+	resolvedN := *nFlag
+	if resolvedN == 0 {
+		resolvedN = 10
+		if *mega && g.WorkerConcurrency > resolvedN {
+			resolvedN = g.WorkerConcurrency
+		}
+		if resolvedN > 16 {
+			resolvedN = 16
+		}
+		if resolvedN < 2 {
+			resolvedN = 2
+		}
+	}
+
+	totalTasks := *tasksFlag
+	if totalTasks <= 0 {
+		totalTasks = resolvedN
+	}
+
+	monitorCount := 1
+	if *monitorMode == "separate" {
+		monitorCount = resolvedN
+	}
+
+	seed := fmt.Sprintf("%s|%d|%d|%s|%s", *family, resolvedN, totalTasks, *monitorMode, g.GenomeHash)
+	planID := "mega-" + sha256Bytes([]byte(seed))[:12]
+
+	assignments := make([]AgentAssignment, resolvedN)
+	for i := 0; i < resolvedN; i++ {
+		monID := "monitor-combined"
+		if *monitorMode == "separate" {
+			monID = fmt.Sprintf("monitor-%d", i)
+		}
+		assignments[i] = AgentAssignment{
+			AgentID:         fmt.Sprintf("agent-%d", i),
+			Index:           i,
+			V8IsolateID:     fmt.Sprintf("v8-isolate-%d", i),
+			LinuxRootSuffix: fmt.Sprintf("agent-%d", i),
+			MonitorID:       monID,
+			Tasks:           make([]SwarmTaskSlice, 0),
+		}
+	}
+
+	for taskIdx := 0; taskIdx < totalTasks; taskIdx++ {
+		agentIdx := taskIdx % resolvedN
+		h := sha256Bytes([]byte(fmt.Sprintf("%s|task:%d", seed, taskIdx)))
+		assignments[agentIdx].Tasks = append(assignments[agentIdx].Tasks, SwarmTaskSlice{
+			TaskID:        fmt.Sprintf("%s-t%d", planID, taskIdx),
+			TaskIndex:     taskIdx,
+			AssignmentHex: h[:16],
+			SymmetryMode:  g.SymmetryMode,
+			CubeDepth:     g.CubeDepth,
+		})
+	}
+
+	plan := MegaSwarmPlan{
+		PlanID:       planID,
+		Master:       "noether",
+		N:            resolvedN,
+		Family:       *family,
+		MonitorMode:  *monitorMode,
+		MonitorCount: monitorCount,
+		TotalTasks:   totalTasks,
+		GenomeHash:   g.GenomeHash,
+		Generation:   g.Generation,
+		CreatedAt:    time.Now().UTC().Format(time.RFC3339),
+		Assignments:  assignments,
+	}
+
+	detail := fmt.Sprintf("mega-plan %s family=%s n=%d tasks=%d monitor=%s", planID, *family, resolvedN, totalTasks, *monitorMode)
+	if _, err := appendLedger(*root, "MEGA_PLAN", g, planID, sha256Bytes([]byte(seed)), detail); err != nil {
+		fmt.Fprintf(stderr, "error: append ledger: %v\n", err)
+		return exitReject
+	}
+
 	if *jsonOut {
 		writeJSON(stdout, plan)
 	} else {

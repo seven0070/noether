@@ -88,6 +88,19 @@ The "mutant" does **not** patch or rewrite Linux kernel C code (`pithings/unkern
 - **Atomic TCB-gated evolution:** `noether-mutant evolve` mutates runtime hyperparameters (`cube_depth`, `symmetry_mode`, `worker_concurrency`, `hsp_sensory_cap`, `caudal_half_life_sec`), verifies against Noether's frozen TCB, and performs an atomic rollback if verification fails or fitness regresses.
 - **Cube-and-conquer swarm planning:** `swarm-plan` emits deterministic task slices coordinated by the `workerd` `NeuroVaultBrain` SQLite Durable Object, with Wasm pre-verification on submitted proofs and SHA-256 hash-chain auditing.
 
+### 6. Noether-Mastered Mega Swarm
+Coordinates `N` V8 Worker isolates (`node:worker_threads` + `noether.wasm` + local SQLite `BrainStorageEngine`) paired 1:1 with `N` isolated Super-Linux `noether-mutant` roots under a master SHA-256 ledger:
+- **Noether-assigned sizing (`noether-mutant mega-plan`):** pass `--n 0 --mega` to let Noether auto-define `N` (`10` by default in mega mode, or any custom `N` in `[2, 16]`) and emit deterministic round-robin assignments with `v8_isolate_id`, `linux_root_suffix`, and `monitor_id`.
+- **Monitor topologies (`--monitor-mode`):**
+  - `separate` (default): `N` dedicated monitors (`monitor-0` ... `monitor-(N-1)`), one per agent isolate + Mutant root.
+  - `combined`: `1` unified monitor (`monitor-combined`) inspecting all `N` agents together.
+- **Run via CLI or test suite:**
+```bash
+CGO_ENABLED=0 go build -o bin/noether-mutant ./cmd/noether-mutant
+node tools/noether-symbiote/megaswarm/cli.mjs --n 0 --mega --monitor-mode separate --tasks 20
+node --test tools/noether-symbiote/tests/megaswarm.test.mjs
+```
+
 ## Attribution & Credits
 - **Caudal temporal attention pattern:** clean-room half-life decay formula inspired by [`caudal-labs/caudal`](https://github.com/caudal-labs/caudal) (Apache 2.0).
 - **Anatomical brain visualization (companion app `tools/neurovault`):** Z-Anatomy / BodyParts3D (CC BY-SA 4.0).
