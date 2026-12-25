@@ -92,6 +92,11 @@ var offlineDiscoveryCatalog = []LeanConjecture{
 	{Name: "disc_mod4_even_sq", Statement: "∀ n : Nat, (2 * n) * (2 * n) % 4 = 0", Domain: "number_theory"},
 	{Name: "disc_trap_odd_div2", Statement: "∀ n : Nat, (2 * n + 1) % 2 = 0", Domain: "number_theory"},
 	{Name: "disc_three_sum_assoc", Statement: "∀ a b c : Nat, (a + b) + c = a + (b + c)", Domain: "algebra"},
+	// Stair 14 candidates: signed Int & divisibility/GCD + 1 false Int trap
+	{Name: "disc_int_neg_add_cancel", Statement: "∀ a : Int, a + (-a) = 0", Domain: "int"},
+	{Name: "disc_int_trap_nonneg", Statement: "∀ a : Int, 0 ≤ a", Domain: "int"},
+	{Name: "disc_int_sq_nonneg_alias", Statement: "∀ a : Int, 0 ≤ a * a", Domain: "int"},
+	{Name: "disc_div_self", Statement: "∀ a : Nat, a ∣ a", Domain: "divisibility"},
 }
 
 // Generate returns up to count novel conjectures from the offline catalog.
@@ -146,8 +151,9 @@ type HTTPChatConjectureGenerator struct {
 	Timeout time.Duration
 }
 
-// Generate asks the LLM for count novel Lean 4 Nat conjectures as a JSON array
-// and strictly validates identifiers and propositions before returning them.
+// Generate asks the LLM for count novel Lean 4 conjectures (Nat, Int, or
+// divisibility/GCD) as a JSON array and strictly validates identifiers and
+// propositions before returning them.
 func (g *HTTPChatConjectureGenerator) Generate(ctx context.Context, domain string, round int, existing []VerifiedLemma, refuted []string, count int) ([]LeanConjecture, error) {
 	if strings.TrimSpace(g.BaseURL) == "" {
 		return nil, errors.New("HTTPChatConjectureGenerator: BaseURL is required")
@@ -169,12 +175,17 @@ func (g *HTTPChatConjectureGenerator) Generate(ctx context.Context, domain strin
 
 	var prompt strings.Builder
 	fmt.Fprintf(&prompt, "Discovery Round %d (target domain: %s).\n", round, dom)
-	fmt.Fprintf(&prompt, "Invent %d NOVEL, non-trivial, self-contained Lean 4 theorems over Nat (zero Mathlib, core Lean 4 only) that build on or go beyond the existing library.\n", count)
-	prompt.WriteString("Output ONLY a JSON array of objects: [{\"name\": \"valid_ident\", \"statement\": \"single_line_prop\", \"domain\": \"number_theory|algebra\"}].\n")
+	fmt.Fprintf(&prompt, "Invent %d NOVEL, non-trivial, self-contained Lean 4 theorems (zero Mathlib, core Lean 4 only) that build on or go beyond the existing library.\n", count)
+	prompt.WriteString("Output ONLY a JSON array of objects: [{\"name\": \"valid_ident\", \"statement\": \"single_line_prop\", \"domain\": \"number_theory|algebra|int|divisibility\"}].\n")
 	prompt.WriteString("Strict rules:\n")
-	prompt.WriteString("- Use ONLY core Lean 4 Nat syntax (∀, Nat, +, -, *, /, %, ^, ≤, <, =, ∧, →). Do NOT use Int, Real, Mathlib, Finset, or undefined symbols.\n")
+	prompt.WriteString("- Use ONLY core Lean 4 types and syntax: Nat, Int, divisibility (∣), Nat.gcd, ∀, +, -, *, /, %, ^, ≤, <, =, ≠, ∧, ∨, →. Do NOT use Real, Rat, Mathlib, Finset, or undefined symbols.\n")
+	if dom == "int" {
+		prompt.WriteString("- Focus specifically on signed Int theorems (negative numbers allowed, e.g., signed inequalities, squares, modular arithmetic, algebraic identities over Int).\n")
+	} else if dom == "divisibility" {
+		prompt.WriteString("- Focus specifically on divisibility (∣) and Nat.gcd theorems over Nat.\n")
+	}
 	prompt.WriteString("- Names must be unique ASCII identifiers matching ^[A-Za-z_][A-Za-z0-9_]*$ (prefix with disc_r<round>_).\n")
-	prompt.WriteString("- Every statement must be a single line, mathematically interesting (e.g., modular arithmetic, divisibility, polynomial/AM-GM/Cauchy-style inequalities, sum-of-squares, powers), and NOT duplicate any existing or refuted statement.\n\n")
+	prompt.WriteString("- Every statement must be a single line, mathematically interesting, and NOT duplicate any existing or refuted statement.\n\n")
 
 	if len(existing) > 0 {
 		prompt.WriteString("Existing verified library (do NOT repeat these):\n")

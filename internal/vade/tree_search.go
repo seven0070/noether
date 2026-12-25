@@ -80,7 +80,7 @@ func ProveWithTreeSearch(ctx context.Context, conj LeanConjecture, lib *LemmaLib
 
 	// Phase 1: Stair 7 Counterexample-First (0 proposer calls on false claims).
 	if !conj.SkipCounterexample {
-		if cex := HuntNatCounterexample(conj.Statement); cex.Found {
+		if cex := HuntCounterexample(conj.Statement); cex.Found {
 			if refPath, axLine, rerr := VerifyCounterexampleInLean(leanBin, outDir, conj.Name, conj.Statement, cex); rerr == nil {
 				return &LeanProofOutcome{
 					Name:            conj.Name,

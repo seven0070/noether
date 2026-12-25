@@ -12,13 +12,15 @@ import (
 	"unicode/utf8"
 )
 
-// CounterexampleResult reports the outcome of bounded Nat counterexample hunting.
+// CounterexampleResult reports the outcome of bounded Nat or signed Int counterexample hunting.
 type CounterexampleResult struct {
-	Supported   bool
-	Found       bool
-	Assignments map[string]uint64
-	Order       []string
-	Summary     string
+	Supported         bool
+	Found             bool
+	IsSigned          bool
+	Assignments       map[string]uint64
+	SignedAssignments map[string]int64
+	Order             []string
+	Summary           string
 }
 
 var errCexUnsupported = errors.New("unsupported expression for bounded Nat counterexample hunter")
@@ -339,9 +341,22 @@ func (v varRef) eval(env map[string]*big.Int) (*big.Int, error) {
 	return new(big.Int).Set(val), nil
 }
 
+type negArith struct {
+	sub arithNode
+}
+
+func (n negArith) eval(env map[string]*big.Int) (*big.Int, error) {
+	v, err := n.sub.eval(env)
+	if err != nil {
+		return nil, err
+	}
+	return new(big.Int).Neg(v), nil
+}
+
 type binArith struct {
 	op          cexTokKind
 	left, right arithNode
+	signed      bool
 }
 
 var (
@@ -364,6 +379,9 @@ func (b binArith) eval(env map[string]*big.Int) (*big.Int, error) {
 	case tokPlus:
 		return out.Add(lv, rv), nil
 	case tokMinus:
+		if b.signed {
+			return out.Sub(lv, rv), nil
+		}
 		// Lean Nat subtraction saturates at 0.
 		if lv.Cmp(rv) <= 0 {
 			return big.NewInt(0), nil
@@ -372,19 +390,41 @@ func (b binArith) eval(env map[string]*big.Int) (*big.Int, error) {
 	case tokStar:
 		return out.Mul(lv, rv), nil
 	case tokSlash:
-		// Lean Nat division by 0 evaluates to 0.
+		// Lean Nat/Int division by 0 evaluates to 0.
 		if rv.Sign() == 0 {
 			return big.NewInt(0), nil
 		}
+		if b.signed {
+			// Lean 4 Int `/` is Euclidean ediv (remainder in [0, |b|)).
+			q, r := new(big.Int).QuoRem(lv, rv, new(big.Int))
+			if r.Sign() < 0 {
+				if rv.Sign() > 0 {
+					q.Sub(q, big.NewInt(1))
+				} else {
+					q.Add(q, big.NewInt(1))
+				}
+			}
+			return q, nil
+		}
 		return out.Quo(lv, rv), nil
 	case tokPercent:
-		// Lean Nat modulo by 0 evaluates to lhs.
+		// Lean Nat/Int modulo by 0 evaluates to lhs.
 		if rv.Sign() == 0 {
 			return lv, nil
 		}
+		if b.signed {
+			// Lean 4 Int `%` is Euclidean emod (in [0, |b|)).
+			r := new(big.Int).Rem(lv, rv)
+			if r.Sign() < 0 {
+				absR := new(big.Int).Abs(rv)
+				r.Add(r, absR)
+			}
+			return r, nil
+		}
 		return out.Rem(lv, rv), nil
 	case tokCaret:
-		if rv.Cmp(bigMaxExp) > 0 || lv.Cmp(bigMaxPow) > 0 {
+		absL := new(big.Int).Abs(lv)
+		if rv.Sign() < 0 || rv.Cmp(bigMaxExp) > 0 || absL.Cmp(bigMaxPow) > 0 {
 			return nil, errCexUnsupported
 		}
 		if rv.Sign() == 0 {
@@ -397,9 +437,10 @@ func (b binArith) eval(env map[string]*big.Int) (*big.Int, error) {
 }
 
 type cexParser struct {
-	toks []cexTok
-	pos  int
-	vars map[string]bool
+	toks   []cexTok
+	pos    int
+	vars   map[string]bool
+	signed bool
 }
 
 func (p *cexParser) peek() cexTok {
@@ -418,6 +459,10 @@ func (p *cexParser) next() cexTok {
 }
 
 func (p *cexParser) parseQuantifiers() ([]string, error) {
+	return p.parseQuantifiersOfType("Nat")
+}
+
+func (p *cexParser) parseQuantifiersOfType(wantType string) ([]string, error) {
 	var order []string
 	seen := make(map[string]bool)
 	addVar := func(name string) error {
@@ -444,7 +489,7 @@ func (p *cexParser) parseQuantifiers() ([]string, error) {
 				}
 				p.next() // :
 				typ := p.next()
-				if typ.kind != tokIdent || typ.text != "Nat" {
+				if typ.kind != tokIdent || typ.text != wantType {
 					return nil, errCexUnsupported
 				}
 				if p.peek().kind != tokRParen {
@@ -472,7 +517,7 @@ func (p *cexParser) parseQuantifiers() ([]string, error) {
 			}
 			p.next() // :
 			typ := p.next()
-			if typ.kind != tokIdent || typ.text != "Nat" {
+			if typ.kind != tokIdent || typ.text != wantType {
 				return nil, errCexUnsupported
 			}
 			if p.peek().kind != tokComma {
@@ -617,7 +662,7 @@ func (p *cexParser) parseAdd() (arithNode, error) {
 		if err != nil {
 			return nil, err
 		}
-		left = binArith{op, left, right}
+		left = binArith{op: op, left: left, right: right, signed: p.signed}
 	}
 	return left, nil
 }
@@ -633,7 +678,7 @@ func (p *cexParser) parseMul() (arithNode, error) {
 		if err != nil {
 			return nil, err
 		}
-		left = binArith{op, left, right}
+		left = binArith{op: op, left: left, right: right, signed: p.signed}
 	}
 	return left, nil
 }
@@ -649,7 +694,7 @@ func (p *cexParser) parsePow() (arithNode, error) {
 		if err != nil {
 			return nil, err
 		}
-		return binArith{tokCaret, base, exp}, nil
+		return binArith{op: tokCaret, left: base, right: exp, signed: p.signed}, nil
 	}
 	return base, nil
 }
@@ -657,6 +702,16 @@ func (p *cexParser) parsePow() (arithNode, error) {
 func (p *cexParser) parseAtom() (arithNode, error) {
 	t := p.peek()
 	switch t.kind {
+	case tokMinus:
+		if !p.signed {
+			return nil, errCexUnsupported
+		}
+		p.next()
+		sub, err := p.parseAtom()
+		if err != nil {
+			return nil, err
+		}
+		return negArith{sub: sub}, nil
 	case tokInt:
 		p.next()
 		v, ok := new(big.Int).SetString(t.text, 10)
@@ -863,11 +918,19 @@ func VerifyCounterexampleInLean(leanBin, outDir, name, stmt string, cex Countere
 	if len(cex.Order) > 0 {
 		vals := make([]string, len(cex.Order))
 		for i, v := range cex.Order {
-			val, ok := cex.Assignments[v]
-			if !ok {
-				return "", "", fmt.Errorf("vade: missing witness value for variable %q", v)
+			if cex.IsSigned {
+				val, ok := cex.SignedAssignments[v]
+				if !ok {
+					return "", "", fmt.Errorf("vade: missing signed witness value for variable %q", v)
+				}
+				vals[i] = fmt.Sprintf("(%d : Int)", val)
+			} else {
+				val, ok := cex.Assignments[v]
+				if !ok {
+					return "", "", fmt.Errorf("vade: missing witness value for variable %q", v)
+				}
+				vals[i] = strconv.FormatUint(val, 10)
 			}
-			vals[i] = strconv.FormatUint(val, 10)
 		}
 		app = "(h " + strings.Join(vals, " ") + ")"
 	}
