@@ -20,10 +20,11 @@ import (
 
 // LeanConjecture specifies a conjecture for the Stair 5 Lean 4 theorem & lemma engine.
 type LeanConjecture struct {
-	Name        string `json:"name"`
-	Statement   string `json:"statement"`
-	Domain      string `json:"domain,omitempty"`
-	MaxAttempts int    `json:"max_attempts,omitempty"`
+	Name               string `json:"name"`
+	Statement          string `json:"statement"`
+	Domain             string `json:"domain,omitempty"`
+	MaxAttempts        int    `json:"max_attempts,omitempty"`
+	SkipCounterexample bool   `json:"skip_counterexample,omitempty"`
 }
 
 // VerifiedLemma records a Lean 4 kernel-verified lemma stored in LemmaLibrary.
@@ -43,9 +44,10 @@ type LeanProofOutcome struct {
 	Name            string   `json:"name"`
 	Statement       string   `json:"statement"`
 	Domain          string   `json:"domain,omitempty"`
-	EpistemicStatus string   `json:"epistemic_status"` // "PROVED" | "UNKNOWN"
+	EpistemicStatus string   `json:"epistemic_status"` // "PROVED" | "REFUTED" | "UNKNOWN"
 	VerifiedByLean  bool     `json:"verified_by_lean"`
 	Axioms          string   `json:"axioms,omitempty"`
+	Counterexample  string   `json:"counterexample,omitempty"`
 	Attempts        int      `json:"attempts"`
 	UsedLemmas      []string `json:"used_lemmas,omitempty"`
 	LeanPath        string   `json:"lean_path,omitempty"`
@@ -809,6 +811,21 @@ func ProveConjectureLoop(ctx context.Context, conj LeanConjecture, lib *LemmaLib
 		Statement:       conj.Statement,
 		Domain:          conj.Domain,
 		EpistemicStatus: "UNKNOWN",
+	}
+
+	if !conj.SkipCounterexample {
+		if cex := HuntNatCounterexample(conj.Statement); cex.Found {
+			if refPath, axLine, rerr := VerifyCounterexampleInLean(leanBin, outDir, conj.Name, conj.Statement, cex); rerr == nil {
+				outcome.EpistemicStatus = "REFUTED"
+				outcome.VerifiedByLean = true
+				outcome.Axioms = axLine
+				outcome.Counterexample = cex.Summary
+				outcome.LeanPath = refPath
+				outcome.Attempts = 0
+				outcome.ElapsedMs = time.Since(start).Milliseconds()
+				return outcome, nil
+			}
+		}
 	}
 
 	leanPath := filepath.Join(outDir, conj.Name+".lean")
