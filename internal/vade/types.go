@@ -26,6 +26,7 @@ type FamilySpec struct {
 	EndShift         int    `json:"end_shift,omitempty"`
 	MaxN             int    `json:"max_n,omitempty"`             // safety cap per instance
 	SymBreak         bool   `json:"sym_break,omitempty"`         // append RGS color-symmetry-breaking clauses
+	SymRace          bool   `json:"sym_race,omitempty"`          // race raw vs sym-broken CNF concurrently
 	LiteratureStatus string `json:"literature_status,omitempty"` // e.g. "published-formalized", "candidate-novel-unconfirmed"
 	LiteratureNote   string `json:"literature_note,omitempty"`
 }
@@ -97,6 +98,7 @@ type CombinatorialTask struct {
 	Ks               []int  `json:"ks,omitempty"`
 	MaxN             int    `json:"max_n,omitempty"`
 	SymBreak         bool   `json:"sym_break,omitempty"`
+	SymRace          bool   `json:"sym_race,omitempty"`
 	LiteratureStatus string `json:"literature_status,omitempty"`
 }
 

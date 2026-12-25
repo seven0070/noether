@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"noether/internal/sat"
+	"noether/internal/sat/rup"
 )
 
 // CombinatorialOutcome summarizes one Graph Ramsey or van der Waerden discovery run.
@@ -46,31 +47,44 @@ func formatCombinatorialFormula(task CombinatorialTask) string {
 	}
 }
 
-func encodeCombinatorialCNF(task CombinatorialTask, n int) (sat.CNF, error) {
+func encodeCombinatorialCNF(task CombinatorialTask, n int, useSym bool) (sat.CNF, bool, error) {
 	switch task.Kind {
 	case "graph_ramsey":
 		if task.R < 2 || task.S < 2 {
-			return sat.CNF{}, fmt.Errorf("graph_ramsey %s requires r >= 2 and s >= 2", task.Name)
+			return sat.CNF{}, false, fmt.Errorf("graph_ramsey %s requires r >= 2 and s >= 2", task.Name)
 		}
 		cnf, _ := sat.RamseyCNF(n, task.R, task.S)
-		if task.SymBreak {
-			cnf.Clauses = append(cnf.Clauses, sat.RamseyStarSymmetryClauses(n)...)
+		sym := sat.RamseyStarSymmetryClauses(n)
+		hasSym := len(sym) > 0
+		if useSym && hasSym {
+			clauses := make([]rup.Clause, len(cnf.Clauses)+len(sym))
+			copy(clauses, cnf.Clauses)
+			copy(clauses[len(cnf.Clauses):], sym)
+			cnf.Clauses = clauses
 		}
-		return cnf, nil
+		return cnf, hasSym, nil
 	case "vdw":
 		if len(task.Ks) > 0 {
-			return sat.VanDerWaerdenAsymCNF(n, task.Ks), nil
+			return sat.VanDerWaerdenAsymCNF(n, task.Ks), false, nil
 		}
 		if task.Colors < 1 || task.K < 2 {
-			return sat.CNF{}, fmt.Errorf("vdw %s requires colors >= 1 and k >= 2 (or ks list)", task.Name)
+			return sat.CNF{}, false, fmt.Errorf("vdw %s requires colors >= 1 and k >= 2 (or ks list)", task.Name)
 		}
 		cnf := sat.VanDerWaerdenCNF(n, task.Colors, task.K)
-		if task.SymBreak && task.Colors >= 2 {
-			cnf.Clauses = append(cnf.Clauses, sat.ColorSymmetryClauses(n, task.Colors)...)
+		if task.Colors < 2 {
+			return cnf, false, nil
 		}
-		return cnf, nil
+		sym := sat.ColorSymmetryClauses(n, task.Colors)
+		hasSym := len(sym) > 0
+		if useSym && hasSym {
+			clauses := make([]rup.Clause, len(cnf.Clauses)+len(sym))
+			copy(clauses, cnf.Clauses)
+			copy(clauses[len(cnf.Clauses):], sym)
+			cnf.Clauses = clauses
+		}
+		return cnf, hasSym, nil
 	default:
-		return sat.CNF{}, fmt.Errorf("unsupported combinatorial kind %q", task.Kind)
+		return sat.CNF{}, false, fmt.Errorf("unsupported combinatorial kind %q", task.Kind)
 	}
 }
 
@@ -133,11 +147,18 @@ func RunCombinatorialTask(
 		if o, ok := cache[n]; ok {
 			return o, nil
 		}
-		cnf, err := encodeCombinatorialCNF(task, n)
+		rawCNF, hasSym, err := encodeCombinatorialCNF(task, n, false)
 		if err != nil {
 			return nil, err
 		}
-		o, err := SolveCNFWithEscalation(ctx, cnf, adaptive, tier0Budget, backendName, binPath, portfolioBackends, timeout, crossCheck)
+		var symCNF sat.CNF
+		if hasSym && (task.SymBreak || task.SymRace) {
+			symCNF, _, err = encodeCombinatorialCNF(task, n, true)
+			if err != nil {
+				return nil, err
+			}
+		}
+		o, _, err := SolveRawVsSymBreak(ctx, rawCNF, symCNF, hasSym, task.SymRace, task.SymBreak, adaptive, tier0Budget, backendName, binPath, portfolioBackends, timeout, crossCheck)
 		if err != nil {
 			return nil, err
 		}
@@ -325,9 +346,11 @@ func RunCombinatorialTask(
 		outcome.VerifiedByTCB = satOK && unsatOut.VerifiedTCB
 		outcome.CrossCheckOK = unsatOut.CrossCheckOK
 		outcome.Artifacts = arts
+		satSym := lastSAT != nil && lastSAT.SymBroken
+		unsatSym := unsatOut.SymBroken
 		symTag := ""
-		if task.SymBreak {
-			symTag = ", sym-broken"
+		if satSym || unsatSym {
+			symTag = fmt.Sprintf(", sym-broken (sat=%v, unsat=%v)", satSym, unsatSym)
 		}
 		outcome.Detail = fmt.Sprintf("%s = %d (SAT@%d[%s] + UNSAT@%d[%s], tier=%d, cross=%v%s)",
 			formula, exactN, exactN-1, satSolver, exactN, unsatOut.SolverName, maxTier, unsatOut.CrossCheckOK, symTag)
@@ -341,7 +364,7 @@ func RunCombinatorialTask(
 		outcome.Solver = lastSAT.SolverName
 	}
 	symTag := ""
-	if task.SymBreak {
+	if lastSAT != nil && lastSAT.SymBroken {
 		symTag = ", sym-broken"
 	}
 	outcome.Detail = fmt.Sprintf("%s >= %d (max_n=%d or budget cap reached; tier=%d%s)", formula, bestLB+1, maxN, maxTier, symTag)

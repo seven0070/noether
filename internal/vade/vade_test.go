@@ -637,3 +637,194 @@ func TestRadoFamilySymBreak(t *testing.T) {
 			tc.name, tc.distinct, tc.want, rSum.ElapsedMs, sSum.ElapsedMs)
 	}
 }
+
+func TestVADESymRace(t *testing.T) {
+	ctx := context.Background()
+
+	runRado := func(backend string, fam FamilySpec) (*RunSummary, []LedgerEntry) {
+		t.Helper()
+		dir := t.TempDir()
+		spec := CampaignSpec{
+			Name:       fam.Name + "_symrace_test",
+			Backend:    backend,
+			TimeoutSec: 30,
+			Families:   []FamilySpec{fam},
+		}
+		var logBuf bytes.Buffer
+		sum, err := RunCampaign(ctx, spec, dir, &logBuf)
+		if err != nil {
+			t.Fatalf("%s (symRace=%v) failed: %v\nLog:\n%s", fam.Name, fam.SymRace, err, logBuf.String())
+		}
+		entries, err := LoadLedger(sum.LedgerPath)
+		if err != nil {
+			t.Fatalf("LoadLedger %s: %v", fam.Name, err)
+		}
+		rep, err := AuditLedger(sum.LedgerPath, AuditOptions{BaseDir: dir, CheckDRAT: true})
+		if err != nil || !rep.Valid {
+			t.Fatalf("AuditLedger %s failed: rep=%+v err=%v", fam.Name, rep, err)
+		}
+		return sum, entries
+	}
+
+	assertRadoBranchProvenance := func(t *testing.T, sum *RunSummary, entry LedgerEntry) {
+		t.Helper()
+		var colRel string
+		for rel := range entry.Artifacts {
+			if strings.HasSuffix(rel, ".coloring.json") {
+				colRel = rel
+				break
+			}
+		}
+		if colRel == "" {
+			t.Fatalf("missing coloring JSON artifact in %+v", entry.Artifacts)
+		}
+		colBytes, err := os.ReadFile(filepath.Join(sum.OutDir, colRel))
+		if err != nil {
+			t.Fatalf("read coloring JSON: %v", err)
+		}
+		var colMeta map[string]any
+		if err := json.Unmarshal(colBytes, &colMeta); err != nil {
+			t.Fatalf("unmarshal coloring JSON: %v", err)
+		}
+		_, hasSymBreakKey := colMeta["sym_break"]
+		if strings.Contains(entry.Detail, "sym-broken (sat=true,") {
+			if sb, ok := colMeta["sym_break"].(bool); !ok || !sb {
+				t.Fatalf("Detail reports sat=true but coloring JSON missing sym_break=true: %v | detail=%q", colMeta, entry.Detail)
+			}
+			if pm, ok := colMeta["proof_mode"].(string); !ok || pm != "sym_broken_rgs" {
+				t.Fatalf("Detail reports sat=true but coloring JSON missing proof_mode=sym_broken_rgs: %v", colMeta)
+			}
+		} else {
+			if hasSymBreakKey {
+				t.Fatalf("Detail did not report sat=true (%q), but coloring JSON has sym_break: %s", entry.Detail, string(colBytes))
+			}
+		}
+	}
+
+	// 1. S(3) = 14 (builtin, SymRace=true).
+	schurSum, schurEntries := runRado("builtin", FamilySpec{
+		Name: "schur3_race", Colors: 3, A: 1, B: 1, D: 1, Distinct: false, Shifts: []int{0}, MaxN: 16, SymRace: true,
+	})
+	if schurSum.Results["schur3_race"][0] != 14 {
+		t.Fatalf("S(3) SymRace got %d, want 14", schurSum.Results["schur3_race"][0])
+	}
+	if len(schurEntries) != 1 || !schurEntries[0].VerifiedByTCB || schurEntries[0].EpistemicStatus != "PROVED" {
+		t.Fatalf("unexpected S(3) SymRace ledger entry: %+v", schurEntries)
+	}
+	assertRadoBranchProvenance(t, schurSum, schurEntries[0])
+	t.Logf("S(3)=14 SymRace elapsed=%dms | detail=%s", schurSum.ElapsedMs, schurEntries[0].Detail)
+
+	// 2. Distinct x + 2y = 2z (exact=24, adaptive, SymRace=true).
+	x2y2zSum, x2y2zEntries := runRado("adaptive", FamilySpec{
+		Name: "rado_x_2y_2z_race", Colors: 3, A: 1, B: 2, D: 2, Distinct: true, Shifts: []int{0}, MaxN: 25, SymRace: true,
+	})
+	if x2y2zSum.Results["rado_x_2y_2z_race"][0] != 24 {
+		t.Fatalf("x+2y=2z SymRace got %d, want 24", x2y2zSum.Results["rado_x_2y_2z_race"][0])
+	}
+	if len(x2y2zEntries) != 1 || !x2y2zEntries[0].VerifiedByTCB || x2y2zEntries[0].EpistemicStatus != "PROVED" {
+		t.Fatalf("unexpected x+2y=2z SymRace ledger entry: %+v", x2y2zEntries)
+	}
+	assertRadoBranchProvenance(t, x2y2zSum, x2y2zEntries[0])
+	t.Logf("Distinct x+2y=2z=24 SymRace elapsed=%dms | detail=%s", x2y2zSum.ElapsedMs, x2y2zEntries[0].Detail)
+
+	// 3. Distinct x + 3y = 6z (exact=162, adaptive): static SymBreak regressed here; verify SymRace recovers/beats raw.
+	x3y6zRaw, rawEntries := runRado("adaptive", FamilySpec{
+		Name: "rado_x_3y_6z_dist_raw", Colors: 3, A: 1, B: 3, D: 6, Distinct: true, Shifts: []int{0}, MaxN: 180,
+	})
+	x3y6zSym, _ := runRado("adaptive", FamilySpec{
+		Name: "rado_x_3y_6z_dist_sym", Colors: 3, A: 1, B: 3, D: 6, Distinct: true, Shifts: []int{0}, MaxN: 180, SymBreak: true,
+	})
+	x3y6zRace, raceEntries := runRado("adaptive", FamilySpec{
+		Name: "rado_x_3y_6z_dist_race", Colors: 3, A: 1, B: 3, D: 6, Distinct: true, Shifts: []int{0}, MaxN: 180, SymRace: true,
+	})
+	if x3y6zRaw.Results["rado_x_3y_6z_dist_raw"][0] != 162 || x3y6zSym.Results["rado_x_3y_6z_dist_sym"][0] != 162 || x3y6zRace.Results["rado_x_3y_6z_dist_race"][0] != 162 {
+		t.Fatalf("x+3y=6z mismatch: raw=%d sym=%d race=%d want=162",
+			x3y6zRaw.Results["rado_x_3y_6z_dist_raw"][0], x3y6zSym.Results["rado_x_3y_6z_dist_sym"][0], x3y6zRace.Results["rado_x_3y_6z_dist_race"][0])
+	}
+	if len(raceEntries) != 1 || !raceEntries[0].VerifiedByTCB || raceEntries[0].EpistemicStatus != "PROVED" {
+		t.Fatalf("unexpected x+3y=6z SymRace entry: %+v", raceEntries)
+	}
+	if strings.Contains(rawEntries[0].Detail, "sym-broken") {
+		t.Fatalf("raw x+3y=6z unexpectedly stamped sym-broken: %q", rawEntries[0].Detail)
+	}
+	assertRadoBranchProvenance(t, x3y6zRace, raceEntries[0])
+	t.Logf("Distinct x+3y=6z=162 elapsed: raw=%dms | sym=%dms | race=%dms | race_detail=%s",
+		x3y6zRaw.ElapsedMs, x3y6zSym.ElapsedMs, x3y6zRace.ElapsedMs, raceEntries[0].Detail)
+
+	// 4. R(3,4) = 9 (graph_ramsey, SymRace=true, adaptive) via RunCampaign + AuditLedger.
+	r34Dir := t.TempDir()
+	var r34Log bytes.Buffer
+	r34Sum, err := RunCampaign(ctx, CampaignSpec{
+		Name:         "r34_symrace_test",
+		Backend:      "adaptive",
+		AdaptiveTier: true,
+		TimeoutSec:   30,
+		CombinatorialTasks: []CombinatorialTask{
+			{Name: "r34_race", Kind: "graph_ramsey", R: 3, S: 4, MaxN: 12, SymRace: true},
+		},
+	}, r34Dir, &r34Log)
+	if err != nil {
+		t.Fatalf("R(3,4) SymRace RunCampaign failed: %v\n%s", err, r34Log.String())
+	}
+	if len(r34Sum.CombinatorialOutcomes) != 1 {
+		t.Fatalf("expected 1 combinatorial outcome, got %+v", r34Sum.CombinatorialOutcomes)
+	}
+	r34Out := r34Sum.CombinatorialOutcomes[0]
+	if r34Out.ExactValue != 9 || r34Out.EpistemicStatus != "PROVED" || !r34Out.VerifiedByTCB {
+		t.Fatalf("expected R(3,4)=9 PROVED+TCB, got %+v", r34Out)
+	}
+	r34Rep, err := AuditLedger(r34Sum.LedgerPath, AuditOptions{BaseDir: r34Dir, CheckDRAT: true})
+	if err != nil || !r34Rep.Valid {
+		t.Fatalf("R(3,4) SymRace AuditLedger failed: rep=%+v err=%v", r34Rep, err)
+	}
+	t.Logf("R(3,4)=9 SymRace elapsed=%dms | detail=%s", r34Out.ElapsedMs, r34Out.Detail)
+
+	// 5. Negative guards: Colors==1 (Rado & vdW) and asymmetric vdW (Ks: [3, 4]) with SymRace=true NEVER stamp sym-broken.
+	c1Sum, c1Entries := runRado("builtin", FamilySpec{
+		Name: "rado_1color_race", Colors: 1, A: 1, B: 1, D: 1, Distinct: false, Shifts: []int{0}, MaxN: 5, SymRace: true,
+	})
+	if c1Sum.Results["rado_1color_race"][0] != 2 {
+		t.Fatalf("1-color Schur got %d, want 2", c1Sum.Results["rado_1color_race"][0])
+	}
+	if strings.Contains(c1Entries[0].Detail, "sym-broken") {
+		t.Fatalf("1-color Rado with SymRace=true stamped sym-broken: %q", c1Entries[0].Detail)
+	}
+	assertRadoBranchProvenance(t, c1Sum, c1Entries[0])
+
+	guardDir := t.TempDir()
+	var guardLog bytes.Buffer
+	guardSum, err := RunCampaign(ctx, CampaignSpec{
+		Name:       "symrace_negative_guards",
+		Backend:    "builtin",
+		TimeoutSec: 30,
+		CombinatorialTasks: []CombinatorialTask{
+			{Name: "vdw_1color_race", Kind: "vdw", Colors: 1, K: 3, MaxN: 5, SymRace: true},
+			{Name: "vdw_asym_34_race", Kind: "vdw", Ks: []int{3, 4}, MaxN: 25, SymRace: true},
+		},
+	}, guardDir, &guardLog)
+	if err != nil {
+		t.Fatalf("negative guard RunCampaign failed: %v\n%s", err, guardLog.String())
+	}
+	if len(guardSum.CombinatorialOutcomes) != 2 {
+		t.Fatalf("expected 2 outcomes, got %+v", guardSum.CombinatorialOutcomes)
+	}
+	for _, out := range guardSum.CombinatorialOutcomes {
+		if out.EpistemicStatus != "PROVED" || !out.VerifiedByTCB {
+			t.Fatalf("negative guard task %s not PROVED+TCB: %+v", out.Name, out)
+		}
+		if strings.Contains(out.Detail, "sym-broken") {
+			t.Fatalf("task %s with SymRace=true must NEVER stamp sym-broken: %q", out.Name, out.Detail)
+		}
+	}
+	if guardSum.CombinatorialOutcomes[0].ExactValue != 3 {
+		t.Fatalf("W(3;1) got %d, want 3", guardSum.CombinatorialOutcomes[0].ExactValue)
+	}
+	if guardSum.CombinatorialOutcomes[1].ExactValue != 18 {
+		t.Fatalf("W(3,4) got %d, want 18", guardSum.CombinatorialOutcomes[1].ExactValue)
+	}
+	guardRep, err := AuditLedger(guardSum.LedgerPath, AuditOptions{BaseDir: guardDir, CheckDRAT: true})
+	if err != nil || !guardRep.Valid {
+		t.Fatalf("negative guard AuditLedger failed: rep=%+v err=%v", guardRep, err)
+	}
+}
+

@@ -12,6 +12,7 @@ import (
 
 	"noether/internal/oracle"
 	"noether/internal/sat"
+	"noether/internal/sat/rup"
 )
 
 // RunSummary summarizes the outcome of a VADE autonomous discovery campaign.
@@ -46,6 +47,7 @@ type satOutcome struct {
 	solverName   string
 	verifiedTCB  bool
 	crossCheckOK bool
+	symBroken    bool
 	elapsedMs    int64
 }
 
@@ -168,7 +170,6 @@ func RunCampaign(ctx context.Context, spec CampaignSpec, outDir string, logOut i
 				if err := os.WriteFile(filepath.Join(outDir, unsatDRATRel), unsatOut.dratBytes, 0o644); err != nil {
 					return nil, err
 				}
-				symBroken := fam.SymBreak && fam.Colors >= 2
 				colPayload := map[string]any{
 					"family":   fam.Name,
 					"shift":    shift,
@@ -176,7 +177,7 @@ func RunCampaign(ctx context.Context, spec CampaignSpec, outDir string, logOut i
 					"colors":   fam.Colors,
 					"coloring": satOut.coloring,
 				}
-				if symBroken {
+				if satOut.symBroken {
 					colPayload["sym_break"] = true
 					colPayload["proof_mode"] = "sym_broken_rgs"
 				}
@@ -190,8 +191,12 @@ func RunCampaign(ctx context.Context, spec CampaignSpec, outDir string, logOut i
 				hCol, _ := HashFile(filepath.Join(outDir, colRel))
 
 				detail := fmt.Sprintf("SAT at N=%d (verified, solver=%s) & UNSAT at N=%d (TCB DRAT verified, solver=%s)", exactN-1, satOut.solverName, exactN, unsatOut.solverName)
-				if symBroken {
-					detail += ", sym-broken"
+				if satOut.symBroken || unsatOut.symBroken {
+					if fam.SymBreak && !fam.SymRace && satOut.symBroken && unsatOut.symBroken {
+						detail += ", sym-broken"
+					} else {
+						detail += fmt.Sprintf(", sym-broken (sat=%v, unsat=%v)", satOut.symBroken, unsatOut.symBroken)
+					}
 				}
 				_, err = ledger.Append(LedgerEntry{
 					Kind:             "exact_value",
@@ -228,7 +233,7 @@ func RunCampaign(ctx context.Context, spec CampaignSpec, outDir string, logOut i
 					SuggestedMCPCalls: []string{"noether_truth_sink", "noether_discover_rado"},
 				})
 				detail := fmt.Sprintf("budget/timeout cap reached; verified lower bound >= %d", bestLB+1)
-				if fam.SymBreak && fam.Colors >= 2 {
+				if satOut != nil && satOut.symBroken {
 					detail += ", sym-broken"
 				}
 				_, err = ledger.Append(LedgerEntry{
@@ -541,17 +546,27 @@ func RunCampaign(ctx context.Context, spec CampaignSpec, outDir string, logOut i
 func solveRadoInstance(ctx context.Context, fam FamilySpec, shift, n int, adaptive bool, tier0Budget time.Duration, backendName, binPath string, portfolioBackends []string, timeout time.Duration, crossCheck bool) (*satOutcome, error) {
 	d := fam.EffectiveD()
 	actualShift := shift * fam.EffectiveShiftStep()
-	cnf, err := sat.GeneralizedRadoCNF(n, fam.Colors, fam.A, fam.B, d, actualShift, fam.Distinct, false)
+	rawCNF, err := sat.GeneralizedRadoCNF(n, fam.Colors, fam.A, fam.B, d, actualShift, fam.Distinct, false)
 	if err != nil {
 		return nil, err
 	}
-	if fam.SymBreak && fam.Colors >= 2 {
-		// Baking RGS clauses into cnf.Clauses means AuditLedger verifies
+	var symClauses []rup.Clause
+	if (fam.SymBreak || fam.SymRace) && fam.Colors >= 2 {
+		symClauses = sat.ColorSymmetryClauses(n, fam.Colors)
+	}
+	hasSym := len(symClauses) > 0
+	var symCNF sat.CNF
+	if hasSym {
+		// Build a separate backing slice for symCNF so rawCNF and symCNF can race safely.
+		// Baking RGS clauses into symCNF.Clauses means AuditLedger verifies
 		// UNSAT(Rado(n) ∧ RGS(n)) directly (relying on RGS equisatisfiability
 		// rather than RAT steps in ProofModeSymBrokenRAT).
-		cnf.Clauses = append(cnf.Clauses, sat.ColorSymmetryClauses(n, fam.Colors)...)
+		clauses := make([]rup.Clause, len(rawCNF.Clauses)+len(symClauses))
+		copy(clauses, rawCNF.Clauses)
+		copy(clauses[len(rawCNF.Clauses):], symClauses)
+		symCNF = sat.CNF{NumVars: rawCNF.NumVars, Clauses: clauses}
 	}
-	res, err := SolveCNFWithEscalation(ctx, cnf, adaptive, tier0Budget, backendName, binPath, portfolioBackends, timeout, crossCheck)
+	res, symBrokenWon, err := SolveRawVsSymBreak(ctx, rawCNF, symCNF, hasSym, fam.SymRace, fam.SymBreak, adaptive, tier0Budget, backendName, binPath, portfolioBackends, timeout, crossCheck)
 	if err != nil {
 		return nil, err
 	}
@@ -562,6 +577,7 @@ func solveRadoInstance(ctx context.Context, fam FamilySpec, shift, n int, adapti
 		solverName:   res.SolverName,
 		verifiedTCB:  res.VerifiedTCB,
 		crossCheckOK: res.CrossCheckOK,
+		symBroken:    symBrokenWon,
 		elapsedMs:    res.ElapsedMs,
 	}
 	if res.Status == "SAT" {
