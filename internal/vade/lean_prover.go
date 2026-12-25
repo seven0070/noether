@@ -1,0 +1,876 @@
+package vade
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+)
+
+// LeanConjecture specifies a conjecture for the Stair 5 Lean 4 theorem & lemma engine.
+type LeanConjecture struct {
+	Name        string `json:"name"`
+	Statement   string `json:"statement"`
+	Domain      string `json:"domain,omitempty"`
+	MaxAttempts int    `json:"max_attempts,omitempty"`
+}
+
+// VerifiedLemma records a Lean 4 kernel-verified lemma stored in LemmaLibrary.
+type VerifiedLemma struct {
+	Name       string `json:"name"`
+	Statement  string `json:"statement"`
+	Domain     string `json:"domain,omitempty"`
+	ProofBody  string `json:"proof_body"`
+	Axioms     string `json:"axioms"`
+	LeanPath   string `json:"lean_path,omitempty"`
+	VerifiedAt string `json:"verified_at"`
+	ElapsedMs  int64  `json:"elapsed_ms"`
+}
+
+// LeanProofOutcome summarizes the result of ProveConjectureLoop.
+type LeanProofOutcome struct {
+	Name            string   `json:"name"`
+	Statement       string   `json:"statement"`
+	Domain          string   `json:"domain,omitempty"`
+	EpistemicStatus string   `json:"epistemic_status"` // "PROVED" | "UNKNOWN"
+	VerifiedByLean  bool     `json:"verified_by_lean"`
+	Axioms          string   `json:"axioms,omitempty"`
+	Attempts        int      `json:"attempts"`
+	UsedLemmas      []string `json:"used_lemmas,omitempty"`
+	LeanPath        string   `json:"lean_path,omitempty"`
+	LastError       string   `json:"last_error,omitempty"`
+	ElapsedMs       int64    `json:"elapsed_ms"`
+}
+
+// LemmaLibrary stores verified Lean 4 lemmas in insertion order with unique,
+// non-shadowing valid names and JSONL persistence.
+type LemmaLibrary struct {
+	mu     sync.RWMutex
+	lemmas []VerifiedLemma
+	byName map[string]int
+}
+
+// NewLemmaLibrary creates an empty LemmaLibrary.
+func NewLemmaLibrary() *LemmaLibrary {
+	return &LemmaLibrary{
+		byName: make(map[string]int),
+	}
+}
+
+// Has reports whether a lemma with name already exists in the library.
+func (lib *LemmaLibrary) Has(name string) bool {
+	lib.mu.RLock()
+	defer lib.mu.RUnlock()
+	_, ok := lib.byName[name]
+	return ok
+}
+
+// Add validates and appends a verified lemma, enforcing unique non-shadowing valid names.
+func (lib *LemmaLibrary) Add(lemma VerifiedLemma) error {
+	if err := ValidateLeanIdent(lemma.Name); err != nil {
+		return fmt.Errorf("invalid lemma name %q: %w", lemma.Name, err)
+	}
+	if err := ValidateLeanStatement(lemma.Statement); err != nil {
+		return fmt.Errorf("invalid lemma statement for %q: %w", lemma.Name, err)
+	}
+	if strings.TrimSpace(lemma.ProofBody) != "" {
+		if err := VerifyCandidateProofBody(lemma.ProofBody); err != nil {
+			return fmt.Errorf("invalid lemma proof body for %q: %w", lemma.Name, err)
+		}
+	}
+
+	lib.mu.Lock()
+	defer lib.mu.Unlock()
+	if _, exists := lib.byName[lemma.Name]; exists {
+		return fmt.Errorf("duplicate lemma name %q (shadowing forbidden)", lemma.Name)
+	}
+	lib.byName[lemma.Name] = len(lib.lemmas)
+	lib.lemmas = append(lib.lemmas, lemma)
+	return nil
+}
+
+// All returns a copy of all verified lemmas in insertion order.
+func (lib *LemmaLibrary) All() []VerifiedLemma {
+	lib.mu.RLock()
+	defer lib.mu.RUnlock()
+	out := make([]VerifiedLemma, len(lib.lemmas))
+	copy(out, lib.lemmas)
+	return out
+}
+
+// Names returns all lemma names in insertion order.
+func (lib *LemmaLibrary) Names() []string {
+	lib.mu.RLock()
+	defer lib.mu.RUnlock()
+	out := make([]string, len(lib.lemmas))
+	for i, l := range lib.lemmas {
+		out[i] = l.Name
+	}
+	return out
+}
+
+// Preamble emits all prior verified theorems in insertion order as Lean 4 source.
+func (lib *LemmaLibrary) Preamble() string {
+	lib.mu.RLock()
+	defer lib.mu.RUnlock()
+	var sb strings.Builder
+	for _, l := range lib.lemmas {
+		sb.WriteString(renderLeanTheorem(l.Name, l.Statement, l.ProofBody))
+		sb.WriteByte('\n')
+	}
+	return sb.String()
+}
+
+// SaveJSONL persists all verified lemmas to path as newline-delimited JSON.
+func (lib *LemmaLibrary) SaveJSONL(path string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("vade: mkdir lemma library dir: %w", err)
+	}
+	lemmas := lib.All()
+	var buf bytes.Buffer
+	for _, l := range lemmas {
+		b, err := json.Marshal(l)
+		if err != nil {
+			return fmt.Errorf("vade: marshal lemma %q: %w", l.Name, err)
+		}
+		buf.Write(b)
+		buf.WriteByte('\n')
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+		return fmt.Errorf("vade: write lemma library %q: %w", path, err)
+	}
+	return nil
+}
+
+// LoadJSONL reads verified lemmas from path and replaces the library contents after validating all entries.
+func (lib *LemmaLibrary) LoadJSONL(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("vade: open lemma library %q: %w", path, err)
+	}
+	defer f.Close()
+
+	var loaded []VerifiedLemma
+	byName := make(map[string]int)
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	lineNo := 0
+	for sc.Scan() {
+		lineNo++
+		txt := strings.TrimSpace(sc.Text())
+		if txt == "" {
+			continue
+		}
+		var l VerifiedLemma
+		if err := json.Unmarshal([]byte(txt), &l); err != nil {
+			return fmt.Errorf("vade: lemma library line %d invalid JSON: %w", lineNo, err)
+		}
+		if err := ValidateLeanIdent(l.Name); err != nil {
+			return fmt.Errorf("vade: lemma library line %d invalid name %q: %w", lineNo, l.Name, err)
+		}
+		if err := ValidateLeanStatement(l.Statement); err != nil {
+			return fmt.Errorf("vade: lemma library line %d invalid statement: %w", lineNo, err)
+		}
+		if strings.TrimSpace(l.ProofBody) != "" {
+			if err := VerifyCandidateProofBody(l.ProofBody); err != nil {
+				return fmt.Errorf("vade: lemma library line %d invalid proof body: %w", lineNo, err)
+			}
+		}
+		if _, dup := byName[l.Name]; dup {
+			return fmt.Errorf("vade: lemma library line %d duplicate name %q", lineNo, l.Name)
+		}
+		byName[l.Name] = len(loaded)
+		loaded = append(loaded, l)
+	}
+	if err := sc.Err(); err != nil {
+		return fmt.Errorf("vade: scan lemma library: %w", err)
+	}
+
+	lib.mu.Lock()
+	defer lib.mu.Unlock()
+	lib.lemmas = loaded
+	lib.byName = byName
+	return nil
+}
+
+var (
+	reLeanIdent   = regexp.MustCompile(`\A[A-Za-z_][A-Za-z0-9_]*\z`)
+	reLeanPrefix  = regexp.MustCompile(`\bLean\s*\.`)
+	reHashIdent   = regexp.MustCompile(`#\s*[A-Za-z_]`)
+	reWordToken   = regexp.MustCompile(`[A-Za-z0-9_]+`)
+	allowedAxioms = map[string]bool{
+		"propext":          true,
+		"Classical.choice": true,
+		"Quot.sound":       true,
+	}
+	forbiddenProofTokens = map[string]bool{
+		"sorry":              true,
+		"sorryAx":            true,
+		"admit":              true,
+		"native_decide":      true,
+		"axiom":              true,
+		"constant":           true,
+		"unsafe":             true,
+		"implemented_by":     true,
+		"extern":             true,
+		"run_tac":            true,
+		"run_cmd":            true,
+		"run_meta":           true,
+		"elab":               true,
+		"elab_rules":         true,
+		"macro":              true,
+		"macro_rules":        true,
+		"syntax":             true,
+		"declare_syntax_cat": true,
+		"notation":           true,
+		"infix":              true,
+		"infixl":             true,
+		"infixr":             true,
+		"prefix":             true,
+		"postfix":            true,
+		"set_option":         true,
+		"attribute":          true,
+		"local":              true,
+		"scoped":             true,
+		"open":               true,
+		"export":             true,
+		"import":             true,
+		"namespace":          true,
+		"section":            true,
+		"end":                true,
+		"variable":           true,
+		"inductive":          true,
+		"coinductive":        true,
+		"structure":          true,
+		"class":              true,
+		"instance":           true,
+		"opaque":             true,
+		"partial":            true,
+		"noncomputable":      true,
+		"abbrev":             true,
+		"theorem":            true,
+		"lemma":              true,
+		"def":                true,
+		"example":            true,
+		"deriving":           true,
+		"initialize":         true,
+		"builtin_initialize": true,
+		"csimp":              true,
+		"where":              true,
+	}
+)
+
+// ValidateLeanIdent strictly validates a Lean identifier against ^[A-Za-z_][A-Za-z0-9_]*$.
+func ValidateLeanIdent(name string) error {
+	if !reLeanIdent.MatchString(name) {
+		return fmt.Errorf("identifier %q must match ^[A-Za-z_][A-Za-z0-9_]*$", name)
+	}
+	return nil
+}
+
+// StripLeanComments runs a single-pass Lean 4 lexer that strips nested block
+// comments (/- /- -/ -/) and line comments (-- to \n), tracks string literals
+// with backslash escapes (replacing string contents with ""), and rejects
+// unclosed block comments, unclosed strings, and guillemets (« / »).
+func StripLeanComments(src string) (string, error) {
+	if strings.ContainsRune(src, '«') || strings.ContainsRune(src, '»') {
+		return "", errors.New("guillemets (« / ») are forbidden in Lean source")
+	}
+
+	var out strings.Builder
+	out.Grow(len(src))
+
+	n := len(src)
+	blockDepth := 0
+	inLineComment := false
+	inString := false
+
+	for i := 0; i < n; {
+		if inLineComment {
+			if src[i] == '\n' {
+				inLineComment = false
+				out.WriteByte('\n')
+			}
+			i++
+			continue
+		}
+
+		if blockDepth > 0 {
+			if i+1 < n && src[i] == '/' && src[i+1] == '-' {
+				blockDepth++
+				i += 2
+				continue
+			}
+			if i+1 < n && src[i] == '-' && src[i+1] == '/' {
+				blockDepth--
+				i += 2
+				if blockDepth == 0 {
+					out.WriteByte(' ')
+				}
+				continue
+			}
+			if src[i] == '\n' {
+				out.WriteByte('\n')
+			}
+			i++
+			continue
+		}
+
+		if inString {
+			if src[i] == '\\' {
+				if i+1 >= n {
+					return "", errors.New("unclosed Lean string literal")
+				}
+				i += 2
+				continue
+			}
+			if src[i] == '"' {
+				inString = false
+				out.WriteByte('"')
+				i++
+				continue
+			}
+			i++
+			continue
+		}
+
+		// Normal code state.
+		if src[i] == '"' {
+			inString = true
+			out.WriteByte('"')
+			i++
+			continue
+		}
+		if i+1 < n && src[i] == '-' && src[i+1] == '-' {
+			inLineComment = true
+			i += 2
+			continue
+		}
+		if i+1 < n && src[i] == '/' && src[i+1] == '-' {
+			blockDepth = 1
+			i += 2
+			continue
+		}
+		out.WriteByte(src[i])
+		i++
+	}
+
+	if inString {
+		return "", errors.New("unclosed Lean string literal")
+	}
+	if blockDepth > 0 {
+		return "", errors.New("unclosed Lean block comment")
+	}
+	return out.String(), nil
+}
+
+// ValidateLeanStatement validates a locked single-line Lean theorem proposition.
+func ValidateLeanStatement(stmt string) error {
+	if strings.TrimSpace(stmt) == "" {
+		return errors.New("empty Lean statement")
+	}
+	for i := 0; i < len(stmt); i++ {
+		b := stmt[i]
+		if b == '\n' || b == '\r' || b == '\v' || b == '\f' || b == 0 {
+			return fmt.Errorf("forbidden control or newline character 0x%02x in statement", b)
+		}
+		if b < 0x20 && b != '\t' {
+			return fmt.Errorf("forbidden control character 0x%02x in statement", b)
+		}
+	}
+
+	stripped, err := StripLeanComments(stmt)
+	if err != nil {
+		return fmt.Errorf("statement lexical check failed: %w", err)
+	}
+	if hasCommentMarkerOutsideStrings(stmt) {
+		return errors.New("comments are forbidden in theorem statements")
+	}
+	if err := checkBalancedDelimiters(stripped); err != nil {
+		return err
+	}
+	if strings.Contains(stripped, ":=") {
+		return errors.New("forbidden `:=` in theorem statement")
+	}
+	if strings.ContainsRune(stripped, '#') {
+		return errors.New("forbidden `#` in theorem statement")
+	}
+	if reLeanPrefix.MatchString(stripped) {
+		return errors.New("forbidden `Lean.` reference in theorem statement")
+	}
+	for _, tok := range reWordToken.FindAllString(stripped, -1) {
+		if forbiddenProofTokens[tok] {
+			return fmt.Errorf("forbidden token %q in theorem statement", tok)
+		}
+	}
+	return nil
+}
+
+func hasCommentMarkerOutsideStrings(src string) bool {
+	inString := false
+	for i := 0; i < len(src); i++ {
+		if inString {
+			if src[i] == '\\' {
+				i++
+				continue
+			}
+			if src[i] == '"' {
+				inString = false
+			}
+			continue
+		}
+		if src[i] == '"' {
+			inString = true
+			continue
+		}
+		if i+1 < len(src) && ((src[i] == '-' && src[i+1] == '-') || (src[i] == '/' && src[i+1] == '-') || (src[i] == '-' && src[i+1] == '/')) {
+			return true
+		}
+	}
+	return false
+}
+
+func checkBalancedDelimiters(s string) error {
+	var stack []byte
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(', '[', '{':
+			stack = append(stack, s[i])
+		case ')', ']', '}':
+			if len(stack) == 0 {
+				return fmt.Errorf("unmatched closing delimiter %q", s[i])
+			}
+			top := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if (s[i] == ')' && top != '(') || (s[i] == ']' && top != '[') || (s[i] == '}' && top != '{') {
+				return fmt.Errorf("mismatched delimiters %q and %q", top, s[i])
+			}
+		}
+	}
+	if len(stack) > 0 {
+		return fmt.Errorf("unclosed delimiter %q", stack[len(stack)-1])
+	}
+	return nil
+}
+
+// VerifyCandidateProofBody rejects anti-cheat bypasses, control chars, comments-hiding-tactics,
+// Lean.* internals, #<ident> commands, and forbidden meta/axiom/definition tokens.
+func VerifyCandidateProofBody(body string) error {
+	norm := strings.ReplaceAll(body, "\r\n", "\n")
+	for i := 0; i < len(norm); i++ {
+		b := norm[i]
+		if b == '\r' || b == '\v' || b == '\f' || b == 0 {
+			return fmt.Errorf("forbidden control character 0x%02x in proof body", b)
+		}
+	}
+
+	stripped, err := StripLeanComments(norm)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(stripped) == "" {
+		return errors.New("empty proof body after stripping comments")
+	}
+	if reLeanPrefix.MatchString(stripped) {
+		return errors.New("forbidden `Lean.` reference in proof body")
+	}
+	if reHashIdent.MatchString(stripped) {
+		return errors.New("forbidden `#<ident>` command in proof body")
+	}
+	for _, tok := range reWordToken.FindAllString(stripped, -1) {
+		if forbiddenProofTokens[tok] {
+			return fmt.Errorf("forbidden token %q in proof body", tok)
+		}
+	}
+	return nil
+}
+
+// VerifyLeanAxiomOutput strictly audits `#print axioms <axiomSymbol>` stdout.
+// It accepts only a single non-empty line declaring zero axioms or exclusively
+// standard Lean axioms {propext, Classical.choice, Quot.sound}.
+func VerifyLeanAxiomOutput(out, axiomSymbol string) (string, error) {
+	if err := ValidateLeanIdent(axiomSymbol); err != nil {
+		return "", fmt.Errorf("invalid axiom symbol %q: %w", axiomSymbol, err)
+	}
+	norm := strings.ReplaceAll(out, "\r\n", "\n")
+	trimmed := strings.TrimSpace(norm)
+	if trimmed == "" {
+		return "", errors.New("empty Lean axiom output (possible #exit bypass)")
+	}
+	if strings.ContainsRune(trimmed, '\n') {
+		return "", fmt.Errorf("expected single-line axiom output, got multiple lines:\n%s", trimmed)
+	}
+
+	noAxioms := fmt.Sprintf("'%s' does not depend on any axioms", axiomSymbol)
+	if trimmed == noAxioms {
+		return trimmed, nil
+	}
+
+	prefix := fmt.Sprintf("'%s' depends on axioms: [", axiomSymbol)
+	if !strings.HasPrefix(trimmed, prefix) || !strings.HasSuffix(trimmed, "]") {
+		return "", fmt.Errorf("unexpected Lean axiom output %q", trimmed)
+	}
+
+	inner := strings.TrimSuffix(strings.TrimPrefix(trimmed, prefix), "]")
+	if strings.TrimSpace(inner) == "" {
+		return "", fmt.Errorf("malformed empty axiom list in %q", trimmed)
+	}
+	parts := strings.Split(inner, ",")
+	for _, p := range parts {
+		ax := strings.TrimSpace(p)
+		if !allowedAxioms[ax] {
+			return "", fmt.Errorf("forbidden Lean axiom %q in %q", ax, trimmed)
+		}
+	}
+	return trimmed, nil
+}
+
+// LeanProposer generates a candidate Lean 4 tactic proof body for conj.
+type LeanProposer interface {
+	Propose(ctx context.Context, conj LeanConjecture, prior []VerifiedLemma, attempt int, prevErr string) (string, error)
+}
+
+// OfflineTacticProposer is a deterministic zero-key tactic ladder proposer.
+type OfflineTacticProposer struct{}
+
+// Propose returns a distinct deterministic tactic body per attempt.
+func (OfflineTacticProposer) Propose(ctx context.Context, conj LeanConjecture, prior []VerifiedLemma, attempt int, prevErr string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+
+	ladder := []string{
+		"omega",
+		"decide",
+		"rfl",
+		"simp",
+		"intro n; omega",
+		"intro a b; omega",
+	}
+
+	if len(prior) > 0 {
+		names := make([]string, len(prior))
+		for i, l := range prior {
+			names[i] = l.Name
+		}
+		joined := strings.Join(names, ", ")
+		ladder = append(ladder,
+			fmt.Sprintf("simp [%s]; omega", joined),
+			fmt.Sprintf("intro n; simp [%s]; omega", joined),
+		)
+	}
+
+	ladder = append(ladder,
+		"intro n m; omega",
+		"intro x y z; omega",
+		"simp_all",
+	)
+
+	idx := attempt - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(ladder) {
+		idx = len(ladder) - 1
+	}
+	return ladder[idx], nil
+}
+
+// HTTPChatLeanProposer queries an OpenAI-compatible chat completions endpoint
+// for a Lean 4 tactic proof body using stdlib net/http.
+type HTTPChatLeanProposer struct {
+	BaseURL string
+	Model   string
+	APIKey  string
+	Timeout time.Duration
+}
+
+type chatCompletionRequest struct {
+	Model       string        `json:"model"`
+	Messages    []chatMessage `json:"messages"`
+	Temperature float64       `json:"temperature"`
+}
+
+type chatMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type chatCompletionResponse struct {
+	Choices []struct {
+		Message chatMessage `json:"message"`
+	} `json:"choices"`
+	Error *struct {
+		Message string `json:"message"`
+	} `json:"error,omitempty"`
+}
+
+// Propose sends the locked theorem signature, prior verified lemmas, and any
+// previous Lean compiler error to the chat completions API and extracts the tactic body.
+func (p *HTTPChatLeanProposer) Propose(ctx context.Context, conj LeanConjecture, prior []VerifiedLemma, attempt int, prevErr string) (string, error) {
+	if strings.TrimSpace(p.BaseURL) == "" {
+		return "", errors.New("HTTPChatLeanProposer: BaseURL is required")
+	}
+	timeout := p.Timeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+
+	var prompt strings.Builder
+	prompt.WriteString("Provide ONLY the Lean 4 tactic body (inside `by`, without repeating the `theorem ... := by` header, without sorry/admit/native_decide/axioms).\n\n")
+	if len(prior) > 0 {
+		prompt.WriteString("Available verified lemmas:\n")
+		for _, l := range prior {
+			fmt.Fprintf(&prompt, "theorem %s : %s\n", l.Name, l.Statement)
+		}
+		prompt.WriteByte('\n')
+	}
+	fmt.Fprintf(&prompt, "Target theorem:\ntheorem %s : %s := by\n", conj.Name, conj.Statement)
+	if prevErr != "" {
+		fmt.Fprintf(&prompt, "\nAttempt %d failed with error:\n%s\nRepair the tactic body.\n", attempt-1, prevErr)
+	}
+
+	reqBody := chatCompletionRequest{
+		Model:       p.Model,
+		Temperature: 0,
+		Messages: []chatMessage{
+			{Role: "system", Content: "You are a formal Lean 4 proof assistant. Output only valid Lean 4 tactic steps."},
+			{Role: "user", Content: prompt.String()},
+		},
+	}
+	payload, err := json.Marshal(reqBody)
+	if err != nil {
+		return "", fmt.Errorf("HTTPChatLeanProposer marshal: %w", err)
+	}
+
+	endpoint := strings.TrimRight(p.BaseURL, "/")
+	if !strings.HasSuffix(endpoint, "/chat/completions") {
+		endpoint += "/chat/completions"
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return "", fmt.Errorf("HTTPChatLeanProposer request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if p.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+p.APIKey)
+	}
+
+	client := &http.Client{Timeout: timeout}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("HTTPChatLeanProposer do: %w", err)
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if err != nil {
+		return "", fmt.Errorf("HTTPChatLeanProposer read: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("HTTPChatLeanProposer HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
+	}
+
+	var parsed chatCompletionResponse
+	if err := json.Unmarshal(respBytes, &parsed); err != nil {
+		return "", fmt.Errorf("HTTPChatLeanProposer decode: %w", err)
+	}
+	if parsed.Error != nil && parsed.Error.Message != "" {
+		return "", fmt.Errorf("HTTPChatLeanProposer API error: %s", parsed.Error.Message)
+	}
+	if len(parsed.Choices) == 0 {
+		return "", errors.New("HTTPChatLeanProposer: empty choices")
+	}
+	return stripMarkdownFences(parsed.Choices[0].Message.Content), nil
+}
+
+func stripMarkdownFences(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if !strings.HasPrefix(trimmed, "```") {
+		return trimmed
+	}
+	lines := strings.Split(strings.ReplaceAll(trimmed, "\r\n", "\n"), "\n")
+	if len(lines) <= 1 {
+		return strings.TrimSpace(strings.TrimPrefix(trimmed, "```"))
+	}
+	lines = lines[1:]
+	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "```" {
+		lines = lines[:len(lines)-1]
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
+func renderLeanTheorem(name, statement, body string) string {
+	normBody := strings.ReplaceAll(body, "\r\n", "\n")
+	lines := strings.Split(normBody, "\n")
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "theorem %s : %s := by\n", name, statement)
+	for _, line := range lines {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		sb.WriteString("  ")
+		sb.WriteString(strings.TrimRight(line, " \t"))
+		sb.WriteByte('\n')
+	}
+	return sb.String()
+}
+
+func extractUsedLemmas(body string, prior []VerifiedLemma) []string {
+	if len(prior) == 0 {
+		return nil
+	}
+	stripped, err := StripLeanComments(strings.ReplaceAll(body, "\r\n", "\n"))
+	if err != nil {
+		return nil
+	}
+	seen := make(map[string]bool)
+	for _, tok := range reWordToken.FindAllString(stripped, -1) {
+		seen[tok] = true
+	}
+	var used []string
+	for _, l := range prior {
+		if seen[l.Name] {
+			used = append(used, l.Name)
+		}
+	}
+	return used
+}
+
+// ProveConjectureLoop proposes, anti-cheat-validates, compiles, and axiom-audits
+// a Lean 4 proof for conj across up to conj.MaxAttempts (default 4) repair iterations.
+func ProveConjectureLoop(ctx context.Context, conj LeanConjecture, lib *LemmaLibrary, proposer LeanProposer, leanBin, outDir string) (*LeanProofOutcome, error) {
+	start := time.Now()
+	if err := ValidateLeanIdent(conj.Name); err != nil {
+		return nil, err
+	}
+	if err := ValidateLeanStatement(conj.Statement); err != nil {
+		return nil, err
+	}
+	if lib != nil && lib.Has(conj.Name) {
+		return nil, fmt.Errorf("lemma %q already exists in library", conj.Name)
+	}
+	if proposer == nil {
+		return nil, errors.New("vade: proposer is nil")
+	}
+	if leanBin == "" {
+		resolved, err := exec.LookPath("lean")
+		if err != nil {
+			return nil, fmt.Errorf("vade: lean binary not provided and not found on PATH: %w", err)
+		}
+		leanBin = resolved
+	}
+	if outDir == "" {
+		return nil, errors.New("vade: outDir is required")
+	}
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return nil, fmt.Errorf("vade: mkdir %q: %w", outDir, err)
+	}
+
+	maxAttempts := conj.MaxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = 4
+	}
+
+	var prior []VerifiedLemma
+	var preamble string
+	if lib != nil {
+		prior = lib.All()
+		preamble = lib.Preamble()
+	}
+
+	outcome := &LeanProofOutcome{
+		Name:            conj.Name,
+		Statement:       conj.Statement,
+		Domain:          conj.Domain,
+		EpistemicStatus: "UNKNOWN",
+	}
+
+	leanPath := filepath.Join(outDir, conj.Name+".lean")
+	var prevErr string
+
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			outcome.LastError = err.Error()
+			outcome.ElapsedMs = time.Since(start).Milliseconds()
+			return outcome, err
+		}
+
+		outcome.Attempts = attempt
+		body, err := proposer.Propose(ctx, conj, prior, attempt, prevErr)
+		if err != nil {
+			prevErr = fmt.Sprintf("proposer error: %v", err)
+			continue
+		}
+
+		if err := VerifyCandidateProofBody(body); err != nil {
+			prevErr = fmt.Sprintf("anti-cheat guard rejected proof body: %v", err)
+			continue
+		}
+
+		src := preamble + renderLeanTheorem(conj.Name, conj.Statement, body)
+		if err := os.WriteFile(leanPath, []byte(src), 0o644); err != nil {
+			return nil, fmt.Errorf("vade: write %q: %w", leanPath, err)
+		}
+
+		out, err := RunLeanCheck(leanBin, leanPath, conj.Name)
+		if err != nil {
+			prevErr = err.Error()
+			continue
+		}
+
+		axiomLine, err := VerifyLeanAxiomOutput(out, conj.Name)
+		if err != nil {
+			prevErr = fmt.Sprintf("axiom audit failed: %v", err)
+			continue
+		}
+
+		elapsed := time.Since(start).Milliseconds()
+		used := extractUsedLemmas(body, prior)
+		if lib != nil {
+			lemma := VerifiedLemma{
+				Name:       conj.Name,
+				Statement:  conj.Statement,
+				Domain:     conj.Domain,
+				ProofBody:  strings.ReplaceAll(body, "\r\n", "\n"),
+				Axioms:     axiomLine,
+				LeanPath:   leanPath,
+				VerifiedAt: time.Now().UTC().Format(time.RFC3339),
+				ElapsedMs:  elapsed,
+			}
+			if err := lib.Add(lemma); err != nil {
+				return nil, err
+			}
+		}
+
+		outcome.EpistemicStatus = "PROVED"
+		outcome.VerifiedByLean = true
+		outcome.Axioms = axiomLine
+		outcome.UsedLemmas = used
+		outcome.LeanPath = leanPath
+		outcome.LastError = ""
+		outcome.ElapsedMs = elapsed
+		return outcome, nil
+	}
+
+	outcome.EpistemicStatus = "UNKNOWN"
+	outcome.VerifiedByLean = false
+	outcome.LastError = prevErr
+	outcome.ElapsedMs = time.Since(start).Milliseconds()
+	return outcome, nil
+}
