@@ -89,3 +89,48 @@ func TestVADELeanProveSingleAndBatchOffline(t *testing.T) {
 		}
 	}
 }
+
+func TestVADELeanProveMixedRefutesFalseClaim(t *testing.T) {
+	leanBin := findLeanForCLITest(t)
+	dir := t.TempDir()
+	libPath := filepath.Join(dir, "lemmas.jsonl")
+	outDir := filepath.Join(dir, "proofs")
+
+	batch := []vade.LeanConjecture{
+		{Name: "even_mod2_ok", Statement: "∀ n : Nat, (2 * n) % 2 = 0", Domain: "number_theory"},
+		{Name: "odd_mod2_false", Statement: "∀ n : Nat, (2 * n + 1) % 2 = 0", Domain: "number_theory"},
+	}
+	batchBytes, err := json.Marshal(batch)
+	if err != nil {
+		t.Fatalf("marshal batch: %v", err)
+	}
+	batchPath := filepath.Join(dir, "mixed.json")
+	if err := os.WriteFile(batchPath, batchBytes, 0o644); err != nil {
+		t.Fatalf("write batch: %v", err)
+	}
+
+	code := cmdVADE([]string{
+		"lean-prove",
+		"--conjectures", batchPath,
+		"--library", libPath,
+		"--out", outDir,
+		"--proposer", "offline",
+		"--lean-bin", leanBin,
+		"--json",
+	})
+	if code != 1 {
+		t.Fatalf("mixed lean-prove exit=%d, want 1 (one REFUTED)", code)
+	}
+
+	lib := vade.NewLemmaLibrary()
+	if err := lib.LoadJSONL(libPath); err != nil {
+		t.Fatalf("LoadJSONL(%q): %v", libPath, err)
+	}
+	names := lib.Names()
+	if len(names) != 1 || names[0] != "even_mod2_ok" {
+		t.Fatalf("expected only even_mod2_ok persisted, got %v", names)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "odd_mod2_false_refuted.lean")); err != nil {
+		t.Fatalf("expected refutation file odd_mod2_false_refuted.lean to exist: %v", err)
+	}
+}

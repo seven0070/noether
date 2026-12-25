@@ -56,7 +56,7 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  run        --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  evolve     --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  lift       --name=<id> --a=1 --b=1 --colors=3 [--distinct=true|false] --slope=M --intercept=B --min-shift=C0 --out=<dir> [--backend=auto] [--use-lrat] [--lean-check] [--json]")
-	fmt.Fprintln(os.Stderr, "  lean-prove (--conjectures=<file.json> | --name=<id> --statement=<prop>) [--domain=<d>] [--library=<lemmas.jsonl>] [--out=<dir>] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--max-attempts=4] [--timeout=45] [--lean-bin=<path>] [--json]")
+	fmt.Fprintln(os.Stderr, "  lean-prove (--conjectures=<file.json> | --name=<id> --statement=<prop>) [--domain=<d>] [--library=<lemmas.jsonl>] [--out=<dir>] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--max-attempts=4] [--timeout=45] [--counterexample-first=true] [--lean-bin=<path>] [--json]")
 	fmt.Fprintln(os.Stderr, "  audit      --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  status     --ledger=<path/ledger.jsonl> [--json]")
 	fmt.Fprintln(os.Stderr, "  sink       --workspace=<dir> [--max-cx=32] [--json]")
@@ -484,6 +484,7 @@ func cmdVADEEvolve(args []string) int {
 
 type leanProveSummary struct {
 	Proved      int                     `json:"proved"`
+	Refuted     int                     `json:"refuted"`
 	Total       int                     `json:"total"`
 	LibrarySize int                     `json:"library_size"`
 	LibraryPath string                  `json:"library_path,omitempty"`
@@ -529,6 +530,7 @@ func cmdVADELeanProve(args []string) int {
 	model := fs.String("model", "claude-sonnet-5-6", "model identifier (for --proposer=http)")
 	maxAttempts := fs.Int("max-attempts", 4, "default max repair attempts per conjecture")
 	timeoutSec := fs.Int("timeout", 45, "HTTP request timeout in seconds (for --proposer=http)")
+	counterexampleFirst := fs.Bool("counterexample-first", true, "hunt small Nat counterexamples and verify refutations in Lean 4 before invoking proposer")
 	leanBinFlag := fs.String("lean-bin", "", "path to lean binary (auto-detected from PATH or ~/.elan/bin/lean)")
 	asJSON := fs.Bool("json", false, "output structured JSON summary")
 	if err := fs.Parse(args); err != nil {
@@ -576,6 +578,9 @@ func cmdVADELeanProve(args []string) int {
 	for i := range conjectures {
 		if conjectures[i].MaxAttempts <= 0 {
 			conjectures[i].MaxAttempts = *maxAttempts
+		}
+		if !*counterexampleFirst {
+			conjectures[i].SkipCounterexample = true
 		}
 	}
 
@@ -634,6 +639,8 @@ func cmdVADELeanProve(args []string) int {
 		}
 		if outcome.EpistemicStatus == "PROVED" && outcome.VerifiedByLean {
 			sum.Proved++
+		} else if outcome.EpistemicStatus == "REFUTED" && outcome.VerifiedByLean {
+			sum.Refuted++
 		}
 		sum.Outcomes = append(sum.Outcomes, *outcome)
 		if !*asJSON {
@@ -641,8 +648,12 @@ func cmdVADELeanProve(args []string) int {
 			if len(outcome.UsedLemmas) > 0 {
 				used = " used=" + strings.Join(outcome.UsedLemmas, ",")
 			}
-			fmt.Printf("[%s] %s attempts=%d elapsed=%dms%s\n",
-				outcome.EpistemicStatus, outcome.Name, outcome.Attempts, outcome.ElapsedMs, used)
+			cex := ""
+			if outcome.Counterexample != "" {
+				cex = " counterexample=" + outcome.Counterexample
+			}
+			fmt.Printf("[%s] %s attempts=%d elapsed=%dms%s%s\n",
+				outcome.EpistemicStatus, outcome.Name, outcome.Attempts, outcome.ElapsedMs, used, cex)
 		}
 	}
 
@@ -658,7 +669,7 @@ func cmdVADELeanProve(args []string) int {
 		b, _ := json.MarshalIndent(sum, "", "  ")
 		fmt.Println(string(b))
 	} else {
-		fmt.Printf("LEAN-PROVE DONE: proved=%d/%d library_size=%d\n", sum.Proved, sum.Total, sum.LibrarySize)
+		fmt.Printf("LEAN-PROVE DONE: proved=%d refuted=%d total=%d library_size=%d\n", sum.Proved, sum.Refuted, sum.Total, sum.LibrarySize)
 	}
 
 	if sum.Proved < sum.Total {
