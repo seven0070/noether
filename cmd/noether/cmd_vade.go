@@ -42,6 +42,8 @@ func cmdVADE(args []string) int {
 		return cmdVADELeanVerifyBundle(rest)
 	case "lean-campaign":
 		return cmdVADELeanCampaign(rest)
+	case "lean-report":
+		return cmdVADELeanReport(rest)
 	case "audit":
 		return cmdVADEAudit(rest)
 	case "status":
@@ -61,7 +63,7 @@ func cmdVADE(args []string) int {
 }
 
 func vadeUsage() {
-	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|audit|status|sink|flashback> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|audit|status|sink|flashback> [flags]")
 	fmt.Fprintln(os.Stderr, "subcommands:")
 	fmt.Fprintln(os.Stderr, "  run                --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  evolve             --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
@@ -72,6 +74,7 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  lean-export        [--library=<lemmas.jsonl>] [--prelude=true] [--bundle=false] --out=<Theory.lean> [--lean-bin=<path>] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-verify-bundle --manifest=<Theory.lean.bundle.json> [--lean-bin=<path>] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-campaign      --workspace=<dir> [--domains=number_theory,int,divisibility,algebra] [--per-domain=3] [--proposer=offline|http] [--model=<id>] [--escalate-model=<id>] [--workers=2] [--prelude=true] [--seal-bundle=true] [--json]")
+	fmt.Fprintln(os.Stderr, "  lean-report        --workspace=<dir> [--out=<REPORT.md>] [--json]")
 	fmt.Fprintln(os.Stderr, "  audit      --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  status     --ledger=<path/ledger.jsonl> [--json]")
 	fmt.Fprintln(os.Stderr, "  sink       --workspace=<dir> [--max-cx=32] [--json]")
@@ -1422,6 +1425,48 @@ func cmdVADELeanCampaign(args []string) int {
 	}
 	return 0
 }
+
+func cmdVADELeanReport(args []string) int {
+	fs := flag.NewFlagSet("vade lean-report", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	workspace := fs.String("workspace", "", "campaign workspace directory to inspect (required)")
+	outPath := fs.String("out", "", "optional path to write Markdown report (e.g., REPORT.md)")
+	asJSON := fs.Bool("json", false, "output structured JSON summary")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if strings.TrimSpace(*workspace) == "" {
+		fmt.Fprintln(os.Stderr, "error: --workspace=<dir> is required for vade lean-report")
+		return 2
+	}
+
+	sum, err := vade.InspectResearchWorkspace(*workspace)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error inspecting workspace: %v\n", err)
+		return 1
+	}
+
+	md := vade.RenderResearchReportMarkdown(sum)
+	if strings.TrimSpace(*outPath) != "" {
+		if err := os.MkdirAll(filepath.Dir(*outPath), 0o755); err != nil {
+			fmt.Fprintf(os.Stderr, "error creating report dir: %v\n", err)
+			return 2
+		}
+		if err := os.WriteFile(*outPath, []byte(md), 0o644); err != nil {
+			fmt.Fprintf(os.Stderr, "error writing report %q: %v\n", *outPath, err)
+			return 2
+		}
+	}
+
+	if *asJSON {
+		b, _ := json.MarshalIndent(sum, "", "  ")
+		fmt.Println(string(b))
+	} else {
+		fmt.Print(md)
+	}
+	return 0
+}
+
 
 
 
