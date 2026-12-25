@@ -21,6 +21,7 @@ type DomainScore struct {
 
 // BenchmarkReport aggregates honest metrics from RunFrontierBenchmark.
 type BenchmarkReport struct {
+	Suite               string                 `json:"suite,omitempty"`
 	Total               int                    `json:"total"`
 	ExpectedTrue        int                    `json:"expected_true"`
 	ExpectedFalse       int                    `json:"expected_false"`
@@ -34,6 +35,8 @@ type BenchmarkReport struct {
 	LibrarySize         int                    `json:"library_size"`
 	MemoryHits          int                    `json:"memory_hits"`
 	ElapsedMs           int64                  `json:"elapsed_ms"`
+	Escalation          *EscalationStats       `json:"escalation,omitempty"`
+	Comparison          *BenchmarkComparison   `json:"comparison,omitempty"`
 	ByDomain            map[string]DomainScore `json:"by_domain"`
 	Outcomes            []LeanProofOutcome     `json:"outcomes"`
 }
@@ -137,5 +140,9 @@ func RunFrontierBenchmark(ctx context.Context, suite []BenchmarkCase, lib *Lemma
 	}
 	rep.MemoryHits = hitsAfter - hitsBefore
 	rep.ElapsedMs = time.Since(start).Milliseconds()
+	if esc, ok := proposer.(*EscalatingProposer); ok {
+		st := esc.Stats()
+		rep.Escalation = &st
+	}
 	return rep, nil
 }
