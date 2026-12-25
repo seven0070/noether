@@ -366,6 +366,43 @@ func NoetherPrelude() []VerifiedLemma {
 			Domain:    "recurrences",
 			ProofBody: "intro n\ninduction n with\n| zero => rfl\n| succ k ih =>\n  have hf : noetherFib (k + 2) = noetherFib (k + 1) + noetherFib k := rfl\n  rw [hf, Nat.gcd_comm, Nat.add_comm, Nat.gcd_add_self_left]\n  exact ih",
 		},
+		// Higher-Order Sums, Finite Pigeonhole, Fibonacci Addition & Hockey-Stick (Stair 22, zero Mathlib)
+		{
+			Name:      "noether_sum_shift_front",
+			Statement: "∀ (f : Nat → Nat) (n : Nat), noetherSum f (n + 1) = f 0 + noetherSum (fun k => f (k + 1)) n",
+			Domain:    "sums",
+			ProofBody: "intro f n\ninduction n with\n| zero => simp [noetherSum]\n| succ k ih =>\n  have h1 : noetherSum f (k + 2) = noetherSum f (k + 1) + f (k + 1) := rfl\n  have h2 : noetherSum (fun j => f (j + 1)) (k + 1) = noetherSum (fun j => f (j + 1)) k + f (k + 1) := rfl\n  rw [h1, h2, ih]\n  omega",
+		},
+		{
+			Name:      "noether_sum_congr_lt",
+			Statement: "∀ (f g : Nat → Nat) (n : Nat), (∀ k : Nat, k < n → f k = g k) → noetherSum f n = noetherSum g n",
+			Domain:    "sums",
+			ProofBody: "intro f g n h\ninduction n with\n| zero => rfl\n| succ m ih =>\n  simp only [noetherSum]\n  rw [ih (fun k hk => h k (by omega)), h m (by omega)]",
+		},
+		{
+			Name:      "noether_sum_le_sum",
+			Statement: "∀ (f g : Nat → Nat) (n : Nat), (∀ k : Nat, k < n → f k ≤ g k) → noetherSum f n ≤ noetherSum g n",
+			Domain:    "sums",
+			ProofBody: "intro f g n h\ninduction n with\n| zero => simp [noetherSum]\n| succ m ih =>\n  simp only [noetherSum]\n  have h1 := ih (fun k hk => h k (by omega))\n  have h2 := h m (by omega)\n  omega",
+		},
+		{
+			Name:      "noether_pigeonhole_sum",
+			Statement: "∀ (f : Nat → Nat) (n c : Nat), n * c < noetherSum f n → ∃ k : Nat, k < n ∧ c < f k",
+			Domain:    "pigeonhole",
+			ProofBody: "intro f n c hlt\nexact Classical.byContradiction fun hno => by\n  have hle : ∀ k : Nat, k < n → f k ≤ c := fun k hk =>\n    Classical.byContradiction fun hgt => hno ⟨k, hk, by omega⟩\n  have hsum : noetherSum f n ≤ noetherSum (fun _ => c) n := noether_sum_le_sum f (fun _ => c) n hle\n  rw [noether_sum_const] at hsum\n  omega",
+		},
+		{
+			Name:      "noether_fib_add",
+			Statement: "∀ m n : Nat, noetherFib (m + n + 1) = noetherFib (m + 1) * noetherFib (n + 1) + noetherFib m * noetherFib n",
+			Domain:    "recurrences",
+			ProofBody: "intro m n\ninduction n generalizing m with\n| zero => simp [noetherFib]\n| succ k ih =>\n  have h1 : m + (k + 1) + 1 = (m + 1) + k + 1 := by omega\n  rw [h1, ih (m + 1)]\n  have hm : noetherFib (m + 2) = noetherFib (m + 1) + noetherFib m := rfl\n  have hk : noetherFib (k + 2) = noetherFib (k + 1) + noetherFib k := rfl\n  rw [hm, hk, Nat.add_mul, Nat.mul_add]\n  omega",
+		},
+		{
+			Name:      "noether_hockey_stick",
+			Statement: "∀ r n : Nat, noetherSum (fun k => noetherChoose (k + r) r) (n + 1) = noetherChoose (n + r + 1) (r + 1)",
+			Domain:    "combinatorics",
+			ProofBody: "intro r n\ninduction n with\n| zero =>\n  simp only [noetherSum, Nat.zero_add, noether_choose_self]\n| succ m ih =>\n  have hstep : noetherSum (fun k => noetherChoose (k + r) r) (m + 2) =\n      noetherSum (fun k => noetherChoose (k + r) r) (m + 1) + noetherChoose (m + 1 + r) r := rfl\n  rw [hstep, ih]\n  have heq : m + 1 + r = m + r + 1 := by omega\n  rw [heq]\n  have hp : noetherChoose (m + r + 1 + 1) (r + 1) = noetherChoose (m + r + 1) r + noetherChoose (m + r + 1) (r + 1) := rfl\n  rw [hp]\n  omega",
+		},
 	}
 }
 

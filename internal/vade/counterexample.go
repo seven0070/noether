@@ -720,6 +720,21 @@ func (p *cexParser) parseAtom() (arithNode, error) {
 		}
 		return intLit{v}, nil
 	case tokIdent:
+		if !p.signed && (t.text == "noetherFib" || t.text == "noetherFact" || t.text == "noetherChoose") {
+			fn := p.next().text
+			arg1, err := p.parseAtom()
+			if err != nil {
+				return nil, err
+			}
+			if fn == "noetherChoose" {
+				arg2, err := p.parseAtom()
+				if err != nil {
+					return nil, err
+				}
+				return callArith{fn: fn, args: []arithNode{arg1, arg2}}, nil
+			}
+			return callArith{fn: fn, args: []arithNode{arg1}}, nil
+		}
 		if !p.vars[t.text] {
 			return nil, errCexUnsupported
 		}
@@ -941,7 +956,8 @@ func VerifyCounterexampleInLean(leanBin, outDir, name, stmt string, cex Countere
 	}
 
 	var lastErr error
-	for _, src := range candidates {
+	for _, rawSrc := range candidates {
+		src := EnsureCoreDefs(rawSrc)
 		if werr := os.WriteFile(refPath, []byte(src), 0o644); werr != nil {
 			return "", "", fmt.Errorf("vade: write %q: %w", refPath, werr)
 		}
