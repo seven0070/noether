@@ -81,19 +81,21 @@ func IntBenchmarkSuite() []BenchmarkCase {
 	}
 }
 
-// SelectBenchmarkSuite resolves a named benchmark suite ("frontier", "olympiad30", "int", or "all").
+// SelectBenchmarkSuite resolves a named benchmark suite ("frontier", "olympiad30", "master50", "int", or "all").
 func SelectBenchmarkSuite(name string) ([]BenchmarkCase, error) {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "", "frontier":
 		return FrontierBenchmarkSuite(), nil
 	case "olympiad30":
 		return Olympiad30BenchmarkSuite(), nil
+	case "master50":
+		return Master50BenchmarkSuite(), nil
 	case "int":
 		return IntBenchmarkSuite(), nil
 	case "all":
 		seen := make(map[string]struct{})
 		var out []BenchmarkCase
-		for _, part := range [][]BenchmarkCase{FrontierBenchmarkSuite(), Olympiad30BenchmarkSuite()} {
+		for _, part := range [][]BenchmarkCase{FrontierBenchmarkSuite(), Master50BenchmarkSuite()} {
 			for _, c := range part {
 				if _, dup := seen[c.Conjecture.Name]; dup {
 					continue
@@ -104,7 +106,7 @@ func SelectBenchmarkSuite(name string) ([]BenchmarkCase, error) {
 		}
 		return out, nil
 	default:
-		return nil, fmt.Errorf("unknown benchmark suite %q (expected frontier|olympiad30|int|all)", name)
+		return nil, fmt.Errorf("unknown benchmark suite %q (expected frontier|olympiad30|master50|int|all)", name)
 	}
 }
 

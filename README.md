@@ -1,10 +1,10 @@
-# Noether v10.0
+# Noether v11.0
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
 > *"Every mathematical answer should come with evidence of why it is correct."*
 
-**Noether** (`.noe`) is a statically typed, zero-dependency language for Mathematics, Physics, Certified Combinatorial Search, Lean 4 Theorem Compounding, Autonomous Conjecture Discovery, and Trustworthy AI Verification. Implemented in pure **Go 1.27.5** (`CGO_ENABLED=0`, zero external modules in [`go.mod`](go.mod)), it compiles into two static `linux/amd64` binaries: the full language/solver runtime **`bin/noether`** (`~20M`) and the isolated minimal verifier **`bin/noether-verify`** (`~5.6M`), plus a browser WebAssembly build (`tools/noether-symbiote/wasm/noether.wasm`, `~8.7M`).
+**Noether** (`.noe`) is a statically typed, zero-dependency language for Mathematics, Physics, Certified Combinatorial Search, Lean 4 Theorem Compounding, Autonomous Multi-Domain Research Campaigns, and Trustworthy AI Verification. Implemented in pure **Go 1.27.5** (`CGO_ENABLED=0`, zero external modules in [`go.mod`](go.mod)), it compiles into two static `linux/amd64` binaries: the full language/solver runtime **`bin/noether`** (`~20M`) and the isolated minimal verifier **`bin/noether-verify`** (`~5.6M`), plus a browser WebAssembly build (`tools/noether-symbiote/wasm/noether.wasm`, `~8.7M`).
 
 Every proof, numerical enclosure, simulation, combinatorial search result, and AI-proposed conjecture carries an honest epistemic status from a strict lattice enforced by the trusted kernel ([`internal/kernel/status.go`](internal/kernel/status.go)):
 
@@ -18,6 +18,25 @@ Every proof, numerical enclosure, simulation, combinatorial search result, and A
 | `UNKNOWN` | 0 | Incomplete, budget exhausted, drift violation, probabilistic-only result (e.g., BPSW `>= 2^64`), or unproved obligation. |
 
 When aggregating obligations into a `cert/v1` or `cert/v2` certificate's `overall_status`, the kernel selects the **weakest** rank (`UNKNOWN` always dominates; `REFUTED` is never hidden behind `PROVED`).
+
+---
+
+## What's New in v11.0 (Autonomous Research Lab & 10-Domain Core, Stairs 16–23, PRs `#55–#62`)
+
+All built with **zero external Go dependencies**, **zero Mathlib bloat**, and the **frozen TCB completely untouched**:
+
+1. **55-Lemma Zero-Mathlib `NoetherPrelude` Across 10 Domains (`PRs #55, #56, #60, #61`)**
+   - Pure core Lean 4 definitions (`NoetherPrime`, `noetherFact`, `noetherSum`, `noetherFib`, `noetherChoose`) auto-emitted idempotently via `EnsureCoreDefsFor` only when referenced.
+   - Covers `Nat`, signed `Int`, divisibility (`∣`) & `Nat.gcd`, Prime numbers (**Euclid's Infinitude of Primes**), Finite Sums (**Gauss's Sum Formula**, sum linearity, telescoping factorial sum), Inequalities (2D Cauchy-Schwarz over `Int`, quartic symmetric inequality), Combinatorics (**Binomial Row Sum = `2^n`**, **Hockey-Stick Identity**), Recurrences (**Fibonacci Sum**, **Consecutive Fibonacci Coprimality**, **Fibonacci Addition Formula**), and **Finite Pigeonhole Principle** (`noether_pigeonhole_sum`).
+2. **Multi-Pass Wake-Sleep Frontier Carryover & Combinatorial Counterexample Hunter (`PRs #56, #61`)**
+   - [`curriculum.go`](internal/vade/curriculum.go) (`--passes=1..4`): retries `UNKNOWN` conjectures in Pass 2+ whenever earlier proofs grow the library, enabling `TreeSearch` on carryover passes.
+   - [`counterexample_comb.go`](internal/vade/counterexample_comb.go): zero-call exact `big.Int` counterexample hunting & Lean 4 refutation for `noetherFib`, `noetherFact`, and `noetherChoose` alongside `Nat` and signed `Int`.
+3. **Standalone Verified Theory Compiler, Tamper-Evident Bundles & Persistent Research Lab (`PRs #55, #57–#59`)**
+   - `noether vade lean-export --bundle=true` & `noether vade lean-verify-bundle`: compiles any verified library into a standalone `.lean` file + SHA-256-sealed `noether-lean-bundle/v1` manifest with zero-trust tamper rejection and full Lean 4 `#print axioms` re-checking.
+   - `noether vade lean-campaign` & `noether vade lean-report`: persistent, resumable multi-domain research lab (`lemmas.jsonl`, `strategy.jsonl`, `campaign_state.json`, append-only `journal.jsonl`, auto-sealed `theory.lean.bundle.json`, and publication-ready `REPORT.md`). Live AI session invented and proved `p^2 ≡ 1 (mod 24)` for primes `p ≥ 5` and **Schur's Quartic Degree-4 Inequality over `Int`** via an auto-decomposed sum-of-three-squares identity.
+4. **50-Problem 10-Domain Master Benchmark (`--suite master50`, `PR #62`)**
+   - [`benchmark_master50.go`](internal/vade/benchmark_master50.go): 40 true theorems across all 10 domains + 10 multi-domain false traps (`Nat`, `Int`, `noetherFib`, `noetherFact`, `noetherChoose`).
+   - Offline baseline (`--prelude=true`, 0 AI calls, `45.6s`): **`19/40` true (`47.5%`)** + **`10/10` traps (`100%`, 0 calls)** = **`29/50` (`58.0%`)** (`comb_recurrences: 5/5`, `false_traps: 10/10`, `sums_pigeonhole: 4/5`).
 
 ---
 
