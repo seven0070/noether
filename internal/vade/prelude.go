@@ -108,6 +108,68 @@ func NoetherPrelude() []VerifiedLemma {
 			Domain:    "induction",
 			ProofBody: "intro n\ninduction n with\n| zero => decide\n| succ k ih =>\n  have h : 2 ^ (k + 1) = 2 ^ k * 2 := Nat.pow_succ 2 k\n  rw [h]\n  omega",
 		},
+		// Signed Int foundational lemmas (Stair 14, zero Mathlib)
+		{
+			Name:      "noether_int_sq_nonneg",
+			Statement: "∀ a : Int, 0 ≤ a * a",
+			Domain:    "int",
+			ProofBody: "intro a\nrcases Int.le_total 0 a with h | h\n· exact Int.mul_nonneg h h\n· have h' : 0 ≤ -a := by omega\n  have hmul := Int.mul_nonneg h' h'\n  have heq : (-a) * (-a) = a * a := by simp [Int.neg_mul, Int.mul_neg]\n  omega",
+		},
+		{
+			Name:      "noether_int_add_sq",
+			Statement: "∀ a b : Int, (a + b) * (a + b) = a * a + 2 * a * b + b * b",
+			Domain:    "int",
+			ProofBody: "intro a b\nhave h1 : (a + b) * (a + b) = a * a + a * b + (b * a + b * b) := by\n  rw [Int.add_mul, Int.mul_add, Int.mul_add]\nhave h2 : b * a = a * b := Int.mul_comm b a\nhave h3 : 2 * a * b = a * b + a * b := by\n  rw [Int.mul_assoc, Int.two_mul]\nomega",
+		},
+		{
+			Name:      "noether_int_sub_sq",
+			Statement: "∀ a b : Int, (a - b) * (a - b) = a * a - 2 * a * b + b * b",
+			Domain:    "int",
+			ProofBody: "intro a b\nhave h1 : (a - b) * (a - b) = a * a - a * b - (b * a - b * b) := by\n  rw [Int.sub_mul, Int.mul_sub, Int.mul_sub]\nhave h2 : b * a = a * b := Int.mul_comm b a\nhave h3 : 2 * a * b = a * b + a * b := by\n  rw [Int.mul_assoc, Int.two_mul]\nomega",
+		},
+		{
+			Name:      "noether_int_diff_sq",
+			Statement: "∀ a b : Int, (a - b) * (a + b) = a * a - b * b",
+			Domain:    "int",
+			ProofBody: "intro a b\nhave h1 : (a - b) * (a + b) = a * a + a * b - (b * a + b * b) := by\n  rw [Int.sub_mul, Int.mul_add, Int.mul_add]\nhave h2 : b * a = a * b := Int.mul_comm b a\nomega",
+		},
+		{
+			Name:      "noether_int_am_gm2",
+			Statement: "∀ a b : Int, 2 * a * b ≤ a * a + b * b",
+			Domain:    "int",
+			ProofBody: "intro a b\nhave h1 := noether_int_sq_nonneg (a - b)\nhave h2 := noether_int_sub_sq a b\nomega",
+		},
+		{
+			Name:      "noether_int_3var_quad",
+			Statement: "∀ a b c : Int, a * b + b * c + c * a ≤ a * a + b * b + c * c",
+			Domain:    "int",
+			ProofBody: "intro a b c\nhave h1 := noether_int_am_gm2 a b\nhave h2 := noether_int_am_gm2 b c\nhave h3 := noether_int_am_gm2 c a\nhave m1 : 2 * a * b = 2 * (a * b) := Int.mul_assoc 2 a b\nhave m2 : 2 * b * c = 2 * (b * c) := Int.mul_assoc 2 b c\nhave m3 : 2 * c * a = 2 * (c * a) := Int.mul_assoc 2 c a\nomega",
+		},
+		// Divisibility & GCD foundational lemmas (Stair 14, zero Mathlib)
+		{
+			Name:      "noether_dvd_add",
+			Statement: "∀ d a b : Nat, d ∣ a → d ∣ b → d ∣ (a + b)",
+			Domain:    "divisibility",
+			ProofBody: "intro d a b ha hb\nexact Nat.dvd_add ha hb",
+		},
+		{
+			Name:      "noether_dvd_mul_left",
+			Statement: "∀ d a b : Nat, d ∣ b → d ∣ (a * b)",
+			Domain:    "divisibility",
+			ProofBody: "intro d a b h\nexact Nat.dvd_mul_left_of_dvd h a",
+		},
+		{
+			Name:      "noether_dvd_trans",
+			Statement: "∀ a b c : Nat, a ∣ b → b ∣ c → a ∣ c",
+			Domain:    "divisibility",
+			ProofBody: "intro a b c hab hbc\nexact Nat.dvd_trans hab hbc",
+		},
+		{
+			Name:      "noether_gcd_dvd_add",
+			Statement: "∀ a b : Nat, Nat.gcd a b ∣ (a + b)",
+			Domain:    "divisibility",
+			ProofBody: "intro a b\nexact Nat.dvd_add (Nat.gcd_dvd_left a b) (Nat.gcd_dvd_right a b)",
+		},
 	}
 }
 

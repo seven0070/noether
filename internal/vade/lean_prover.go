@@ -865,7 +865,7 @@ func ProveConjectureLoop(ctx context.Context, conj LeanConjecture, lib *LemmaLib
 	}
 
 	if !conj.SkipCounterexample {
-		if cex := HuntNatCounterexample(conj.Statement); cex.Found {
+		if cex := HuntCounterexample(conj.Statement); cex.Found {
 			if refPath, axLine, rerr := VerifyCounterexampleInLean(leanBin, outDir, conj.Name, conj.Statement, cex); rerr == nil {
 				outcome.EpistemicStatus = "REFUTED"
 				outcome.VerifiedByLean = true
