@@ -56,7 +56,7 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  run        --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  evolve     --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  lift       --name=<id> --a=1 --b=1 --colors=3 [--distinct=true|false] --slope=M --intercept=B --min-shift=C0 --out=<dir> [--backend=auto] [--use-lrat] [--lean-check] [--json]")
-	fmt.Fprintln(os.Stderr, "  lean-prove (--conjectures=<file.json> | --name=<id> --statement=<prop>) [--domain=<d>] [--library=<lemmas.jsonl>] [--out=<dir>] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--max-attempts=4] [--timeout=45] [--counterexample-first=true] [--lean-bin=<path>] [--json]")
+	fmt.Fprintln(os.Stderr, "  lean-prove (--conjectures=<file.json> | --name=<id> --statement=<prop>) [--domain=<d>] [--library=<lemmas.jsonl>] [--out=<dir>] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--max-attempts=4] [--timeout=45] [--counterexample-first=true] [--decompose=true] [--max-sublemmas=3] [--lean-bin=<path>] [--json]")
 	fmt.Fprintln(os.Stderr, "  audit      --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  status     --ledger=<path/ledger.jsonl> [--json]")
 	fmt.Fprintln(os.Stderr, "  sink       --workspace=<dir> [--max-cx=32] [--json]")
@@ -531,6 +531,8 @@ func cmdVADELeanProve(args []string) int {
 	maxAttempts := fs.Int("max-attempts", 4, "default max repair attempts per conjecture")
 	timeoutSec := fs.Int("timeout", 45, "HTTP request timeout in seconds (for --proposer=http)")
 	counterexampleFirst := fs.Bool("counterexample-first", true, "hunt small Nat counterexamples and verify refutations in Lean 4 before invoking proposer")
+	decompose := fs.Bool("decompose", true, "automatically split hard conjectures into smaller helper lemmas when direct proving fails")
+	maxSubLemmas := fs.Int("max-sublemmas", 3, "maximum helper sub-lemmas to attempt when decomposing (1..5)")
 	leanBinFlag := fs.String("lean-bin", "", "path to lean binary (auto-detected from PATH or ~/.elan/bin/lean)")
 	asJSON := fs.Bool("json", false, "output structured JSON summary")
 	if err := fs.Parse(args); err != nil {
@@ -543,6 +545,10 @@ func cmdVADELeanProve(args []string) int {
 	}
 	if *timeoutSec <= 0 {
 		fmt.Fprintln(os.Stderr, "error: --timeout must be > 0")
+		return 2
+	}
+	if *maxSubLemmas <= 0 || *maxSubLemmas > 5 {
+		fmt.Fprintln(os.Stderr, "error: --max-sublemmas must be between 1 and 5")
 		return 2
 	}
 
@@ -585,9 +591,13 @@ func cmdVADELeanProve(args []string) int {
 	}
 
 	var proposer vade.LeanProposer
+	var decomposer vade.LeanDecomposer
 	switch strings.ToLower(strings.TrimSpace(*proposerKind)) {
 	case "offline":
 		proposer = vade.OfflineTacticProposer{}
+		if *decompose {
+			decomposer = vade.OfflinePatternDecomposer{}
+		}
 	case "http":
 		apiKey := os.Getenv(*apiKeyEnv)
 		if apiKey == "" {
@@ -599,6 +609,15 @@ func cmdVADELeanProve(args []string) int {
 			Model:   *model,
 			APIKey:  apiKey,
 			Timeout: time.Duration(*timeoutSec) * time.Second,
+		}
+		if *decompose {
+			decomposer = &vade.HTTPChatLeanDecomposer{
+				BaseURL:      *apiBase,
+				Model:        *model,
+				APIKey:       apiKey,
+				Timeout:      time.Duration(*timeoutSec) * time.Second,
+				MaxSubLemmas: *maxSubLemmas,
+			}
 		}
 	default:
 		fmt.Fprintf(os.Stderr, "error: unknown --proposer %q (expected offline|http)\n", *proposerKind)
@@ -632,7 +651,17 @@ func cmdVADELeanProve(args []string) int {
 
 	ctx := context.Background()
 	for _, conj := range conjectures {
-		outcome, err := vade.ProveConjectureLoop(ctx, conj, lib, proposer, leanBin, *outDir)
+		var outcome *vade.LeanProofOutcome
+		if *decompose {
+			opts := vade.DecomposeOptions{
+				DirectAttempts: 2,
+				MaxSubLemmas:   *maxSubLemmas,
+				SubAttempts:    *maxAttempts,
+			}
+			outcome, err = vade.ProveWithDecomposition(ctx, conj, lib, proposer, decomposer, leanBin, *outDir, opts)
+		} else {
+			outcome, err = vade.ProveConjectureLoop(ctx, conj, lib, proposer, leanBin, *outDir)
+		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error proving %q: %v\n", conj.Name, err)
 			return 2
@@ -648,12 +677,16 @@ func cmdVADELeanProve(args []string) int {
 			if len(outcome.UsedLemmas) > 0 {
 				used = " used=" + strings.Join(outcome.UsedLemmas, ",")
 			}
+			subs := ""
+			if len(outcome.SubLemmas) > 0 {
+				subs = " sub_lemmas=" + strings.Join(outcome.SubLemmas, ",")
+			}
 			cex := ""
 			if outcome.Counterexample != "" {
 				cex = " counterexample=" + outcome.Counterexample
 			}
-			fmt.Printf("[%s] %s attempts=%d elapsed=%dms%s%s\n",
-				outcome.EpistemicStatus, outcome.Name, outcome.Attempts, outcome.ElapsedMs, used, cex)
+			fmt.Printf("[%s] %s attempts=%d elapsed=%dms%s%s%s\n",
+				outcome.EpistemicStatus, outcome.Name, outcome.Attempts, outcome.ElapsedMs, used, subs, cex)
 		}
 	}
 

@@ -41,18 +41,21 @@ type VerifiedLemma struct {
 
 // LeanProofOutcome summarizes the result of ProveConjectureLoop.
 type LeanProofOutcome struct {
-	Name            string   `json:"name"`
-	Statement       string   `json:"statement"`
-	Domain          string   `json:"domain,omitempty"`
-	EpistemicStatus string   `json:"epistemic_status"` // "PROVED" | "REFUTED" | "UNKNOWN"
-	VerifiedByLean  bool     `json:"verified_by_lean"`
-	Axioms          string   `json:"axioms,omitempty"`
-	Counterexample  string   `json:"counterexample,omitempty"`
-	Attempts        int      `json:"attempts"`
-	UsedLemmas      []string `json:"used_lemmas,omitempty"`
-	LeanPath        string   `json:"lean_path,omitempty"`
-	LastError       string   `json:"last_error,omitempty"`
-	ElapsedMs       int64    `json:"elapsed_ms"`
+	Name             string   `json:"name"`
+	Statement        string   `json:"statement"`
+	Domain           string   `json:"domain,omitempty"`
+	EpistemicStatus  string   `json:"epistemic_status"` // "PROVED" | "REFUTED" | "UNKNOWN"
+	VerifiedByLean   bool     `json:"verified_by_lean"`
+	Axioms           string   `json:"axioms,omitempty"`
+	Counterexample   string   `json:"counterexample,omitempty"`
+	Decomposed       bool     `json:"decomposed,omitempty"`
+	SubLemmas        []string `json:"sub_lemmas,omitempty"`
+	RefutedSubLemmas []string `json:"refuted_sub_lemmas,omitempty"`
+	Attempts         int      `json:"attempts"`
+	UsedLemmas       []string `json:"used_lemmas,omitempty"`
+	LeanPath         string   `json:"lean_path,omitempty"`
+	LastError        string   `json:"last_error,omitempty"`
+	ElapsedMs        int64    `json:"elapsed_ms"`
 }
 
 // LemmaLibrary stores verified Lean 4 lemmas in insertion order with unique,
@@ -577,10 +580,27 @@ func (OfflineTacticProposer) Propose(ctx context.Context, conj LeanConjecture, p
 			names[i] = l.Name
 		}
 		joined := strings.Join(names, ", ")
-		ladder = append(ladder,
-			fmt.Sprintf("simp [%s]; omega", joined),
-			fmt.Sprintf("intro n; simp [%s]; omega", joined),
-		)
+		conjTactics := []string{
+			fmt.Sprintf("constructor <;> simp [%s]", joined),
+		}
+		if len(prior) >= 2 {
+			l1 := prior[len(prior)-2].Name
+			l2 := prior[len(prior)-1].Name
+			conjTactics = append(conjTactics,
+				fmt.Sprintf("intro n; exact ⟨%s n, %s n⟩", l1, l2),
+				fmt.Sprintf("intro a b; exact ⟨%s a b, %s a b⟩", l1, l2),
+				fmt.Sprintf("exact ⟨%s, %s⟩", l1, l2),
+			)
+		}
+		if strings.Contains(conj.Statement, "∧") || strings.Contains(conj.Statement, `/\`) {
+			ladder = append(conjTactics, ladder...)
+		} else {
+			ladder = append(ladder,
+				fmt.Sprintf("simp [%s]; omega", joined),
+				fmt.Sprintf("intro n; simp [%s]; omega", joined),
+			)
+			ladder = append(ladder, conjTactics...)
+		}
 	}
 
 	ladder = append(ladder,

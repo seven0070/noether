@@ -134,3 +134,35 @@ func TestVADELeanProveMixedRefutesFalseClaim(t *testing.T) {
 		t.Fatalf("expected refutation file odd_mod2_false_refuted.lean to exist: %v", err)
 	}
 }
+
+func TestVADELeanProveDecomposeConjunction(t *testing.T) {
+	leanBin := findLeanForCLITest(t)
+	dir := t.TempDir()
+	libPath := filepath.Join(dir, "lemmas.jsonl")
+	outDir := filepath.Join(dir, "proofs")
+
+	code := cmdVADE([]string{
+		"lean-prove",
+		"--name", "even_and_listlen_cli",
+		"--statement", "∀ n : Nat, (2 * n) % 2 = 0 ∧ [n, n].length = 2",
+		"--domain", "number_theory",
+		"--library", libPath,
+		"--out", outDir,
+		"--proposer", "offline",
+		"--decompose=true",
+		"--lean-bin", leanBin,
+		"--json",
+	})
+	if code != 0 {
+		t.Fatalf("decompose lean-prove exit=%d, want 0", code)
+	}
+
+	lib := vade.NewLemmaLibrary()
+	if err := lib.LoadJSONL(libPath); err != nil {
+		t.Fatalf("LoadJSONL(%q): %v", libPath, err)
+	}
+	names := lib.Names()
+	if len(names) != 3 {
+		t.Fatalf("expected 3 lemmas persisted (left, right, main), got %d (%v)", len(names), names)
+	}
+}
