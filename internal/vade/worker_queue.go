@@ -15,6 +15,7 @@ type BatchConfig struct {
 	TreeSearch       bool
 	TreeOpts         TreeSearchOptions
 	MaxContextLemmas int
+	Passes           int
 }
 
 // RunProofBatch executes conjectures sequentially (Workers <= 1, preserving exact

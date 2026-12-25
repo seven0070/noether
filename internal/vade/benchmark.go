@@ -37,6 +37,8 @@ type BenchmarkReport struct {
 	ElapsedMs           int64                  `json:"elapsed_ms"`
 	Escalation          *EscalationStats       `json:"escalation,omitempty"`
 	Comparison          *BenchmarkComparison   `json:"comparison,omitempty"`
+	PassesRun           int                    `json:"passes_run,omitempty"`
+	CarryoverRescued    []string               `json:"carryover_rescued,omitempty"`
 	ByDomain            map[string]DomainScore `json:"by_domain"`
 	Outcomes            []LeanProofOutcome     `json:"outcomes"`
 }
@@ -64,8 +66,8 @@ func FrontierBenchmarkSuite() []BenchmarkCase {
 	}
 }
 
-// RunFrontierBenchmark executes suite using RunProofBatch and computes an honest
-// scorecard without inflating any unverified outcome.
+// RunFrontierBenchmark executes suite using RunProofBatch (or RunCurriculumBatch
+// when cfg.Passes > 1) and computes an honest scorecard without inflating any unverified outcome.
 func RunFrontierBenchmark(ctx context.Context, suite []BenchmarkCase, lib *LemmaLibrary, proposer LeanProposer, decomposer LeanDecomposer, cfg BatchConfig) (*BenchmarkReport, error) {
 	start := time.Now()
 	conjs := make([]LeanConjecture, len(suite))
@@ -78,7 +80,21 @@ func RunFrontierBenchmark(ctx context.Context, suite []BenchmarkCase, lib *Lemma
 		hitsBefore = mg.Hits()
 	}
 
-	outcomes, err := RunProofBatch(ctx, conjs, lib, proposer, decomposer, cfg)
+	var outcomes []LeanProofOutcome
+	var err error
+	passesRun := 1
+	var rescued []string
+	if cfg.Passes > 1 {
+		var curRep *CurriculumReport
+		curRep, err = RunCurriculumBatch(ctx, conjs, lib, proposer, decomposer, cfg, cfg.Passes)
+		if err == nil {
+			outcomes = curRep.Outcomes
+			passesRun = curRep.PassesRun
+			rescued = curRep.CarryoverRescued
+		}
+	} else {
+		outcomes, err = RunProofBatch(ctx, conjs, lib, proposer, decomposer, cfg)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -89,9 +105,11 @@ func RunFrontierBenchmark(ctx context.Context, suite []BenchmarkCase, lib *Lemma
 	}
 
 	rep := &BenchmarkReport{
-		Total:    len(suite),
-		ByDomain: make(map[string]DomainScore),
-		Outcomes: outcomes,
+		Total:            len(suite),
+		PassesRun:        passesRun,
+		CarryoverRescued: rescued,
+		ByDomain:         make(map[string]DomainScore),
+		Outcomes:         outcomes,
 	}
 
 	for i, c := range suite {
