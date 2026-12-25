@@ -56,7 +56,7 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  run        --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  evolve     --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  lift       --name=<id> --a=1 --b=1 --colors=3 [--distinct=true|false] --slope=M --intercept=B --min-shift=C0 --out=<dir> [--backend=auto] [--use-lrat] [--lean-check] [--json]")
-	fmt.Fprintln(os.Stderr, "  lean-prove (--conjectures=<file.json> | --name=<id> --statement=<prop>) [--domain=<d>] [--library=<lemmas.jsonl>] [--out=<dir>] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--max-attempts=4] [--timeout=45] [--counterexample-first=true] [--decompose=true] [--max-sublemmas=3] [--lean-bin=<path>] [--json]")
+	fmt.Fprintln(os.Stderr, "  lean-prove (--conjectures=<file.json> | --name=<id> --statement=<prop>) [--domain=<d>] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--max-attempts=4] [--timeout=45] [--counterexample-first=true] [--decompose=true] [--max-sublemmas=3] [--max-context-lemmas=16] [--lean-bin=<path>] [--json]")
 	fmt.Fprintln(os.Stderr, "  audit      --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  status     --ledger=<path/ledger.jsonl> [--json]")
 	fmt.Fprintln(os.Stderr, "  sink       --workspace=<dir> [--max-cx=32] [--json]")
@@ -533,6 +533,8 @@ func cmdVADELeanProve(args []string) int {
 	counterexampleFirst := fs.Bool("counterexample-first", true, "hunt small Nat counterexamples and verify refutations in Lean 4 before invoking proposer")
 	decompose := fs.Bool("decompose", true, "automatically split hard conjectures into smaller helper lemmas when direct proving fails")
 	maxSubLemmas := fs.Int("max-sublemmas", 3, "maximum helper sub-lemmas to attempt when decomposing (1..5)")
+	maxContextLemmas := fs.Int("max-context-lemmas", 16, "max relevant prior lemmas included in each Lean preamble (0=all)")
+	strategyMemoryPath := fs.String("strategy-memory", "", "optional JSONL strategy memory path (loaded if present, saved after run)")
 	leanBinFlag := fs.String("lean-bin", "", "path to lean binary (auto-detected from PATH or ~/.elan/bin/lean)")
 	asJSON := fs.Bool("json", false, "output structured JSON summary")
 	if err := fs.Parse(args); err != nil {
@@ -549,6 +551,10 @@ func cmdVADELeanProve(args []string) int {
 	}
 	if *maxSubLemmas <= 0 || *maxSubLemmas > 5 {
 		fmt.Fprintln(os.Stderr, "error: --max-sublemmas must be between 1 and 5")
+		return 2
+	}
+	if *maxContextLemmas < 0 {
+		fmt.Fprintln(os.Stderr, "error: --max-context-lemmas must be >= 0")
 		return 2
 	}
 
@@ -588,6 +594,9 @@ func cmdVADELeanProve(args []string) int {
 		if !*counterexampleFirst {
 			conjectures[i].SkipCounterexample = true
 		}
+		if conjectures[i].MaxContextLemmas == 0 && *maxContextLemmas > 0 {
+			conjectures[i].MaxContextLemmas = *maxContextLemmas
+		}
 	}
 
 	var proposer vade.LeanProposer
@@ -622,6 +631,21 @@ func cmdVADELeanProve(args []string) int {
 	default:
 		fmt.Fprintf(os.Stderr, "error: unknown --proposer %q (expected offline|http)\n", *proposerKind)
 		return 2
+	}
+
+	var stratMem *vade.StrategyMemory
+	if *strategyMemoryPath != "" {
+		stratMem = vade.NewStrategyMemory()
+		if _, statErr := os.Stat(*strategyMemoryPath); statErr == nil {
+			if err := stratMem.LoadJSONL(*strategyMemoryPath); err != nil {
+				fmt.Fprintf(os.Stderr, "error loading strategy memory %q: %v\n", *strategyMemoryPath, err)
+				return 2
+			}
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			fmt.Fprintf(os.Stderr, "error stating strategy memory %q: %v\n", *strategyMemoryPath, statErr)
+			return 2
+		}
+		proposer = vade.NewMemoryGuidedProposer(proposer, stratMem)
 	}
 
 	leanBin, err := resolveLeanBin(*leanBinFlag)
@@ -694,6 +718,12 @@ func cmdVADELeanProve(args []string) int {
 	if *libraryPath != "" && sum.LibrarySize > 0 {
 		if err := lib.SaveJSONL(*libraryPath); err != nil {
 			fmt.Fprintf(os.Stderr, "error saving library %q: %v\n", *libraryPath, err)
+			return 2
+		}
+	}
+	if stratMem != nil && stratMem.Len() > 0 {
+		if err := stratMem.SaveJSONL(*strategyMemoryPath); err != nil {
+			fmt.Fprintf(os.Stderr, "error saving strategy memory %q: %v\n", *strategyMemoryPath, err)
 			return 2
 		}
 	}

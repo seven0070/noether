@@ -166,3 +166,36 @@ func TestVADELeanProveDecomposeConjunction(t *testing.T) {
 		t.Fatalf("expected 3 lemmas persisted (left, right, main), got %d (%v)", len(names), names)
 	}
 }
+
+func TestVADELeanProveStrategyMemoryAndRetrieval(t *testing.T) {
+	leanBin := findLeanForCLITest(t)
+	dir := t.TempDir()
+	libPath := filepath.Join(dir, "lemmas.jsonl")
+	memPath := filepath.Join(dir, "strategy.jsonl")
+	outDir := filepath.Join(dir, "proofs")
+
+	code := cmdVADE([]string{
+		"lean-prove",
+		"--name", "strat_even2_mod2",
+		"--statement", "∀ n : Nat, (2 * n) % 2 = 0",
+		"--domain", "number_theory",
+		"--library", libPath,
+		"--strategy-memory", memPath,
+		"--max-context-lemmas", "8",
+		"--out", outDir,
+		"--proposer", "offline",
+		"--lean-bin", leanBin,
+		"--json",
+	})
+	if code != 0 {
+		t.Fatalf("strategy-memory lean-prove exit=%d, want 0", code)
+	}
+
+	mem := vade.NewStrategyMemory()
+	if err := mem.LoadJSONL(memPath); err != nil {
+		t.Fatalf("LoadJSONL strategy memory %q failed: %v", memPath, err)
+	}
+	if mem.Len() == 0 {
+		t.Fatal("expected at least 1 recorded strategy in strategy.jsonl")
+	}
+}

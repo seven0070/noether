@@ -25,6 +25,7 @@ type LeanConjecture struct {
 	Domain             string `json:"domain,omitempty"`
 	MaxAttempts        int    `json:"max_attempts,omitempty"`
 	SkipCounterexample bool   `json:"skip_counterexample,omitempty"`
+	MaxContextLemmas   int    `json:"max_context_lemmas,omitempty"`
 }
 
 // VerifiedLemma records a Lean 4 kernel-verified lemma stored in LemmaLibrary.
@@ -556,6 +557,12 @@ type LeanProposer interface {
 	Propose(ctx context.Context, conj LeanConjecture, prior []VerifiedLemma, attempt int, prevErr string) (string, error)
 }
 
+// LeanAttemptObserver is optionally implemented by proposers (such as
+// MemoryGuidedProposer) that learn from every real Lean verification result.
+type LeanAttemptObserver interface {
+	OnAttemptResult(conj LeanConjecture, body string, proved bool, errMsg string)
+}
+
 // OfflineTacticProposer is a deterministic zero-key tactic ladder proposer.
 type OfflineTacticProposer struct{}
 
@@ -822,8 +829,8 @@ func ProveConjectureLoop(ctx context.Context, conj LeanConjecture, lib *LemmaLib
 	var prior []VerifiedLemma
 	var preamble string
 	if lib != nil {
-		prior = lib.All()
-		preamble = lib.Preamble()
+		prior = SelectRelevantLemmas(conj, lib.All(), conj.MaxContextLemmas)
+		preamble = PreambleFor(prior)
 	}
 
 	outcome := &LeanProofOutcome{
@@ -849,6 +856,7 @@ func ProveConjectureLoop(ctx context.Context, conj LeanConjecture, lib *LemmaLib
 	}
 
 	leanPath := filepath.Join(outDir, conj.Name+".lean")
+	obs, hasObs := proposer.(LeanAttemptObserver)
 	var prevErr string
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
@@ -867,6 +875,9 @@ func ProveConjectureLoop(ctx context.Context, conj LeanConjecture, lib *LemmaLib
 
 		if err := VerifyCandidateProofBody(body); err != nil {
 			prevErr = fmt.Sprintf("anti-cheat guard rejected proof body: %v", err)
+			if hasObs {
+				obs.OnAttemptResult(conj, body, false, prevErr)
+			}
 			continue
 		}
 
@@ -878,15 +889,24 @@ func ProveConjectureLoop(ctx context.Context, conj LeanConjecture, lib *LemmaLib
 		out, err := RunLeanCheck(leanBin, leanPath, conj.Name)
 		if err != nil {
 			prevErr = err.Error()
+			if hasObs {
+				obs.OnAttemptResult(conj, body, false, prevErr)
+			}
 			continue
 		}
 
 		axiomLine, err := VerifyLeanAxiomOutput(out, conj.Name)
 		if err != nil {
 			prevErr = fmt.Sprintf("axiom audit failed: %v", err)
+			if hasObs {
+				obs.OnAttemptResult(conj, body, false, prevErr)
+			}
 			continue
 		}
 
+		if hasObs {
+			obs.OnAttemptResult(conj, body, true, "")
+		}
 		elapsed := time.Since(start).Milliseconds()
 		used := extractUsedLemmas(body, prior)
 		if lib != nil {
