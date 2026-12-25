@@ -40,6 +40,8 @@ func cmdVADE(args []string) int {
 		return cmdVADELeanExport(rest)
 	case "lean-verify-bundle":
 		return cmdVADELeanVerifyBundle(rest)
+	case "lean-campaign":
+		return cmdVADELeanCampaign(rest)
 	case "audit":
 		return cmdVADEAudit(rest)
 	case "status":
@@ -59,7 +61,7 @@ func cmdVADE(args []string) int {
 }
 
 func vadeUsage() {
-	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|audit|status|sink|flashback> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|audit|status|sink|flashback> [flags]")
 	fmt.Fprintln(os.Stderr, "subcommands:")
 	fmt.Fprintln(os.Stderr, "  run                --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  evolve             --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
@@ -69,6 +71,7 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  lean-discover      [--domain=mixed|number_theory|algebra|int|divisibility|primes|sums] [--rounds=3] [--per-round=4] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--workers=2] [--max-attempts=4] [--decompose=true] [--tree-search=false] [--prelude=true] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--lean-bin=<path>] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-export        [--library=<lemmas.jsonl>] [--prelude=true] [--bundle=false] --out=<Theory.lean> [--lean-bin=<path>] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-verify-bundle --manifest=<Theory.lean.bundle.json> [--lean-bin=<path>] [--json]")
+	fmt.Fprintln(os.Stderr, "  lean-campaign      --workspace=<dir> [--domains=number_theory,int,divisibility,algebra] [--per-domain=3] [--proposer=offline|http] [--model=<id>] [--escalate-model=<id>] [--workers=2] [--prelude=true] [--seal-bundle=true] [--json]")
 	fmt.Fprintln(os.Stderr, "  audit      --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  status     --ledger=<path/ledger.jsonl> [--json]")
 	fmt.Fprintln(os.Stderr, "  sink       --workspace=<dir> [--max-cx=32] [--json]")
@@ -1273,6 +1276,153 @@ func cmdVADELeanVerifyBundle(args []string) int {
 	}
 	return 0
 }
+
+func cmdVADELeanCampaign(args []string) int {
+	defaultBase := "https://api.arena.ai/v1"
+	if envBase := strings.TrimSpace(os.Getenv("NOETHER_LLM_BASE_URL")); envBase != "" {
+		defaultBase = envBase
+	}
+
+	fs := flag.NewFlagSet("vade lean-campaign", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	workspace := fs.String("workspace", "", "persistent campaign workspace directory (required)")
+	domainsCSV := fs.String("domains", "number_theory,int,divisibility,algebra", "comma-separated domains to explore")
+	perDomain := fs.Int("per-domain", 3, "candidate conjectures per domain per session (1..12)")
+	proposerKind := fs.String("proposer", "offline", "backend: offline|http")
+	apiBase := fs.String("api-base", defaultBase, "OpenAI-compatible base URL (for --proposer=http)")
+	apiKeyEnv := fs.String("api-key-env", "ARENA_API_KEY", "environment variable holding API key (for --proposer=http)")
+	model := fs.String("model", "claude-sonnet-5-6", "primary model identifier (for --proposer=http)")
+	escalateModel := fs.String("escalate-model", "", "optional stronger model to escalate to after primary attempts fail")
+	workers := fs.Int("workers", 2, "parallel worker count (1..8)")
+	maxAttempts := fs.Int("max-attempts", 4, "max repair attempts per conjecture")
+	timeoutSec := fs.Int("timeout", 45, "HTTP request timeout in seconds")
+	decompose := fs.Bool("decompose", true, "enable automatic sub-lemma decomposition")
+	maxSubLemmas := fs.Int("max-sublemmas", 3, "maximum helper sub-lemmas when decomposing (1..5)")
+	maxContextLemmas := fs.Int("max-context-lemmas", 16, "max relevant prior lemmas per preamble (0=all)")
+	prelude := fs.Bool("prelude", true, "preload Noether's 41 verified zero-Mathlib Prelude lemmas")
+	sealBundle := fs.Bool("seal-bundle", true, "export and SHA-256 verify theory.lean + theory.lean.bundle.json at end of session")
+	leanBinFlag := fs.String("lean-bin", "", "path to lean binary")
+	asJSON := fs.Bool("json", false, "output structured JSON report")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if strings.TrimSpace(*workspace) == "" {
+		fmt.Fprintln(os.Stderr, "error: --workspace=<dir> is required for vade lean-campaign")
+		return 2
+	}
+	if *perDomain < 1 || *perDomain > 12 || *workers < 1 || *workers > 8 || *maxAttempts <= 0 || *timeoutSec <= 0 || *maxSubLemmas < 1 || *maxSubLemmas > 5 || *maxContextLemmas < 0 {
+		fmt.Fprintln(os.Stderr, "error: invalid numeric flag bounds for vade lean-campaign")
+		return 2
+	}
+
+	var domains []string
+	for _, raw := range strings.Split(*domainsCSV, ",") {
+		d := strings.TrimSpace(raw)
+		if d != "" {
+			domains = append(domains, d)
+		}
+	}
+	if len(domains) == 0 {
+		fmt.Fprintln(os.Stderr, "error: --domains must specify at least one domain")
+		return 2
+	}
+
+	stratMem := vade.NewStrategyMemory()
+	var generator vade.LeanConjectureGenerator
+	var proposer vade.LeanProposer
+	var decomposer vade.LeanDecomposer
+	switch strings.ToLower(strings.TrimSpace(*proposerKind)) {
+	case "offline":
+		generator = vade.OfflineConjectureGenerator{}
+		proposer = vade.NewMemoryGuidedProposer(vade.OfflineTacticProposer{}, stratMem)
+		if *decompose {
+			decomposer = vade.OfflinePatternDecomposer{}
+		}
+	case "http":
+		apiKey := os.Getenv(*apiKeyEnv)
+		if apiKey == "" {
+			fmt.Fprintf(os.Stderr, "error: environment variable %s is unset or empty for --proposer=http\n", *apiKeyEnv)
+			return 2
+		}
+		generator = &vade.HTTPChatConjectureGenerator{
+			BaseURL: *apiBase,
+			Model:   *model,
+			APIKey:  apiKey,
+			Timeout: time.Duration(*timeoutSec) * time.Second,
+		}
+		primary := &vade.HTTPChatLeanProposer{
+			BaseURL: *apiBase,
+			Model:   *model,
+			APIKey:  apiKey,
+			Timeout: time.Duration(*timeoutSec) * time.Second,
+		}
+		if strings.TrimSpace(*escalateModel) != "" {
+			escalated := &vade.HTTPChatLeanProposer{
+				BaseURL: *apiBase,
+				Model:   strings.TrimSpace(*escalateModel),
+				APIKey:  apiKey,
+				Timeout: time.Duration(*timeoutSec) * time.Second,
+			}
+			proposer = vade.NewEscalatingProposer(stratMem, primary, escalated, 2)
+		} else {
+			proposer = vade.NewMemoryGuidedProposer(primary, stratMem)
+		}
+		if *decompose {
+			decomposer = &vade.HTTPChatLeanDecomposer{
+				BaseURL:      *apiBase,
+				Model:        *model,
+				APIKey:       apiKey,
+				Timeout:      time.Duration(*timeoutSec) * time.Second,
+				MaxSubLemmas: *maxSubLemmas,
+			}
+		}
+	default:
+		fmt.Fprintf(os.Stderr, "error: unknown --proposer %q (expected offline|http)\n", *proposerKind)
+		return 2
+	}
+
+	leanBin, err := resolveLeanBin(*leanBinFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+
+	rep, err := vade.RunLeanResearchCampaign(context.Background(), vade.LeanCampaignConfig{
+		WorkspaceDir:        *workspace,
+		Domains:             domains,
+		CandidatesPerDomain: *perDomain,
+		MaxAttempts:         *maxAttempts,
+		IncludePrelude:      *prelude,
+		SealBundle:          *sealBundle,
+		Batch: vade.BatchConfig{
+			Workers:          *workers,
+			LeanBin:          leanBin,
+			Decompose:        *decompose,
+			DecomposeOpts:    vade.DecomposeOptions{DirectAttempts: 2, MaxSubLemmas: *maxSubLemmas, SubAttempts: *maxAttempts},
+			MaxContextLemmas: *maxContextLemmas,
+		},
+	}, generator, proposer, decomposer, stratMem)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error running lean-campaign: %v\n", err)
+		return 1
+	}
+
+	if *asJSON {
+		b, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(b))
+	} else {
+		sha := rep.BundleSHA256
+		if len(sha) > 16 {
+			sha = sha[:16]
+		}
+		fmt.Printf("LEAN-CAMPAIGN SESSION #%d DONE: new=%d rescued=%d refuted=%d (zero_call=%d) frontier=%d library=%d->%d bundle_verified=%v sha256=%s elapsed=%dms\n",
+			rep.SessionNumber, len(rep.NewTheorems), len(rep.FrontierRescued),
+			rep.RefutedThisSession, rep.ZeroCallRefutations, rep.FrontierRemaining,
+			rep.LibrarySizeBefore, rep.LibrarySizeAfter, rep.BundleVerified, sha, rep.ElapsedMs)
+	}
+	return 0
+}
+
 
 
 
