@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"noether/internal/drat"
@@ -62,6 +63,7 @@ type RawSATOutcome struct {
 	SolverName   string
 	VerifiedTCB  bool
 	CrossCheckOK bool
+	SymBroken    bool
 	ElapsedMs    int64
 }
 
@@ -79,11 +81,18 @@ func SolveCNFWithEscalation(
 	crossCheck bool,
 ) (*RawSATOutcome, error) {
 	t0 := time.Now()
-	clauses32 := make([][]int32, len(cnf.Clauses))
-	for i, cl := range cnf.Clauses {
-		clauses32[i] = []int32(cl)
+	var clauses32 [][]int32
+	var cnfBytes []byte
+	ensureCNF := func() {
+		if cnfBytes != nil {
+			return
+		}
+		clauses32 = make([][]int32, len(cnf.Clauses))
+		for i, cl := range cnf.Clauses {
+			clauses32[i] = []int32(cl)
+		}
+		cnfBytes = []byte(drat.FormatDIMACS(cnf.NumVars, clauses32))
 	}
-	cnfBytes := []byte(drat.FormatDIMACS(cnf.NumVars, clauses32))
 
 	runBuiltin := func(budget time.Duration, tier int, label string) (*RawSATOutcome, error) {
 		runCtx, cancel := context.WithTimeout(ctx, budget)
@@ -97,18 +106,21 @@ func SolveCNFWithEscalation(
 		out := &RawSATOutcome{
 			Status:     res.Status,
 			Tier:       tier,
-			CNFBytes:   cnfBytes,
 			SolverName: label,
 			ElapsedMs:  time.Since(t0).Milliseconds(),
 		}
 		switch res.Status {
 		case "SAT":
+			ensureCNF()
+			out.CNFBytes = cnfBytes
 			if err := drat.VerifyModel(cnf.NumVars, clauses32, res.Model); err != nil {
 				return nil, fmt.Errorf("TCB rejected builtin SAT model: %w", err)
 			}
 			out.Model = res.Model
 			out.VerifiedTCB = true
 		case "UNSAT":
+			ensureCNF()
+			out.CNFBytes = cnfBytes
 			dratStr := drat.FormatDRAT(res.DRATTrace)
 			out.DRATBytes = []byte(dratStr)
 			vres, err := drat.Verify(cnf.NumVars, clauses32, res.DRATTrace, drat.Options{})
@@ -135,10 +147,14 @@ func SolveCNFWithEscalation(
 		if out0.Status == "SAT" || out0.Status == "UNSAT" {
 			return out0, nil
 		}
+		if ctx.Err() != nil {
+			return out0, nil
+		}
 		// Escalate to Tier 1 concurrent portfolio (kissat + cadical + builtin).
 		if len(portfolioBackends) == 0 {
 			portfolioBackends = []string{"kissat", "cadical", "builtin"}
 		}
+		ensureCNF()
 		pout, perr := runPortfolioCNF(ctx, cnfBytes, portfolioBackends, timeout, crossCheck, t0)
 		if perr != nil {
 			return nil, perr
@@ -155,11 +171,13 @@ func SolveCNFWithEscalation(
 		if len(portfolioBackends) == 0 {
 			portfolioBackends = []string{"kissat", "cadical", "builtin"}
 		}
+		ensureCNF()
 		return runPortfolioCNF(ctx, cnfBytes, portfolioBackends, timeout, crossCheck, t0)
 	}
 
 	// Explicit external backend.
 	if binPath != "" {
+		ensureCNF()
 		tmpDir, err := os.MkdirTemp("", "noether-vade-sat-*")
 		if err != nil {
 			return nil, err
@@ -207,6 +225,98 @@ func SolveCNFWithEscalation(
 
 	// Explicit pure-Go builtin.
 	return runBuiltin(timeout, 0, "noether-cdcl-v3")
+}
+
+// SolveRawVsSymBreak solves a SAT instance either with rawCNF, symCNF, or by
+// racing both concurrently when symRace && hasSym, canceling the slower branch
+// on the first TCB-verified SAT/UNSAT result.
+func SolveRawVsSymBreak(
+	ctx context.Context,
+	rawCNF, symCNF sat.CNF,
+	hasSym, symRace, symBreak bool,
+	adaptive bool,
+	tier0Budget time.Duration,
+	backendName, binPath string,
+	portfolioBackends []string,
+	timeout time.Duration,
+	crossCheck bool,
+) (*RawSATOutcome, bool, error) {
+	if !hasSym {
+		out, err := SolveCNFWithEscalation(ctx, rawCNF, adaptive, tier0Budget, backendName, binPath, portfolioBackends, timeout, crossCheck)
+		if out != nil {
+			out.SymBroken = false
+		}
+		return out, false, err
+	}
+	if !symRace {
+		cnf := rawCNF
+		if symBreak {
+			cnf = symCNF
+		}
+		out, err := SolveCNFWithEscalation(ctx, cnf, adaptive, tier0Budget, backendName, binPath, portfolioBackends, timeout, crossCheck)
+		if out != nil {
+			out.SymBroken = symBreak
+		}
+		return out, symBreak, err
+	}
+
+	raceCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	type raceRes struct {
+		out *RawSATOutcome
+		sym bool
+		err error
+	}
+	ch := make(chan raceRes, 2)
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		out, err := SolveCNFWithEscalation(raceCtx, rawCNF, adaptive, tier0Budget, backendName, binPath, portfolioBackends, timeout, crossCheck)
+		ch <- raceRes{out: out, sym: false, err: err}
+	}()
+	go func() {
+		defer wg.Done()
+		out, err := SolveCNFWithEscalation(raceCtx, symCNF, adaptive, tier0Budget, backendName, binPath, portfolioBackends, timeout, crossCheck)
+		ch <- raceRes{out: out, sym: true, err: err}
+	}()
+
+	var rawRes, symRes *raceRes
+	var firstErr error
+	for i := 0; i < 2; i++ {
+		r := <-ch
+		if r.err == nil && r.out != nil && r.out.VerifiedTCB && (r.out.Status == "SAT" || r.out.Status == "UNSAT") {
+			cancel()
+			wg.Wait()
+			r.out.SymBroken = r.sym
+			return r.out, r.sym, nil
+		}
+		if r.err != nil && firstErr == nil {
+			firstErr = r.err
+		}
+		rc := r
+		if r.sym {
+			symRes = &rc
+		} else {
+			rawRes = &rc
+		}
+	}
+	wg.Wait()
+
+	if rawRes != nil && rawRes.err == nil && rawRes.out != nil {
+		rawRes.out.SymBroken = false
+		return rawRes.out, false, nil
+	}
+	if firstErr != nil {
+		return nil, false, firstErr
+	}
+	if symRes != nil && symRes.err == nil && symRes.out != nil {
+		symRes.out.SymBroken = true
+		return symRes.out, true, nil
+	}
+	return &RawSATOutcome{Status: "UNKNOWN", SolverName: backendName}, false, nil
 }
 
 func runPortfolioCNF(ctx context.Context, cnfBytes []byte, portfolioBackends []string, timeout time.Duration, crossCheck bool, t0 time.Time) (*RawSATOutcome, error) {
