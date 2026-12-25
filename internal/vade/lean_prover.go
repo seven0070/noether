@@ -593,6 +593,22 @@ func (OfflineTacticProposer) Propose(ctx context.Context, conj LeanConjecture, p
 		if len(prior) >= 2 {
 			l1 := prior[len(prior)-2].Name
 			l2 := prior[len(prior)-1].Name
+			wantL := conj.Name + "_left"
+			wantR := conj.Name + "_right"
+			var foundL, foundR bool
+			for _, l := range prior {
+				if l.Name == wantL {
+					l1 = l.Name
+					foundL = true
+				}
+				if l.Name == wantR {
+					l2 = l.Name
+					foundR = true
+				}
+			}
+			if foundL && foundR {
+				l1, l2 = wantL, wantR
+			}
 			conjTactics = append(conjTactics,
 				fmt.Sprintf("intro n; exact ⟨%s n, %s n⟩", l1, l2),
 				fmt.Sprintf("intro a b; exact ⟨%s a b, %s a b⟩", l1, l2),

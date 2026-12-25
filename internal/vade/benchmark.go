@@ -1,0 +1,141 @@
+package vade
+
+import (
+	"context"
+	"time"
+)
+
+// BenchmarkCase pairs a benchmark conjecture with whether it is expected to be refuted.
+type BenchmarkCase struct {
+	Conjecture    LeanConjecture `json:"conjecture"`
+	ExpectRefuted bool           `json:"expect_refuted,omitempty"`
+}
+
+// DomainScore summarizes honest benchmark results for one domain.
+type DomainScore struct {
+	Total   int `json:"total"`
+	Proved  int `json:"proved"`
+	Refuted int `json:"refuted"`
+	Unknown int `json:"unknown"`
+}
+
+// BenchmarkReport aggregates honest metrics from RunFrontierBenchmark.
+type BenchmarkReport struct {
+	Total               int                    `json:"total"`
+	ExpectedTrue        int                    `json:"expected_true"`
+	ExpectedFalse       int                    `json:"expected_false"`
+	Proved              int                    `json:"proved"`
+	Refuted             int                    `json:"refuted"`
+	Unknown             int                    `json:"unknown"`
+	TrueProveRate       float64                `json:"true_prove_rate"`
+	FalseCatchRate      float64                `json:"false_catch_rate"`
+	ZeroCallRefutations int                    `json:"zero_call_refutations"`
+	DecomposedCount     int                    `json:"decomposed_count"`
+	LibrarySize         int                    `json:"library_size"`
+	MemoryHits          int                    `json:"memory_hits"`
+	ElapsedMs           int64                  `json:"elapsed_ms"`
+	ByDomain            map[string]DomainScore `json:"by_domain"`
+	Outcomes            []LeanProofOutcome     `json:"outcomes"`
+}
+
+// FrontierBenchmarkSuite returns the 12-problem pure-Lean-4 Stair 12 benchmark suite
+// spanning number theory, algebra, conjunction decomposition, and false traps.
+func FrontierBenchmarkSuite() []BenchmarkCase {
+	return []BenchmarkCase{
+		// Number theory (4)
+		{Conjecture: LeanConjecture{Name: "nt_even_sq_mod4", Statement: "∀ n : Nat, (2 * n) * (2 * n) % 4 = 0", Domain: "number_theory"}},
+		{Conjecture: LeanConjecture{Name: "nt_odd_sq_mod4", Statement: "∀ n : Nat, (2 * n + 1) * (2 * n + 1) % 4 = 1", Domain: "number_theory"}},
+		{Conjecture: LeanConjecture{Name: "nt_sum_even_sq_mod4", Statement: "∀ a b : Nat, ((2 * a) * (2 * a) + (2 * b) * (2 * b)) % 4 = 0", Domain: "number_theory"}},
+		{Conjecture: LeanConjecture{Name: "nt_even_cube_mod8", Statement: "∀ n : Nat, (2 * n) * (2 * n) * (2 * n) % 8 = 0", Domain: "number_theory"}},
+		// Algebra (3)
+		{Conjecture: LeanConjecture{Name: "alg_binomial_sq_nat", Statement: "∀ a b : Nat, (a + b) * (a + b) = a * a + 2 * a * b + b * b", Domain: "algebra"}},
+		{Conjecture: LeanConjecture{Name: "alg_diff_of_sq_nat", Statement: "∀ a b : Nat, b ≤ a → (a - b) * (a + b) = a * a - b * b", Domain: "algebra"}},
+		{Conjecture: LeanConjecture{Name: "alg_am_gm_nat", Statement: "∀ a b : Nat, 2 * a * b ≤ a * a + b * b", Domain: "algebra"}},
+		// Decomposition (2)
+		{Conjecture: LeanConjecture{Name: "decomp_even_and_listlen", Statement: "∀ n : Nat, (2 * n) % 2 = 0 ∧ [n, n].length = 2", Domain: "decomposition"}},
+		{Conjecture: LeanConjecture{Name: "decomp_mod2_and_add_comm", Statement: "∀ a b : Nat, (2 * a + 2 * b) % 2 = 0 ∧ [a, b].length = 2", Domain: "decomposition"}},
+		// False traps (3) — must be caught by Stair 7 with 0 AI/proposer calls
+		{Conjecture: LeanConjecture{Name: "trap_odd_sq_mod4_zero", Statement: "∀ n : Nat, (2 * n + 1) * (2 * n + 1) % 4 = 0", Domain: "false_traps"}, ExpectRefuted: true},
+		{Conjecture: LeanConjecture{Name: "trap_add_eq_mul", Statement: "∀ a b : Nat, a + b = a * b", Domain: "false_traps"}, ExpectRefuted: true},
+		{Conjecture: LeanConjecture{Name: "trap_sq_lt_50", Statement: "∀ n : Nat, n < 10 → n * n < 50", Domain: "false_traps"}, ExpectRefuted: true},
+	}
+}
+
+// RunFrontierBenchmark executes suite using RunProofBatch and computes an honest
+// scorecard without inflating any unverified outcome.
+func RunFrontierBenchmark(ctx context.Context, suite []BenchmarkCase, lib *LemmaLibrary, proposer LeanProposer, decomposer LeanDecomposer, cfg BatchConfig) (*BenchmarkReport, error) {
+	start := time.Now()
+	conjs := make([]LeanConjecture, len(suite))
+	for i, c := range suite {
+		conjs[i] = c.Conjecture
+	}
+
+	hitsBefore := 0
+	if mg, ok := proposer.(*MemoryGuidedProposer); ok {
+		hitsBefore = mg.Hits()
+	}
+
+	outcomes, err := RunProofBatch(ctx, conjs, lib, proposer, decomposer, cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	hitsAfter := hitsBefore
+	if mg, ok := proposer.(*MemoryGuidedProposer); ok {
+		hitsAfter = mg.Hits()
+	}
+
+	rep := &BenchmarkReport{
+		Total:    len(suite),
+		ByDomain: make(map[string]DomainScore),
+		Outcomes: outcomes,
+	}
+
+	for i, c := range suite {
+		out := outcomes[i]
+		dom := c.Conjecture.Domain
+		if dom == "" {
+			dom = "default"
+		}
+		ds := rep.ByDomain[dom]
+		ds.Total++
+
+		if c.ExpectRefuted {
+			rep.ExpectedFalse++
+		} else {
+			rep.ExpectedTrue++
+		}
+
+		switch {
+		case out.EpistemicStatus == "PROVED" && out.VerifiedByLean:
+			rep.Proved++
+			ds.Proved++
+		case out.EpistemicStatus == "REFUTED" && out.VerifiedByLean:
+			rep.Refuted++
+			ds.Refuted++
+			if out.Attempts == 0 {
+				rep.ZeroCallRefutations++
+			}
+		default:
+			rep.Unknown++
+			ds.Unknown++
+		}
+		if out.Decomposed {
+			rep.DecomposedCount++
+		}
+		rep.ByDomain[dom] = ds
+	}
+
+	if rep.ExpectedTrue > 0 {
+		rep.TrueProveRate = float64(rep.Proved) / float64(rep.ExpectedTrue)
+	}
+	if rep.ExpectedFalse > 0 {
+		rep.FalseCatchRate = float64(rep.Refuted) / float64(rep.ExpectedFalse)
+	}
+	if lib != nil {
+		rep.LibrarySize = len(lib.Names())
+	}
+	rep.MemoryHits = hitsAfter - hitsBefore
+	rep.ElapsedMs = time.Since(start).Milliseconds()
+	return rep, nil
+}
