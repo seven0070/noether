@@ -25,6 +25,7 @@ type FamilySpec struct {
 	StartShift       int    `json:"start_shift,omitempty"`
 	EndShift         int    `json:"end_shift,omitempty"`
 	MaxN             int    `json:"max_n,omitempty"`             // safety cap per instance
+	SymBreak         bool   `json:"sym_break,omitempty"`         // append RGS color-symmetry-breaking clauses
 	LiteratureStatus string `json:"literature_status,omitempty"` // e.g. "published-formalized", "candidate-novel-unconfirmed"
 	LiteratureNote   string `json:"literature_note,omitempty"`
 }
