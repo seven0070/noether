@@ -1,10 +1,10 @@
-# Noether v3.0
+# Noether v9.0
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
 > *"Every mathematical answer should come with evidence of why it is correct."*
 
-**Noether** (`.noe`) is a statically typed, zero-dependency language for Mathematics, Physics, Certified Combinatorial Search, and Trustworthy AI Verification. Implemented in pure **Go 1.24.3** (`CGO_ENABLED=0`, zero external modules in [`go.mod`](go.mod)), it compiles into two static `linux/amd64` binaries: the full language/solver runtime **`bin/noether`** (`14M` / `13,849,713 B`) and the isolated minimal verifier **`bin/noether-verify`** (`4.6M` / `4,771,031 B`).
+**Noether** (`.noe`) is a statically typed, zero-dependency language for Mathematics, Physics, Certified Combinatorial Search, Lean 4 Theorem Compounding, and Trustworthy AI Verification. Implemented in pure **Go 1.27.5** (`CGO_ENABLED=0`, zero external modules in [`go.mod`](go.mod)), it compiles into two static `linux/amd64` binaries: the full language/solver runtime **`bin/noether`** (`~20M`) and the isolated minimal verifier **`bin/noether-verify`** (`~5.6M`), plus a browser WebAssembly build (`tools/noether-symbiote/wasm/noether.wasm`, `~8.6M`).
 
 Every proof, numerical enclosure, simulation, combinatorial search result, and AI-proposed conjecture carries an honest epistemic status from a strict lattice enforced by the trusted kernel ([`internal/kernel/status.go`](internal/kernel/status.go)):
 
@@ -18,6 +18,38 @@ Every proof, numerical enclosure, simulation, combinatorial search result, and A
 | `UNKNOWN` | 0 | Incomplete, budget exhausted, drift violation, probabilistic-only result (e.g., BPSW `>= 2^64`), or unproved obligation. |
 
 When aggregating obligations into a `cert/v1` or `cert/v2` certificate's `overall_status`, the kernel selects the **weakest** rank (`UNKNOWN` always dominates; `REFUTED` is never hidden behind `PROVED`).
+
+---
+
+## What's New in v4.0–v9.0 (Stairs 1–12)
+
+Between `v3.0` and `main` (PRs `#34–#46`), Noether gained WebAssembly worker isolates, symmetry-broken SAT racing, and a full zero-dependency Lean 4 compounding engine — all with **zero external Go dependencies** and the **frozen TCB untouched** (`internal/kernel`, `internal/drat`, `internal/sat/rup`, `cmd/noether-verify`):
+
+1. **Web V8 Isolate Engine & Unused-Isolate Scanner (`tools/noether-v8-web/`, PRs `#34–#35`)**
+   - Single-compile `noether.wasm` across up to 16 browser Web Worker V8 isolates with idle scanning, reclamation checkpoints, and an optional zero-dep Cloudflare Sandbox SDK v1.0 adapter.
+
+2. **SAT/VADE Symmetry Breaking, `SymRace` & `RaceGovernor` (Stairs 1–4, PRs `#36–#40`)**
+   - `internal/sat/symmetry.go` (`ColorSymmetryClauses`, `GraphColorSymmetryClauses`, `RamseyStarSymmetryClauses`) cuts conflict/decision counts by **2.9×–6.1×** on benchmark instances (`Schur(13,3)`: `73/90 -> 17/26`; `Schur(14,3)`: `195/231 -> 34/38`; `R(3,3)_K6`: `23/23 -> 8/8`).
+   - Opt-in `SymBreak` across graph Ramsey/vdW and Rado/Schur (`R(3,4)=9`: `1993ms -> 1263ms`; `S(3)=14`: `6ms -> 2ms`).
+   - Concurrent `SymRace` (`SolveRawVsSymBreak`) races `raw` vs `sym-broken` with exact per-branch provenance (`R(3,4)=9`: `874–957ms`), governed by `RaceGovernor` CPU caps, Unix process-group kill guards (`Setpgid`, `SIGKILL -pid`, `WaitDelay: 250ms`), and DRAT deadlines.
+
+3. **Lean 4 Conjecture, Auto-Repair, Anti-Cheating & CLI (Stairs 5–6, PRs `#41–#42`)**
+   - `internal/vade/lean_prover.go`: thread-safe, non-shadowing, JSONL-persisted `LemmaLibrary`, `OfflineTacticProposer`, stdlib `HTTPChatLeanProposer`, and `ProveConjectureLoop` feeding real Lean compiler errors into repair attempts.
+   - Anti-cheating guards: strict identifier & qualified-identifier validators, single-pass nested comment/string lexer (`StripLeanComments`), single-line statement lock, 53 forbidden proof-body tokens, and strict single-line `#print axioms` audit (`{propext, Classical.choice, Quot.sound}`).
+   - Hardened `internal/vade/ledger.go` (`VerifyLeanPurity` uses `StripLeanComments`; `RunLeanCheck` enforces `VerifyLeanAxiomOutput`).
+   - Live CLI: `noether vade lean-prove` (single & batch modes, offline or OpenAI-compatible HTTP).
+
+4. **Counterexample-First, Auto-Decomposition, Retrieval, Strategy Memory, Parallel Queue & Benchmarks (Stairs 7–12, PRs `#43–#46`)**
+   - **Stair 7 (`internal/vade/counterexample.go`):** overflow-free (`math/big`) bounded `Nat` counterexample hunting + Lean 4 `¬ (<stmt>)` verification, refuting false claims with **0 AI calls**.
+   - **Stair 8 (`internal/vade/decompose.go`):** splits hard conjectures into 1–3 helper lemmas (`OfflinePatternDecomposer` / `HTTPChatLeanDecomposer`), screens every helper with Stair 7, commits verified helpers to `LemmaLibrary`, and re-attempts the main proof.
+   - **Stair 9 (`internal/vade/retrieval.go`):** top-`K` relevance ranking with **transitive dependency closure** so emitted Lean preambles always compile.
+   - **Stair 10 (`internal/vade/strategy_memory.go`):** anti-cheat-gated JSONL `StrategyMemory` and `MemoryGuidedProposer` replaying winning tactics by statement signature with 0 inner/AI calls.
+   - **Stair 11 (`internal/vade/worker_queue.go`):** `RunProofBatch` (`--workers=1..8`, deterministic output slots, race-verified under `go test -race`).
+   - **Stair 12 (`internal/vade/benchmark.go`, `noether vade lean-bench`):** 12-problem pure-Lean-4 benchmark suite (`number_theory`, `algebra`, `decomposition`, `false_traps`). Measured on `Lean 4.37.1`, `--workers=2`:
+     - Offline: `2/9` true proved (`22.2%`, both decompositions), **`3/3` false traps caught (`100%`, `0` calls)**, `12.0s`.
+     - Live AI (`claude-sonnet-5-6` + shared library & strategy memory): **`8/9` true proved (`88.9%`)**, **`3/3` false traps caught (`100%`, `0` AI calls, `504–710ms`)**, `4` decompositions, `16` strategy-memory hits, `14` verified lemmas, `123.8s`.
+
+*(Latest tagged release before this sync: `v8.0.0`. Active CI checks: `test`, `drat-lean-and-climb`, `neurovault`, `symbiote`, `abstra-strat` — 10/10 passing across PRs `#34–#46`.)*
 
 ---
 
