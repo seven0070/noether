@@ -53,6 +53,9 @@ func encodeCombinatorialCNF(task CombinatorialTask, n int) (sat.CNF, error) {
 			return sat.CNF{}, fmt.Errorf("graph_ramsey %s requires r >= 2 and s >= 2", task.Name)
 		}
 		cnf, _ := sat.RamseyCNF(n, task.R, task.S)
+		if task.SymBreak {
+			cnf.Clauses = append(cnf.Clauses, sat.RamseyStarSymmetryClauses(n)...)
+		}
 		return cnf, nil
 	case "vdw":
 		if len(task.Ks) > 0 {
@@ -61,7 +64,11 @@ func encodeCombinatorialCNF(task CombinatorialTask, n int) (sat.CNF, error) {
 		if task.Colors < 1 || task.K < 2 {
 			return sat.CNF{}, fmt.Errorf("vdw %s requires colors >= 1 and k >= 2 (or ks list)", task.Name)
 		}
-		return sat.VanDerWaerdenCNF(n, task.Colors, task.K), nil
+		cnf := sat.VanDerWaerdenCNF(n, task.Colors, task.K)
+		if task.SymBreak && task.Colors >= 2 {
+			cnf.Clauses = append(cnf.Clauses, sat.ColorSymmetryClauses(n, task.Colors)...)
+		}
+		return cnf, nil
 	default:
 		return sat.CNF{}, fmt.Errorf("unsupported combinatorial kind %q", task.Kind)
 	}
@@ -318,8 +325,12 @@ func RunCombinatorialTask(
 		outcome.VerifiedByTCB = satOK && unsatOut.VerifiedTCB
 		outcome.CrossCheckOK = unsatOut.CrossCheckOK
 		outcome.Artifacts = arts
-		outcome.Detail = fmt.Sprintf("%s = %d (SAT@%d[%s] + UNSAT@%d[%s], tier=%d, cross=%v)",
-			formula, exactN, exactN-1, satSolver, exactN, unsatOut.SolverName, maxTier, unsatOut.CrossCheckOK)
+		symTag := ""
+		if task.SymBreak {
+			symTag = ", sym-broken"
+		}
+		outcome.Detail = fmt.Sprintf("%s = %d (SAT@%d[%s] + UNSAT@%d[%s], tier=%d, cross=%v%s)",
+			formula, exactN, exactN-1, satSolver, exactN, unsatOut.SolverName, maxTier, unsatOut.CrossCheckOK, symTag)
 		outcome.ElapsedMs = time.Since(t0).Milliseconds()
 		return outcome, nil
 	}
@@ -329,7 +340,11 @@ func RunCombinatorialTask(
 	if lastSAT != nil && lastSAT.SolverName != "" {
 		outcome.Solver = lastSAT.SolverName
 	}
-	outcome.Detail = fmt.Sprintf("%s >= %d (max_n=%d or budget cap reached; tier=%d)", formula, bestLB+1, maxN, maxTier)
+	symTag := ""
+	if task.SymBreak {
+		symTag = ", sym-broken"
+	}
+	outcome.Detail = fmt.Sprintf("%s >= %d (max_n=%d or budget cap reached; tier=%d%s)", formula, bestLB+1, maxN, maxTier, symTag)
 	outcome.ElapsedMs = time.Since(t0).Milliseconds()
 	return outcome, nil
 }
