@@ -95,6 +95,7 @@ type CombinatorialTask struct {
 	K                int    `json:"k,omitempty"`
 	Ks               []int  `json:"ks,omitempty"`
 	MaxN             int    `json:"max_n,omitempty"`
+	SymBreak         bool   `json:"sym_break,omitempty"`
 	LiteratureStatus string `json:"literature_status,omitempty"`
 }
 
