@@ -175,5 +175,5 @@ func PreambleFor(lemmas []VerifiedLemma) string {
 		sb.WriteString(renderLeanTheorem(l.Name, l.Statement, l.ProofBody))
 		sb.WriteByte('\n')
 	}
-	return sb.String()
+	return EnsureCoreDefs(sb.String())
 }

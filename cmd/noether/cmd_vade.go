@@ -36,6 +36,8 @@ func cmdVADE(args []string) int {
 		return cmdVADELeanBench(rest)
 	case "lean-discover":
 		return cmdVADELeanDiscover(rest)
+	case "lean-export":
+		return cmdVADELeanExport(rest)
 	case "audit":
 		return cmdVADEAudit(rest)
 	case "status":
@@ -55,14 +57,15 @@ func cmdVADE(args []string) int {
 }
 
 func vadeUsage() {
-	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|audit|status|sink|flashback> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|audit|status|sink|flashback> [flags]")
 	fmt.Fprintln(os.Stderr, "subcommands:")
 	fmt.Fprintln(os.Stderr, "  run           --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  evolve        --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  lift          --name=<id> --a=1 --b=1 --colors=3 [--distinct=true|false] --slope=M --intercept=B --min-shift=C0 --out=<dir> [--backend=auto] [--use-lrat] [--lean-check] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-prove    (--conjectures=<file.json> | --name=<id> --statement=<prop>) [--domain=<d>] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--max-attempts=4] [--timeout=45] [--counterexample-first=true] [--decompose=true] [--max-sublemmas=3] [--max-context-lemmas=16] [--prelude=false] [--tree-search=false] [--workers=1] [--lean-bin=<path>] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-bench    [--suite=frontier|olympiad30|int|all] [--baseline=<prev.json>] [--fail-on-regression=false] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--workers=2] [--max-attempts=4] [--decompose=true] [--max-sublemmas=3] [--max-context-lemmas=16] [--prelude=false] [--tree-search=false] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--lean-bin=<path>] [--json]")
-	fmt.Fprintln(os.Stderr, "  lean-discover [--domain=mixed|number_theory|algebra|int|divisibility] [--rounds=3] [--per-round=4] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--workers=2] [--max-attempts=4] [--decompose=true] [--tree-search=false] [--prelude=true] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--lean-bin=<path>] [--json]")
+	fmt.Fprintln(os.Stderr, "  lean-discover [--domain=mixed|number_theory|algebra|int|divisibility|primes|sums] [--rounds=3] [--per-round=4] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--workers=2] [--max-attempts=4] [--decompose=true] [--tree-search=false] [--prelude=true] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--lean-bin=<path>] [--json]")
+	fmt.Fprintln(os.Stderr, "  lean-export   [--library=<lemmas.jsonl>] [--prelude=true] --out=<Theory.lean> [--lean-bin=<path>] [--json]")
 	fmt.Fprintln(os.Stderr, "  audit      --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  status     --ledger=<path/ledger.jsonl> [--json]")
 	fmt.Fprintln(os.Stderr, "  sink       --workspace=<dir> [--max-cx=32] [--json]")
@@ -1156,4 +1159,60 @@ func cmdVADELeanDiscover(args []string) int {
 	}
 	return 0
 }
+
+func cmdVADELeanExport(args []string) int {
+	fs := flag.NewFlagSet("vade lean-export", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	libraryPath := fs.String("library", "", "optional JSONL lemma library path to export")
+	prelude := fs.Bool("prelude", true, "include Noether's verified zero-Mathlib Prelude lemmas")
+	outPath := fs.String("out", "", "output standalone .lean theory file path (required)")
+	leanBinFlag := fs.String("lean-bin", "", "path to lean binary")
+	asJSON := fs.Bool("json", false, "output structured JSON report")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if strings.TrimSpace(*outPath) == "" {
+		fmt.Fprintln(os.Stderr, "error: --out=<Theory.lean> is required for vade lean-export")
+		return 2
+	}
+
+	leanBin, err := resolveLeanBin(*leanBinFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+
+	lib := vade.NewLemmaLibrary()
+	if *prelude {
+		vade.LoadPreludeInto(lib)
+	}
+	if *libraryPath != "" {
+		loaded := vade.NewLemmaLibrary()
+		if err := loaded.LoadJSONL(*libraryPath); err != nil {
+			fmt.Fprintf(os.Stderr, "error loading library %q: %v\n", *libraryPath, err)
+			return 2
+		}
+		for _, l := range loaded.All() {
+			if !lib.Has(l.Name) {
+				_ = lib.Add(l)
+			}
+		}
+	}
+
+	rep, err := vade.ExportVerifiedTheory(context.Background(), lib, leanBin, *outPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error exporting verified theory: %v\n", err)
+		return 1
+	}
+
+	if *asJSON {
+		b, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(b))
+	} else {
+		fmt.Printf("LEAN-EXPORT DONE: theorems=%d core_defs=%d verified=%v clean_axioms=%v out=%s elapsed=%dms\n",
+			rep.TheoremCount, len(rep.CoreDefs), rep.VerifiedByLean, rep.CleanAxioms, rep.OutPath, rep.ElapsedMs)
+	}
+	return 0
+}
+
 
