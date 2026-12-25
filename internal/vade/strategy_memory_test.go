@@ -88,3 +88,78 @@ func TestMemoryGuidedProposerReusesWinningTactic(t *testing.T) {
 		t.Fatalf("expected MemoryGuidedProposer Hits >= 1, got %d", guided.Hits())
 	}
 }
+
+func TestStrategyMemoryArityAndReplayGuards(t *testing.T) {
+	sig2 := ExtractStatementSignature("∀ a b : Nat, (a + b) * (a + b) = a * a + 2 * a * b + b * b")
+	sig4 := ExtractStatementSignature("∀ a b c d : Nat, (a + b) * (c + d) = a * c + a * d + b * c + b * d")
+	if sig2 == sig4 {
+		t.Fatalf("expected distinct signatures for 2-var vs 4-var statements, both got %q", sig2)
+	}
+	sigParen := ExtractStatementSignature("∀ (a b : Nat) (c : Nat), a + b + c = c + b + a")
+	if countLeadingForallBinders("∀ (a b : Nat) (c : Nat), a + b + c = c + b + a") != 3 {
+		t.Fatalf("expected arity 3 for parenthesized binder group, got sig=%q", sigParen)
+	}
+	sigChain := ExtractStatementSignature("∀ a : Nat, ∀ b : Nat, a + b = b + a")
+	if countLeadingForallBinders("∀ a : Nat, ∀ b : Nat, a + b = b + a") != 2 {
+		t.Fatalf("expected arity 2 for chained forall, got sig=%q", sigChain)
+	}
+
+	// Ensure multi-line `have` and long tactics are NOT replayed.
+	if isReplayableTactic("intro a b\nhave h : a = a := rfl\nexact h") {
+		t.Fatal("expected multi-line tactic with `have` to be non-replayable")
+	}
+	if isReplayableTactic("intro a\nexact Nat.add_zero a\n-- line 3\nomega") {
+		t.Fatal("expected >2 line tactic to be non-replayable")
+	}
+	if !isReplayableTactic("omega") {
+		t.Fatal("expected short tactic `omega` to be replayable")
+	}
+
+	mem := NewStrategyMemory()
+	// Record a 4-var intro tactic and a theorem-specific `have` tactic.
+	if err := mem.RecordSuccess(sig4, "algebra", "intro a b c d"); err != nil {
+		t.Fatalf("RecordSuccess 4-var failed: %v", err)
+	}
+	if err := mem.RecordSuccess(sig2, "algebra", "intro a b\nhave h : a = a := rfl\nomega"); err != nil {
+		t.Fatalf("RecordSuccess have failed: %v", err)
+	}
+	// Also record a short tactic on sig2 that fails on attempt 1 so we verify attempt 2 hits Inner.
+	if err := mem.RecordSuccess(sig2, "algebra", "rfl"); err != nil {
+		t.Fatalf("RecordSuccess rfl failed: %v", err)
+	}
+
+	innerCalls := 0
+	var seenAttempt int
+	inner := scriptedProposer{fn: func(_ context.Context, _ LeanConjecture, _ []VerifiedLemma, attempt int, _ string) (string, error) {
+		innerCalls++
+		seenAttempt = attempt
+		return "omega", nil
+	}}
+	guided := NewMemoryGuidedProposer(inner, mem)
+	conj2 := LeanConjecture{
+		Name:      "two_var_conj",
+		Statement: "∀ a b : Nat, (a + b) * (a + b) = a * a + 2 * a * b + b * b",
+		Domain:    "algebra",
+	}
+
+	// Attempt 1 should replay short `rfl` (skipping both 4-var `intro a b c d` and multi-line `have`).
+	tac1, err := guided.Propose(context.Background(), conj2, nil, 1, "")
+	if err != nil {
+		t.Fatalf("attempt 1 errored: %v", err)
+	}
+	if tac1 != "rfl" {
+		t.Fatalf("attempt 1 expected short replay `rfl`, got %q", tac1)
+	}
+	if innerCalls != 0 {
+		t.Fatalf("attempt 1 should not call Inner, got %d", innerCalls)
+	}
+
+	// Attempt 2 MUST fall through to Inner (never burn attempts 2..N on cached replay).
+	tac2, err := guided.Propose(context.Background(), conj2, nil, 2, "rfl failed")
+	if err != nil {
+		t.Fatalf("attempt 2 errored: %v", err)
+	}
+	if tac2 != "omega" || innerCalls != 1 || seenAttempt != 2 {
+		t.Fatalf("attempt 2 expected Inner call with omega, got tac=%q innerCalls=%d seenAttempt=%d", tac2, innerCalls, seenAttempt)
+	}
+}
