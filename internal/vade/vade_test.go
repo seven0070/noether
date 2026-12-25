@@ -3,6 +3,7 @@ package vade
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -471,5 +472,168 @@ func TestProofLifeEnergyConservationAndMutation(t *testing.T) {
 	rep, err := AuditLedger(sum.LedgerPath, AuditOptions{BaseDir: dir, CheckDRAT: true})
 	if err != nil || !rep.Valid || rep.DRATChecked == 0 {
 		t.Fatalf("expected valid Proof-Life ledger audit, got rep=%+v err=%v", rep, err)
+	}
+}
+
+func TestRadoFamilySymBreak(t *testing.T) {
+	ctx := context.Background()
+
+	runRado := func(backend string, fam FamilySpec) (*RunSummary, []LedgerEntry) {
+		dir := t.TempDir()
+		spec := CampaignSpec{
+			Name:       fam.Name + "_symbreak_test",
+			Backend:    backend,
+			TimeoutSec: 15,
+			Families:   []FamilySpec{fam},
+		}
+		var logBuf bytes.Buffer
+		sum, err := RunCampaign(ctx, spec, dir, &logBuf)
+		if err != nil {
+			t.Fatalf("%s (symBreak=%v) failed: %v\nLog:\n%s", fam.Name, fam.SymBreak, err, logBuf.String())
+		}
+		entries, err := LoadLedger(sum.LedgerPath)
+		if err != nil {
+			t.Fatalf("LoadLedger %s (symBreak=%v): %v", fam.Name, fam.SymBreak, err)
+		}
+		rep, err := AuditLedger(sum.LedgerPath, AuditOptions{BaseDir: dir, CheckDRAT: true})
+		if err != nil || !rep.Valid {
+			t.Fatalf("AuditLedger %s (symBreak=%v) failed: rep=%+v err=%v", fam.Name, fam.SymBreak, rep, err)
+		}
+		return sum, entries
+	}
+
+	assertColoringSymBreak := func(t *testing.T, sum *RunSummary, entry LedgerEntry, wantSym bool) {
+		t.Helper()
+		var colRel string
+		for rel := range entry.Artifacts {
+			if strings.HasSuffix(rel, ".coloring.json") {
+				colRel = rel
+				break
+			}
+		}
+		if colRel == "" {
+			t.Fatalf("missing coloring JSON artifact in %+v", entry.Artifacts)
+		}
+		colBytes, err := os.ReadFile(filepath.Join(sum.OutDir, colRel))
+		if err != nil {
+			t.Fatalf("read coloring JSON: %v", err)
+		}
+		var colMeta map[string]any
+		if err := json.Unmarshal(colBytes, &colMeta); err != nil {
+			t.Fatalf("unmarshal coloring JSON: %v", err)
+		}
+		if wantSym {
+			if sb, ok := colMeta["sym_break"].(bool); !ok || !sb {
+				t.Fatalf("expected sym_break=true in coloring JSON, got %v", colMeta)
+			}
+			if pm, ok := colMeta["proof_mode"].(string); !ok || pm != "sym_broken_rgs" {
+				t.Fatalf("expected proof_mode=sym_broken_rgs in coloring JSON, got %v", colMeta)
+			}
+		} else {
+			if _, exists := colMeta["sym_break"]; exists {
+				t.Fatalf("raw coloring JSON unexpectedly contains sym_break: %s", string(colBytes))
+			}
+		}
+	}
+
+	// 1. 3-color Schur S(3) = 14 (a=1, b=1, d=1, shift=0, distinct=false, colors=3, max_n=16).
+	schurSpec := FamilySpec{
+		Name: "schur3", Colors: 3, A: 1, B: 1, D: 1, Distinct: false, Shifts: []int{0}, MaxN: 16,
+	}
+	schurRawSpec := schurSpec
+	schurSymSpec := schurSpec
+	schurSymSpec.SymBreak = true
+
+	rawSchur, rawSchurEntries := runRado("builtin", schurRawSpec)
+	symSchur, symSchurEntries := runRado("builtin", schurSymSpec)
+	if rawSchur.Results["schur3"][0] != 14 || symSchur.Results["schur3"][0] != 14 {
+		t.Fatalf("Schur3 mismatch: raw=%d sym=%d want=14", rawSchur.Results["schur3"][0], symSchur.Results["schur3"][0])
+	}
+	if len(rawSchurEntries) != 1 || len(symSchurEntries) != 1 {
+		t.Fatalf("expected 1 ledger entry each, got raw=%d sym=%d", len(rawSchurEntries), len(symSchurEntries))
+	}
+	if !rawSchurEntries[0].VerifiedByTCB || rawSchurEntries[0].EpistemicStatus != "PROVED" {
+		t.Fatalf("raw Schur3 entry not PROVED+TCB: %+v", rawSchurEntries[0])
+	}
+	if strings.Contains(rawSchurEntries[0].Detail, "sym-broken") {
+		t.Fatalf("raw Schur3 Detail unexpectedly contains 'sym-broken': %q", rawSchurEntries[0].Detail)
+	}
+	if !symSchurEntries[0].VerifiedByTCB || symSchurEntries[0].EpistemicStatus != "PROVED" {
+		t.Fatalf("sym-broken Schur3 entry not PROVED+TCB: %+v", symSchurEntries[0])
+	}
+	if !strings.Contains(symSchurEntries[0].Detail, "sym-broken") {
+		t.Fatalf("sym-broken Schur3 Detail missing 'sym-broken': %q", symSchurEntries[0].Detail)
+	}
+	assertColoringSymBreak(t, rawSchur, rawSchurEntries[0], false)
+	assertColoringSymBreak(t, symSchur, symSchurEntries[0], true)
+	t.Logf("S(3)=14 elapsed: raw=%dms | sym-broken=%dms", rawSchur.ElapsedMs, symSchur.ElapsedMs)
+
+	// 2. Distinct 3-color Rado x + 2y + 1 = z (a=1, b=2, d=1, shift=1, distinct=true, colors=3, max_n=25).
+	// Odd->0, Even->1 avoids x+2y+1=z over all N, so max_n=25 verifies the BOUNDED provenance path.
+	x2y1Spec := FamilySpec{
+		Name: "rado_x_2y_1_z", Colors: 3, A: 1, B: 2, D: 1, Distinct: true, Shifts: []int{1}, MaxN: 25,
+	}
+	x2y1RawSpec := x2y1Spec
+	x2y1SymSpec := x2y1Spec
+	x2y1SymSpec.SymBreak = true
+
+	rawX2Y1, rawX2Y1Entries := runRado("adaptive", x2y1RawSpec)
+	symX2Y1, symX2Y1Entries := runRado("adaptive", x2y1SymSpec)
+	if rawX2Y1Entries[0].Kind != "bounded" || symX2Y1Entries[0].Kind != "bounded" {
+		t.Fatalf("expected bounded entries for x+2y+1=z@25, got raw=%+v sym=%+v", rawX2Y1Entries[0], symX2Y1Entries[0])
+	}
+	if strings.Contains(rawX2Y1Entries[0].Detail, "sym-broken") {
+		t.Fatalf("raw bounded Detail unexpectedly contains 'sym-broken': %q", rawX2Y1Entries[0].Detail)
+	}
+	if !strings.Contains(symX2Y1Entries[0].Detail, "sym-broken") {
+		t.Fatalf("sym-broken bounded Detail missing 'sym-broken': %q", symX2Y1Entries[0].Detail)
+	}
+	t.Logf("Distinct 3-color x+2y+1=z (max_n=25 BOUNDED) elapsed: raw=%dms | sym-broken=%dms", rawX2Y1.ElapsedMs, symX2Y1.ElapsedMs)
+
+	// 3. Distinct 3-color Rado x + 2y = 2z (exact = 24 <= max_n=25), checking saved coloring JSON provenance.
+	x2y2zSpec := FamilySpec{
+		Name: "rado_x_2y_2z", Colors: 3, A: 1, B: 2, D: 2, Distinct: true, Shifts: []int{0}, MaxN: 25,
+	}
+	x2y2zRawSpec := x2y2zSpec
+	x2y2zSymSpec := x2y2zSpec
+	x2y2zSymSpec.SymBreak = true
+
+	rawX2Y2Z, rawX2Y2ZEntries := runRado("adaptive", x2y2zRawSpec)
+	symX2Y2Z, symX2Y2ZEntries := runRado("adaptive", x2y2zSymSpec)
+	if rawX2Y2Z.Results["rado_x_2y_2z"][0] != 24 || symX2Y2Z.Results["rado_x_2y_2z"][0] != 24 {
+		t.Fatalf("x+2y=2z mismatch: raw=%d sym=%d want=24", rawX2Y2Z.Results["rado_x_2y_2z"][0], symX2Y2Z.Results["rado_x_2y_2z"][0])
+	}
+	if !symX2Y2ZEntries[0].VerifiedByTCB || symX2Y2ZEntries[0].EpistemicStatus != "PROVED" || !strings.Contains(symX2Y2ZEntries[0].Detail, "sym-broken") {
+		t.Fatalf("unexpected sym-broken x+2y=2z entry: %+v", symX2Y2ZEntries[0])
+	}
+	assertColoringSymBreak(t, rawX2Y2Z, rawX2Y2ZEntries[0], false)
+	assertColoringSymBreak(t, symX2Y2Z, symX2Y2ZEntries[0], true)
+	t.Logf("Distinct 3-color x+2y=2z (exact=24) elapsed: raw=%dms | sym-broken=%dms", rawX2Y2Z.ElapsedMs, symX2Y2Z.ElapsedMs)
+
+	// 4. 3-color Rado x + 3y = 6z (ordinary=81, distinct=162; fast < 1s).
+	for _, tc := range []struct {
+		name     string
+		distinct bool
+		want     int
+	}{
+		{name: "rado_x_3y_6z_ord", distinct: false, want: 81},
+		{name: "rado_x_3y_6z_dist", distinct: true, want: 162},
+	} {
+		base := FamilySpec{
+			Name: tc.name, Colors: 3, A: 1, B: 3, D: 6, Distinct: tc.distinct, Shifts: []int{0}, MaxN: 180,
+		}
+		rawS, symS := base, base
+		symS.SymBreak = true
+		rSum, _ := runRado("adaptive", rawS)
+		sSum, sEntries := runRado("adaptive", symS)
+		if rSum.Results[tc.name][0] != tc.want || sSum.Results[tc.name][0] != tc.want {
+			t.Fatalf("%s mismatch: raw=%d sym=%d want=%d", tc.name, rSum.Results[tc.name][0], sSum.Results[tc.name][0], tc.want)
+		}
+		if !sEntries[0].VerifiedByTCB || sEntries[0].EpistemicStatus != "PROVED" || !strings.Contains(sEntries[0].Detail, "sym-broken") {
+			t.Fatalf("unexpected %s sym-broken entry: %+v", tc.name, sEntries[0])
+		}
+		assertColoringSymBreak(t, sSum, sEntries[0], true)
+		t.Logf("3-color %s (distinct=%v, exact=%d) elapsed: raw=%dms | sym-broken=%dms",
+			tc.name, tc.distinct, tc.want, rSum.ElapsedMs, sSum.ElapsedMs)
 	}
 }

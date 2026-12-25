@@ -168,13 +168,19 @@ func RunCampaign(ctx context.Context, spec CampaignSpec, outDir string, logOut i
 				if err := os.WriteFile(filepath.Join(outDir, unsatDRATRel), unsatOut.dratBytes, 0o644); err != nil {
 					return nil, err
 				}
-				colJSON, _ := json.MarshalIndent(map[string]any{
+				symBroken := fam.SymBreak && fam.Colors >= 2
+				colPayload := map[string]any{
 					"family":   fam.Name,
 					"shift":    shift,
 					"n":        exactN - 1,
 					"colors":   fam.Colors,
 					"coloring": satOut.coloring,
-				}, "", "  ")
+				}
+				if symBroken {
+					colPayload["sym_break"] = true
+					colPayload["proof_mode"] = "sym_broken_rgs"
+				}
+				colJSON, _ := json.MarshalIndent(colPayload, "", "  ")
 				if err := os.WriteFile(filepath.Join(outDir, colRel), append(colJSON, '\n'), 0o644); err != nil {
 					return nil, err
 				}
@@ -183,6 +189,10 @@ func RunCampaign(ctx context.Context, spec CampaignSpec, outDir string, logOut i
 				hDRAT, _ := HashFile(filepath.Join(outDir, unsatDRATRel))
 				hCol, _ := HashFile(filepath.Join(outDir, colRel))
 
+				detail := fmt.Sprintf("SAT at N=%d (verified, solver=%s) & UNSAT at N=%d (TCB DRAT verified, solver=%s)", exactN-1, satOut.solverName, exactN, unsatOut.solverName)
+				if symBroken {
+					detail += ", sym-broken"
+				}
 				_, err = ledger.Append(LedgerEntry{
 					Kind:             "exact_value",
 					Family:           fam.Name,
@@ -195,7 +205,7 @@ func RunCampaign(ctx context.Context, spec CampaignSpec, outDir string, logOut i
 					VerifiedByTCB:    satOut.verifiedTCB && unsatOut.verifiedTCB,
 					CrossCheckOK:     unsatOut.crossCheckOK,
 					ElapsedMs:        satOut.elapsedMs + unsatOut.elapsedMs,
-					Detail:           fmt.Sprintf("SAT at N=%d (verified, solver=%s) & UNSAT at N=%d (TCB DRAT verified, solver=%s)", exactN-1, satOut.solverName, exactN, unsatOut.solverName),
+					Detail:           detail,
 					Artifacts: map[string]string{
 						unsatCNFRel:  hCNF,
 						unsatDRATRel: hDRAT,
@@ -217,6 +227,10 @@ func RunCampaign(ctx context.Context, spec CampaignSpec, outDir string, logOut i
 					Detail:            fmt.Sprintf("budget/timeout cap reached; verified lower bound >= %d", bestLB+1),
 					SuggestedMCPCalls: []string{"noether_truth_sink", "noether_discover_rado"},
 				})
+				detail := fmt.Sprintf("budget/timeout cap reached; verified lower bound >= %d", bestLB+1)
+				if fam.SymBreak && fam.Colors >= 2 {
+					detail += ", sym-broken"
+				}
 				_, err = ledger.Append(LedgerEntry{
 					Kind:             "bounded",
 					Family:           fam.Name,
@@ -226,7 +240,7 @@ func RunCampaign(ctx context.Context, spec CampaignSpec, outDir string, logOut i
 					LiteratureStatus: nonEmpty(fam.LiteratureStatus, "candidate-novel-unconfirmed"),
 					Solver:           backendName,
 					VerifiedByTCB:    bestLB > 0,
-					Detail:           fmt.Sprintf("budget/timeout cap reached; verified lower bound >= %d", bestLB+1),
+					Detail:           detail,
 				})
 				if err != nil {
 					return nil, err
@@ -530,6 +544,12 @@ func solveRadoInstance(ctx context.Context, fam FamilySpec, shift, n int, adapti
 	cnf, err := sat.GeneralizedRadoCNF(n, fam.Colors, fam.A, fam.B, d, actualShift, fam.Distinct, false)
 	if err != nil {
 		return nil, err
+	}
+	if fam.SymBreak && fam.Colors >= 2 {
+		// Baking RGS clauses into cnf.Clauses means AuditLedger verifies
+		// UNSAT(Rado(n) ∧ RGS(n)) directly (relying on RGS equisatisfiability
+		// rather than RAT steps in ProofModeSymBrokenRAT).
+		cnf.Clauses = append(cnf.Clauses, sat.ColorSymmetryClauses(n, fam.Colors)...)
 	}
 	res, err := SolveCNFWithEscalation(ctx, cnf, adaptive, tier0Budget, backendName, binPath, portfolioBackends, timeout, crossCheck)
 	if err != nil {
