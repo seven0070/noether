@@ -823,8 +823,61 @@ func TestVADESymRace(t *testing.T) {
 		t.Fatalf("W(3,4) got %d, want 18", guardSum.CombinatorialOutcomes[1].ExactValue)
 	}
 	guardRep, err := AuditLedger(guardSum.LedgerPath, AuditOptions{BaseDir: guardDir, CheckDRAT: true})
-	if err != nil || !guardRep.Valid {
+	if err != nil || guardRep == nil || !guardRep.Valid {
 		t.Fatalf("negative guard AuditLedger failed: rep=%+v err=%v", guardRep, err)
 	}
 }
 
+func TestRaceGovernorAndFallback(t *testing.T) {
+	gov := NewRaceGovernor(2)
+	if gov.Cap() != 2 || gov.InUse() != 0 {
+		t.Fatalf("unexpected initial governor state: cap=%d inUse=%d", gov.Cap(), gov.InUse())
+	}
+	if !gov.TryAcquire() || !gov.TryAcquire() {
+		t.Fatalf("expected first 2 TryAcquire calls to succeed")
+	}
+	if gov.InUse() != 2 {
+		t.Fatalf("expected InUse=2, got %d", gov.InUse())
+	}
+	if gov.TryAcquire() {
+		t.Fatalf("expected 3rd TryAcquire to fail when saturated")
+	}
+	gov.Release()
+	if gov.InUse() != 1 {
+		t.Fatalf("expected InUse=1 after Release, got %d", gov.InUse())
+	}
+	gov.Release()
+	gov.Release() // extra Release must be a safe no-op
+	if gov.InUse() != 0 {
+		t.Fatalf("expected InUse=0 after extra Release, got %d", gov.InUse())
+	}
+
+	// Verify saturated defaultRaceGov falls back cleanly to single primary branch (no deadlock/race).
+	prev := SetRaceGovernorSlots(1)
+	t.Cleanup(func() { SetRaceGovernorSlots(prev) })
+	if !defaultRaceGov.TryAcquire() {
+		t.Fatalf("expected to saturate single-slot defaultRaceGov")
+	}
+	defer defaultRaceGov.Release()
+
+	dir := t.TempDir()
+	var logBuf bytes.Buffer
+	sum, err := RunCampaign(context.Background(), CampaignSpec{
+		Name:       "governor_saturated_fallback",
+		Backend:    "builtin",
+		TimeoutSec: 15,
+		Families: []FamilySpec{
+			{Name: "schur3_sat_gov", Colors: 3, A: 1, B: 1, D: 1, Distinct: false, Shifts: []int{0}, MaxN: 16, SymRace: true, SymBreak: true},
+		},
+	}, dir, &logBuf)
+	if err != nil {
+		t.Fatalf("saturated SymRace fallback failed: %v\n%s", err, logBuf.String())
+	}
+	if sum.Results["schur3_sat_gov"][0] != 14 {
+		t.Fatalf("expected S(3)=14 on saturated fallback, got %d", sum.Results["schur3_sat_gov"][0])
+	}
+	rep, err := AuditLedger(sum.LedgerPath, AuditOptions{BaseDir: dir, CheckDRAT: true})
+	if err != nil || !rep.Valid {
+		t.Fatalf("saturated fallback AuditLedger failed: rep=%+v err=%v", rep, err)
+	}
+}

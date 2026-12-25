@@ -3,9 +3,11 @@ package vade
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -123,7 +125,11 @@ func SolveCNFWithEscalation(
 			out.CNFBytes = cnfBytes
 			dratStr := drat.FormatDRAT(res.DRATTrace)
 			out.DRATBytes = []byte(dratStr)
-			vres, err := drat.Verify(cnf.NumVars, clauses32, res.DRATTrace, drat.Options{})
+			dopts := drat.Options{}
+			if dl, ok := ctx.Deadline(); ok {
+				dopts.Deadline = dl
+			}
+			vres, err := drat.Verify(cnf.NumVars, clauses32, res.DRATTrace, dopts)
 			if err != nil || !vres.Valid {
 				return nil, fmt.Errorf("TCB rejected builtin DRAT proof: %v", err)
 			}
@@ -193,7 +199,10 @@ func SolveCNFWithEscalation(
 			WorkDir:    tmpDir,
 		})
 		if err != nil {
-			if strings.Contains(err.Error(), "context deadline exceeded") || strings.Contains(err.Error(), "killed") {
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
+				strings.Contains(err.Error(), "timed out after") ||
+				strings.Contains(err.Error(), "context deadline exceeded") ||
+				strings.Contains(err.Error(), "killed") {
 				return &RawSATOutcome{Status: "UNKNOWN", Tier: 1, CNFBytes: cnfBytes, SolverName: backendName, ElapsedMs: time.Since(t0).Milliseconds()}, nil
 			}
 			return nil, err
@@ -227,9 +236,84 @@ func SolveCNFWithEscalation(
 	return runBuiltin(timeout, 0, "noether-cdcl-v3")
 }
 
+// RaceGovernor caps concurrent dual-branch solver races so SymRace never
+// starves CPU cores or causes thrashing under broader workloads.
+type RaceGovernor struct {
+	sem chan struct{}
+}
+
+// NewRaceGovernor creates a non-blocking slot governor with maxSlots (>= 1).
+func NewRaceGovernor(maxSlots int) *RaceGovernor {
+	if maxSlots < 1 {
+		maxSlots = 1
+	}
+	return &RaceGovernor{sem: make(chan struct{}, maxSlots)}
+}
+
+// TryAcquire claims a concurrent race slot without blocking.
+func (g *RaceGovernor) TryAcquire() bool {
+	if g == nil {
+		return false
+	}
+	select {
+	case g.sem <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+// Release frees a previously acquired slot; extra calls are safe no-ops.
+func (g *RaceGovernor) Release() {
+	if g == nil {
+		return
+	}
+	select {
+	case <-g.sem:
+	default:
+	}
+}
+
+// Cap returns the configured maximum number of concurrent race slots.
+func (g *RaceGovernor) Cap() int {
+	if g == nil {
+		return 0
+	}
+	return cap(g.sem)
+}
+
+// InUse returns the current number of active race slots.
+func (g *RaceGovernor) InUse() int {
+	if g == nil {
+		return 0
+	}
+	return len(g.sem)
+}
+
+var (
+	defaultRaceGovMu sync.RWMutex
+	defaultRaceGov   = NewRaceGovernor(max(2, runtime.GOMAXPROCS(0)))
+)
+
+func getDefaultRaceGov() *RaceGovernor {
+	defaultRaceGovMu.RLock()
+	defer defaultRaceGovMu.RUnlock()
+	return defaultRaceGov
+}
+
+// SetRaceGovernorSlots replaces the default race governor capacity and returns
+// the previous capacity (primarily for deterministic testing and tuning).
+func SetRaceGovernorSlots(n int) int {
+	defaultRaceGovMu.Lock()
+	defer defaultRaceGovMu.Unlock()
+	prev := defaultRaceGov.Cap()
+	defaultRaceGov = NewRaceGovernor(n)
+	return prev
+}
+
 // SolveRawVsSymBreak solves a SAT instance either with rawCNF, symCNF, or by
-// racing both concurrently when symRace && hasSym, canceling the slower branch
-// on the first TCB-verified SAT/UNSAT result.
+// racing both concurrently when symRace && hasSym and the CPU-budget governor
+// has a free slot, canceling the slower branch on the first TCB-verified SAT/UNSAT result.
 func SolveRawVsSymBreak(
 	ctx context.Context,
 	rawCNF, symCNF sat.CNF,
@@ -259,6 +343,21 @@ func SolveRawVsSymBreak(
 		}
 		return out, symBreak, err
 	}
+
+	gov := getDefaultRaceGov()
+	if !gov.TryAcquire() {
+		// CPU-budget governor is saturated: run primary branch only without thrashing.
+		cnf := rawCNF
+		if symBreak {
+			cnf = symCNF
+		}
+		out, err := SolveCNFWithEscalation(ctx, cnf, adaptive, tier0Budget, backendName, binPath, portfolioBackends, timeout, crossCheck)
+		if out != nil {
+			out.SymBroken = symBreak
+		}
+		return out, symBreak, err
+	}
+	defer gov.Release()
 
 	raceCtx, cancel := context.WithCancel(ctx)
 	defer cancel()

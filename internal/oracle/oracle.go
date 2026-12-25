@@ -166,6 +166,7 @@ func RunExternalSAT(ctx context.Context, binPath, backendName, dimacsPath string
 	}
 
 	cmd := exec.CommandContext(runCtx, binPath, args...)
+	configureProcessGroup(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -221,6 +222,11 @@ func RunExternalSAT(ctx context.Context, binPath, backendName, dimacsPath string
 		}
 		dopts := opts.DRATOptions
 		dopts.AllowDanglingDelete = opts.AllowDanglingDelete
+		if dopts.Deadline.IsZero() {
+			if dl, ok := runCtx.Deadline(); ok {
+				dopts.Deadline = dl
+			}
+		}
 		dnv, dorig, dperr := drat.ParseDIMACS(bytes.NewReader(cnfBytes), dopts)
 		if dperr != nil {
 			if cleanup {
@@ -319,6 +325,7 @@ func RunExternalSAT(ctx context.Context, binPath, backendName, dimacsPath string
 func CrossCheckDRAT(ctx context.Context, dimacsPath, dratPath string) (checker string, ok bool, msg string) {
 	if p, err := exec.LookPath("cake_lpr"); err == nil && p != "" {
 		cmd := exec.CommandContext(ctx, p, dimacsPath, dratPath)
+		configureProcessGroup(cmd)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			return "cake_lpr", false, strings.TrimSpace(string(out)) + ": " + err.Error()
@@ -327,6 +334,7 @@ func CrossCheckDRAT(ctx context.Context, dimacsPath, dratPath string) (checker s
 	}
 	if p, err := exec.LookPath("drat-trim"); err == nil && p != "" {
 		cmd := exec.CommandContext(ctx, p, dimacsPath, dratPath)
+		configureProcessGroup(cmd)
 		out, err := cmd.CombinedOutput()
 		text := string(out)
 		if err != nil || !strings.Contains(text, "s VERIFIED") {
