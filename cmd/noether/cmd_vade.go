@@ -58,8 +58,8 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  run        --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  evolve     --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  lift       --name=<id> --a=1 --b=1 --colors=3 [--distinct=true|false] --slope=M --intercept=B --min-shift=C0 --out=<dir> [--backend=auto] [--use-lrat] [--lean-check] [--json]")
-	fmt.Fprintln(os.Stderr, "  lean-prove (--conjectures=<file.json> | --name=<id> --statement=<prop>) [--domain=<d>] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--max-attempts=4] [--timeout=45] [--counterexample-first=true] [--decompose=true] [--max-sublemmas=3] [--max-context-lemmas=16] [--workers=1] [--lean-bin=<path>] [--json]")
-	fmt.Fprintln(os.Stderr, "  lean-bench [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--workers=2] [--max-attempts=4] [--decompose=true] [--max-sublemmas=3] [--max-context-lemmas=16] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--lean-bin=<path>] [--json]")
+	fmt.Fprintln(os.Stderr, "  lean-prove (--conjectures=<file.json> | --name=<id> --statement=<prop>) [--domain=<d>] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--max-attempts=4] [--timeout=45] [--counterexample-first=true] [--decompose=true] [--max-sublemmas=3] [--max-context-lemmas=16] [--prelude=false] [--tree-search=false] [--workers=1] [--lean-bin=<path>] [--json]")
+	fmt.Fprintln(os.Stderr, "  lean-bench [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--workers=2] [--max-attempts=4] [--decompose=true] [--max-sublemmas=3] [--max-context-lemmas=16] [--prelude=false] [--tree-search=false] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--lean-bin=<path>] [--json]")
 	fmt.Fprintln(os.Stderr, "  audit      --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  status     --ledger=<path/ledger.jsonl> [--json]")
 	fmt.Fprintln(os.Stderr, "  sink       --workspace=<dir> [--max-cx=32] [--json]")
@@ -491,6 +491,7 @@ type leanProveSummary struct {
 	Total       int                     `json:"total"`
 	LibrarySize int                     `json:"library_size"`
 	LibraryPath string                  `json:"library_path,omitempty"`
+	Escalation  *vade.EscalationStats   `json:"escalation,omitempty"`
 	Outcomes    []vade.LeanProofOutcome `json:"outcomes"`
 }
 
@@ -531,10 +532,12 @@ func cmdVADELeanProve(args []string) int {
 	apiBase := fs.String("api-base", defaultBase, "OpenAI-compatible base URL (for --proposer=http)")
 	apiKeyEnv := fs.String("api-key-env", "ARENA_API_KEY", "environment variable holding API key (for --proposer=http)")
 	model := fs.String("model", "claude-sonnet-5-6", "model identifier (for --proposer=http)")
+	escalateModel := fs.String("escalate-model", "", "optional stronger model to escalate to after primary attempts fail (e.g. claude-opus-5-6)")
 	maxAttempts := fs.Int("max-attempts", 4, "default max repair attempts per conjecture")
 	timeoutSec := fs.Int("timeout", 45, "HTTP request timeout in seconds (for --proposer=http)")
 	counterexampleFirst := fs.Bool("counterexample-first", true, "hunt small Nat counterexamples and verify refutations in Lean 4 before invoking proposer")
 	decompose := fs.Bool("decompose", true, "automatically split hard conjectures into smaller helper lemmas when direct proving fails")
+	treeSearch := fs.Bool("tree-search", false, "enable branching proof-tree search with backtracking across distinct strategy angles")
 	maxSubLemmas := fs.Int("max-sublemmas", 3, "maximum helper sub-lemmas to attempt when decomposing (1..5)")
 	maxContextLemmas := fs.Int("max-context-lemmas", 16, "max relevant prior lemmas included in each Lean preamble (0=all)")
 	strategyMemoryPath := fs.String("strategy-memory", "", "optional JSONL strategy memory path (loaded if present, saved after run)")
@@ -608,13 +611,31 @@ func cmdVADELeanProve(args []string) int {
 		}
 	}
 
+	var stratMem *vade.StrategyMemory
+	if *strategyMemoryPath != "" {
+		stratMem = vade.NewStrategyMemory()
+		if _, statErr := os.Stat(*strategyMemoryPath); statErr == nil {
+			if err := stratMem.LoadJSONL(*strategyMemoryPath); err != nil {
+				fmt.Fprintf(os.Stderr, "error loading strategy memory %q: %v\n", *strategyMemoryPath, err)
+				return 2
+			}
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			fmt.Fprintf(os.Stderr, "error stating strategy memory %q: %v\n", *strategyMemoryPath, statErr)
+			return 2
+		}
+	}
+
 	var proposer vade.LeanProposer
 	var decomposer vade.LeanDecomposer
+	var escProposer *vade.EscalatingProposer
 	switch strings.ToLower(strings.TrimSpace(*proposerKind)) {
 	case "offline":
 		proposer = vade.OfflineTacticProposer{}
 		if *decompose {
 			decomposer = vade.OfflinePatternDecomposer{}
+		}
+		if stratMem != nil {
+			proposer = vade.NewMemoryGuidedProposer(proposer, stratMem)
 		}
 	case "http":
 		apiKey := os.Getenv(*apiKeyEnv)
@@ -622,11 +643,25 @@ func cmdVADELeanProve(args []string) int {
 			fmt.Fprintf(os.Stderr, "error: environment variable %s is unset or empty for --proposer=http\n", *apiKeyEnv)
 			return 2
 		}
-		proposer = &vade.HTTPChatLeanProposer{
+		primary := &vade.HTTPChatLeanProposer{
 			BaseURL: *apiBase,
 			Model:   *model,
 			APIKey:  apiKey,
 			Timeout: time.Duration(*timeoutSec) * time.Second,
+		}
+		if strings.TrimSpace(*escalateModel) != "" {
+			escalated := &vade.HTTPChatLeanProposer{
+				BaseURL: *apiBase,
+				Model:   strings.TrimSpace(*escalateModel),
+				APIKey:  apiKey,
+				Timeout: time.Duration(*timeoutSec) * time.Second,
+			}
+			escProposer = vade.NewEscalatingProposer(stratMem, primary, escalated, 2)
+			proposer = escProposer
+		} else if stratMem != nil {
+			proposer = vade.NewMemoryGuidedProposer(primary, stratMem)
+		} else {
+			proposer = primary
 		}
 		if *decompose {
 			decomposer = &vade.HTTPChatLeanDecomposer{
@@ -640,21 +675,6 @@ func cmdVADELeanProve(args []string) int {
 	default:
 		fmt.Fprintf(os.Stderr, "error: unknown --proposer %q (expected offline|http)\n", *proposerKind)
 		return 2
-	}
-
-	var stratMem *vade.StrategyMemory
-	if *strategyMemoryPath != "" {
-		stratMem = vade.NewStrategyMemory()
-		if _, statErr := os.Stat(*strategyMemoryPath); statErr == nil {
-			if err := stratMem.LoadJSONL(*strategyMemoryPath); err != nil {
-				fmt.Fprintf(os.Stderr, "error loading strategy memory %q: %v\n", *strategyMemoryPath, err)
-				return 2
-			}
-		} else if !errors.Is(statErr, os.ErrNotExist) {
-			fmt.Fprintf(os.Stderr, "error stating strategy memory %q: %v\n", *strategyMemoryPath, statErr)
-			return 2
-		}
-		proposer = vade.NewMemoryGuidedProposer(proposer, stratMem)
 	}
 
 	leanBin, err := resolveLeanBin(*leanBinFlag)
@@ -692,6 +712,8 @@ func cmdVADELeanProve(args []string) int {
 		OutDir:           *outDir,
 		Decompose:        *decompose,
 		DecomposeOpts:    vade.DecomposeOptions{DirectAttempts: 2, MaxSubLemmas: *maxSubLemmas, SubAttempts: *maxAttempts},
+		TreeSearch:       *treeSearch,
+		TreeOpts:         vade.TreeSearchOptions{Branches: 3, AttemptsPerBranch: 2},
 		MaxContextLemmas: *maxContextLemmas,
 	})
 	if err != nil {
@@ -724,6 +746,10 @@ func cmdVADELeanProve(args []string) int {
 	}
 
 	sum.LibrarySize = len(lib.Names())
+	if escProposer != nil {
+		st := escProposer.Stats()
+		sum.Escalation = &st
+	}
 	if *libraryPath != "" && sum.LibrarySize > 0 {
 		if err := lib.SaveJSONL(*libraryPath); err != nil {
 			fmt.Fprintf(os.Stderr, "error saving library %q: %v\n", *libraryPath, err)
@@ -762,10 +788,12 @@ func cmdVADELeanBench(args []string) int {
 	apiBase := fs.String("api-base", defaultBase, "OpenAI-compatible base URL (for --proposer=http)")
 	apiKeyEnv := fs.String("api-key-env", "ARENA_API_KEY", "environment variable holding API key (for --proposer=http)")
 	model := fs.String("model", "claude-sonnet-5-6", "model identifier (for --proposer=http)")
+	escalateModel := fs.String("escalate-model", "", "optional stronger model to escalate to after primary attempts fail (for --proposer=http)")
 	workers := fs.Int("workers", 2, "parallel worker count (1..8)")
 	maxAttempts := fs.Int("max-attempts", 4, "max repair attempts per conjecture")
 	timeoutSec := fs.Int("timeout", 45, "HTTP request timeout in seconds")
 	decompose := fs.Bool("decompose", true, "enable automatic sub-lemma decomposition")
+	treeSearch := fs.Bool("tree-search", false, "enable branching proof-tree search with backtracking")
 	maxSubLemmas := fs.Int("max-sublemmas", 3, "maximum helper sub-lemmas when decomposing (1..5)")
 	maxContextLemmas := fs.Int("max-context-lemmas", 16, "max relevant prior lemmas per preamble (0=all)")
 	libraryPath := fs.String("library", "", "optional JSONL lemma library path")
@@ -783,6 +811,20 @@ func cmdVADELeanBench(args []string) int {
 		return 2
 	}
 
+	var stratMem *vade.StrategyMemory
+	if *strategyMemoryPath != "" {
+		stratMem = vade.NewStrategyMemory()
+		if _, statErr := os.Stat(*strategyMemoryPath); statErr == nil {
+			if err := stratMem.LoadJSONL(*strategyMemoryPath); err != nil {
+				fmt.Fprintf(os.Stderr, "error loading strategy memory %q: %v\n", *strategyMemoryPath, err)
+				return 2
+			}
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			fmt.Fprintf(os.Stderr, "error stating strategy memory %q: %v\n", *strategyMemoryPath, statErr)
+			return 2
+		}
+	}
+
 	var proposer vade.LeanProposer
 	var decomposer vade.LeanDecomposer
 	switch strings.ToLower(strings.TrimSpace(*proposerKind)) {
@@ -791,17 +833,33 @@ func cmdVADELeanBench(args []string) int {
 		if *decompose {
 			decomposer = vade.OfflinePatternDecomposer{}
 		}
+		if stratMem != nil {
+			proposer = vade.NewMemoryGuidedProposer(proposer, stratMem)
+		}
 	case "http":
 		apiKey := os.Getenv(*apiKeyEnv)
 		if apiKey == "" {
 			fmt.Fprintf(os.Stderr, "error: environment variable %s is unset or empty for --proposer=http\n", *apiKeyEnv)
 			return 2
 		}
-		proposer = &vade.HTTPChatLeanProposer{
+		primary := &vade.HTTPChatLeanProposer{
 			BaseURL: *apiBase,
 			Model:   *model,
 			APIKey:  apiKey,
 			Timeout: time.Duration(*timeoutSec) * time.Second,
+		}
+		if strings.TrimSpace(*escalateModel) != "" {
+			escalated := &vade.HTTPChatLeanProposer{
+				BaseURL: *apiBase,
+				Model:   strings.TrimSpace(*escalateModel),
+				APIKey:  apiKey,
+				Timeout: time.Duration(*timeoutSec) * time.Second,
+			}
+			proposer = vade.NewEscalatingProposer(stratMem, primary, escalated, 2)
+		} else if stratMem != nil {
+			proposer = vade.NewMemoryGuidedProposer(primary, stratMem)
+		} else {
+			proposer = primary
 		}
 		if *decompose {
 			decomposer = &vade.HTTPChatLeanDecomposer{
@@ -815,21 +873,6 @@ func cmdVADELeanBench(args []string) int {
 	default:
 		fmt.Fprintf(os.Stderr, "error: unknown --proposer %q (expected offline|http)\n", *proposerKind)
 		return 2
-	}
-
-	var stratMem *vade.StrategyMemory
-	if *strategyMemoryPath != "" {
-		stratMem = vade.NewStrategyMemory()
-		if _, statErr := os.Stat(*strategyMemoryPath); statErr == nil {
-			if err := stratMem.LoadJSONL(*strategyMemoryPath); err != nil {
-				fmt.Fprintf(os.Stderr, "error loading strategy memory %q: %v\n", *strategyMemoryPath, err)
-				return 2
-			}
-		} else if !errors.Is(statErr, os.ErrNotExist) {
-			fmt.Fprintf(os.Stderr, "error stating strategy memory %q: %v\n", *strategyMemoryPath, statErr)
-			return 2
-		}
-		proposer = vade.NewMemoryGuidedProposer(proposer, stratMem)
 	}
 
 	leanBin, err := resolveLeanBin(*leanBinFlag)
@@ -865,6 +908,8 @@ func cmdVADELeanBench(args []string) int {
 		OutDir:           *outDir,
 		Decompose:        *decompose,
 		DecomposeOpts:    vade.DecomposeOptions{DirectAttempts: 2, MaxSubLemmas: *maxSubLemmas, SubAttempts: *maxAttempts},
+		TreeSearch:       *treeSearch,
+		TreeOpts:         vade.TreeSearchOptions{Branches: 3, AttemptsPerBranch: 2},
 		MaxContextLemmas: *maxContextLemmas,
 	})
 	if err != nil {
