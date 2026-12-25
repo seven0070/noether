@@ -205,8 +205,9 @@ func (lib *LemmaLibrary) LoadJSONL(path string) error {
 }
 
 var (
-	reLeanIdent   = regexp.MustCompile(`\A[A-Za-z_][A-Za-z0-9_]*\z`)
-	reLeanPrefix  = regexp.MustCompile(`\bLean\s*\.`)
+	reLeanIdent     = regexp.MustCompile(`\A[A-Za-z_][A-Za-z0-9_]*\z`)
+	reLeanQualIdent = regexp.MustCompile(`\A[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*\z`)
+	reLeanPrefix    = regexp.MustCompile(`\bLean\s*\.`)
 	reHashIdent   = regexp.MustCompile(`#\s*[A-Za-z_]`)
 	reWordToken   = regexp.MustCompile(`[A-Za-z0-9_]+`)
 	allowedAxioms = map[string]bool{
@@ -275,6 +276,15 @@ var (
 func ValidateLeanIdent(name string) error {
 	if !reLeanIdent.MatchString(name) {
 		return fmt.Errorf("identifier %q must match ^[A-Za-z_][A-Za-z0-9_]*$", name)
+	}
+	return nil
+}
+
+// ValidateLeanQualifiedIdent strictly validates a dot-separated Lean symbol name
+// such as `Noether.Rado.thm_exact` while rejecting whitespace, newlines, and injection.
+func ValidateLeanQualifiedIdent(name string) error {
+	if !reLeanQualIdent.MatchString(name) {
+		return fmt.Errorf("qualified identifier %q must match ^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*$", name)
 	}
 	return nil
 }
@@ -500,7 +510,7 @@ func VerifyCandidateProofBody(body string) error {
 // It accepts only a single non-empty line declaring zero axioms or exclusively
 // standard Lean axioms {propext, Classical.choice, Quot.sound}.
 func VerifyLeanAxiomOutput(out, axiomSymbol string) (string, error) {
-	if err := ValidateLeanIdent(axiomSymbol); err != nil {
+	if err := ValidateLeanQualifiedIdent(axiomSymbol); err != nil {
 		return "", fmt.Errorf("invalid axiom symbol %q: %w", axiomSymbol, err)
 	}
 	norm := strings.ReplaceAll(out, "\r\n", "\n")

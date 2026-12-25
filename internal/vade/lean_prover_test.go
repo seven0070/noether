@@ -147,6 +147,18 @@ func TestLeanProverAntiCheatingGuards(t *testing.T) {
 	if _, err := VerifyLeanAxiomOutput("'t1' depends on axioms: [propext, Classical.choice, Quot.sound]", "t1"); err != nil {
 		t.Errorf("VerifyLeanAxiomOutput standard-axioms failed: %v", err)
 	}
+	if _, err := VerifyLeanAxiomOutput("'Noether.Rado.thm_exact' depends on axioms: [propext, Quot.sound]", "Noether.Rado.thm_exact"); err != nil {
+		t.Errorf("VerifyLeanAxiomOutput qualified symbol failed: %v", err)
+	}
+	if _, err := VerifyLeanAxiomOutput("'Noether.Rado.thm_exact' does not depend on any axioms", "Noether.Rado.thm_exact"); err != nil {
+		t.Errorf("VerifyLeanAxiomOutput qualified zero-axioms failed: %v", err)
+	}
+	badQualSyms := []string{"", "Noether..thm", ".thm", "thm.", "Noether.thm\n#eval 1", "Noether.thm foo"}
+	for _, sym := range badQualSyms {
+		if _, err := VerifyLeanAxiomOutput("'x' does not depend on any axioms", sym); err == nil {
+			t.Errorf("VerifyLeanAxiomOutput accepted malformed symbol %q", sym)
+		}
+	}
 	badAxioms := []string{
 		"",
 		"   ",

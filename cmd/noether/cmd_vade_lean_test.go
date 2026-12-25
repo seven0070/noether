@@ -1,0 +1,91 @@
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+
+	"noether/internal/vade"
+)
+
+func findLeanForCLITest(t *testing.T) string {
+	t.Helper()
+	if p, err := exec.LookPath("lean"); err == nil {
+		return p
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		cand := filepath.Join(home, ".elan", "bin", "lean")
+		if info, serr := os.Stat(cand); serr == nil && !info.IsDir() {
+			return cand
+		}
+	}
+	t.Skip("lean binary not available on PATH or $HOME/.elan/bin/lean")
+	return ""
+}
+
+func TestVADELeanProveSingleAndBatchOffline(t *testing.T) {
+	leanBin := findLeanForCLITest(t)
+	dir := t.TempDir()
+	libPath := filepath.Join(dir, "lemmas.jsonl")
+	outDir := filepath.Join(dir, "proofs")
+
+	// 1. Single-conjecture offline CLI mode.
+	code := cmdVADE([]string{
+		"lean-prove",
+		"--name", "add_comm_nat",
+		"--statement", "∀ a b : Nat, a + b = b + a",
+		"--domain", "nat",
+		"--library", libPath,
+		"--out", outDir,
+		"--proposer", "offline",
+		"--lean-bin", leanBin,
+		"--json",
+	})
+	if code != 0 {
+		t.Fatalf("single lean-prove exit=%d, want 0", code)
+	}
+
+	// 2. Batch conjectures JSON file reusing existing library & persisting additions.
+	batch := []vade.LeanConjecture{
+		{Name: "double_even_mod2", Statement: "∀ n : Nat, (2 * n) % 2 = 0", Domain: "number_theory"},
+		{Name: "triple_zero", Statement: "∀ n : Nat, 3 * 0 + n = n", Domain: "nat"},
+	}
+	batchBytes, err := json.Marshal(batch)
+	if err != nil {
+		t.Fatalf("marshal batch: %v", err)
+	}
+	batchPath := filepath.Join(dir, "conjectures.json")
+	if err := os.WriteFile(batchPath, batchBytes, 0o644); err != nil {
+		t.Fatalf("write batch: %v", err)
+	}
+
+	code = cmdVADE([]string{
+		"lean-prove",
+		"--conjectures", batchPath,
+		"--library", libPath,
+		"--out", outDir,
+		"--proposer", "offline",
+		"--lean-bin", leanBin,
+		"--json",
+	})
+	if code != 0 {
+		t.Fatalf("batch lean-prove exit=%d, want 0", code)
+	}
+
+	lib := vade.NewLemmaLibrary()
+	if err := lib.LoadJSONL(libPath); err != nil {
+		t.Fatalf("LoadJSONL(%q): %v", libPath, err)
+	}
+	names := lib.Names()
+	if len(names) != 3 {
+		t.Fatalf("expected 3 persisted lemmas, got %d (%v)", len(names), names)
+	}
+	want := []string{"add_comm_nat", "double_even_mod2", "triple_zero"}
+	for i := range want {
+		if names[i] != want[i] {
+			t.Fatalf("lemma[%d]=%q, want %q", i, names[i], want[i])
+		}
+	}
+}
