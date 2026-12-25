@@ -582,6 +582,13 @@ func (OfflineTacticProposer) Propose(ctx context.Context, conj LeanConjecture, p
 	}
 
 	if len(prior) > 0 {
+		targetStmt := strings.TrimSpace(conj.Statement)
+		for _, l := range prior {
+			if strings.TrimSpace(l.Statement) == targetStmt {
+				ladder = append([]string{fmt.Sprintf("exact %s", l.Name)}, ladder...)
+				break
+			}
+		}
 		names := make([]string, len(prior))
 		for i, l := range prior {
 			names[i] = l.Name

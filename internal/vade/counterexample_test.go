@@ -15,6 +15,8 @@ func TestHuntNatCounterexample(t *testing.T) {
 		"1 = 2",
 		"∀ (a b : Nat), a + b < a",
 		"∀ a : Nat, ∀ b : Nat, a * b ≥ a + b",
+		"∀ n : Nat, n < 300 → n * n < 50000",
+		"∀ a b c d e : Nat, a + b + c + d + e ≤ 10",
 	}
 	for _, stmt := range falseCases {
 		res := HuntNatCounterexample(stmt)
@@ -41,7 +43,7 @@ func TestHuntNatCounterexample(t *testing.T) {
 
 	unsupportedCases := []string{
 		"∀ x : Int, x = x",
-		"∀ a b c d e : Nat, a + b + c + d + e = 0",
+		"∀ a b c d e f g : Nat, a + b + c + d + e + f + g = 0",
 		"∀ n : Nat, foo n = n",
 	}
 	for _, stmt := range unsupportedCases {

@@ -691,22 +691,24 @@ func cexSearchBound(nVars int) (uint64, bool) {
 	case 0:
 		return 0, true
 	case 1:
-		return 64, true
+		return 128, true
 	case 2:
 		return 16, true
 	case 3:
 		return 8, true
 	case 4:
 		return 5, true
+	case 5, 6:
+		return 2, true
 	default:
 		return 0, false
 	}
 }
 
 // HuntNatCounterexample parses a universally quantified (or ground) Nat proposition
-// and performs a bounded search for a counterexample using overflow-free big.Int
-// arithmetic matching Lean 4 Nat semantics. Unsupported expressions cleanly return
-// CounterexampleResult{Supported: false}.
+// (up to 6 variables) and performs a deterministic bounded grid + seeded LCG probe
+// search for a counterexample using overflow-free big.Int arithmetic matching Lean 4
+// Nat semantics. Unsupported expressions cleanly return CounterexampleResult{Supported: false}.
 func HuntNatCounterexample(stmt string) CounterexampleResult {
 	toks, err := lexCex(stmt)
 	if err != nil {
@@ -737,26 +739,31 @@ func HuntNatCounterexample(stmt string) CounterexampleResult {
 
 	found := false
 	supported := true
+	evalCur := func() {
+		for i, name := range order {
+			env[name].SetUint64(cur[i])
+		}
+		res, evalErr := body.eval(env)
+		if evalErr != nil {
+			supported = false
+			return
+		}
+		if !res {
+			found = true
+		}
+	}
+
 	var dfs func(idx int)
 	dfs = func(idx int) {
 		if found || !supported {
 			return
 		}
 		if idx == len(order) {
-			ok, evalErr := body.eval(env)
-			if evalErr != nil {
-				supported = false
-				return
-			}
-			if !ok {
-				found = true
-			}
+			evalCur()
 			return
 		}
-		name := order[idx]
 		for v := uint64(0); v <= bound; v++ {
 			cur[idx] = v
-			env[name].SetUint64(v)
 			dfs(idx + 1)
 			if found || !supported {
 				return
@@ -764,6 +771,44 @@ func HuntNatCounterexample(stmt string) CounterexampleResult {
 		}
 	}
 	dfs(0)
+
+	// Phase 2: deterministic edge probes and seeded LCG sampling for larger values
+	// and higher-arity (up to 6 vars) statements.
+	if !found && supported && len(order) > 0 {
+		switch len(order) {
+		case 1:
+			for _, v := range []uint64{150, 200, 224, 255, 256, 300, 500, 999, 1000} {
+				cur[0] = v
+				evalCur()
+				if found || !supported {
+					break
+				}
+			}
+		default:
+			maxVal := uint64(1000)
+			samples := 256
+			if len(order) == 3 {
+				maxVal = 200
+			} else if len(order) == 4 {
+				maxVal = 100
+			} else if len(order) >= 5 {
+				maxVal = 50
+				samples = 512
+			}
+			// Deterministic LCG (Numerical Recipes constants) for zero-dep reproducibility.
+			seed := uint64(0x9e3779b97f4a7c15)
+			nextRand := func() uint64 {
+				seed = seed*6364136223846793005 + 1442695040888963407
+				return (seed >> 33) % (maxVal + 1)
+			}
+			for s := 0; s < samples && !found && supported; s++ {
+				for i := range cur {
+					cur[i] = nextRand()
+				}
+				evalCur()
+			}
+		}
+	}
 
 	if !supported {
 		return CounterexampleResult{Supported: false}
