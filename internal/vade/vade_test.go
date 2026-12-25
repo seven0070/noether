@@ -228,6 +228,27 @@ func TestVerifyLeanPurityRejectsCheating(t *testing.T) {
 	if err := VerifyLeanPurity(badNative); err == nil {
 		t.Fatal("expected native_decide to be rejected")
 	}
+
+	nestedClean := filepath.Join(dir, "nested_clean.lean")
+	_ = os.WriteFile(nestedClean, []byte("/- outer /- sorry -/ still comment -/\ntheorem ok : 1 + 1 = 2 := rfl\n"), 0o644)
+	if err := VerifyLeanPurity(nestedClean); err != nil {
+		t.Fatalf("expected nested comment file to pass, got %v", err)
+	}
+
+	rejectCases := map[string]string{
+		"line_block_bypass.lean": "-- /-\nsorry\n-/",
+		"bad_sorryax.lean":       "theorem cheat : False := sorryAx\n",
+		"bad_admit.lean":         "theorem cheat : False := by admit\n",
+		"bad_axiom.lean":         "axiom bad : False\n",
+		"unclosed_block.lean":    "/- unclosed\ntheorem ok : True := trivial\n",
+	}
+	for name, content := range rejectCases {
+		p := filepath.Join(dir, name)
+		_ = os.WriteFile(p, []byte(content), 0o644)
+		if err := VerifyLeanPurity(p); err == nil {
+			t.Fatalf("expected %s to be rejected by VerifyLeanPurity", name)
+		}
+	}
 }
 
 func TestRunAlgebraTasksAndCertAudit(t *testing.T) {

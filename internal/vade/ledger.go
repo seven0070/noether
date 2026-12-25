@@ -327,33 +327,53 @@ func verifyDRATPairTCB(cnfPath, dratPath, dratTrimBin string) error {
 }
 
 var (
-	reBlockComment = regexp.MustCompile(`(?s)/-.*?-/` )
-	reLineComment  = regexp.MustCompile(`(?m)--.*$`)
 	reSorry        = regexp.MustCompile(`\bsorry\b`)
+	reSorryAx      = regexp.MustCompile(`\bsorryAx\b`)
+	reAdmit        = regexp.MustCompile(`\badmit\b`)
 	reNativeDecide = regexp.MustCompile(`\bnative_decide\b`)
+	reAxiom        = regexp.MustCompile(`\baxiom\b`)
 )
 
-// VerifyLeanPurity rejects any Lean 4 file whose non-comment code uses `sorry` or `native_decide`.
+// VerifyLeanPurity rejects any Lean 4 file whose non-comment code uses forbidden
+// escape tokens (`sorry`, `sorryAx`, `admit`, `native_decide`, `axiom`) or has
+// malformed comments/strings/guillemets.
 func VerifyLeanPurity(leanPath string) error {
 	data, err := os.ReadFile(leanPath)
 	if err != nil {
 		return err
 	}
-	code := reLineComment.ReplaceAllString(reBlockComment.ReplaceAllString(string(data), ""), "")
-	if reSorry.MatchString(code) {
-		return fmt.Errorf("forbidden `sorry` in %s", leanPath)
+	norm := strings.ReplaceAll(string(data), "\r\n", "\n")
+	code, err := StripLeanComments(norm)
+	if err != nil {
+		return fmt.Errorf("lean lexical check failed in %s: %w", leanPath, err)
 	}
-	if reNativeDecide.MatchString(code) {
-		return fmt.Errorf("forbidden `native_decide` in %s", leanPath)
+	for _, chk := range []struct {
+		name string
+		re   *regexp.Regexp
+	}{
+		{"sorry", reSorry},
+		{"sorryAx", reSorryAx},
+		{"admit", reAdmit},
+		{"native_decide", reNativeDecide},
+		{"axiom", reAxiom},
+	} {
+		if chk.re.MatchString(code) {
+			return fmt.Errorf("forbidden `%s` in %s", chk.name, leanPath)
+		}
 	}
 	return nil
 }
 
 // RunLeanCheck type-checks leanPath with leanBin and optionally audits `#print axioms <symbol>`.
-// Fails on any Lean error, warning, sorryAx, Lean.ofReduceBool, or Lean.trustCompiler.
+// Fails on any Lean error, warning, sorryAx, Lean.ofReduceBool, Lean.trustCompiler, or non-standard axiom.
 func RunLeanCheck(leanBin, leanPath, axiomSymbol string) (string, error) {
 	if err := VerifyLeanPurity(leanPath); err != nil {
 		return "", err
+	}
+	if axiomSymbol != "" {
+		if err := ValidateLeanQualifiedIdent(axiomSymbol); err != nil {
+			return "", fmt.Errorf("invalid axiom symbol %q: %w", axiomSymbol, err)
+		}
 	}
 	src, err := os.ReadFile(leanPath)
 	if err != nil {
@@ -375,6 +395,13 @@ func RunLeanCheck(leanBin, leanPath, axiomSymbol string) (string, error) {
 		if strings.Contains(out, bad) {
 			return out, fmt.Errorf("lean audit rejected output (%q):\n%s", bad, out)
 		}
+	}
+	if axiomSymbol != "" {
+		axiomLine, err := VerifyLeanAxiomOutput(out, axiomSymbol)
+		if err != nil {
+			return out, fmt.Errorf("lean axiom audit failed: %w", err)
+		}
+		return axiomLine, nil
 	}
 	return out, nil
 }

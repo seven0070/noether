@@ -3,10 +3,14 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"noether/internal/narrate"
 	"noether/internal/vade"
@@ -26,6 +30,8 @@ func cmdVADE(args []string) int {
 		return cmdVADEEvolve(rest)
 	case "lift":
 		return cmdVADELift(rest)
+	case "lean-prove":
+		return cmdVADELeanProve(rest)
 	case "audit":
 		return cmdVADEAudit(rest)
 	case "status":
@@ -45,15 +51,16 @@ func cmdVADE(args []string) int {
 }
 
 func vadeUsage() {
-	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|audit|status|sink|flashback> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|audit|status|sink|flashback> [flags]")
 	fmt.Fprintln(os.Stderr, "subcommands:")
-	fmt.Fprintln(os.Stderr, "  run       --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
-	fmt.Fprintln(os.Stderr, "  evolve    --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
-	fmt.Fprintln(os.Stderr, "  lift      --name=<id> --a=1 --b=1 --colors=3 [--distinct=true|false] --slope=M --intercept=B --min-shift=C0 --out=<dir> [--backend=auto] [--use-lrat] [--lean-check] [--json]")
-	fmt.Fprintln(os.Stderr, "  audit     --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
-	fmt.Fprintln(os.Stderr, "  status    --ledger=<path/ledger.jsonl> [--json]")
-	fmt.Fprintln(os.Stderr, "  sink      --workspace=<dir> [--max-cx=32] [--json]")
-	fmt.Fprintln(os.Stderr, "  flashback <save|list|restore> --workspace=<dir> [--label=<text>] [--id=<snapshot-id>] [--json]")
+	fmt.Fprintln(os.Stderr, "  run        --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
+	fmt.Fprintln(os.Stderr, "  evolve     --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
+	fmt.Fprintln(os.Stderr, "  lift       --name=<id> --a=1 --b=1 --colors=3 [--distinct=true|false] --slope=M --intercept=B --min-shift=C0 --out=<dir> [--backend=auto] [--use-lrat] [--lean-check] [--json]")
+	fmt.Fprintln(os.Stderr, "  lean-prove (--conjectures=<file.json> | --name=<id> --statement=<prop>) [--domain=<d>] [--library=<lemmas.jsonl>] [--out=<dir>] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--max-attempts=4] [--timeout=45] [--lean-bin=<path>] [--json]")
+	fmt.Fprintln(os.Stderr, "  audit      --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
+	fmt.Fprintln(os.Stderr, "  status     --ledger=<path/ledger.jsonl> [--json]")
+	fmt.Fprintln(os.Stderr, "  sink       --workspace=<dir> [--max-cx=32] [--json]")
+	fmt.Fprintln(os.Stderr, "  flashback  <save|list|restore> --workspace=<dir> [--label=<text>] [--id=<snapshot-id>] [--json]")
 }
 
 func cmdVADERun(args []string) int {
@@ -471,6 +478,191 @@ func cmdVADEEvolve(args []string) int {
 		fmt.Printf("EVOLVE DONE: campaign=%s ticks=%d organisms=%d (proved=%d extinct=%d) infinite_theorems=%d energy_spent=%dms reserve=%dms (%dms)\n",
 			sum.CampaignName, sum.Ticks, sum.TotalOrganisms, sum.ProvedOrganisms, sum.ExtinctOrganisms,
 			len(sum.InfiniteTheorems), sum.TotalSpentMs, sum.ReserveEnergyMs, sum.ElapsedMs)
+	}
+	return 0
+}
+
+type leanProveSummary struct {
+	Proved      int                     `json:"proved"`
+	Total       int                     `json:"total"`
+	LibrarySize int                     `json:"library_size"`
+	LibraryPath string                  `json:"library_path,omitempty"`
+	Outcomes    []vade.LeanProofOutcome `json:"outcomes"`
+}
+
+func resolveLeanBin(explicit string) (string, error) {
+	if explicit != "" {
+		if _, err := os.Stat(explicit); err != nil {
+			return "", fmt.Errorf("lean binary %q not accessible: %w", explicit, err)
+		}
+		return explicit, nil
+	}
+	if p, err := exec.LookPath("lean"); err == nil {
+		return p, nil
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		cand := filepath.Join(home, ".elan", "bin", "lean")
+		if info, serr := os.Stat(cand); serr == nil && !info.IsDir() {
+			return cand, nil
+		}
+	}
+	return "", errors.New("lean binary not found on PATH or $HOME/.elan/bin/lean")
+}
+
+func cmdVADELeanProve(args []string) int {
+	defaultBase := "https://api.arena.ai/v1"
+	if envBase := strings.TrimSpace(os.Getenv("NOETHER_LLM_BASE_URL")); envBase != "" {
+		defaultBase = envBase
+	}
+
+	fs := flag.NewFlagSet("vade lean-prove", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	conjecturesPath := fs.String("conjectures", "", "path to JSON array of Lean conjectures")
+	name := fs.String("name", "", "theorem identifier (single-conjecture mode)")
+	statement := fs.String("statement", "", "single-line Lean 4 proposition (single-conjecture mode)")
+	domain := fs.String("domain", "", "optional domain tag (single-conjecture mode)")
+	libraryPath := fs.String("library", "", "optional JSONL lemma library path (loaded if present, saved after run)")
+	outDir := fs.String("out", ".noether-lean-out", "directory for generated .lean proof files")
+	proposerKind := fs.String("proposer", "offline", "proposer backend: offline|http")
+	apiBase := fs.String("api-base", defaultBase, "OpenAI-compatible base URL (for --proposer=http)")
+	apiKeyEnv := fs.String("api-key-env", "ARENA_API_KEY", "environment variable holding API key (for --proposer=http)")
+	model := fs.String("model", "claude-sonnet-5-6", "model identifier (for --proposer=http)")
+	maxAttempts := fs.Int("max-attempts", 4, "default max repair attempts per conjecture")
+	timeoutSec := fs.Int("timeout", 45, "HTTP request timeout in seconds (for --proposer=http)")
+	leanBinFlag := fs.String("lean-bin", "", "path to lean binary (auto-detected from PATH or ~/.elan/bin/lean)")
+	asJSON := fs.Bool("json", false, "output structured JSON summary")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	if *maxAttempts <= 0 {
+		fmt.Fprintln(os.Stderr, "error: --max-attempts must be > 0")
+		return 2
+	}
+	if *timeoutSec <= 0 {
+		fmt.Fprintln(os.Stderr, "error: --timeout must be > 0")
+		return 2
+	}
+
+	var conjectures []vade.LeanConjecture
+	if *conjecturesPath != "" {
+		data, err := os.ReadFile(*conjecturesPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error reading conjectures %q: %v\n", *conjecturesPath, err)
+			return 2
+		}
+		if err := json.Unmarshal(data, &conjectures); err != nil {
+			fmt.Fprintf(os.Stderr, "error parsing conjectures %q: %v\n", *conjecturesPath, err)
+			return 2
+		}
+		if len(conjectures) == 0 {
+			fmt.Fprintln(os.Stderr, "error: conjectures file contains no entries")
+			return 2
+		}
+	} else {
+		if strings.TrimSpace(*name) == "" || strings.TrimSpace(*statement) == "" {
+			fmt.Fprintln(os.Stderr, "error: provide either --conjectures=<file.json> or both --name and --statement")
+			vadeUsage()
+			return 2
+		}
+		conjectures = []vade.LeanConjecture{{
+			Name:        *name,
+			Statement:   *statement,
+			Domain:      *domain,
+			MaxAttempts: *maxAttempts,
+		}}
+	}
+
+	for i := range conjectures {
+		if conjectures[i].MaxAttempts <= 0 {
+			conjectures[i].MaxAttempts = *maxAttempts
+		}
+	}
+
+	var proposer vade.LeanProposer
+	switch strings.ToLower(strings.TrimSpace(*proposerKind)) {
+	case "offline":
+		proposer = vade.OfflineTacticProposer{}
+	case "http":
+		apiKey := os.Getenv(*apiKeyEnv)
+		if apiKey == "" {
+			fmt.Fprintf(os.Stderr, "error: environment variable %s is unset or empty for --proposer=http\n", *apiKeyEnv)
+			return 2
+		}
+		proposer = &vade.HTTPChatLeanProposer{
+			BaseURL: *apiBase,
+			Model:   *model,
+			APIKey:  apiKey,
+			Timeout: time.Duration(*timeoutSec) * time.Second,
+		}
+	default:
+		fmt.Fprintf(os.Stderr, "error: unknown --proposer %q (expected offline|http)\n", *proposerKind)
+		return 2
+	}
+
+	leanBin, err := resolveLeanBin(*leanBinFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+
+	lib := vade.NewLemmaLibrary()
+	if *libraryPath != "" {
+		if _, statErr := os.Stat(*libraryPath); statErr == nil {
+			if err := lib.LoadJSONL(*libraryPath); err != nil {
+				fmt.Fprintf(os.Stderr, "error loading library %q: %v\n", *libraryPath, err)
+				return 2
+			}
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			fmt.Fprintf(os.Stderr, "error stating library %q: %v\n", *libraryPath, statErr)
+			return 2
+		}
+	}
+
+	sum := leanProveSummary{
+		Total:       len(conjectures),
+		LibraryPath: *libraryPath,
+		Outcomes:    make([]vade.LeanProofOutcome, 0, len(conjectures)),
+	}
+
+	ctx := context.Background()
+	for _, conj := range conjectures {
+		outcome, err := vade.ProveConjectureLoop(ctx, conj, lib, proposer, leanBin, *outDir)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error proving %q: %v\n", conj.Name, err)
+			return 2
+		}
+		if outcome.EpistemicStatus == "PROVED" && outcome.VerifiedByLean {
+			sum.Proved++
+		}
+		sum.Outcomes = append(sum.Outcomes, *outcome)
+		if !*asJSON {
+			used := ""
+			if len(outcome.UsedLemmas) > 0 {
+				used = " used=" + strings.Join(outcome.UsedLemmas, ",")
+			}
+			fmt.Printf("[%s] %s attempts=%d elapsed=%dms%s\n",
+				outcome.EpistemicStatus, outcome.Name, outcome.Attempts, outcome.ElapsedMs, used)
+		}
+	}
+
+	sum.LibrarySize = len(lib.Names())
+	if *libraryPath != "" && sum.LibrarySize > 0 {
+		if err := lib.SaveJSONL(*libraryPath); err != nil {
+			fmt.Fprintf(os.Stderr, "error saving library %q: %v\n", *libraryPath, err)
+			return 2
+		}
+	}
+
+	if *asJSON {
+		b, _ := json.MarshalIndent(sum, "", "  ")
+		fmt.Println(string(b))
+	} else {
+		fmt.Printf("LEAN-PROVE DONE: proved=%d/%d library_size=%d\n", sum.Proved, sum.Total, sum.LibrarySize)
+	}
+
+	if sum.Proved < sum.Total {
+		return 1
 	}
 	return 0
 }
