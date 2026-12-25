@@ -34,6 +34,8 @@ func cmdVADE(args []string) int {
 		return cmdVADELeanProve(rest)
 	case "lean-bench":
 		return cmdVADELeanBench(rest)
+	case "lean-discover":
+		return cmdVADELeanDiscover(rest)
 	case "audit":
 		return cmdVADEAudit(rest)
 	case "status":
@@ -53,13 +55,14 @@ func cmdVADE(args []string) int {
 }
 
 func vadeUsage() {
-	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|audit|status|sink|flashback> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|audit|status|sink|flashback> [flags]")
 	fmt.Fprintln(os.Stderr, "subcommands:")
-	fmt.Fprintln(os.Stderr, "  run        --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
-	fmt.Fprintln(os.Stderr, "  evolve     --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
-	fmt.Fprintln(os.Stderr, "  lift       --name=<id> --a=1 --b=1 --colors=3 [--distinct=true|false] --slope=M --intercept=B --min-shift=C0 --out=<dir> [--backend=auto] [--use-lrat] [--lean-check] [--json]")
-	fmt.Fprintln(os.Stderr, "  lean-prove (--conjectures=<file.json> | --name=<id> --statement=<prop>) [--domain=<d>] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--max-attempts=4] [--timeout=45] [--counterexample-first=true] [--decompose=true] [--max-sublemmas=3] [--max-context-lemmas=16] [--prelude=false] [--tree-search=false] [--workers=1] [--lean-bin=<path>] [--json]")
-	fmt.Fprintln(os.Stderr, "  lean-bench [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--workers=2] [--max-attempts=4] [--decompose=true] [--max-sublemmas=3] [--max-context-lemmas=16] [--prelude=false] [--tree-search=false] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--lean-bin=<path>] [--json]")
+	fmt.Fprintln(os.Stderr, "  run           --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
+	fmt.Fprintln(os.Stderr, "  evolve        --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
+	fmt.Fprintln(os.Stderr, "  lift          --name=<id> --a=1 --b=1 --colors=3 [--distinct=true|false] --slope=M --intercept=B --min-shift=C0 --out=<dir> [--backend=auto] [--use-lrat] [--lean-check] [--json]")
+	fmt.Fprintln(os.Stderr, "  lean-prove    (--conjectures=<file.json> | --name=<id> --statement=<prop>) [--domain=<d>] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--max-attempts=4] [--timeout=45] [--counterexample-first=true] [--decompose=true] [--max-sublemmas=3] [--max-context-lemmas=16] [--prelude=false] [--tree-search=false] [--workers=1] [--lean-bin=<path>] [--json]")
+	fmt.Fprintln(os.Stderr, "  lean-bench    [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--workers=2] [--max-attempts=4] [--decompose=true] [--max-sublemmas=3] [--max-context-lemmas=16] [--prelude=false] [--tree-search=false] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--lean-bin=<path>] [--json]")
+	fmt.Fprintln(os.Stderr, "  lean-discover [--domain=mixed|number_theory|algebra] [--rounds=3] [--per-round=4] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--workers=2] [--max-attempts=4] [--decompose=true] [--tree-search=false] [--prelude=true] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--lean-bin=<path>] [--json]")
 	fmt.Fprintln(os.Stderr, "  audit      --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  status     --ledger=<path/ledger.jsonl> [--json]")
 	fmt.Fprintln(os.Stderr, "  sink       --workspace=<dir> [--max-cx=32] [--json]")
@@ -941,3 +944,185 @@ func cmdVADELeanBench(args []string) int {
 	}
 	return 0
 }
+
+func cmdVADELeanDiscover(args []string) int {
+	defaultBase := "https://api.arena.ai/v1"
+	if envBase := strings.TrimSpace(os.Getenv("NOETHER_LLM_BASE_URL")); envBase != "" {
+		defaultBase = envBase
+	}
+
+	fs := flag.NewFlagSet("vade lean-discover", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	domain := fs.String("domain", "mixed", "discovery domain: mixed|number_theory|algebra")
+	rounds := fs.Int("rounds", 3, "number of autonomous discovery rounds (1..20)")
+	perRound := fs.Int("per-round", 4, "candidate conjectures per round (1..20)")
+	proposerKind := fs.String("proposer", "offline", "backend: offline|http")
+	apiBase := fs.String("api-base", defaultBase, "OpenAI-compatible base URL (for --proposer=http)")
+	apiKeyEnv := fs.String("api-key-env", "ARENA_API_KEY", "environment variable holding API key (for --proposer=http)")
+	model := fs.String("model", "claude-sonnet-5-6", "primary model identifier (for --proposer=http)")
+	escalateModel := fs.String("escalate-model", "", "optional stronger model to escalate to after primary attempts fail (for --proposer=http)")
+	workers := fs.Int("workers", 2, "parallel worker count (1..8)")
+	maxAttempts := fs.Int("max-attempts", 4, "max repair attempts per conjecture")
+	timeoutSec := fs.Int("timeout", 45, "HTTP request timeout in seconds")
+	decompose := fs.Bool("decompose", true, "enable automatic sub-lemma decomposition")
+	treeSearch := fs.Bool("tree-search", false, "enable branching proof-tree search with backtracking")
+	maxSubLemmas := fs.Int("max-sublemmas", 3, "maximum helper sub-lemmas when decomposing (1..5)")
+	maxContextLemmas := fs.Int("max-context-lemmas", 16, "max relevant prior lemmas per preamble (0=all)")
+	prelude := fs.Bool("prelude", true, "preload Noether's 17 verified zero-Mathlib foundational Nat lemmas into the library")
+	libraryPath := fs.String("library", "", "optional JSONL lemma library path")
+	strategyMemoryPath := fs.String("strategy-memory", "", "optional JSONL strategy memory path")
+	outDir := fs.String("out", ".noether-lean-discover", "directory for generated .lean files")
+	leanBinFlag := fs.String("lean-bin", "", "path to lean binary")
+	asJSON := fs.Bool("json", false, "output structured JSON report")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	if *rounds < 1 || *rounds > 20 || *perRound < 1 || *perRound > 20 ||
+		*workers < 1 || *workers > 8 || *maxAttempts <= 0 || *timeoutSec <= 0 ||
+		*maxSubLemmas < 1 || *maxSubLemmas > 5 || *maxContextLemmas < 0 {
+		fmt.Fprintln(os.Stderr, "error: invalid numeric flag bounds for vade lean-discover")
+		return 2
+	}
+
+	var stratMem *vade.StrategyMemory
+	if *strategyMemoryPath != "" {
+		stratMem = vade.NewStrategyMemory()
+		if _, statErr := os.Stat(*strategyMemoryPath); statErr == nil {
+			if err := stratMem.LoadJSONL(*strategyMemoryPath); err != nil {
+				fmt.Fprintf(os.Stderr, "error loading strategy memory %q: %v\n", *strategyMemoryPath, err)
+				return 2
+			}
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			fmt.Fprintf(os.Stderr, "error stating strategy memory %q: %v\n", *strategyMemoryPath, statErr)
+			return 2
+		}
+	}
+
+	var generator vade.LeanConjectureGenerator
+	var proposer vade.LeanProposer
+	var decomposer vade.LeanDecomposer
+	switch strings.ToLower(strings.TrimSpace(*proposerKind)) {
+	case "offline":
+		generator = vade.OfflineConjectureGenerator{}
+		proposer = vade.OfflineTacticProposer{}
+		if *decompose {
+			decomposer = vade.OfflinePatternDecomposer{}
+		}
+		if stratMem != nil {
+			proposer = vade.NewMemoryGuidedProposer(proposer, stratMem)
+		}
+	case "http":
+		apiKey := os.Getenv(*apiKeyEnv)
+		if apiKey == "" {
+			fmt.Fprintf(os.Stderr, "error: environment variable %s is unset or empty for --proposer=http\n", *apiKeyEnv)
+			return 2
+		}
+		generator = &vade.HTTPChatConjectureGenerator{
+			BaseURL: *apiBase,
+			Model:   *model,
+			APIKey:  apiKey,
+			Timeout: time.Duration(*timeoutSec) * time.Second,
+		}
+		primary := &vade.HTTPChatLeanProposer{
+			BaseURL: *apiBase,
+			Model:   *model,
+			APIKey:  apiKey,
+			Timeout: time.Duration(*timeoutSec) * time.Second,
+		}
+		if strings.TrimSpace(*escalateModel) != "" {
+			escalated := &vade.HTTPChatLeanProposer{
+				BaseURL: *apiBase,
+				Model:   strings.TrimSpace(*escalateModel),
+				APIKey:  apiKey,
+				Timeout: time.Duration(*timeoutSec) * time.Second,
+			}
+			proposer = vade.NewEscalatingProposer(stratMem, primary, escalated, 2)
+		} else if stratMem != nil {
+			proposer = vade.NewMemoryGuidedProposer(primary, stratMem)
+		} else {
+			proposer = primary
+		}
+		if *decompose {
+			decomposer = &vade.HTTPChatLeanDecomposer{
+				BaseURL:      *apiBase,
+				Model:        *model,
+				APIKey:       apiKey,
+				Timeout:      time.Duration(*timeoutSec) * time.Second,
+				MaxSubLemmas: *maxSubLemmas,
+			}
+		}
+	default:
+		fmt.Fprintf(os.Stderr, "error: unknown --proposer %q (expected offline|http)\n", *proposerKind)
+		return 2
+	}
+
+	leanBin, err := resolveLeanBin(*leanBinFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+
+	lib := vade.NewLemmaLibrary()
+	if *libraryPath != "" {
+		if _, statErr := os.Stat(*libraryPath); statErr == nil {
+			if err := lib.LoadJSONL(*libraryPath); err != nil {
+				fmt.Fprintf(os.Stderr, "error loading library %q: %v\n", *libraryPath, err)
+				return 2
+			}
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			fmt.Fprintf(os.Stderr, "error stating library %q: %v\n", *libraryPath, statErr)
+			return 2
+		}
+	}
+	if *prelude {
+		vade.LoadPreludeInto(lib)
+	}
+
+	rep, err := vade.RunDiscoveryLoop(context.Background(), vade.DiscoveryConfig{
+		Domain:             *domain,
+		Rounds:             *rounds,
+		CandidatesPerRound: *perRound,
+		MaxAttempts:        *maxAttempts,
+		Batch: vade.BatchConfig{
+			Workers:          *workers,
+			LeanBin:          leanBin,
+			OutDir:           *outDir,
+			Decompose:        *decompose,
+			DecomposeOpts:    vade.DecomposeOptions{DirectAttempts: 2, MaxSubLemmas: *maxSubLemmas, SubAttempts: *maxAttempts},
+			TreeSearch:       *treeSearch,
+			TreeOpts:         vade.TreeSearchOptions{Branches: 3, AttemptsPerBranch: 2},
+			MaxContextLemmas: *maxContextLemmas,
+		},
+	}, lib, generator, proposer, decomposer)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error running discovery loop: %v\n", err)
+		return 1
+	}
+
+	if *libraryPath != "" && len(lib.Names()) > 0 {
+		if err := lib.SaveJSONL(*libraryPath); err != nil {
+			fmt.Fprintf(os.Stderr, "error saving library %q: %v\n", *libraryPath, err)
+			return 2
+		}
+	}
+	if stratMem != nil && stratMem.Len() > 0 {
+		if err := stratMem.SaveJSONL(*strategyMemoryPath); err != nil {
+			fmt.Fprintf(os.Stderr, "error saving strategy memory %q: %v\n", *strategyMemoryPath, err)
+			return 2
+		}
+	}
+
+	if *asJSON {
+		b, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(b))
+	} else {
+		fmt.Printf("LEAN-DISCOVER DONE: domain=%s rounds=%d/%d generated=%d skipped=%d proved=%d refuted=%d (zero_call=%d) unknown=%d library=%d->%d elapsed=%dms\n",
+			rep.Domain, rep.RoundsCompleted, rep.RoundsRequested,
+			rep.TotalGenerated, rep.TotalSkipped, rep.TotalProved, rep.TotalRefuted,
+			rep.ZeroCallRefutations, rep.TotalUnknown,
+			rep.LibrarySizeBefore, rep.LibrarySizeAfter, rep.ElapsedMs)
+	}
+	return 0
+}
+
