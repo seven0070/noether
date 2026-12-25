@@ -63,7 +63,7 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  evolve        --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  lift          --name=<id> --a=1 --b=1 --colors=3 [--distinct=true|false] --slope=M --intercept=B --min-shift=C0 --out=<dir> [--backend=auto] [--use-lrat] [--lean-check] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-prove    (--conjectures=<file.json> | --name=<id> --statement=<prop>) [--domain=<d>] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--max-attempts=4] [--timeout=45] [--counterexample-first=true] [--decompose=true] [--max-sublemmas=3] [--max-context-lemmas=16] [--prelude=false] [--tree-search=false] [--workers=1] [--lean-bin=<path>] [--json]")
-	fmt.Fprintln(os.Stderr, "  lean-bench    [--suite=frontier|olympiad30|int|all] [--baseline=<prev.json>] [--fail-on-regression=false] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--workers=2] [--max-attempts=4] [--decompose=true] [--max-sublemmas=3] [--max-context-lemmas=16] [--prelude=false] [--tree-search=false] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--lean-bin=<path>] [--json]")
+	fmt.Fprintln(os.Stderr, "  lean-bench    [--suite=frontier|olympiad30|int|all] [--baseline=<prev.json>] [--fail-on-regression=false] [--passes=1] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--workers=2] [--max-attempts=4] [--decompose=true] [--max-sublemmas=3] [--max-context-lemmas=16] [--prelude=false] [--tree-search=false] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--lean-bin=<path>] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-discover [--domain=mixed|number_theory|algebra|int|divisibility|primes|sums] [--rounds=3] [--per-round=4] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--workers=2] [--max-attempts=4] [--decompose=true] [--tree-search=false] [--prelude=true] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--lean-bin=<path>] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-export   [--library=<lemmas.jsonl>] [--prelude=true] --out=<Theory.lean> [--lean-bin=<path>] [--json]")
 	fmt.Fprintln(os.Stderr, "  audit      --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
@@ -799,6 +799,7 @@ func cmdVADELeanBench(args []string) int {
 	model := fs.String("model", "claude-sonnet-5-6", "model identifier (for --proposer=http)")
 	escalateModel := fs.String("escalate-model", "", "optional stronger model to escalate to after primary attempts fail (for --proposer=http)")
 	workers := fs.Int("workers", 2, "parallel worker count (1..8)")
+	passes := fs.Int("passes", 1, "curriculum carryover passes (1..4; >1 retries UNKNOWN items when library grows)")
 	maxAttempts := fs.Int("max-attempts", 4, "max repair attempts per conjecture")
 	timeoutSec := fs.Int("timeout", 45, "HTTP request timeout in seconds")
 	decompose := fs.Bool("decompose", true, "enable automatic sub-lemma decomposition")
@@ -807,7 +808,7 @@ func cmdVADELeanBench(args []string) int {
 	maxContextLemmas := fs.Int("max-context-lemmas", 16, "max relevant prior lemmas per preamble (0=all)")
 	libraryPath := fs.String("library", "", "optional JSONL lemma library path")
 	strategyMemoryPath := fs.String("strategy-memory", "", "optional JSONL strategy memory path")
-	prelude := fs.Bool("prelude", false, "preload Noether's 17 verified zero-Mathlib foundational Nat lemmas into the library")
+	prelude := fs.Bool("prelude", false, "preload Noether's verified zero-Mathlib foundational lemmas into the library")
 	outDir := fs.String("out", ".noether-lean-bench", "directory for generated .lean files")
 	leanBinFlag := fs.String("lean-bin", "", "path to lean binary")
 	asJSON := fs.Bool("json", false, "output structured JSON report")
@@ -815,7 +816,7 @@ func cmdVADELeanBench(args []string) int {
 		return 2
 	}
 
-	if *workers < 1 || *workers > 8 || *maxAttempts <= 0 || *timeoutSec <= 0 || *maxSubLemmas < 1 || *maxSubLemmas > 5 || *maxContextLemmas < 0 {
+	if *workers < 1 || *workers > 8 || *passes < 1 || *passes > 4 || *maxAttempts <= 0 || *timeoutSec <= 0 || *maxSubLemmas < 1 || *maxSubLemmas > 5 || *maxContextLemmas < 0 {
 		fmt.Fprintln(os.Stderr, "error: invalid numeric flag bounds for vade lean-bench")
 		return 2
 	}
@@ -924,6 +925,7 @@ func cmdVADELeanBench(args []string) int {
 		TreeSearch:       *treeSearch,
 		TreeOpts:         vade.TreeSearchOptions{Branches: 3, AttemptsPerBranch: 2},
 		MaxContextLemmas: *maxContextLemmas,
+		Passes:           *passes,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error running benchmark: %v\n", err)

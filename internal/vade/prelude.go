@@ -270,6 +270,43 @@ func NoetherPrelude() []VerifiedLemma {
 			Domain:    "sums",
 			ProofBody: "intro n\ninduction n with\n| zero => rfl\n| succ k ih =>\n  have hstep : noetherSum (fun k => k) (k + 2) = noetherSum (fun k => k) (k + 1) + (k + 1) := rfl\n  rw [hstep, Nat.mul_add, ih]\n  simp only [Nat.add_mul, Nat.mul_add, Nat.one_mul, Nat.mul_one]\n  omega",
 		},
+		// Finite-Sum Linearity, Telescoping Factorial, Cauchy-Schwarz & Quartic (Stair 17, zero Mathlib)
+		{
+			Name:      "noether_sum_const",
+			Statement: "∀ c n : Nat, noetherSum (fun _ => c) n = n * c",
+			Domain:    "sums",
+			ProofBody: "intro c n\ninduction n with\n| zero => simp [noetherSum]\n| succ k ih =>\n  simp only [noetherSum, ih]\n  rw [Nat.add_mul, Nat.one_mul]",
+		},
+		{
+			Name:      "noether_sum_add",
+			Statement: "∀ (f g : Nat → Nat) (n : Nat), noetherSum (fun k => f k + g k) n = noetherSum f n + noetherSum g n",
+			Domain:    "sums",
+			ProofBody: "intro f g n\ninduction n with\n| zero => rfl\n| succ k ih =>\n  simp only [noetherSum, ih]\n  omega",
+		},
+		{
+			Name:      "noether_sum_scale",
+			Statement: "∀ (c : Nat) (f : Nat → Nat) (n : Nat), noetherSum (fun k => c * f k) n = c * noetherSum f n",
+			Domain:    "sums",
+			ProofBody: "intro c f n\ninduction n with\n| zero => simp [noetherSum]\n| succ k ih =>\n  simp only [noetherSum, ih]\n  rw [Nat.mul_add]",
+		},
+		{
+			Name:      "noether_sum_mul_fact",
+			Statement: "∀ n : Nat, noetherSum (fun k => k * noetherFact k) n + 1 = noetherFact n",
+			Domain:    "sums",
+			ProofBody: "intro n\ninduction n with\n| zero => rfl\n| succ k ih =>\n  simp only [noetherSum, noetherFact]\n  have h1 : (k + 1) * noetherFact k = k * noetherFact k + noetherFact k := by\n    rw [Nat.add_mul, Nat.one_mul]\n  omega",
+		},
+		{
+			Name:      "noether_cauchy_schwarz_2d_int",
+			Statement: "∀ a b c d : Int, (a * c + b * d) * (a * c + b * d) ≤ (a * a + b * b) * (c * c + d * d)",
+			Domain:    "int",
+			ProofBody: "intro a b c d\nhave hsq := noether_int_sq_nonneg (a * d - b * c)\nhave hexp : (a * a + b * b) * (c * c + d * d) - (a * c + b * d) * (a * c + b * d) = (a * d - b * c) * (a * d - b * c) := by\n  have h1 : (a * a + b * b) * (c * c + d * d) = a * a * (c * c) + a * a * (d * d) + (b * b * (c * c) + b * b * (d * d)) := by\n    rw [Int.add_mul, Int.mul_add, Int.mul_add]\n  have h2 : (a * c + b * d) * (a * c + b * d) = a * c * (a * c) + a * c * (b * d) + (b * d * (a * c) + b * d * (b * d)) := by\n    rw [Int.add_mul, Int.mul_add, Int.mul_add]\n  have h3 : (a * d - b * c) * (a * d - b * c) = a * d * (a * d) - a * d * (b * c) - (b * c * (a * d) - b * c * (b * c)) := by\n    rw [Int.sub_mul, Int.mul_sub, Int.mul_sub]\n  have m1 : a * a * (c * c) = a * c * (a * c) := by simp only [Int.mul_comm, Int.mul_left_comm]\n  have m2 : b * b * (d * d) = b * d * (b * d) := by simp only [Int.mul_comm, Int.mul_left_comm]\n  have m3 : a * a * (d * d) = a * d * (a * d) := by simp only [Int.mul_comm, Int.mul_left_comm]\n  have m4 : b * b * (c * c) = b * c * (b * c) := by simp only [Int.mul_comm, Int.mul_left_comm]\n  have m5 : a * c * (b * d) = a * d * (b * c) := by simp only [Int.mul_comm, Int.mul_left_comm]\n  have m6 : b * d * (a * c) = b * c * (a * d) := by simp only [Int.mul_comm, Int.mul_left_comm]\n  omega\nomega",
+		},
+		{
+			Name:      "noether_nat_quartic_sym",
+			Statement: "∀ a b c : Nat, a * b * c * (a + b + c) ≤ a ^ 4 + b ^ 4 + c ^ 4",
+			Domain:    "algebra",
+			ProofBody: "intro a b c\nhave h1 := noether_3var_quad_nat (a * a) (b * b) (c * c)\nhave h2 := noether_3var_quad_nat (a * b) (b * c) (c * a)\nhave hp : ∀ x : Nat, x ^ 4 = x * x * (x * x) := by\n  intro x\n  simp only [Nat.pow_succ, Nat.pow_zero, Nat.one_mul, Nat.mul_assoc]\nrw [hp a, hp b, hp c]\nhave e1 : a * b * (a * b) = a * a * (b * b) := by simp only [Nat.mul_comm, Nat.mul_left_comm]\nhave e2 : b * c * (b * c) = b * b * (c * c) := by simp only [Nat.mul_comm, Nat.mul_left_comm]\nhave e3 : c * a * (c * a) = c * c * (a * a) := by simp only [Nat.mul_comm, Nat.mul_left_comm]\nhave hL : a * b * c * (a + b + c) = a * b * (b * c) + b * c * (c * a) + c * a * (a * b) := by\n  rw [Nat.mul_add, Nat.mul_add]\n  have t1 : a * b * c * a = c * a * (a * b) := by simp only [Nat.mul_comm, Nat.mul_left_comm]\n  have t2 : a * b * c * b = a * b * (b * c) := by simp only [Nat.mul_comm, Nat.mul_left_comm]\n  have t3 : a * b * c * c = b * c * (c * a) := by simp only [Nat.mul_comm, Nat.mul_left_comm]\n  omega\nomega",
+		},
 	}
 }
 
