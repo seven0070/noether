@@ -38,6 +38,8 @@ func cmdVADE(args []string) int {
 		return cmdVADELeanDiscover(rest)
 	case "lean-export":
 		return cmdVADELeanExport(rest)
+	case "lean-verify-bundle":
+		return cmdVADELeanVerifyBundle(rest)
 	case "audit":
 		return cmdVADEAudit(rest)
 	case "status":
@@ -57,15 +59,16 @@ func cmdVADE(args []string) int {
 }
 
 func vadeUsage() {
-	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|audit|status|sink|flashback> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|audit|status|sink|flashback> [flags]")
 	fmt.Fprintln(os.Stderr, "subcommands:")
-	fmt.Fprintln(os.Stderr, "  run           --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
-	fmt.Fprintln(os.Stderr, "  evolve        --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
-	fmt.Fprintln(os.Stderr, "  lift          --name=<id> --a=1 --b=1 --colors=3 [--distinct=true|false] --slope=M --intercept=B --min-shift=C0 --out=<dir> [--backend=auto] [--use-lrat] [--lean-check] [--json]")
-	fmt.Fprintln(os.Stderr, "  lean-prove    (--conjectures=<file.json> | --name=<id> --statement=<prop>) [--domain=<d>] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--max-attempts=4] [--timeout=45] [--counterexample-first=true] [--decompose=true] [--max-sublemmas=3] [--max-context-lemmas=16] [--prelude=false] [--tree-search=false] [--workers=1] [--lean-bin=<path>] [--json]")
-	fmt.Fprintln(os.Stderr, "  lean-bench    [--suite=frontier|olympiad30|int|all] [--baseline=<prev.json>] [--fail-on-regression=false] [--passes=1] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--workers=2] [--max-attempts=4] [--decompose=true] [--max-sublemmas=3] [--max-context-lemmas=16] [--prelude=false] [--tree-search=false] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--lean-bin=<path>] [--json]")
-	fmt.Fprintln(os.Stderr, "  lean-discover [--domain=mixed|number_theory|algebra|int|divisibility|primes|sums] [--rounds=3] [--per-round=4] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--workers=2] [--max-attempts=4] [--decompose=true] [--tree-search=false] [--prelude=true] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--lean-bin=<path>] [--json]")
-	fmt.Fprintln(os.Stderr, "  lean-export   [--library=<lemmas.jsonl>] [--prelude=true] --out=<Theory.lean> [--lean-bin=<path>] [--json]")
+	fmt.Fprintln(os.Stderr, "  run                --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
+	fmt.Fprintln(os.Stderr, "  evolve             --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
+	fmt.Fprintln(os.Stderr, "  lift               --name=<id> --a=1 --b=1 --colors=3 [--distinct=true|false] --slope=M --intercept=B --min-shift=C0 --out=<dir> [--backend=auto] [--use-lrat] [--lean-check] [--json]")
+	fmt.Fprintln(os.Stderr, "  lean-prove         (--conjectures=<file.json> | --name=<id> --statement=<prop>) [--domain=<d>] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--max-attempts=4] [--timeout=45] [--counterexample-first=true] [--decompose=true] [--max-sublemmas=3] [--max-context-lemmas=16] [--prelude=false] [--tree-search=false] [--workers=1] [--lean-bin=<path>] [--json]")
+	fmt.Fprintln(os.Stderr, "  lean-bench         [--suite=frontier|olympiad30|int|all] [--baseline=<prev.json>] [--fail-on-regression=false] [--passes=1] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--workers=2] [--max-attempts=4] [--decompose=true] [--max-sublemmas=3] [--max-context-lemmas=16] [--prelude=false] [--tree-search=false] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--lean-bin=<path>] [--json]")
+	fmt.Fprintln(os.Stderr, "  lean-discover      [--domain=mixed|number_theory|algebra|int|divisibility|primes|sums] [--rounds=3] [--per-round=4] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--workers=2] [--max-attempts=4] [--decompose=true] [--tree-search=false] [--prelude=true] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--lean-bin=<path>] [--json]")
+	fmt.Fprintln(os.Stderr, "  lean-export        [--library=<lemmas.jsonl>] [--prelude=true] [--bundle=false] --out=<Theory.lean> [--lean-bin=<path>] [--json]")
+	fmt.Fprintln(os.Stderr, "  lean-verify-bundle --manifest=<Theory.lean.bundle.json> [--lean-bin=<path>] [--json]")
 	fmt.Fprintln(os.Stderr, "  audit      --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  status     --ledger=<path/ledger.jsonl> [--json]")
 	fmt.Fprintln(os.Stderr, "  sink       --workspace=<dir> [--max-cx=32] [--json]")
@@ -1167,6 +1170,7 @@ func cmdVADELeanExport(args []string) int {
 	fs.SetOutput(os.Stderr)
 	libraryPath := fs.String("library", "", "optional JSONL lemma library path to export")
 	prelude := fs.Bool("prelude", true, "include Noether's verified zero-Mathlib Prelude lemmas")
+	bundle := fs.Bool("bundle", false, "also emit a tamper-evident SHA-256 .bundle.json manifest alongside --out")
 	outPath := fs.String("out", "", "output standalone .lean theory file path (required)")
 	leanBinFlag := fs.String("lean-bin", "", "path to lean binary")
 	asJSON := fs.Bool("json", false, "output structured JSON report")
@@ -1201,6 +1205,23 @@ func cmdVADELeanExport(args []string) int {
 		}
 	}
 
+	if *bundle {
+		manifestPath := *outPath + ".bundle.json"
+		manifest, err := vade.ExportTheoryBundle(context.Background(), lib, leanBin, *outPath, manifestPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error exporting theory bundle: %v\n", err)
+			return 1
+		}
+		if *asJSON {
+			b, _ := json.MarshalIndent(manifest, "", "  ")
+			fmt.Println(string(b))
+		} else {
+			fmt.Printf("LEAN-EXPORT BUNDLE DONE: theorems=%d sha256=%s theory=%s manifest=%s\n",
+				manifest.TheoremCount, manifest.TheorySHA256[:16], *outPath, manifestPath)
+		}
+		return 0
+	}
+
 	rep, err := vade.ExportVerifiedTheory(context.Background(), lib, leanBin, *outPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error exporting verified theory: %v\n", err)
@@ -1216,5 +1237,42 @@ func cmdVADELeanExport(args []string) int {
 	}
 	return 0
 }
+
+func cmdVADELeanVerifyBundle(args []string) int {
+	fs := flag.NewFlagSet("vade lean-verify-bundle", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	manifestPath := fs.String("manifest", "", "path to .bundle.json manifest (required)")
+	leanBinFlag := fs.String("lean-bin", "", "path to lean binary")
+	asJSON := fs.Bool("json", false, "output structured JSON report")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if strings.TrimSpace(*manifestPath) == "" {
+		fmt.Fprintln(os.Stderr, "error: --manifest=<Theory.lean.bundle.json> is required for vade lean-verify-bundle")
+		return 2
+	}
+
+	leanBin, err := resolveLeanBin(*leanBinFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+
+	rep, err := vade.VerifyTheoryBundle(context.Background(), *manifestPath, leanBin)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "BUNDLE VERIFY FAILED: %v\n", err)
+		return 1
+	}
+
+	if *asJSON {
+		b, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(b))
+	} else {
+		fmt.Printf("BUNDLE VERIFY PASS: theorems=%d sha256_match=%v purity=%v lean_verified=%v clean_axioms=%v elapsed=%dms\n",
+			rep.TheoremCount, rep.SHA256Match, rep.PurityPassed, rep.LeanVerified, rep.AxiomsClean, rep.ElapsedMs)
+	}
+	return 0
+}
+
 
 
