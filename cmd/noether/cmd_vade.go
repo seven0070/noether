@@ -61,7 +61,7 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  evolve        --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  lift          --name=<id> --a=1 --b=1 --colors=3 [--distinct=true|false] --slope=M --intercept=B --min-shift=C0 --out=<dir> [--backend=auto] [--use-lrat] [--lean-check] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-prove    (--conjectures=<file.json> | --name=<id> --statement=<prop>) [--domain=<d>] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--max-attempts=4] [--timeout=45] [--counterexample-first=true] [--decompose=true] [--max-sublemmas=3] [--max-context-lemmas=16] [--prelude=false] [--tree-search=false] [--workers=1] [--lean-bin=<path>] [--json]")
-	fmt.Fprintln(os.Stderr, "  lean-bench    [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--workers=2] [--max-attempts=4] [--decompose=true] [--max-sublemmas=3] [--max-context-lemmas=16] [--prelude=false] [--tree-search=false] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--lean-bin=<path>] [--json]")
+	fmt.Fprintln(os.Stderr, "  lean-bench    [--suite=frontier|olympiad30|int|all] [--baseline=<prev.json>] [--fail-on-regression=false] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--workers=2] [--max-attempts=4] [--decompose=true] [--max-sublemmas=3] [--max-context-lemmas=16] [--prelude=false] [--tree-search=false] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--lean-bin=<path>] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-discover [--domain=mixed|number_theory|algebra|int|divisibility] [--rounds=3] [--per-round=4] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--workers=2] [--max-attempts=4] [--decompose=true] [--tree-search=false] [--prelude=true] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--lean-bin=<path>] [--json]")
 	fmt.Fprintln(os.Stderr, "  audit      --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  status     --ledger=<path/ledger.jsonl> [--json]")
@@ -787,6 +787,9 @@ func cmdVADELeanBench(args []string) int {
 
 	fs := flag.NewFlagSet("vade lean-bench", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
+	suiteName := fs.String("suite", "frontier", "benchmark suite: frontier|olympiad30|int|all")
+	baselinePath := fs.String("baseline", "", "optional previous benchmark JSON report for regression diffing")
+	failOnRegression := fs.Bool("fail-on-regression", false, "exit non-zero if any previously verified theorem regressed")
 	proposerKind := fs.String("proposer", "offline", "proposer backend: offline|http")
 	apiBase := fs.String("api-base", defaultBase, "OpenAI-compatible base URL (for --proposer=http)")
 	apiKeyEnv := fs.String("api-key-env", "ARENA_API_KEY", "environment variable holding API key (for --proposer=http)")
@@ -900,7 +903,11 @@ func cmdVADELeanBench(args []string) int {
 		vade.LoadPreludeInto(lib)
 	}
 
-	suite := vade.FrontierBenchmarkSuite()
+	suite, err := vade.SelectBenchmarkSuite(*suiteName)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
 	for i := range suite {
 		suite[i].Conjecture.MaxAttempts = *maxAttempts
 	}
@@ -916,8 +923,24 @@ func cmdVADELeanBench(args []string) int {
 		MaxContextLemmas: *maxContextLemmas,
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error running frontier benchmark: %v\n", err)
+		fmt.Fprintf(os.Stderr, "error running benchmark: %v\n", err)
 		return 1
+	}
+	rep.Suite = strings.ToLower(strings.TrimSpace(*suiteName))
+
+	if *baselinePath != "" {
+		rawBase, rerr := os.ReadFile(*baselinePath)
+		if rerr != nil {
+			fmt.Fprintf(os.Stderr, "error reading baseline %q: %v\n", *baselinePath, rerr)
+			return 2
+		}
+		var baseRep vade.BenchmarkReport
+		if uerr := json.Unmarshal(rawBase, &baseRep); uerr != nil {
+			fmt.Fprintf(os.Stderr, "error parsing baseline %q: %v\n", *baselinePath, uerr)
+			return 2
+		}
+		cmp := vade.CompareBenchmarkReports(&baseRep, rep)
+		rep.Comparison = &cmp
 	}
 
 	if *libraryPath != "" && len(lib.Names()) > 0 {
@@ -937,10 +960,18 @@ func cmdVADELeanBench(args []string) int {
 		b, _ := json.MarshalIndent(rep, "", "  ")
 		fmt.Println(string(b))
 	} else {
-		fmt.Printf("LEAN-BENCH DONE: total=%d proved=%d/%d (%.1f%%) refuted=%d/%d (%.1f%%, zero_call=%d) decomposed=%d memory_hits=%d library_size=%d elapsed=%dms\n",
-			rep.Total, rep.Proved, rep.ExpectedTrue, rep.TrueProveRate*100,
+		fmt.Printf("LEAN-BENCH [%s] DONE: total=%d proved=%d/%d (%.1f%%) refuted=%d/%d (%.1f%%, zero_call=%d) decomposed=%d memory_hits=%d library_size=%d elapsed=%dms\n",
+			rep.Suite, rep.Total, rep.Proved, rep.ExpectedTrue, rep.TrueProveRate*100,
 			rep.Refuted, rep.ExpectedFalse, rep.FalseCatchRate*100, rep.ZeroCallRefutations,
 			rep.DecomposedCount, rep.MemoryHits, rep.LibrarySize, rep.ElapsedMs)
+		if rep.Comparison != nil {
+			fmt.Printf("  DIFF vs baseline: proved_delta=%+d refuted_delta=%+d elapsed_delta=%+dms newly_proved=%d regressions=%d\n",
+				rep.Comparison.ProvedDelta, rep.Comparison.RefutedDelta, rep.Comparison.ElapsedDeltaMs,
+				len(rep.Comparison.NewlyProved), len(rep.Comparison.Regressions))
+		}
+	}
+	if *failOnRegression && rep.Comparison != nil && len(rep.Comparison.Regressions) > 0 {
+		return 1
 	}
 	return 0
 }

@@ -1,10 +1,10 @@
-# Noether v9.0
+# Noether v10.0
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
 > *"Every mathematical answer should come with evidence of why it is correct."*
 
-**Noether** (`.noe`) is a statically typed, zero-dependency language for Mathematics, Physics, Certified Combinatorial Search, Lean 4 Theorem Compounding, and Trustworthy AI Verification. Implemented in pure **Go 1.27.5** (`CGO_ENABLED=0`, zero external modules in [`go.mod`](go.mod)), it compiles into two static `linux/amd64` binaries: the full language/solver runtime **`bin/noether`** (`~20M`) and the isolated minimal verifier **`bin/noether-verify`** (`~5.6M`), plus a browser WebAssembly build (`tools/noether-symbiote/wasm/noether.wasm`, `~8.6M`).
+**Noether** (`.noe`) is a statically typed, zero-dependency language for Mathematics, Physics, Certified Combinatorial Search, Lean 4 Theorem Compounding, Autonomous Conjecture Discovery, and Trustworthy AI Verification. Implemented in pure **Go 1.27.5** (`CGO_ENABLED=0`, zero external modules in [`go.mod`](go.mod)), it compiles into two static `linux/amd64` binaries: the full language/solver runtime **`bin/noether`** (`~20M`) and the isolated minimal verifier **`bin/noether-verify`** (`~5.6M`), plus a browser WebAssembly build (`tools/noether-symbiote/wasm/noether.wasm`, `~8.7M`).
 
 Every proof, numerical enclosure, simulation, combinatorial search result, and AI-proposed conjecture carries an honest epistemic status from a strict lattice enforced by the trusted kernel ([`internal/kernel/status.go`](internal/kernel/status.go)):
 
@@ -21,9 +21,31 @@ When aggregating obligations into a `cert/v1` or `cert/v2` certificate's `overal
 
 ---
 
+## What's New in v10.0 (Custom Core v10 & Stairs 13–15, PRs `#48–#54`)
+
+All built with **zero external Go dependencies**, **zero Mathlib bloat**, and the **frozen TCB completely untouched**:
+
+1. **Custom Core v10 (`PRs #48–#51`)**
+   - **Proof-Body Normalizer & Incremental `.olean` Preamble Cache** ([`normalize.go`](internal/vade/normalize.go), [`lean_cache.go`](internal/vade/lean_cache.go)): strips markdown fences, repairs multi-line `by`-block indentation, and caches SHA-256-keyed `.olean` preambles so repeated attempts compile once while still emitting standalone `.lean` proofs.
+   - **Branching Proof-Tree Search & Smart Model Escalation** ([`tree_search.go`](internal/vade/tree_search.go), [`escalate_proposer.go`](internal/vade/escalate_proposer.go)): `--tree-search` explores distinct proof strategies with backtracking; `--escalate-model` routes each attempt across 4 tiers (exact Prelude/library hit → `StrategyMemory` replay → fast primary model → stronger escalated model only on hard failures). On `putnam10`, Smart Escalation (`claude-sonnet-5-6` → `claude-opus-5-6`) reached **`10/10` (`100%`)** using only `9` escalated Opus calls.
+2. **Stair 13 — Autonomous Discovery Loop (*Conjecture → Refute → Prove*, `PR #52`)**
+   - [`discover.go`](internal/vade/discover.go) & `noether vade lean-discover`: invents novel conjectures (`OfflineConjectureGenerator` or `HTTPChatConjectureGenerator`), deduplicates renamed statements, kills false claims with Counterexample Hunter (0 AI calls), verifies true theorems in Lean 4, and grows `LemmaLibrary` across rounds.
+   - Live 2-round AI discovery invented 8 conjectures from scratch and proved 5 in core Lean 4 (including Schur's inequality, Legendre's three-squares mod 8 obstruction, and `n^5 ≡ n (mod 30)`), growing the verified library from `17 -> 37`.
+3. **Stair 14 — Multi-Domain Math Core (`Int`, Divisibility `∣`, `Nat.gcd`, `PR #53`)**
+   - Expanded [`NoetherPrelude`](internal/vade/prelude.go) from `17 -> 27` kernel-verified zero-Mathlib lemmas covering `Nat`, signed `Int`, divisibility (`∣`), and `Nat.gcd`.
+   - Added **Signed `Int` Counterexample Hunter** ([`counterexample_int.go`](internal/vade/counterexample_int.go)) supporting negative witnesses `(-k : Int)`, unary negation, and Lean 4 Euclidean `ediv`/`emod` semantics up to 6 variables.
+   - Live signed-`Int` discovery proved Pythagorean triple 60-divisibility (`a²+b²=c² → 60 ∣ abc`) and `7 ∣ a³+b³+c³ → 7 ∣ abc` over `Int` with zero Mathlib.
+4. **Stair 15 — 30-Problem Multi-Domain Olympiad Benchmark & Regression Scorecard (`PR #54`)**
+   - [`benchmark_olympiad.go`](internal/vade/benchmark_olympiad.go) & `noether vade lean-bench --suite frontier|olympiad30|int|all --baseline <prev.json> --fail-on-regression`:
+     - **`frontier` offline (`--prelude=true`, 0 AI calls):** **`9/9` true (`100%`)**, **`3/3` traps (`100%`)**, `18.6s`.
+     - **`olympiad30` offline baseline (`--prelude=true`, 0 AI calls):** `6/25` true (`24.0%`), **`5/5` multi-domain traps (`100%`, 0 calls)**, `29.1s`.
+     - **`olympiad30` live AI Smart Escalation (`claude-sonnet-5-6` → `claude-opus-5-6`, `--prelude=true`, `--workers=3`, zero Mathlib):** **`24/25` true (`96.0%`)**, **`5/5` traps (`100%`, 0 AI calls)** = **`29/30` (`96.7%`)** (`number_theory: 10/10`, `int_divisibility: 8/8`, `inequalities: 6/7`, `false_traps: 5/5`; `+18` newly proved vs baseline, `0` regressions, `81` verified lemmas, `33` escalated Opus calls).
+
+---
+
 ## What's New in v4.0–v9.0 (Stairs 1–12)
 
-Between `v3.0` and `main` (PRs `#34–#46`), Noether gained WebAssembly worker isolates, symmetry-broken SAT racing, and a full zero-dependency Lean 4 compounding engine — all with **zero external Go dependencies** and the **frozen TCB untouched** (`internal/kernel`, `internal/drat`, `internal/sat/rup`, `cmd/noether-verify`):
+Between `v3.0` and `v9.0` (PRs `#34–#47`), Noether gained WebAssembly worker isolates, symmetry-broken SAT racing, and a full zero-dependency Lean 4 compounding engine — all with **zero external Go dependencies** and the **frozen TCB untouched** (`internal/kernel`, `internal/drat`, `internal/sat/rup`, `cmd/noether-verify`):
 
 1. **Web V8 Isolate Engine & Unused-Isolate Scanner (`tools/noether-v8-web/`, PRs `#34–#35`)**
    - Single-compile `noether.wasm` across up to 16 browser Web Worker V8 isolates with idle scanning, reclamation checkpoints, and an optional zero-dep Cloudflare Sandbox SDK v1.0 adapter.
@@ -46,10 +68,10 @@ Between `v3.0` and `main` (PRs `#34–#46`), Noether gained WebAssembly worker i
    - **Stair 10 (`internal/vade/strategy_memory.go`):** anti-cheat-gated JSONL `StrategyMemory` and `MemoryGuidedProposer` replaying winning tactics by statement signature with 0 inner/AI calls.
    - **Stair 11 (`internal/vade/worker_queue.go`):** `RunProofBatch` (`--workers=1..8`, deterministic output slots, race-verified under `go test -race`).
    - **Stair 12 (`internal/vade/benchmark.go`, `noether vade lean-bench`):** 12-problem pure-Lean-4 benchmark suite (`number_theory`, `algebra`, `decomposition`, `false_traps`). Measured on `Lean 4.37.1`, `--workers=2`:
-     - Offline: `2/9` true proved (`22.2%`, both decompositions), **`3/3` false traps caught (`100%`, `0` calls)**, `12.0s`.
+     - Offline (v9, no prelude): `2/9` true proved (`22.2%`, both decompositions), **`3/3` false traps caught (`100%`, `0` calls)**, `12.0s`.
      - Live AI (`claude-sonnet-5-6` + shared library & strategy memory): **`8/9` true proved (`88.9%`)**, **`3/3` false traps caught (`100%`, `0` AI calls, `504–710ms`)**, `4` decompositions, `16` strategy-memory hits, `14` verified lemmas, `123.8s`.
 
-*(Latest tagged release before this sync: `v8.0.0`. Active CI checks: `test`, `drat-lean-and-climb`, `neurovault`, `symbiote`, `abstra-strat` — 10/10 passing across PRs `#34–#46`.)*
+*(Active CI checks: `test`, `drat-lean-and-climb`, `neurovault`, `symbiote`, `abstra-strat` — 10/10 passing across PRs `#34–#54`.)*
 
 ---
 
