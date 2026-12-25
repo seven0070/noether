@@ -32,8 +32,8 @@ func TestExportVerifiedTheoryFullPrelude(t *testing.T) {
 	if rep.TheoremCount != added {
 		t.Fatalf("expected %d theorems exported, got %d", added, rep.TheoremCount)
 	}
-	if len(rep.CoreDefs) != 3 {
-		t.Fatalf("expected 3 core defs (NoetherPrime, noetherFact, noetherSum), got %v", rep.CoreDefs)
+	if len(rep.CoreDefs) != 5 {
+		t.Fatalf("expected 5 core defs (NoetherPrime, noetherFact, noetherSum, noetherFib, noetherChoose), got %v", rep.CoreDefs)
 	}
 
 	// Independently verify the emitted standalone file directly with `lean <file>`.

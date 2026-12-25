@@ -24,6 +24,16 @@ var noetherCoreLeanDefs = []coreLeanDef{
 		Header: "def noetherSum ",
 		Source: "def noetherSum (f : Nat → Nat) : Nat → Nat\n  | 0 => 0\n  | n + 1 => noetherSum f n + f n\n",
 	},
+	{
+		Symbol: "noetherFib",
+		Header: "def noetherFib ",
+		Source: "def noetherFib : Nat → Nat\n  | 0 => 0\n  | 1 => 1\n  | n + 2 => noetherFib (n + 1) + noetherFib n\n",
+	},
+	{
+		Symbol: "noetherChoose",
+		Header: "def noetherChoose ",
+		Source: "def noetherChoose : Nat → Nat → Nat\n  | _, 0 => 1\n  | 0, _ + 1 => 0\n  | n + 1, k + 1 => noetherChoose n k + noetherChoose n (k + 1)\n",
+	},
 }
 
 // EnsureCoreDefs prepends any pure core Noether Lean 4 definitions (NoetherPrime,
@@ -306,6 +316,55 @@ func NoetherPrelude() []VerifiedLemma {
 			Statement: "∀ a b c : Nat, a * b * c * (a + b + c) ≤ a ^ 4 + b ^ 4 + c ^ 4",
 			Domain:    "algebra",
 			ProofBody: "intro a b c\nhave h1 := noether_3var_quad_nat (a * a) (b * b) (c * c)\nhave h2 := noether_3var_quad_nat (a * b) (b * c) (c * a)\nhave hp : ∀ x : Nat, x ^ 4 = x * x * (x * x) := by\n  intro x\n  simp only [Nat.pow_succ, Nat.pow_zero, Nat.one_mul, Nat.mul_assoc]\nrw [hp a, hp b, hp c]\nhave e1 : a * b * (a * b) = a * a * (b * b) := by simp only [Nat.mul_comm, Nat.mul_left_comm]\nhave e2 : b * c * (b * c) = b * b * (c * c) := by simp only [Nat.mul_comm, Nat.mul_left_comm]\nhave e3 : c * a * (c * a) = c * c * (a * a) := by simp only [Nat.mul_comm, Nat.mul_left_comm]\nhave hL : a * b * c * (a + b + c) = a * b * (b * c) + b * c * (c * a) + c * a * (a * b) := by\n  rw [Nat.mul_add, Nat.mul_add]\n  have t1 : a * b * c * a = c * a * (a * b) := by simp only [Nat.mul_comm, Nat.mul_left_comm]\n  have t2 : a * b * c * b = a * b * (b * c) := by simp only [Nat.mul_comm, Nat.mul_left_comm]\n  have t3 : a * b * c * c = b * c * (c * a) := by simp only [Nat.mul_comm, Nat.mul_left_comm]\n  omega\nomega",
+		},
+		// Combinatorics & Recurrences (Stair 21, zero Mathlib)
+		{
+			Name:      "noether_choose_zero",
+			Statement: "∀ n : Nat, noetherChoose n 0 = 1",
+			Domain:    "combinatorics",
+			ProofBody: "intro n\ncases n <;> rfl",
+		},
+		{
+			Name:      "noether_choose_gt_zero",
+			Statement: "∀ n k : Nat, n < k → noetherChoose n k = 0",
+			Domain:    "combinatorics",
+			ProofBody: "intro n\ninduction n with\n| zero =>\n  intro k hk\n  cases k with\n  | zero => omega\n  | succ m => rfl\n| succ m ih =>\n  intro k hk\n  cases k with\n  | zero => omega\n  | succ j =>\n    simp only [noetherChoose]\n    rw [ih j (by omega), ih (j + 1) (by omega)]",
+		},
+		{
+			Name:      "noether_choose_self",
+			Statement: "∀ n : Nat, noetherChoose n n = 1",
+			Domain:    "combinatorics",
+			ProofBody: "intro n\ninduction n with\n| zero => rfl\n| succ k ih =>\n  simp only [noetherChoose, ih, noether_choose_gt_zero k (k + 1) (by omega)]",
+		},
+		{
+			Name:      "noether_choose_one",
+			Statement: "∀ n : Nat, noetherChoose n 1 = n",
+			Domain:    "combinatorics",
+			ProofBody: "intro n\ninduction n with\n| zero => rfl\n| succ k ih =>\n  simp only [noetherChoose, noether_choose_zero, ih]\n  omega",
+		},
+		{
+			Name:      "noether_pascal",
+			Statement: "∀ n k : Nat, noetherChoose (n + 1) (k + 1) = noetherChoose n k + noetherChoose n (k + 1)",
+			Domain:    "combinatorics",
+			ProofBody: "intro n k\nrfl",
+		},
+		{
+			Name:      "noether_sum_choose_pow2",
+			Statement: "∀ n : Nat, noetherSum (fun k => noetherChoose n k) (n + 1) = 2 ^ n",
+			Domain:    "combinatorics",
+			ProofBody: "intro n\ninduction n with\n| zero => rfl\n| succ m ih =>\n  have hsplit : ∀ j : Nat, noetherSum (fun k => noetherChoose (m + 1) k) (j + 1) =\n      1 + noetherSum (fun k => noetherChoose m k) j + noetherSum (fun k => noetherChoose m (k + 1)) j := by\n    intro j\n    induction j with\n    | zero => simp [noetherSum, noetherChoose]\n    | succ r ihr =>\n      have hstep : noetherSum (fun k => noetherChoose (m + 1) k) (r + 2) =\n          noetherSum (fun k => noetherChoose (m + 1) k) (r + 1) + noetherChoose (m + 1) (r + 1) := rfl\n      have h1 : noetherSum (fun k => noetherChoose m k) (r + 1) =\n          noetherSum (fun k => noetherChoose m k) r + noetherChoose m r := rfl\n      have h2 : noetherSum (fun k => noetherChoose m (k + 1)) (r + 1) =\n          noetherSum (fun k => noetherChoose m (k + 1)) r + noetherChoose m (r + 1) := rfl\n      rw [hstep, ihr, noether_pascal, h1, h2]\n      omega\n  have hshift : ∀ j : Nat, 1 + noetherSum (fun k => noetherChoose m (k + 1)) j =\n      noetherSum (fun k => noetherChoose m k) (j + 1) := by\n    intro j\n    induction j with\n    | zero => simp [noetherSum, noether_choose_zero]\n    | succ r ihr =>\n      have ha : noetherSum (fun k => noetherChoose m (k + 1)) (r + 1) =\n          noetherSum (fun k => noetherChoose m (k + 1)) r + noetherChoose m (r + 1) := rfl\n      have hb : noetherSum (fun k => noetherChoose m k) (r + 2) =\n          noetherSum (fun k => noetherChoose m k) (r + 1) + noetherChoose m (r + 1) := rfl\n      rw [ha, hb, ← ihr]\n      omega\n  have htop := hsplit (m + 1)\n  have hsh := hshift (m + 1)\n  have hzero : noetherChoose m (m + 1) = 0 := noether_choose_gt_zero m (m + 1) (by omega)\n  have h1 : noetherSum (fun k => noetherChoose m k) (m + 1 + 1) =\n      noetherSum (fun k => noetherChoose m k) (m + 1) + noetherChoose m (m + 1) := rfl\n  have hpow : 2 ^ (m + 1) = 2 ^ m * 2 := Nat.pow_succ 2 m\n  rw [htop, hpow]\n  omega",
+		},
+		{
+			Name:      "noether_fib_sum",
+			Statement: "∀ n : Nat, noetherSum noetherFib (n + 1) + 1 = noetherFib (n + 2)",
+			Domain:    "recurrences",
+			ProofBody: "intro n\ninduction n with\n| zero => rfl\n| succ k ih =>\n  have hstep : noetherSum noetherFib (k + 2) = noetherSum noetherFib (k + 1) + noetherFib (k + 1) := rfl\n  have hf : noetherFib (k + 3) = noetherFib (k + 2) + noetherFib (k + 1) := rfl\n  rw [hstep, hf]\n  omega",
+		},
+		{
+			Name:      "noether_fib_coprime",
+			Statement: "∀ n : Nat, Nat.gcd (noetherFib n) (noetherFib (n + 1)) = 1",
+			Domain:    "recurrences",
+			ProofBody: "intro n\ninduction n with\n| zero => rfl\n| succ k ih =>\n  have hf : noetherFib (k + 2) = noetherFib (k + 1) + noetherFib k := rfl\n  rw [hf, Nat.gcd_comm, Nat.add_comm, Nat.gcd_add_self_left]\n  exact ih",
 		},
 	}
 }
