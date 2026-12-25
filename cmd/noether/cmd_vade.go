@@ -539,6 +539,7 @@ func cmdVADELeanProve(args []string) int {
 	maxContextLemmas := fs.Int("max-context-lemmas", 16, "max relevant prior lemmas included in each Lean preamble (0=all)")
 	strategyMemoryPath := fs.String("strategy-memory", "", "optional JSONL strategy memory path (loaded if present, saved after run)")
 	workers := fs.Int("workers", 1, "parallel worker count (1=sequential compounding, 2..8=parallel batch)")
+	prelude := fs.Bool("prelude", false, "preload Noether's 17 verified zero-Mathlib foundational Nat lemmas into the library")
 	leanBinFlag := fs.String("lean-bin", "", "path to lean binary (auto-detected from PATH or ~/.elan/bin/lean)")
 	asJSON := fs.Bool("json", false, "output structured JSON summary")
 	if err := fs.Parse(args); err != nil {
@@ -674,6 +675,9 @@ func cmdVADELeanProve(args []string) int {
 			return 2
 		}
 	}
+	if *prelude {
+		vade.LoadPreludeInto(lib)
+	}
 
 	sum := leanProveSummary{
 		Total:       len(conjectures),
@@ -766,6 +770,7 @@ func cmdVADELeanBench(args []string) int {
 	maxContextLemmas := fs.Int("max-context-lemmas", 16, "max relevant prior lemmas per preamble (0=all)")
 	libraryPath := fs.String("library", "", "optional JSONL lemma library path")
 	strategyMemoryPath := fs.String("strategy-memory", "", "optional JSONL strategy memory path")
+	prelude := fs.Bool("prelude", false, "preload Noether's 17 verified zero-Mathlib foundational Nat lemmas into the library")
 	outDir := fs.String("out", ".noether-lean-bench", "directory for generated .lean files")
 	leanBinFlag := fs.String("lean-bin", "", "path to lean binary")
 	asJSON := fs.Bool("json", false, "output structured JSON report")
@@ -844,6 +849,9 @@ func cmdVADELeanBench(args []string) int {
 			fmt.Fprintf(os.Stderr, "error stating library %q: %v\n", *libraryPath, statErr)
 			return 2
 		}
+	}
+	if *prelude {
+		vade.LoadPreludeInto(lib)
 	}
 
 	suite := vade.FrontierBenchmarkSuite()
