@@ -176,9 +176,9 @@ func (g *HTTPChatConjectureGenerator) Generate(ctx context.Context, domain strin
 	var prompt strings.Builder
 	fmt.Fprintf(&prompt, "Discovery Round %d (target domain: %s).\n", round, dom)
 	fmt.Fprintf(&prompt, "Invent %d NOVEL, non-trivial, self-contained Lean 4 theorems (zero Mathlib, core Lean 4 only) that build on or go beyond the existing library.\n", count)
-	prompt.WriteString("Output ONLY a JSON array of objects: [{\"name\": \"valid_ident\", \"statement\": \"single_line_prop\", \"domain\": \"number_theory|algebra|int|divisibility|primes|sums\"}].\n")
+	prompt.WriteString("Output ONLY a JSON array of objects: [{\"name\": \"valid_ident\", \"statement\": \"single_line_prop\", \"domain\": \"number_theory|algebra|int|divisibility|primes|sums|combinatorics|recurrences\"}].\n")
 	prompt.WriteString("Strict rules:\n")
-	prompt.WriteString("- Use ONLY core Lean 4 types and Noether core definitions: Nat, Int, divisibility (∣), Nat.gcd, NoetherPrime, noetherFact, noetherSum, ∀, ∃, +, -, *, /, %, ^, ≤, <, =, ≠, ∧, ∨, →. Do NOT use Real, Rat, Mathlib, Finset, or undefined symbols.\n")
+	prompt.WriteString("- Use ONLY core Lean 4 types and Noether core definitions: Nat, Int, divisibility (∣), Nat.gcd, NoetherPrime, noetherFact, noetherSum, noetherFib, noetherChoose, ∀, ∃, +, -, *, /, %, ^, ≤, <, =, ≠, ∧, ∨, →. Do NOT use Real, Rat, Mathlib, Finset, or undefined symbols.\n")
 	if dom == "int" {
 		prompt.WriteString("- Focus specifically on signed Int theorems (negative numbers allowed, e.g., signed inequalities, squares, modular arithmetic, algebraic identities over Int).\n")
 	} else if dom == "divisibility" {
@@ -187,6 +187,10 @@ func (g *HTTPChatConjectureGenerator) Generate(ctx context.Context, domain strin
 		prompt.WriteString("- Focus specifically on NoetherPrime and noetherFact theorems (e.g., prime properties, primality of small numbers, composite obstructions, prime divisors).\n")
 	} else if dom == "sums" {
 		prompt.WriteString("- Focus specifically on finite sum identities using `noetherSum (fun k => ...) n` (e.g., sums of squares, cubes, powers of 2, arithmetic/geometric progressions).\n")
+	} else if dom == "combinatorics" {
+		prompt.WriteString("- Focus specifically on binomial coefficients `noetherChoose n k` (e.g., Pascal identities, hockey-stick identities, binomial bounds, symmetry).\n")
+	} else if dom == "recurrences" {
+		prompt.WriteString("- Focus specifically on Fibonacci numbers `noetherFib n` (e.g., sum identities, divisibility/parity patterns, Cassini-style identities, monotonicity/bounds).\n")
 	}
 	prompt.WriteString("- Names must be unique ASCII identifiers matching ^[A-Za-z_][A-Za-z0-9_]*$ (prefix with disc_r<round>_).\n")
 	prompt.WriteString("- Every statement must be a single line, mathematically interesting, and NOT duplicate any existing or refuted statement.\n\n")
