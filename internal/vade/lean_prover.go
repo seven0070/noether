@@ -136,7 +136,7 @@ func (lib *LemmaLibrary) Preamble() string {
 		sb.WriteString(renderLeanTheorem(l.Name, l.Statement, l.ProofBody))
 		sb.WriteByte('\n')
 	}
-	return sb.String()
+	return EnsureCoreDefs(sb.String())
 }
 
 // SaveJSONL persists all verified lemmas to path as newline-delimited JSON.
@@ -856,6 +856,7 @@ func ProveConjectureLoop(ctx context.Context, conj LeanConjecture, lib *LemmaLib
 		prior = SelectRelevantLemmas(conj, lib.All(), conj.MaxContextLemmas)
 		preamble = PreambleFor(prior)
 	}
+	preamble = EnsureCoreDefsFor(preamble, conj.Statement)
 
 	outcome := &LeanProofOutcome{
 		Name:            conj.Name,

@@ -1,9 +1,60 @@
 package vade
 
+import "strings"
+
+type coreLeanDef struct {
+	Symbol string
+	Header string
+	Source string
+}
+
+var noetherCoreLeanDefs = []coreLeanDef{
+	{
+		Symbol: "NoetherPrime",
+		Header: "def NoetherPrime ",
+		Source: "def NoetherPrime (p : Nat) : Prop := 2 ≤ p ∧ ∀ d : Nat, d ∣ p → d = 1 ∨ d = p\n",
+	},
+	{
+		Symbol: "noetherFact",
+		Header: "def noetherFact ",
+		Source: "def noetherFact : Nat → Nat\n  | 0 => 1\n  | n + 1 => (n + 1) * noetherFact n\n",
+	},
+	{
+		Symbol: "noetherSum",
+		Header: "def noetherSum ",
+		Source: "def noetherSum (f : Nat → Nat) : Nat → Nat\n  | 0 => 0\n  | n + 1 => noetherSum f n + f n\n",
+	},
+}
+
+// EnsureCoreDefs prepends any pure core Noether Lean 4 definitions (NoetherPrime,
+// noetherFact, noetherSum) referenced in src that are not already defined in src.
+// It is idempotent and adds zero overhead when none of those symbols are referenced.
+func EnsureCoreDefs(src string) string {
+	return EnsureCoreDefsFor(src, "")
+}
+
+// EnsureCoreDefsFor prepends any pure core Noether Lean 4 definitions referenced
+// in either preamble or extraStmt that are not already defined in preamble.
+func EnsureCoreDefsFor(preamble, extraStmt string) string {
+	combined := preamble + "\n" + extraStmt
+	var prefix strings.Builder
+	for _, d := range noetherCoreLeanDefs {
+		if strings.Contains(combined, d.Symbol) && !strings.Contains(preamble, d.Header) {
+			prefix.WriteString(d.Source)
+			prefix.WriteByte('\n')
+		}
+	}
+	if prefix.Len() == 0 {
+		return preamble
+	}
+	return prefix.String() + preamble
+}
+
 // NoetherPrelude returns Noether's custom zero-Mathlib, pure-Lean-4 foundational
-// Nat lemma library (16 lemmas covering modular arithmetic, algebra, inequalities,
-// and induction). Every entry is verified against Lean 4 with standard axioms only
-// by TestNoetherPreludeAllVerifiedByLean.
+// lemma library (35 lemmas covering Nat modular arithmetic, algebra, induction,
+// signed Int, divisibility/GCD, Prime numbers/Euclid's theorem, and finite sums).
+// Every entry is verified against Lean 4 with standard axioms only by
+// TestNoetherPreludeAllVerifiedByLean.
 func NoetherPrelude() []VerifiedLemma {
 	return []VerifiedLemma{
 		{
@@ -169,6 +220,55 @@ func NoetherPrelude() []VerifiedLemma {
 			Statement: "∀ a b : Nat, Nat.gcd a b ∣ (a + b)",
 			Domain:    "divisibility",
 			ProofBody: "intro a b\nexact Nat.dvd_add (Nat.gcd_dvd_left a b) (Nat.gcd_dvd_right a b)",
+		},
+		// Prime Numbers, Factorials & Finite Sums (Stair 16, zero Mathlib)
+		{
+			Name:      "noether_prime_two",
+			Statement: "NoetherPrime 2",
+			Domain:    "primes",
+			ProofBody: "refine ⟨by omega, ?_⟩\nintro d hd\nhave hle : d ≤ 2 := Nat.le_of_dvd (by omega) hd\nhave hpos : 0 < d := Nat.pos_of_dvd_of_pos hd (by omega)\nomega",
+		},
+		{
+			Name:      "noether_prime_three",
+			Statement: "NoetherPrime 3",
+			Domain:    "primes",
+			ProofBody: "refine ⟨by omega, ?_⟩\nintro d hd\nhave hle : d ≤ 3 := Nat.le_of_dvd (by omega) hd\nhave hpos : 0 < d := Nat.pos_of_dvd_of_pos hd (by omega)\nhave hcases : d = 1 ∨ d = 2 ∨ d = 3 := by omega\nrcases hcases with rfl | rfl | rfl\n· exact Or.inl rfl\n· rcases hd with ⟨k, hk⟩; omega\n· exact Or.inr rfl",
+		},
+		{
+			Name:      "noether_fact_pos",
+			Statement: "∀ n : Nat, 0 < noetherFact n",
+			Domain:    "primes",
+			ProofBody: "intro n\ninduction n with\n| zero => simp [noetherFact]\n| succ k ih =>\n  simp only [noetherFact]\n  exact Nat.mul_pos (Nat.succ_pos k) ih",
+		},
+		{
+			Name:      "noether_dvd_fact",
+			Statement: "∀ k n : Nat, 1 ≤ k → k ≤ n → k ∣ noetherFact n",
+			Domain:    "primes",
+			ProofBody: "intro k n hk hle\ninduction n with\n| zero => omega\n| succ m ih =>\n  simp only [noetherFact]\n  rcases Nat.eq_or_lt_of_le hle with rfl | hlt\n  · exact Nat.dvd_mul_right (m + 1) (noetherFact m)\n  · exact Nat.dvd_mul_left_of_dvd (ih (by omega)) (m + 1)",
+		},
+		{
+			Name:      "noether_exists_prime_dvd",
+			Statement: "∀ n : Nat, 2 ≤ n → ∃ p : Nat, NoetherPrime p ∧ p ∣ n",
+			Domain:    "primes",
+			ProofBody: "intro n\ninduction n using Nat.strongRecOn with\n| ind n ih =>\n  intro hn\n  by_cases hp : NoetherPrime n\n  · exact ⟨n, hp, Nat.dvd_refl n⟩\n  · have hnot : ¬ (∀ d : Nat, d ∣ n → d = 1 ∨ d = n) := fun h => hp ⟨hn, h⟩\n    have hex : ∃ d : Nat, d ∣ n ∧ d ≠ 1 ∧ d ≠ n := Classical.byContradiction fun hnone => by\n      apply hnot\n      intro d hd\n      by_cases h1 : d = 1\n      · exact Or.inl h1\n      · by_cases h2 : d = n\n        · exact Or.inr h2\n        · exact False.elim (hnone ⟨d, hd, h1, h2⟩)\n    rcases hex with ⟨d, hdn, hd1, hdn_ne⟩\n    have hd_pos : 0 < d := Nat.pos_of_dvd_of_pos hdn (by omega)\n    have hd_le : d ≤ n := Nat.le_of_dvd (by omega) hdn\n    have hd_lt : d < n := by omega\n    have hd_ge2 : 2 ≤ d := by omega\n    rcases ih d hd_lt hd_ge2 with ⟨p, hpp, hpd⟩\n    exact ⟨p, hpp, Nat.dvd_trans hpd hdn⟩",
+		},
+		{
+			Name:      "noether_euclid_inf_primes",
+			Statement: "∀ n : Nat, ∃ p : Nat, n < p ∧ NoetherPrime p",
+			Domain:    "primes",
+			ProofBody: "intro n\nhave hpos : 0 < noetherFact n := noether_fact_pos n\nhave hge2 : 2 ≤ noetherFact n + 1 := by omega\nrcases noether_exists_prime_dvd (noetherFact n + 1) hge2 with ⟨p, hp, hpdvd⟩\nrefine ⟨p, ?_, hp⟩\nexact Classical.byContradiction fun hle => by\n  have hple : p ≤ n := by omega\n  have hpge1 : 1 ≤ p := by have := hp.1; omega\n  have hpfact : p ∣ noetherFact n := noether_dvd_fact p n hpge1 hple\n  have hp1 : p ∣ 1 := (Nat.dvd_add_right hpfact).mp hpdvd\n  have hple1 : p ≤ 1 := Nat.le_of_dvd (by omega) hp1\n  have := hp.1\n  omega",
+		},
+		{
+			Name:      "noether_sum_odds",
+			Statement: "∀ n : Nat, noetherSum (fun k => 2 * k + 1) n = n * n",
+			Domain:    "sums",
+			ProofBody: "intro n\ninduction n with\n| zero => rfl\n| succ k ih =>\n  simp only [noetherSum, ih]\n  rw [Nat.add_mul, Nat.mul_add, Nat.mul_add]\n  omega",
+		},
+		{
+			Name:      "noether_gauss_sum",
+			Statement: "∀ n : Nat, 2 * noetherSum (fun k => k) (n + 1) = n * (n + 1)",
+			Domain:    "sums",
+			ProofBody: "intro n\ninduction n with\n| zero => rfl\n| succ k ih =>\n  have hstep : noetherSum (fun k => k) (k + 2) = noetherSum (fun k => k) (k + 1) + (k + 1) := rfl\n  rw [hstep, Nat.mul_add, ih]\n  simp only [Nat.add_mul, Nat.mul_add, Nat.one_mul, Nat.mul_one]\n  omega",
 		},
 	}
 }
