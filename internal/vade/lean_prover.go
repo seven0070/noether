@@ -49,10 +49,11 @@ type LeanProofOutcome struct {
 	VerifiedByLean   bool     `json:"verified_by_lean"`
 	Axioms           string   `json:"axioms,omitempty"`
 	Counterexample   string   `json:"counterexample,omitempty"`
-	Decomposed       bool     `json:"decomposed,omitempty"`
-	SubLemmas        []string `json:"sub_lemmas,omitempty"`
-	RefutedSubLemmas []string `json:"refuted_sub_lemmas,omitempty"`
-	Attempts         int      `json:"attempts"`
+	Decomposed        bool     `json:"decomposed,omitempty"`
+	SubLemmas         []string `json:"sub_lemmas,omitempty"`
+	RefutedSubLemmas  []string `json:"refuted_sub_lemmas,omitempty"`
+	TreeBranchesTried int      `json:"tree_branches_tried,omitempty"`
+	Attempts          int      `json:"attempts"`
 	UsedLemmas       []string `json:"used_lemmas,omitempty"`
 	LeanPath         string   `json:"lean_path,omitempty"`
 	LastError        string   `json:"last_error,omitempty"`

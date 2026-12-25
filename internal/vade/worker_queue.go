@@ -12,6 +12,8 @@ type BatchConfig struct {
 	OutDir           string
 	Decompose        bool
 	DecomposeOpts    DecomposeOptions
+	TreeSearch       bool
+	TreeOpts         TreeSearchOptions
 	MaxContextLemmas int
 }
 
@@ -40,6 +42,15 @@ func RunProofBatch(ctx context.Context, conjectures []LeanConjecture, lib *Lemma
 	runOne := func(runCtx context.Context, conj LeanConjecture) (*LeanProofOutcome, error) {
 		if cfg.MaxContextLemmas > 0 && conj.MaxContextLemmas == 0 {
 			conj.MaxContextLemmas = cfg.MaxContextLemmas
+		}
+		if cfg.TreeSearch {
+			tOpts := cfg.TreeOpts
+			tOpts.DecomposeOpts = cfg.DecomposeOpts
+			var d LeanDecomposer
+			if cfg.Decompose {
+				d = decomposer
+			}
+			return ProveWithTreeSearch(runCtx, conj, lib, proposer, d, cfg.LeanBin, cfg.OutDir, tOpts)
 		}
 		if cfg.Decompose && decomposer != nil {
 			return ProveWithDecomposition(runCtx, conj, lib, proposer, decomposer, cfg.LeanBin, cfg.OutDir, cfg.DecomposeOpts)
