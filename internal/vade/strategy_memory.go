@@ -26,16 +26,105 @@ type StrategyRecord struct {
 	UpdatedAt string `json:"updated_at"`
 }
 
-// ExtractStatementSignature computes a normalized structural signature for a Lean 4
-// statement so tactics proven on one theorem transfer to structurally similar ones.
+// countLeadingForallBinders counts the total number of bound variables across
+// all leading `∀` / `forall` binder groups in stmt (supporting both bare groups
+// like `∀ a b : Nat,` and parenthesized groups like `∀ (a b : Nat) (c : Nat),`).
+func countLeadingForallBinders(stmt string) int {
+	rest := strings.TrimSpace(stmt)
+	total := 0
+	for {
+		var after string
+		switch {
+		case strings.HasPrefix(rest, "∀"):
+			after = rest[len("∀"):]
+		case strings.HasPrefix(rest, "forall ") || strings.HasPrefix(rest, "forall("):
+			after = rest[len("forall"):]
+		default:
+			return total
+		}
+		depth := 0
+		commaIdx := -1
+		for i := 0; i < len(after); i++ {
+			switch after[i] {
+			case '(', '[', '{':
+				depth++
+			case ')', ']', '}':
+				if depth > 0 {
+					depth--
+				}
+			case ',':
+				if depth == 0 {
+					commaIdx = i
+				}
+			}
+			if commaIdx >= 0 {
+				break
+			}
+		}
+		if commaIdx < 0 {
+			return total
+		}
+		header := strings.TrimSpace(after[:commaIdx])
+		total += countBinderVarsInHeader(header)
+		rest = strings.TrimSpace(after[commaIdx+1:])
+	}
+}
+
+func countBinderVarsInHeader(header string) int {
+	// Split top-level grouped binders ((), {}, []) if present.
+	if strings.ContainsAny(header, "({[") {
+		count := 0
+		depth := 0
+		start := -1
+		var openCh byte
+		for i := 0; i < len(header); i++ {
+			ch := header[i]
+			switch ch {
+			case '(', '{', '[':
+				if depth == 0 {
+					start = i + 1
+					openCh = ch
+				}
+				depth++
+			case ')', '}', ']':
+				if depth > 0 {
+					depth--
+					if depth == 0 && start >= 0 {
+						// Count explicit () and implicit {} variable names; skip typeclass [] instances.
+						if openCh == '(' || openCh == '{' {
+							count += countVarsBeforeColon(header[start:i])
+						}
+						start = -1
+					}
+				}
+			}
+		}
+		return count
+	}
+	return countVarsBeforeColon(header)
+}
+
+func countVarsBeforeColon(group string) int {
+	colon := strings.IndexByte(group, ':')
+	if colon < 0 {
+		return 0
+	}
+	names := strings.Fields(group[:colon])
+	return len(names)
+}
+
+// ExtractStatementSignature computes a normalized structural signature (including
+// leading binder arity) for a Lean 4 statement so cached tactics never replay
+// across mismatched quantifier counts.
 func ExtractStatementSignature(stmt string) string {
 	s := strings.TrimSpace(stmt)
 	var tags []string
 	if strings.HasPrefix(s, "∀") || strings.HasPrefix(s, "forall ") || strings.HasPrefix(s, "forall(") {
+		arity := countLeadingForallBinders(s)
 		if strings.Contains(s, "Nat") {
-			tags = append(tags, "forall_nat")
+			tags = append(tags, fmt.Sprintf("forall_nat_%d", arity))
 		} else {
-			tags = append(tags, "forall")
+			tags = append(tags, fmt.Sprintf("forall_%d", arity))
 		}
 	} else {
 		tags = append(tags, "ground")
@@ -339,33 +428,58 @@ func (p *MemoryGuidedProposer) Hits() int {
 	return p.hits
 }
 
-// Propose returns an untried winning tactic from Memory if available, otherwise
-// delegates to Inner.
+// isReplayableTactic rejects long or theorem-specific proofs (such as multi-line
+// bodies containing `have`) so StrategyMemory only replays short general tactics.
+func isReplayableTactic(tactic string) bool {
+	norm := strings.TrimSpace(strings.ReplaceAll(tactic, "\r\n", "\n"))
+	if norm == "" || len(norm) > 120 {
+		return false
+	}
+	nonEmptyLines := 0
+	for _, line := range strings.Split(norm, "\n") {
+		if strings.TrimSpace(line) != "" {
+			nonEmptyLines++
+		}
+	}
+	if nonEmptyLines > 2 {
+		return false
+	}
+	for _, tok := range reWordToken.FindAllString(norm, -1) {
+		if tok == "have" {
+			return false
+		}
+	}
+	return true
+}
+
+// Propose replays at most one short, arity-matched winning tactic from Memory on
+// attempt 1; all subsequent attempts (or misses) delegate directly to Inner with
+// the real Lean compiler error.
 func (p *MemoryGuidedProposer) Propose(ctx context.Context, conj LeanConjecture, prior []VerifiedLemma, attempt int, prevErr string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	sig := ExtractStatementSignature(conj.Statement)
-	cands := p.Memory.TopStrategies(sig, conj.Domain, 3)
 
-	p.mu.Lock()
 	if attempt == 1 {
-		p.tried[conj.Name] = make(map[string]bool)
-	}
-	seen := p.tried[conj.Name]
-	if seen == nil {
-		seen = make(map[string]bool)
-		p.tried[conj.Name] = seen
-	}
-	for _, tac := range cands {
-		if !seen[tac] {
+		cands := p.Memory.TopStrategies(sig, conj.Domain, 5)
+		p.mu.Lock()
+		seen := p.tried[conj.Name]
+		if seen == nil {
+			seen = make(map[string]bool)
+			p.tried[conj.Name] = seen
+		}
+		for _, tac := range cands {
+			if !isReplayableTactic(tac) || seen[tac] {
+				continue
+			}
 			seen[tac] = true
 			p.hits++
 			p.mu.Unlock()
 			return tac, nil
 		}
+		p.mu.Unlock()
 	}
-	p.mu.Unlock()
 
 	if p.Inner == nil {
 		return "", fmt.Errorf("MemoryGuidedProposer: no cached strategy for %q and Inner proposer is nil", sig)
