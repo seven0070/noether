@@ -751,7 +751,7 @@ func (p *HTTPChatLeanProposer) Propose(ctx context.Context, conj LeanConjecture,
 	if len(parsed.Choices) == 0 {
 		return "", errors.New("HTTPChatLeanProposer: empty choices")
 	}
-	return stripMarkdownFences(parsed.Choices[0].Message.Content), nil
+	return NormalizeLeanProofBody(parsed.Choices[0].Message.Content), nil
 }
 
 func stripMarkdownFences(s string) string {
@@ -873,6 +873,12 @@ func ProveConjectureLoop(ctx context.Context, conj LeanConjecture, lib *LemmaLib
 
 	leanPath := filepath.Join(outDir, conj.Name+".lean")
 	obs, hasObs := proposer.(LeanAttemptObserver)
+	var cachedMod, cachedDir string
+	if len(prior) >= 2 && preamble != "" {
+		if mod, dir, cerr := defaultLeanPreambleCache.CompilePreamble(leanBin, preamble); cerr == nil {
+			cachedMod, cachedDir = mod, dir
+		}
+	}
 	var prevErr string
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
@@ -897,12 +903,21 @@ func ProveConjectureLoop(ctx context.Context, conj LeanConjecture, lib *LemmaLib
 			continue
 		}
 
-		src := preamble + renderLeanTheorem(conj.Name, conj.Statement, body)
-		if err := os.WriteFile(leanPath, []byte(src), 0o644); err != nil {
+		thmSrc := renderLeanTheorem(conj.Name, conj.Statement, body)
+		checkSrc := preamble + thmSrc
+		if cachedMod != "" {
+			checkSrc = "import " + cachedMod + "\n\n" + thmSrc
+		}
+		if err := os.WriteFile(leanPath, []byte(checkSrc), 0o644); err != nil {
 			return nil, fmt.Errorf("vade: write %q: %w", leanPath, err)
 		}
 
-		out, err := RunLeanCheck(leanBin, leanPath, conj.Name)
+		var out string
+		if cachedMod != "" {
+			out, err = RunLeanCheckWithLeanPath(leanBin, leanPath, conj.Name, cachedDir)
+		} else {
+			out, err = RunLeanCheck(leanBin, leanPath, conj.Name)
+		}
 		if err != nil {
 			prevErr = err.Error()
 			if hasObs {
@@ -918,6 +933,11 @@ func ProveConjectureLoop(ctx context.Context, conj LeanConjecture, lib *LemmaLib
 				obs.OnAttemptResult(conj, body, false, prevErr)
 			}
 			continue
+		}
+
+		// Persist standalone self-contained .lean artifact on success.
+		if cachedMod != "" {
+			_ = os.WriteFile(leanPath, []byte(preamble+thmSrc), 0o644)
 		}
 
 		if hasObs {
