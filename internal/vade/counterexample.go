@@ -6,13 +6,15 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 )
 
-// CounterexampleResult reports the outcome of bounded Nat or signed Int counterexample hunting.
+// CounterexampleResult reports the outcome of bounded Nat, signed Int,
+// quantifier-alternation, or higher-order counterexample hunting.
 type CounterexampleResult struct {
 	Supported         bool
 	Found             bool
@@ -21,6 +23,7 @@ type CounterexampleResult struct {
 	SignedAssignments map[string]int64
 	Order             []string
 	Summary           string
+	CustomTactics     []string
 }
 
 var (
@@ -39,7 +42,9 @@ const (
 	tokColon
 	tokComma
 	tokForall
+	tokExists
 	tokArrow
+	tokFatArrow
 	tokIff
 	tokAnd
 	tokOr
@@ -57,11 +62,19 @@ const (
 	tokSlash
 	tokPercent
 	tokCaret
+	tokUpArrow
+	tokDot
+	tokPipe
+	tokSemi
 )
 
 type cexTok struct {
 	kind cexTokKind
 	text string
+}
+
+func isIdentChar(c byte) bool {
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
 }
 
 func lexCex(src string) ([]cexTok, error) {
@@ -76,6 +89,10 @@ func lexCex(src string) ([]cexTok, error) {
 		switch r {
 		case '∀':
 			toks = append(toks, cexTok{tokForall, "∀"})
+			i += w
+			continue
+		case '∃':
+			toks = append(toks, cexTok{tokExists, "∃"})
 			i += w
 			continue
 		case '→':
@@ -114,6 +131,10 @@ func lexCex(src string) ([]cexTok, error) {
 			toks = append(toks, cexTok{tokDvd, "∣"})
 			i += w
 			continue
+		case '↑':
+			toks = append(toks, cexTok{tokUpArrow, "↑"})
+			i += w
+			continue
 		}
 
 		// ASCII multi-char operators.
@@ -125,6 +146,10 @@ func lexCex(src string) ([]cexTok, error) {
 			continue
 		case strings.HasPrefix(rest, "->"):
 			toks = append(toks, cexTok{tokArrow, "->"})
+			i += 2
+			continue
+		case strings.HasPrefix(rest, "=>"):
+			toks = append(toks, cexTok{tokFatArrow, "=>"})
 			i += 2
 			continue
 		case strings.HasPrefix(rest, `/\`):
@@ -207,6 +232,18 @@ func lexCex(src string) ([]cexTok, error) {
 			toks = append(toks, cexTok{tokCaret, "^"})
 			i++
 			continue
+		case '.':
+			toks = append(toks, cexTok{tokDot, "."})
+			i++
+			continue
+		case '|':
+			toks = append(toks, cexTok{tokPipe, "|"})
+			i++
+			continue
+		case ';':
+			toks = append(toks, cexTok{tokSemi, ";"})
+			i++
+			continue
 		}
 
 		if r >= '0' && r <= '9' {
@@ -219,27 +256,32 @@ func lexCex(src string) ([]cexTok, error) {
 		}
 
 		if (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || r == '_' {
-			if strings.HasPrefix(src[i:], "Nat.gcd") {
-				end := i + len("Nat.gcd")
-				if end == len(src) || !((src[end] >= 'A' && src[end] <= 'Z') || (src[end] >= 'a' && src[end] <= 'z') || (src[end] >= '0' && src[end] <= '9') || src[end] == '_') {
-					toks = append(toks, cexTok{tokIdent, "Nat.gcd"})
-					i = end
-					continue
+			matchedQual := false
+			for _, qual := range []string{"Nat.gcd", "Int.ofNat", "Int.toNat", "Nat.cast"} {
+				if strings.HasPrefix(src[i:], qual) {
+					end := i + len(qual)
+					if end == len(src) || !isIdentChar(src[end]) {
+						toks = append(toks, cexTok{tokIdent, qual})
+						i = end
+						matchedQual = true
+						break
+					}
 				}
+			}
+			if matchedQual {
+				continue
 			}
 			start := i
-			for i < len(src) {
-				c := src[i]
-				if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' {
-					i++
-				} else {
-					break
-				}
+			for i < len(src) && isIdentChar(src[i]) {
+				i++
 			}
 			word := src[start:i]
-			if word == "forall" {
+			switch word {
+			case "forall":
 				toks = append(toks, cexTok{tokForall, word})
-			} else {
+			case "exists":
+				toks = append(toks, cexTok{tokExists, word})
+			default:
 				toks = append(toks, cexTok{tokIdent, word})
 			}
 			continue
@@ -347,7 +389,10 @@ func (l intLit) eval(_ map[string]*big.Int) (*big.Int, error) {
 	return new(big.Int).Set(l.val), nil
 }
 
-type varRef struct{ name string }
+type varRef struct {
+	name  string
+	isInt bool
+}
 
 func (v varRef) eval(env map[string]*big.Int) (*big.Int, error) {
 	val, ok := env[v.name]
@@ -369,6 +414,72 @@ func (n negArith) eval(env map[string]*big.Int) (*big.Int, error) {
 	return new(big.Int).Neg(v), nil
 }
 
+// castToIntArith represents `↑e`, `Int.ofNat e`, `Nat.cast e`, or `(e : Int)`:
+// evaluates `sub` under its own (e.g. saturating Nat) semantics and yields an Int-typed value.
+type castToIntArith struct {
+	sub arithNode
+}
+
+func (c castToIntArith) eval(env map[string]*big.Int) (*big.Int, error) {
+	return c.sub.eval(env)
+}
+
+// castToNatArith represents `(e : Nat)` type ascription.
+type castToNatArith struct {
+	sub arithNode
+}
+
+func (c castToNatArith) eval(env map[string]*big.Int) (*big.Int, error) {
+	return c.sub.eval(env)
+}
+
+// toNatArith represents `e.toNat` / `Int.toNat e`: clamps negative Int values to 0 (Nat).
+type toNatArith struct {
+	sub arithNode
+}
+
+func (t toNatArith) eval(env map[string]*big.Int) (*big.Int, error) {
+	v, err := t.sub.eval(env)
+	if err != nil {
+		return nil, err
+	}
+	if v.Sign() < 0 {
+		return big.NewInt(0), nil
+	}
+	return v, nil
+}
+
+// arithIsInt reports whether an arithmetic AST node has a known Lean Int vs Nat type.
+// Numeric literals return (fallback, false) because they adapt to sibling operands.
+func arithIsInt(n arithNode, fallback bool) (isInt bool, known bool) {
+	switch x := n.(type) {
+	case varRef:
+		return x.isInt, true
+	case negArith, castToIntArith:
+		return true, true
+	case castToNatArith, toNatArith, callArith:
+		return false, true
+	case recCallArith:
+		return x.fn.retIsInt, true
+	case binArith:
+		return x.signed, true
+	default:
+		return fallback, false
+	}
+}
+
+func resolveBinSigned(left, right arithNode, fallback bool) bool {
+	li, lk := arithIsInt(left, fallback)
+	ri, rk := arithIsInt(right, fallback)
+	if (lk && li) || (rk && ri) {
+		return true
+	}
+	if lk || rk {
+		return false
+	}
+	return fallback
+}
+
 type binArith struct {
 	op          cexTokKind
 	left, right arithNode
@@ -382,6 +493,34 @@ var (
 )
 
 func (b binArith) eval(env map[string]*big.Int) (*big.Int, error) {
+	// Fast-path modular exponentiation `(base ^ exp) % mod` without materializing huge powers.
+	if b.op == tokPercent {
+		if pow, ok := b.left.(binArith); ok && pow.op == tokCaret {
+			mv, errM := b.right.eval(env)
+			if errM != nil {
+				return nil, errM
+			}
+			bv, errB := pow.left.eval(env)
+			if errB != nil {
+				return nil, errB
+			}
+			ev, errE := pow.right.eval(env)
+			if errE != nil {
+				return nil, errE
+			}
+			if ev.Sign() < 0 {
+				return nil, errCexUnsupported
+			}
+			if mv.Sign() != 0 {
+				if ev.BitLen() > 64 {
+					return nil, errCexOverflow
+				}
+				return modExpEuclidean(bv, ev, new(big.Int).Abs(mv)), nil
+			}
+			// mod == 0 falls through to exact power evaluation (`a % 0 = a`).
+		}
+	}
+
 	lv, err := b.left.eval(env)
 	if err != nil {
 		return nil, err
@@ -465,6 +604,8 @@ type cexParser struct {
 	toks       []cexTok
 	pos        int
 	vars       map[string]bool
+	varTypes   map[string]bool // true = Int, false = Nat
+	recDefs    map[string]*recFuncDef
 	signed     bool
 	allowCasts bool
 }
@@ -682,9 +823,6 @@ func (p *cexParser) parsePrimaryProp() (propNode, error) {
 		}
 		return cmpProp{op, left, right}, nil
 	case tokDvd:
-		if p.signed && !p.allowCasts {
-			return nil, errCexUnsupported
-		}
 		p.next()
 		right, err := p.parseAdd()
 		if err != nil {
@@ -707,7 +845,7 @@ func (p *cexParser) parseAdd() (arithNode, error) {
 		if err != nil {
 			return nil, err
 		}
-		left = binArith{op: op, left: left, right: right, signed: p.signed}
+		left = binArith{op: op, left: left, right: right, signed: resolveBinSigned(left, right, p.signed)}
 	}
 	return left, nil
 }
@@ -723,7 +861,7 @@ func (p *cexParser) parseMul() (arithNode, error) {
 		if err != nil {
 			return nil, err
 		}
-		left = binArith{op: op, left: left, right: right, signed: p.signed}
+		left = binArith{op: op, left: left, right: right, signed: resolveBinSigned(left, right, p.signed)}
 	}
 	return left, nil
 }
@@ -739,24 +877,45 @@ func (p *cexParser) parsePow() (arithNode, error) {
 		if err != nil {
 			return nil, err
 		}
-		return binArith{op: tokCaret, left: base, right: exp, signed: p.signed}, nil
+		baseInt, known := arithIsInt(base, p.signed)
+		if !known {
+			baseInt = p.signed
+		}
+		return binArith{op: tokCaret, left: base, right: exp, signed: baseInt}, nil
 	}
 	return base, nil
 }
 
 func (p *cexParser) parseAtom() (arithNode, error) {
+	atom, err := p.parseAtomCore()
+	if err != nil {
+		return nil, err
+	}
+	for p.peek().kind == tokDot && p.pos+1 < len(p.toks) && p.toks[p.pos+1].kind == tokIdent && p.toks[p.pos+1].text == "toNat" {
+		p.next() // .
+		p.next() // toNat
+		atom = toNatArith{sub: atom}
+	}
+	return atom, nil
+}
+
+func (p *cexParser) parseAtomCore() (arithNode, error) {
 	t := p.peek()
 	switch t.kind {
 	case tokMinus:
-		if !p.signed {
-			return nil, errCexUnsupported
-		}
 		p.next()
 		sub, err := p.parseAtom()
 		if err != nil {
 			return nil, err
 		}
 		return negArith{sub: sub}, nil
+	case tokUpArrow:
+		p.next()
+		sub, err := p.parseAtom()
+		if err != nil {
+			return nil, err
+		}
+		return castToIntArith{sub: sub}, nil
 	case tokInt:
 		p.next()
 		v, ok := new(big.Int).SetString(t.text, 10)
@@ -765,7 +924,33 @@ func (p *cexParser) parseAtom() (arithNode, error) {
 		}
 		return intLit{v}, nil
 	case tokIdent:
-		if !p.signed && (t.text == "noetherFib" || t.text == "noetherFact" || t.text == "noetherChoose" || t.text == "Nat.gcd") {
+		if t.text == "Int.ofNat" || t.text == "Nat.cast" {
+			p.next()
+			arg, err := p.parseAtom()
+			if err != nil {
+				return nil, err
+			}
+			return castToIntArith{sub: arg}, nil
+		}
+		if t.text == "Int.toNat" {
+			p.next()
+			arg, err := p.parseAtom()
+			if err != nil {
+				return nil, err
+			}
+			return toNatArith{sub: arg}, nil
+		}
+		if p.recDefs != nil {
+			if def, ok := p.recDefs[t.text]; ok {
+				p.next()
+				arg, err := p.parseAtom()
+				if err != nil {
+					return nil, err
+				}
+				return recCallArith{fn: def, arg: arg}, nil
+			}
+		}
+		if t.text == "noetherFib" || t.text == "noetherFact" || t.text == "noetherChoose" || t.text == "Nat.gcd" {
 			fn := p.next().text
 			arg1, err := p.parseAtom()
 			if err != nil {
@@ -784,18 +969,35 @@ func (p *cexParser) parseAtom() (arithNode, error) {
 			return nil, errCexUnsupported
 		}
 		p.next()
-		return varRef{t.text}, nil
+		isInt := p.signed
+		if p.varTypes != nil {
+			if vt, ok := p.varTypes[t.text]; ok {
+				isInt = vt
+			}
+		}
+		return varRef{name: t.text, isInt: isInt}, nil
 	case tokLParen:
 		p.next()
 		sub, err := p.parseAdd()
 		if err != nil {
 			return nil, err
 		}
-		if p.allowCasts && p.peek().kind == tokColon {
+		if p.peek().kind == tokColon {
 			p.next()
 			typ := p.next()
 			if typ.kind != tokIdent || (typ.text != "Int" && typ.text != "Nat") {
 				return nil, errCexUnsupported
+			}
+			if !p.allowCasts {
+				if typ.text == "Int" {
+					if _, already := sub.(castToIntArith); !already {
+						sub = castToIntArith{sub: sub}
+					}
+				} else {
+					if _, already := sub.(castToNatArith); !already {
+						sub = castToNatArith{sub: sub}
+					}
+				}
 			}
 		}
 		if p.peek().kind != tokRParen {
@@ -827,110 +1029,747 @@ func cexSearchBound(nVars int) (uint64, bool) {
 	}
 }
 
+// extractHypotheses peels leading implications `H1 → H2 → ... → C` and flattens
+// conjunctions inside hypotheses into a slice of atomic hypothesis predicates.
+func extractHypotheses(node propNode) (hyps []propNode, concl propNode) {
+	cur := node
+	for {
+		bp, ok := cur.(binProp)
+		if !ok || bp.op != tokArrow {
+			break
+		}
+		var flattenAnd func(p propNode)
+		flattenAnd = func(p propNode) {
+			if a, ok := p.(binProp); ok && a.op == tokAnd {
+				flattenAnd(a.left)
+				flattenAnd(a.right)
+				return
+			}
+			hyps = append(hyps, p)
+		}
+		flattenAnd(bp.left)
+		cur = bp.right
+	}
+	return hyps, cur
+}
+
+func cexCollectArithVars(node arithNode, out map[string]bool) {
+	switch n := node.(type) {
+	case varRef:
+		out[n.name] = true
+	case negArith:
+		cexCollectArithVars(n.sub, out)
+	case castToIntArith:
+		cexCollectArithVars(n.sub, out)
+	case castToNatArith:
+		cexCollectArithVars(n.sub, out)
+	case toNatArith:
+		cexCollectArithVars(n.sub, out)
+	case binArith:
+		cexCollectArithVars(n.left, out)
+		cexCollectArithVars(n.right, out)
+	case callArith:
+		for _, a := range n.args {
+			cexCollectArithVars(a, out)
+		}
+	case recCallArith:
+		cexCollectArithVars(n.arg, out)
+	}
+}
+
+func cexCollectPropVars(node propNode, out map[string]bool) {
+	switch n := node.(type) {
+	case notProp:
+		cexCollectPropVars(n.sub, out)
+	case binProp:
+		cexCollectPropVars(n.left, out)
+		cexCollectPropVars(n.right, out)
+	case cmpProp:
+		cexCollectArithVars(n.left, out)
+		cexCollectArithVars(n.right, out)
+	case dvdProp:
+		cexCollectArithVars(n.left, out)
+		cexCollectArithVars(n.right, out)
+	case primeProp:
+		cexCollectArithVars(n.arg, out)
+	}
+}
+
+// matchLinearVarTerm recognizes `v`, `c * v`, or `v * c` with integer constant c >= 1.
+func matchLinearVarTerm(n arithNode) (varName string, coeff *big.Int, ok bool) {
+	switch x := n.(type) {
+	case varRef:
+		return x.name, big.NewInt(1), true
+	case binArith:
+		if x.op != tokStar {
+			return "", nil, false
+		}
+		if lit, ok1 := x.left.(intLit); ok1 && lit.val.Sign() > 0 {
+			if vr, ok2 := x.right.(varRef); ok2 {
+				return vr.name, new(big.Int).Set(lit.val), true
+			}
+		}
+		if lit, ok1 := x.right.(intLit); ok1 && lit.val.Sign() > 0 {
+			if vr, ok2 := x.left.(varRef); ok2 {
+				return vr.name, new(big.Int).Set(lit.val), true
+			}
+		}
+	}
+	return "", nil, false
+}
+
+type eqElim struct {
+	varName string
+	coeff   *big.Int
+	expr    arithNode
+	deps    map[string]bool
+}
+
+// findEliminableEqs detects equality hypotheses of the form `c * v = expr(other vars)`
+// (e.g., `d1 + d2 + d3 + d4 + d5 = 2 * e` or `n = a + b`) so dependent variables can
+// be computed directly from free variables instead of searched blindly. Chained
+// equalities are topologically ordered so dependencies are always computed first.
+func findEliminableEqs(hyps []propNode) []eqElim {
+	var raw []eqElim
+	elimSet := make(map[string]bool)
+	for _, h := range hyps {
+		cmp, ok := h.(cmpProp)
+		if !ok || cmp.op != tokEq {
+			continue
+		}
+		trySide := func(lhs, rhs arithNode) bool {
+			vName, coeff, ok := matchLinearVarTerm(lhs)
+			if !ok || elimSet[vName] {
+				return false
+			}
+			rhsVars := make(map[string]bool)
+			cexCollectArithVars(rhs, rhsVars)
+			if rhsVars[vName] || len(rhsVars) == 0 {
+				return false
+			}
+			elimSet[vName] = true
+			raw = append(raw, eqElim{
+				varName: vName,
+				coeff:   coeff,
+				expr:    rhs,
+				deps:    rhsVars,
+			})
+			return true
+		}
+		if !trySide(cmp.left, cmp.right) {
+			trySide(cmp.right, cmp.left)
+		}
+	}
+	if len(raw) <= 1 {
+		return raw
+	}
+	// Topological sort over elimSet so dependent chains evaluate in order and cycles are dropped.
+	resolved := make(map[string]bool, len(raw))
+	ordered := make([]eqElim, 0, len(raw))
+	remaining := raw
+	for len(remaining) > 0 {
+		var next []eqElim
+		progressed := false
+		for _, el := range remaining {
+			ready := true
+			for d := range el.deps {
+				if elimSet[d] && !resolved[d] {
+					ready = false
+					break
+				}
+			}
+			if ready {
+				resolved[el.varName] = true
+				ordered = append(ordered, el)
+				progressed = true
+			} else {
+				next = append(next, el)
+			}
+		}
+		if !progressed {
+			break
+		}
+		remaining = next
+	}
+	return ordered
+}
+
+func flattenNatSum(n arithNode, out *[]arithNode) {
+	if ba, ok := n.(binArith); ok && ba.op == tokPlus && !ba.signed {
+		flattenNatSum(ba.left, out)
+		flattenNatSum(ba.right, out)
+		return
+	}
+	*out = append(*out, n)
+}
+
+// isMonotoneNonDecreasingNat reports whether a single-variable unsigned Nat expression
+// is provably monotonically non-decreasing in v on Nat (built from v, constants, +, *,
+// positive constant powers, division by positive constant, and subtraction of a constant).
+func isMonotoneNonDecreasingNat(n arithNode, v string) bool {
+	switch x := n.(type) {
+	case intLit:
+		return x.val.Sign() >= 0
+	case varRef:
+		return x.name == v && !x.isInt
+	case binArith:
+		if x.signed {
+			return false
+		}
+		switch x.op {
+		case tokPlus, tokStar:
+			return isMonotoneNonDecreasingNat(x.left, v) && isMonotoneNonDecreasingNat(x.right, v)
+		case tokMinus:
+			// f(v) - const is always non-decreasing in Nat.
+			if _, ok := x.right.(intLit); ok {
+				return isMonotoneNonDecreasingNat(x.left, v)
+			}
+			return false
+		case tokSlash:
+			if lit, ok := x.right.(intLit); ok && lit.val.Sign() > 0 {
+				return isMonotoneNonDecreasingNat(x.left, v)
+			}
+			return false
+		case tokCaret:
+			if lit, ok := x.right.(intLit); ok && lit.val.Sign() > 0 {
+				return isMonotoneNonDecreasingNat(x.left, v)
+			}
+			return false
+		}
+	}
+	return false
+}
+
+// inferNatUpperBounds extracts sound finite per-variable upper bounds from hypotheses
+// such as `v ≤ K`, `v < K`, and monotone non-negative sums `∑ T_i(v_i) ≤ K` (for example
+// `d1*(d1-1) + ... + d5*(d5-1) ≤ 20` yields `d_i ≤ 5` for every i).
+func inferNatUpperBounds(hyps []propNode, freeSet map[string]bool) map[string]uint64 {
+	bounds := make(map[string]uint64)
+	setBound := func(v string, b uint64) {
+		if prev, ok := bounds[v]; !ok || b < prev {
+			bounds[v] = b
+		}
+	}
+	for _, h := range hyps {
+		cmp, ok := h.(cmpProp)
+		if !ok {
+			continue
+		}
+		var lhs arithNode
+		var capVal *big.Int
+		switch cmp.op {
+		case tokLe:
+			if lit, ok := cmp.right.(intLit); ok && lit.val.Sign() >= 0 {
+				lhs, capVal = cmp.left, new(big.Int).Set(lit.val)
+			}
+		case tokLt:
+			if lit, ok := cmp.right.(intLit); ok && lit.val.Sign() > 0 {
+				lhs, capVal = cmp.left, new(big.Int).Sub(lit.val, big.NewInt(1))
+			}
+		case tokGe:
+			if lit, ok := cmp.left.(intLit); ok && lit.val.Sign() >= 0 {
+				lhs, capVal = cmp.right, new(big.Int).Set(lit.val)
+			}
+		case tokGt:
+			if lit, ok := cmp.left.(intLit); ok && lit.val.Sign() > 0 {
+				lhs, capVal = cmp.right, new(big.Int).Sub(lit.val, big.NewInt(1))
+			}
+		}
+		if lhs == nil || capVal == nil || capVal.BitLen() > 30 {
+			continue
+		}
+		var terms []arithNode
+		flattenNatSum(lhs, &terms)
+		for _, term := range terms {
+			tvars := make(map[string]bool)
+			cexCollectArithVars(term, tvars)
+			if len(tvars) != 1 {
+				continue
+			}
+			var vName string
+			for k := range tvars {
+				vName = k
+			}
+			if !freeSet[vName] || !isMonotoneNonDecreasingNat(term, vName) {
+				continue
+			}
+			probeEnv := map[string]*big.Int{vName: new(big.Int)}
+			var maxOK uint64
+			exceeded := false
+			for x := uint64(0); x <= 256; x++ {
+				probeEnv[vName].SetUint64(x)
+				val, err := term.eval(probeEnv)
+				if err != nil {
+					break
+				}
+				if val.Cmp(capVal) <= 0 {
+					maxOK = x
+				} else {
+					exceeded = true
+					break
+				}
+			}
+			if exceeded {
+				setBound(vName, maxOK)
+			}
+		}
+	}
+	return bounds
+}
+
+func canonArith(n arithNode, rename map[string]string) string {
+	switch x := n.(type) {
+	case intLit:
+		return "#" + x.val.String()
+	case varRef:
+		name := x.name
+		if r, ok := rename[name]; ok {
+			name = r
+		}
+		return "$" + name
+	case negArith:
+		return "(-" + canonArith(x.sub, rename) + ")"
+	case castToIntArith:
+		return "(Int:" + canonArith(x.sub, rename) + ")"
+	case castToNatArith:
+		return "(Nat:" + canonArith(x.sub, rename) + ")"
+	case toNatArith:
+		return "(toNat:" + canonArith(x.sub, rename) + ")"
+	case binArith:
+		if x.op == tokPlus || x.op == tokStar {
+			var parts []string
+			var collect func(a arithNode)
+			collect = func(a arithNode) {
+				if ba, ok := a.(binArith); ok && ba.op == x.op && ba.signed == x.signed {
+					collect(ba.left)
+					collect(ba.right)
+					return
+				}
+				parts = append(parts, canonArith(a, rename))
+			}
+			collect(x)
+			sort.Strings(parts)
+			return fmt.Sprintf("(%d:%v:%s)", x.op, x.signed, strings.Join(parts, ","))
+		}
+		return fmt.Sprintf("(%d:%v:%s,%s)", x.op, x.signed, canonArith(x.left, rename), canonArith(x.right, rename))
+	case callArith:
+		parts := make([]string, len(x.args))
+		for i, a := range x.args {
+			parts[i] = canonArith(a, rename)
+		}
+		return x.fn + "(" + strings.Join(parts, ",") + ")"
+	case recCallArith:
+		return x.fn.name + "(" + canonArith(x.arg, rename) + ")"
+	default:
+		return "?"
+	}
+}
+
+func canonProp(n propNode, rename map[string]string) string {
+	switch x := n.(type) {
+	case constProp:
+		if x {
+			return "T"
+		}
+		return "F"
+	case notProp:
+		return "!(" + canonProp(x.sub, rename) + ")"
+	case cmpProp:
+		l := canonArith(x.left, rename)
+		r := canonArith(x.right, rename)
+		if x.op == tokEq || x.op == tokNeq {
+			if l > r {
+				l, r = r, l
+			}
+		}
+		return fmt.Sprintf("cmp(%d:%s,%s)", x.op, l, r)
+	case dvdProp:
+		return fmt.Sprintf("dvd(%s,%s)", canonArith(x.left, rename), canonArith(x.right, rename))
+	case primeProp:
+		return "prime(" + canonArith(x.arg, rename) + ")"
+	case binProp:
+		if x.op == tokAnd || x.op == tokOr || x.op == tokIff {
+			l := canonProp(x.left, rename)
+			r := canonProp(x.right, rename)
+			if l > r {
+				l, r = r, l
+			}
+			return fmt.Sprintf("bp(%d:%s,%s)", x.op, l, r)
+		}
+		if x.op == tokArrow {
+			// Flatten premise chains so hypothesis order doesn't hide variable symmetry.
+			hyps, concl := extractHypotheses(x)
+			hStrs := make([]string, len(hyps))
+			for i, h := range hyps {
+				hStrs[i] = canonProp(h, rename)
+			}
+			sort.Strings(hStrs)
+			return fmt.Sprintf("imp([%s]=>%s)", strings.Join(hStrs, ";"), canonProp(concl, rename))
+		}
+		return fmt.Sprintf("bp(%d:%s,%s)", x.op, canonProp(x.left, rename), canonProp(x.right, rename))
+	default:
+		return "?"
+	}
+}
+
+// huntConstrainedNatCounterexample runs equality elimination + monotone upper-bound
+// inference + symmetry breaking + incremental hypothesis pruning for multi-variable
+// constrained Nat claims (2..12 variables). Returns (found, allFreeBounded, supported).
+func huntConstrainedNatCounterexample(body propNode, order []string, cur []uint64) (found bool, allBounded bool, supported bool) {
+	hyps, _ := extractHypotheses(body)
+	if len(hyps) == 0 {
+		return false, false, true
+	}
+	elims := findEliminableEqs(hyps)
+	elimMap := make(map[string]eqElim, len(elims))
+	for _, e := range elims {
+		elimMap[e.varName] = e
+	}
+	var freeVars []string
+	freeSet := make(map[string]bool)
+	for _, v := range order {
+		if _, isElim := elimMap[v]; !isElim {
+			freeVars = append(freeVars, v)
+			freeSet[v] = true
+		}
+	}
+	bounds := inferNatUpperBounds(hyps, freeSet)
+	if len(elims) == 0 && len(bounds) == 0 {
+		return false, false, true
+	}
+
+	allBounded = len(freeVars) > 0
+	for _, v := range freeVars {
+		if _, ok := bounds[v]; !ok {
+			allBounded = false
+			break
+		}
+	}
+	// If > 6 total variables and not every free variable has a finite bound, bail out
+	// so unconstrained high-arity claims stay cleanly unsupported.
+	if len(order) > 6 && !allBounded {
+		return false, false, true
+	}
+
+	// Default search bound for any remaining free variable without an inferred bound.
+	defaultBound := uint64(4)
+	if len(freeVars) <= 2 {
+		defaultBound = 16
+	} else if len(freeVars) <= 4 {
+		defaultBound = 6
+	} else if len(freeVars) >= 6 {
+		defaultBound = 2
+	}
+	varUpper := make([]uint64, len(freeVars))
+	for i, v := range freeVars {
+		if b, ok := bounds[v]; ok {
+			varUpper[i] = b
+		} else {
+			varUpper[i] = defaultBound
+		}
+	}
+
+	// Group symmetric free variables so we enforce non-increasing order within each orbit.
+	baseCanon := canonProp(body, nil)
+	orbitID := make([]int, len(freeVars))
+	for i := range orbitID {
+		orbitID[i] = -1
+	}
+	nextOrbit := 0
+	for i := 0; i < len(freeVars); i++ {
+		if orbitID[i] != -1 {
+			continue
+		}
+		orbitID[i] = nextOrbit
+		for j := i + 1; j < len(freeVars); j++ {
+			if orbitID[j] != -1 || varUpper[i] != varUpper[j] {
+				continue
+			}
+			swap := map[string]string{freeVars[i]: freeVars[j], freeVars[j]: freeVars[i]}
+			if canonProp(body, swap) == baseCanon {
+				orbitID[j] = nextOrbit
+			}
+		}
+		nextOrbit++
+	}
+
+	// Reorder freeVars so symmetric variables are contiguous (smallest upper bound first
+	// for tighter incremental pruning).
+	type freeEntry struct {
+		name  string
+		upper uint64
+		orbit int
+	}
+	entries := make([]freeEntry, len(freeVars))
+	for i, v := range freeVars {
+		entries[i] = freeEntry{name: v, upper: varUpper[i], orbit: orbitID[i]}
+	}
+	sort.SliceStable(entries, func(i, j int) bool {
+		if entries[i].orbit != entries[j].orbit {
+			if entries[i].upper != entries[j].upper {
+				return entries[i].upper < entries[j].upper
+			}
+			return entries[i].orbit < entries[j].orbit
+		}
+		return false
+	})
+	orderedFree := make([]string, len(entries))
+	orderedUpper := make([]uint64, len(entries))
+	sameOrbitAsPrev := make([]bool, len(entries))
+	freePos := make(map[string]int, len(entries))
+	for i, e := range entries {
+		orderedFree[i] = e.name
+		orderedUpper[i] = e.upper
+		freePos[e.name] = i
+		if i > 0 && entries[i].orbit == entries[i-1].orbit {
+			sameOrbitAsPrev[i] = true
+		}
+	}
+
+	// Attach each hypothesis that depends ONLY on freeVars to the last freeVar index
+	// it mentions, enabling early incremental pruning during DFS.
+	hypsAtDepth := make([][]propNode, len(orderedFree))
+	for _, h := range hyps {
+		hvars := make(map[string]bool)
+		cexCollectPropVars(h, hvars)
+		if len(hvars) == 0 {
+			continue
+		}
+		maxIdx := -1
+		allInFree := true
+		for v := range hvars {
+			idx, ok := freePos[v]
+			if !ok {
+				allInFree = false
+				break
+			}
+			if idx > maxIdx {
+				maxIdx = idx
+			}
+		}
+		if allInFree && maxIdx >= 0 {
+			hypsAtDepth[maxIdx] = append(hypsAtDepth[maxIdx], h)
+		}
+	}
+
+	orderIdx := make(map[string]int, len(order))
+	for i, name := range order {
+		orderIdx[name] = i
+	}
+	env := make(map[string]*big.Int, len(order))
+	for _, name := range order {
+		env[name] = new(big.Int)
+	}
+	freeVals := make([]uint64, len(orderedFree))
+
+	const maxNodes = 250000
+	nodesVisited := 0
+	supported = true
+
+	var dfs func(depth int)
+	dfs = func(depth int) {
+		if found || !supported || nodesVisited >= maxNodes {
+			return
+		}
+		if depth == len(orderedFree) {
+			nodesVisited++
+			// Resolve eliminated dependent variables in dependency order.
+			for _, el := range elims {
+				rhsVal, err := el.expr.eval(env)
+				if err != nil {
+					if errors.Is(err, errCexOverflow) {
+						return
+					}
+					supported = false
+					return
+				}
+				if rhsVal.Sign() < 0 {
+					return
+				}
+				q, r := new(big.Int).QuoRem(rhsVal, el.coeff, new(big.Int))
+				if r.Sign() != 0 || !q.IsUint64() {
+					return
+				}
+				env[el.varName].Set(q)
+			}
+			res, evalErr := body.eval(env)
+			if evalErr != nil {
+				if errors.Is(evalErr, errCexOverflow) {
+					return
+				}
+				supported = false
+				return
+			}
+			if !res {
+				found = true
+				for i, name := range order {
+					cur[i] = env[name].Uint64()
+				}
+			}
+			return
+		}
+
+		vName := orderedFree[depth]
+		upper := orderedUpper[depth]
+		if sameOrbitAsPrev[depth] && freeVals[depth-1] < upper {
+			upper = freeVals[depth-1]
+		}
+		for v := uint64(0); v <= upper; v++ {
+			if found || !supported || nodesVisited >= maxNodes {
+				return
+			}
+			freeVals[depth] = v
+			env[vName].SetUint64(v)
+			pruned := false
+			for _, h := range hypsAtDepth[depth] {
+				okH, herr := h.eval(env)
+				if herr != nil {
+					if errors.Is(herr, errCexOverflow) {
+						pruned = true
+						break
+					}
+					supported = false
+					return
+				}
+				if !okH {
+					pruned = true
+					break
+				}
+			}
+			if !pruned {
+				dfs(depth + 1)
+			}
+		}
+	}
+	dfs(0)
+	return found, allBounded, supported
+}
+
 // HuntNatCounterexample parses a universally quantified (or ground) Nat proposition
-// (up to 6 variables) and performs a deterministic bounded grid + seeded LCG probe
-// search for a counterexample using overflow-free big.Int arithmetic matching Lean 4
-// Nat semantics. Unsupported expressions cleanly return CounterexampleResult{Supported: false}.
+// (including optional leading inline `let rec` definitions and up to 12 constrained
+// variables or 6 unconstrained variables) and performs constraint-guided hyperplane
+// search + deterministic bounded grid + seeded LCG probing using overflow-free big.Int
+// arithmetic matching Lean 4 Nat/Int semantics.
 func HuntNatCounterexample(stmt string) CounterexampleResult {
 	toks, err := lexCex(stmt)
 	if err != nil {
 		return CounterexampleResult{Supported: false}
 	}
-	p := &cexParser{toks: toks, vars: make(map[string]bool)}
+	p := &cexParser{toks: toks, vars: make(map[string]bool), varTypes: make(map[string]bool)}
+	if err := p.parseLeadingLetRecs(); err != nil {
+		return CounterexampleResult{Supported: false}
+	}
 	order, err := p.parseQuantifiers()
 	if err != nil {
 		return CounterexampleResult{Supported: false}
 	}
-	bound, ok := cexSearchBound(len(order))
-	if !ok {
+	if len(order) > 12 {
 		return CounterexampleResult{Supported: false}
 	}
 	for _, v := range order {
 		p.vars[v] = true
+		p.varTypes[v] = false
 	}
 	body, err := p.parseIff()
 	if err != nil || p.peek().kind != tokEOF {
 		return CounterexampleResult{Supported: false}
 	}
 
-	env := make(map[string]*big.Int, len(order))
 	cur := make([]uint64, len(order))
-	for _, v := range order {
-		env[v] = new(big.Int)
-	}
-
 	found := false
 	supported := true
-	evalCur := func() {
-		for i, name := range order {
-			env[name].SetUint64(cur[i])
-		}
-		res, evalErr := body.eval(env)
-		if evalErr != nil {
-			if errors.Is(evalErr, errCexOverflow) {
-				return
-			}
-			supported = false
-			return
-		}
-		if !res {
-			found = true
+
+	// Phase 0: Constraint-guided hyperplane search (equality elimination, upper-bound
+	// inference, symmetry breaking, incremental pruning).
+	allBounded := false
+	if len(order) >= 2 {
+		found, allBounded, supported = huntConstrainedNatCounterexample(body, order, cur)
+		if !supported {
+			return CounterexampleResult{Supported: false}
 		}
 	}
 
-	var dfs func(idx int)
-	dfs = func(idx int) {
-		if found || !supported {
-			return
+	bound, gridOK := cexSearchBound(len(order))
+	if !gridOK && !allBounded {
+		return CounterexampleResult{Supported: false}
+	}
+
+	if !found && gridOK {
+		env := make(map[string]*big.Int, len(order))
+		for _, v := range order {
+			env[v] = new(big.Int)
 		}
-		if idx == len(order) {
-			evalCur()
-			return
+		evalCur := func() {
+			for i, name := range order {
+				env[name].SetUint64(cur[i])
+			}
+			res, evalErr := body.eval(env)
+			if evalErr != nil {
+				if errors.Is(evalErr, errCexOverflow) {
+					return
+				}
+				supported = false
+				return
+			}
+			if !res {
+				found = true
+			}
 		}
-		for v := uint64(0); v <= bound; v++ {
-			cur[idx] = v
-			dfs(idx + 1)
+
+		var dfs func(idx int)
+		dfs = func(idx int) {
 			if found || !supported {
 				return
 			}
-		}
-	}
-	dfs(0)
-
-	// Phase 2: deterministic edge probes and seeded LCG sampling for larger values
-	// and higher-arity (up to 6 vars) statements.
-	if !found && supported && len(order) > 0 {
-		switch len(order) {
-		case 1:
-			for _, v := range []uint64{150, 200, 224, 255, 256, 300, 500, 999, 1000} {
-				cur[0] = v
+			if idx == len(order) {
 				evalCur()
+				return
+			}
+			for v := uint64(0); v <= bound; v++ {
+				cur[idx] = v
+				dfs(idx + 1)
 				if found || !supported {
-					break
+					return
 				}
 			}
-		default:
-			maxVal := uint64(1000)
-			samples := 256
-			if len(order) == 3 {
-				maxVal = 200
-			} else if len(order) == 4 {
-				maxVal = 100
-			} else if len(order) >= 5 {
-				maxVal = 50
-				samples = 512
-			}
-			// Deterministic LCG (Numerical Recipes constants) for zero-dep reproducibility.
-			seed := uint64(0x9e3779b97f4a7c15)
-			nextRand := func() uint64 {
-				seed = seed*6364136223846793005 + 1442695040888963407
-				return (seed >> 33) % (maxVal + 1)
-			}
-			for s := 0; s < samples && !found && supported; s++ {
-				for i := range cur {
-					cur[i] = nextRand()
+		}
+		dfs(0)
+
+		// Phase 2: deterministic edge probes and seeded LCG sampling for larger values
+		// and higher-arity (up to 6 vars) statements.
+		if !found && supported && len(order) > 0 {
+			switch len(order) {
+			case 1:
+				for _, v := range []uint64{150, 200, 224, 255, 256, 300, 500, 999, 1000} {
+					cur[0] = v
+					evalCur()
+					if found || !supported {
+						break
+					}
 				}
-				evalCur()
+			default:
+				maxVal := uint64(1000)
+				samples := 256
+				if len(order) == 3 {
+					maxVal = 200
+				} else if len(order) == 4 {
+					maxVal = 100
+				} else if len(order) >= 5 {
+					maxVal = 50
+					samples = 512
+				}
+				// Deterministic LCG (Numerical Recipes constants) for zero-dep reproducibility.
+				seed := uint64(0x9e3779b97f4a7c15)
+				nextRand := func() uint64 {
+					seed = seed*6364136223846793005 + 1442695040888963407
+					return (seed >> 33) % (maxVal + 1)
+				}
+				for s := 0; s < samples && !found && supported; s++ {
+					for i := range cur {
+						cur[i] = nextRand()
+					}
+					evalCur()
+				}
 			}
 		}
 	}
@@ -964,8 +1803,8 @@ func HuntNatCounterexample(stmt string) CounterexampleResult {
 }
 
 // VerifyCounterexampleInLean generates and kernel-checks a Lean 4 theorem proving
-// `¬ (<stmt>)` using the witness assignments in cex. It enforces both
-// VerifyLeanPurity and VerifyLeanAxiomOutput via RunLeanCheck.
+// `¬ (<stmt>)` using the witness assignments or constructive falsification tactics in cex.
+// It enforces both VerifyLeanPurity and VerifyLeanAxiomOutput via RunLeanCheck.
 func VerifyCounterexampleInLean(leanBin, outDir, name, stmt string, cex CounterexampleResult) (leanPath, axiomLine string, err error) {
 	if err := ValidateLeanIdent(name); err != nil {
 		return "", "", err
@@ -986,32 +1825,51 @@ func VerifyCounterexampleInLean(leanBin, outDir, name, stmt string, cex Countere
 	refName := name + "_refuted"
 	refPath := filepath.Join(outDir, refName+".lean")
 
-	app := "h"
-	if len(cex.Order) > 0 {
-		vals := make([]string, len(cex.Order))
-		for i, v := range cex.Order {
-			if cex.IsSigned {
-				val, ok := cex.SignedAssignments[v]
-				if !ok {
-					return "", "", fmt.Errorf("vade: missing signed witness value for variable %q", v)
-				}
-				vals[i] = fmt.Sprintf("(%d : Int)", val)
-			} else {
-				val, ok := cex.Assignments[v]
-				if !ok {
-					return "", "", fmt.Errorf("vade: missing witness value for variable %q", v)
-				}
-				vals[i] = strconv.FormatUint(val, 10)
-			}
+	var candidates []string
+	for _, tac := range cex.CustomTactics {
+		if strings.TrimSpace(tac) == "" {
+			continue
 		}
-		app = "(h " + strings.Join(vals, " ") + ")"
+		candidates = append(candidates, renderLeanNegatedTheorem(refName, stmt, tac))
 	}
 
-	candidates := buildPrimeRefutationCandidates(refName, stmt, app, cex)
-	candidates = append(candidates,
-		fmt.Sprintf("theorem %s : ¬ (%s) := by\n  intro h\n  exact absurd %s (by decide)\n", refName, stmt, app),
-		fmt.Sprintf("theorem %s : ¬ (%s) := by\n  intro h\n  have hcex := %s\n  omega\n", refName, stmt, app),
-	)
+	if len(cex.CustomTactics) == 0 || len(cex.Order) > 0 {
+		app := "h"
+		canBuildApp := true
+		if len(cex.Order) > 0 {
+			vals := make([]string, len(cex.Order))
+			for i, v := range cex.Order {
+				if val, ok := cex.SignedAssignments[v]; ok && (cex.IsSigned || cex.Assignments == nil) {
+					vals[i] = fmt.Sprintf("(%d : Int)", val)
+				} else if val, ok := cex.Assignments[v]; ok && !cex.IsSigned {
+					vals[i] = strconv.FormatUint(val, 10)
+				} else if val, ok := cex.SignedAssignments[v]; ok {
+					vals[i] = fmt.Sprintf("(%d : Int)", val)
+				} else if val, ok := cex.Assignments[v]; ok {
+					vals[i] = strconv.FormatUint(val, 10)
+				} else {
+					if len(candidates) == 0 {
+						return "", "", fmt.Errorf("vade: missing witness value for variable %q", v)
+					}
+					canBuildApp = false
+					break
+				}
+			}
+			if canBuildApp {
+				app = "(h " + strings.Join(vals, " ") + ")"
+			}
+		}
+		if canBuildApp {
+			candidates = append(candidates, buildPrimeRefutationCandidates(refName, stmt, app, cex)...)
+			candidates = append(candidates, buildModPowRefutationCandidates(refName, stmt, app, cex)...)
+			candidates = append(candidates,
+				renderLeanNegatedTheorem(refName, stmt, fmt.Sprintf("intro h\nexact absurd %s (by decide)\n", app)),
+				renderLeanNegatedTheorem(refName, stmt, fmt.Sprintf("intro h\nhave hcex := %s\nomega\n", app)),
+				renderLeanNegatedTheorem(refName, stmt, fmt.Sprintf("intro h\nhave hcex := %s\ngrind\n", app)),
+				renderLeanNegatedTheorem(refName, stmt, fmt.Sprintf("intro h\nhave hcex := %s\nsimp only [Int.dvd_iff_emod_eq_zero] at hcex\nomega\n", app)),
+			)
+		}
+	}
 
 	var lastErr error
 	for _, rawSrc := range candidates {

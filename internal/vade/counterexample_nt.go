@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-// dvdProp evaluates Lean 4 Nat divisibility (`a ∣ b`): 0 divides only 0; for a > 0, b % a == 0.
+// dvdProp evaluates Lean 4 Nat/Int divisibility (`a ∣ b`): 0 divides only 0; for a ≠ 0, b % a == 0.
 type dvdProp struct {
 	left, right arithNode
 }
@@ -19,6 +19,11 @@ func (d dvdProp) eval(env map[string]*big.Int) (bool, error) {
 	}
 	rv, err := d.right.eval(env)
 	if err != nil {
+		if lv.Sign() != 0 && err == errCexOverflow {
+			if rem, ok := evalArithModFast(d.right, env, new(big.Int).Abs(lv)); ok {
+				return rem.Sign() == 0, nil
+			}
+		}
 		return false, err
 	}
 	if lv.Sign() == 0 {
@@ -26,6 +31,69 @@ func (d dvdProp) eval(env map[string]*big.Int) (bool, error) {
 	}
 	rem := new(big.Int).Rem(rv, lv)
 	return rem.Sign() == 0, nil
+}
+
+// evalArithModFast evaluates a^e, a^e + c, or a^e - c modulo absMod (> 0) without
+// materializing huge intermediate powers. For unsigned Nat subtraction `a^e - c`,
+// it only triggers when a^e >= c is guaranteed (base >= 2 and exp >= 10 with small c)
+// so saturating Nat subtraction semantics are strictly preserved.
+func evalArithModFast(node arithNode, env map[string]*big.Int, absMod *big.Int) (*big.Int, bool) {
+	if absMod == nil || absMod.Sign() <= 0 {
+		return nil, false
+	}
+	switch n := node.(type) {
+	case binArith:
+		if n.op == tokCaret {
+			bv, err1 := n.left.eval(env)
+			ev, err2 := n.right.eval(env)
+			if err1 != nil || err2 != nil || ev.Sign() < 0 || ev.BitLen() > 64 {
+				return nil, false
+			}
+			return modExpEuclidean(bv, ev, absMod), true
+		}
+		if n.op == tokPlus || n.op == tokMinus {
+			if pow, ok := n.left.(binArith); ok && pow.op == tokCaret {
+				bv, err1 := pow.left.eval(env)
+				ev, err2 := pow.right.eval(env)
+				cv, err3 := n.right.eval(env)
+				if err1 != nil || err2 != nil || err3 != nil || ev.Sign() < 0 || ev.BitLen() > 64 {
+					return nil, false
+				}
+				if n.op == tokMinus && !n.signed {
+					// Ensure a^e >= c so Nat subtraction does not saturate.
+					if bv.Cmp(big.NewInt(2)) < 0 || ev.Cmp(big.NewInt(16)) < 0 || cv.Cmp(big.NewInt(65535)) > 0 {
+						return nil, false
+					}
+				}
+				pm := modExpEuclidean(bv, ev, absMod)
+				cm := euclideanMod(cv, absMod)
+				res := new(big.Int)
+				if n.op == tokPlus {
+					res.Add(pm, cm)
+				} else {
+					res.Sub(pm, cm)
+				}
+				return euclideanMod(res, absMod), true
+			}
+		}
+	}
+	return nil, false
+}
+
+func euclideanMod(val, absMod *big.Int) *big.Int {
+	r := new(big.Int).Rem(val, absMod)
+	if r.Sign() < 0 {
+		r.Add(r, absMod)
+	}
+	return r
+}
+
+func modExpEuclidean(base, exp, absMod *big.Int) *big.Int {
+	if absMod.Cmp(big.NewInt(1)) == 0 {
+		return big.NewInt(0)
+	}
+	bMod := euclideanMod(base, absMod)
+	return new(big.Int).Exp(bMod, exp, absMod)
 }
 
 // primeProp evaluates Noether's pure Lean 4 primality predicate `NoetherPrime e`.
@@ -329,14 +397,170 @@ func buildPrimeRefutationCandidates(refName, stmt, app string, cex Counterexampl
 		sb.WriteString(cexPrimeFinHelperLean)
 		sb.WriteByte('\n')
 	}
-	fmt.Fprintf(&sb, "theorem %s : ¬ (%s) := by\n", refName, stmt)
-	sb.WriteString("  intro h\n")
-	fmt.Fprintf(&sb, "  have hcex := %s\n", app)
+	var bodySb strings.Builder
+	bodySb.WriteString("intro h\n")
+	fmt.Fprintf(&bodySb, "have hcex := %s\n", app)
 	for _, hl := range haveLines {
-		sb.WriteString(hl)
-		sb.WriteByte('\n')
+		bodySb.WriteString(strings.TrimPrefix(hl, "  "))
+		bodySb.WriteByte('\n')
 	}
-	fmt.Fprintf(&sb, "  simp only [%s] at hcex <;> exact absurd hcex (by decide)\n", strings.Join(simpNames, ", "))
+	fmt.Fprintf(&bodySb, "simp only [%s] at hcex <;> exact absurd hcex (by decide)\n", strings.Join(simpNames, ", "))
+	sb.WriteString(renderLeanNegatedTheorem(refName, stmt, bodySb.String()))
 
+	return []string{sb.String()}
+}
+
+const cexModPowHelperLean = `private def _noether_modpow : Nat → Nat → Nat → Nat → Nat
+  | 0, b, e, m => b ^ e % m
+  | k + 1, b, e, m =>
+    if e = 0 then 1 % m
+    else
+      let r := _noether_modpow k b (e / 2) m
+      if e % 2 = 0 then (r * r) % m
+      else (b * ((r * r) % m)) % m
+
+private theorem _noether_modpow_eq (k b e m : Nat) : _noether_modpow k b e m = b ^ e % m := by
+  induction k generalizing e with
+  | zero => rfl
+  | succ k ih =>
+    simp only [_noether_modpow]
+    split
+    · subst_vars; simp
+    · rw [ih]
+      split
+      · have he : e = e / 2 + e / 2 := by omega
+        rw [← Nat.mul_mod, ← Nat.pow_add, ← he]
+      · have he : e = (e / 2 + e / 2) + 1 := by omega
+        rw [← Nat.mul_mod, ← Nat.pow_add, Nat.mul_mod_mod, Nat.mul_comm b, ← Nat.pow_succ, Nat.succ_eq_add_one, ← he]
+`
+
+type modPowSite struct {
+	base, exp, mod arithNode
+}
+
+func collectLargeModPowSites(node propNode, env map[string]*big.Int, out *[]modPowSite) {
+	var walkArith func(a arithNode)
+	walkArith = func(a arithNode) {
+		switch x := a.(type) {
+		case binArith:
+			if x.op == tokPercent && !x.signed {
+				if pow, ok := x.left.(binArith); ok && pow.op == tokCaret && !pow.signed {
+					ev, err := pow.right.eval(env)
+					if err == nil && ev.Cmp(big.NewInt(200)) > 0 && ev.BitLen() <= 30 {
+						*out = append(*out, modPowSite{base: pow.left, exp: pow.right, mod: x.right})
+						return
+					}
+				}
+			}
+			walkArith(x.left)
+			walkArith(x.right)
+		case negArith:
+			walkArith(x.sub)
+		case castToIntArith:
+			walkArith(x.sub)
+		case castToNatArith:
+			walkArith(x.sub)
+		case toNatArith:
+			walkArith(x.sub)
+		case callArith:
+			for _, arg := range x.args {
+				walkArith(arg)
+			}
+		case recCallArith:
+			walkArith(x.arg)
+		}
+	}
+	switch n := node.(type) {
+	case notProp:
+		collectLargeModPowSites(n.sub, env, out)
+	case binProp:
+		collectLargeModPowSites(n.left, env, out)
+		collectLargeModPowSites(n.right, env, out)
+	case cmpProp:
+		walkArith(n.left)
+		walkArith(n.right)
+	case dvdProp:
+		walkArith(n.left)
+		walkArith(n.right)
+	}
+}
+
+// buildModPowRefutationCandidates emits a fast, warning-free pure-core Lean 4
+// refutation using structural binary modular exponentiation whenever a Nat
+// counterexample involves `(b ^ e) % m` with exponent e > 200 (above Lean's 256
+// kernel exponentiation threshold).
+func buildModPowRefutationCandidates(refName, stmt, app string, cex CounterexampleResult) []string {
+	if cex.IsSigned || !strings.Contains(stmt, "^") || !strings.Contains(stmt, "%") {
+		return nil
+	}
+	toks, err := lexCex(stmt)
+	if err != nil {
+		return nil
+	}
+	p := &cexParser{toks: toks, vars: make(map[string]bool), varTypes: make(map[string]bool)}
+	if err := p.parseLeadingLetRecs(); err != nil {
+		return nil
+	}
+	order, err := p.parseQuantifiers()
+	if err != nil {
+		return nil
+	}
+	for _, v := range order {
+		p.vars[v] = true
+		p.varTypes[v] = false
+	}
+	body, err := p.parseIff()
+	if err != nil || p.peek().kind != tokEOF {
+		return nil
+	}
+
+	env := make(map[string]*big.Int, len(order))
+	for _, v := range order {
+		val, ok := cex.Assignments[v]
+		if !ok {
+			return nil
+		}
+		env[v] = new(big.Int).SetUint64(val)
+	}
+
+	var sites []modPowSite
+	collectLargeModPowSites(body, env, &sites)
+	if len(sites) == 0 {
+		return nil
+	}
+
+	var bodySb strings.Builder
+	bodySb.WriteString("intro h\n")
+	fmt.Fprintf(&bodySb, "have hcex := %s\n", app)
+	seen := make(map[string]bool)
+	var rwNames []string
+	for i, s := range sites {
+		bv, err1 := s.base.eval(env)
+		ev, err2 := s.exp.eval(env)
+		mv, err3 := s.mod.eval(env)
+		if err1 != nil || err2 != nil || err3 != nil || bv.Sign() < 0 || ev.Sign() < 0 || mv.Sign() < 0 {
+			continue
+		}
+		key := bv.String() + "^" + ev.String() + "%" + mv.String()
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		fuel := ev.BitLen() + 2
+		hName := fmt.Sprintf("hmp%d", i)
+		fmt.Fprintf(&bodySb, "have %s : %s ^ %s %% %s = _noether_modpow %d %s %s %s := (_noether_modpow_eq %d %s %s %s).symm\n",
+			hName, bv.String(), ev.String(), mv.String(), fuel, bv.String(), ev.String(), mv.String(), fuel, bv.String(), ev.String(), mv.String())
+		rwNames = append(rwNames, hName)
+	}
+	if len(rwNames) == 0 {
+		return nil
+	}
+	fmt.Fprintf(&bodySb, "rw [%s] at hcex\n", strings.Join(rwNames, ", "))
+	bodySb.WriteString("revert hcex\ndecide\n")
+
+	var sb strings.Builder
+	sb.WriteString(cexModPowHelperLean)
+	sb.WriteByte('\n')
+	sb.WriteString(renderLeanNegatedTheorem(refName, stmt, bodySb.String()))
 	return []string{sb.String()}
 }

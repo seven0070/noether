@@ -2,6 +2,7 @@ package vade
 
 import (
 	"fmt"
+	"math"
 	"math/big"
 	"sort"
 	"strconv"
@@ -963,6 +964,1412 @@ func trySynthesizeForBound(p *ratPoly, lb *big.Rat, basis [][]int, constraints [
 		}
 	}
 
+	// Symmetry-orbit reduced Gram affine space + Dykstra alternating-projection
+	// SDP + Polyak λ_min supergradient + continued-fraction exact rational rounding.
+	if n <= 18 {
+		if terms, ok := tryOrbitSDPSOS(target, basis); ok {
+			return terms, true
+		}
+	}
+
+	return nil, false
+}
+
+// ============================================================================
+// Homogeneous Newton-Polytope Basis & Symmetry-Orbit SDP + Rational Rounding
+// ============================================================================
+
+// buildNewtonPolytopeBasis builds a sound, tight monomial basis for target by
+// intersecting the exact total-degree half-interval [minDeg/2, maxDeg/2] with
+// the per-variable half bounding box [minE_j/2, maxE_j/2] (Reznick's Newton
+// Polytope Theorem). For homogeneous degree-2d polynomials, this yields ONLY
+// exact degree-d monomials (never degrees 0..d-1). Returns ok=false if any
+// extreme degree is odd (mathematically impossible to be SOS over R^n).
+func buildNewtonPolytopeBasis(target *ratPoly, maxBasis int) ([][]int, bool) {
+	nv := len(target.vars)
+	if len(target.terms) == 0 {
+		return [][]int{make([]int, nv)}, true
+	}
+	minDeg := -1
+	maxDeg := 0
+	minE := make([]int, nv)
+	maxE := make([]int, nv)
+	first := true
+	for k, c := range target.terms {
+		if c == nil || c.Sign() == 0 {
+			continue
+		}
+		exps := parseMonoKey(k, nv)
+		d := 0
+		for i, e := range exps {
+			d += e
+			if first {
+				minE[i] = e
+				maxE[i] = e
+			} else {
+				if e < minE[i] {
+					minE[i] = e
+				}
+				if e > maxE[i] {
+					maxE[i] = e
+				}
+			}
+		}
+		if first || d < minDeg {
+			minDeg = d
+		}
+		if d > maxDeg {
+			maxDeg = d
+		}
+		first = false
+	}
+	if first {
+		return [][]int{make([]int, nv)}, true
+	}
+	if minDeg%2 != 0 || maxDeg%2 != 0 {
+		return nil, false
+	}
+	loE := make([]int, nv)
+	hiE := make([]int, nv)
+	for i := 0; i < nv; i++ {
+		if minE[i]%2 != 0 || maxE[i]%2 != 0 {
+			return nil, false
+		}
+		loE[i] = minE[i] / 2
+		hiE[i] = maxE[i] / 2
+	}
+	halfMin := minDeg / 2
+	halfMax := maxDeg / 2
+
+	if nv == 0 {
+		return [][]int{{}}, true
+	}
+
+	var basis [][]int
+	cur := make([]int, nv)
+	exceeded := false
+	var gen func(idx, rem int)
+	gen = func(idx, rem int) {
+		if exceeded {
+			return
+		}
+		if idx == nv-1 {
+			if rem >= loE[idx] && rem <= hiE[idx] {
+				cur[idx] = rem
+				cp := make([]int, nv)
+				copy(cp, cur)
+				basis = append(basis, cp)
+				if maxBasis > 0 && len(basis) > maxBasis {
+					exceeded = true
+				}
+			}
+			return
+		}
+		// Prune using remaining per-variable bounds.
+		remLo, remHi := 0, 0
+		for j := idx + 1; j < nv; j++ {
+			remLo += loE[j]
+			remHi += hiE[j]
+		}
+		eStart := loE[idx]
+		if rem-remHi > eStart {
+			eStart = rem - remHi
+		}
+		eEnd := hiE[idx]
+		if rem-remLo < eEnd {
+			eEnd = rem - remLo
+		}
+		for e := eStart; e <= eEnd; e++ {
+			cur[idx] = e
+			gen(idx+1, rem-e)
+			if exceeded {
+				return
+			}
+		}
+	}
+	for d := halfMin; d <= halfMax; d++ {
+		gen(0, d)
+		if exceeded {
+			return nil, false
+		}
+	}
+	if len(basis) == 0 {
+		return nil, false
+	}
+	return basis, true
+}
+
+func verifySOSTermsExact(target *ratPoly, terms []kernel.SOSTerm) bool {
+	if len(target.terms) == 0 {
+		return true
+	}
+	if len(terms) == 0 {
+		return false
+	}
+	sum := newRatPoly(target.vars)
+	for _, t := range terms {
+		c, ok := new(big.Rat).SetString(t.Coeff)
+		if !ok || c.Sign() <= 0 {
+			return false
+		}
+		q, err := parseRatPoly(t.Poly, target.vars)
+		if err != nil {
+			return false
+		}
+		sq := q.mul(q)
+		sum = sum.add(sq.mul(newRatPolyConst(target.vars, c)))
+	}
+	return len(target.sub(sum).terms) == 0
+}
+
+func permLeavesPolyInvariant(p *ratPoly, perm []int) bool {
+	nv := len(p.vars)
+	expsBuf := make([]int, nv)
+	for k, c := range p.terms {
+		exps := parseMonoKey(k, nv)
+		for i := 0; i < nv; i++ {
+			expsBuf[i] = exps[perm[i]]
+		}
+		c2, ok := p.terms[monoKey(expsBuf)]
+		if !ok || c.Cmp(c2) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func detectSignSymmetries(p *ratPoly) []uint64 {
+	nv := len(p.vars)
+	if nv == 0 || nv > 6 {
+		// For nv > 6, still check single-variable sign flips and global flip.
+		var masks []uint64
+		if nv <= 60 {
+			checkMask := func(mask uint64) bool {
+				for k := range p.terms {
+					exps := parseMonoKey(k, nv)
+					par := 0
+					for i, e := range exps {
+						if (mask&(1<<uint(i))) != 0 && (e&1) != 0 {
+							par ^= 1
+						}
+					}
+					if par != 0 {
+						return false
+					}
+				}
+				return true
+			}
+			for i := 0; i < nv; i++ {
+				m := uint64(1) << uint(i)
+				if checkMask(m) {
+					masks = append(masks, m)
+				}
+			}
+			all := (uint64(1) << uint(nv)) - 1
+			if checkMask(all) {
+				masks = append(masks, all)
+			}
+		}
+		return masks
+	}
+
+	// Precompute parity bitmasks of every nonzero term in p.
+	termMasks := make([]uint64, 0, len(p.terms))
+	for k := range p.terms {
+		exps := parseMonoKey(k, nv)
+		var tm uint64
+		for i, e := range exps {
+			if (e & 1) != 0 {
+				tm |= 1 << uint(i)
+			}
+		}
+		termMasks = append(termMasks, tm)
+	}
+
+	total := uint64(1) << uint(nv)
+	var valid []uint64
+	for mask := uint64(1); mask < total; mask++ {
+		ok := true
+		for _, tm := range termMasks {
+			// Count bits in (mask & tm) mod 2.
+			x := mask & tm
+			par := 0
+			for x != 0 {
+				x &= x - 1
+				par ^= 1
+			}
+			if par != 0 {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			valid = append(valid, mask)
+		}
+	}
+	return valid
+}
+
+func detectPermSymmetries(p *ratPoly) [][]int {
+	nv := len(p.vars)
+	id := make([]int, nv)
+	for i := 0; i < nv; i++ {
+		id[i] = i
+	}
+	if nv <= 1 {
+		return [][]int{id}
+	}
+
+	if nv <= 5 {
+		// Enumerate all n! <= 120 permutations cleanly.
+		var perms [][]int
+		cur := make([]int, nv)
+		used := make([]bool, nv)
+		var gen func(depth int)
+		gen = func(depth int) {
+			if depth == nv {
+				if permLeavesPolyInvariant(p, cur) {
+					cp := make([]int, nv)
+					copy(cp, cur)
+					perms = append(perms, cp)
+				}
+				return
+			}
+			for i := 0; i < nv; i++ {
+				if used[i] {
+					continue
+				}
+				used[i] = true
+				cur[depth] = i
+				gen(depth + 1)
+				used[i] = false
+			}
+		}
+		gen(0)
+		if len(perms) == 0 {
+			return [][]int{id}
+		}
+		return perms
+	}
+
+	// For nv >= 6: test standard generators (swaps, cyclic shift, reflection)
+	// and close under composition up to 120 elements.
+	permKey := func(a []int) string {
+		var sb strings.Builder
+		for i, v := range a {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			sb.WriteString(strconv.Itoa(v))
+		}
+		return sb.String()
+	}
+	var gens [][]int
+	for i := 0; i < nv; i++ {
+		for j := i + 1; j < nv; j++ {
+			sw := append([]int(nil), id...)
+			sw[i], sw[j] = sw[j], sw[i]
+			if permLeavesPolyInvariant(p, sw) {
+				gens = append(gens, sw)
+			}
+		}
+	}
+	cyc := make([]int, nv)
+	for i := 0; i < nv; i++ {
+		cyc[i] = (i + 1) % nv
+	}
+	if permLeavesPolyInvariant(p, cyc) {
+		gens = append(gens, cyc)
+	}
+	if len(gens) == 0 {
+		return [][]int{id}
+	}
+	group := [][]int{id}
+	seen := map[string]bool{permKey(id): true}
+	for head := 0; head < len(group) && len(group) < 120; head++ {
+		g := group[head]
+		for _, gen := range gens {
+			comp := make([]int, nv)
+			for i := 0; i < nv; i++ {
+				comp[i] = g[gen[i]]
+			}
+			k := permKey(comp)
+			if !seen[k] {
+				seen[k] = true
+				group = append(group, comp)
+				if len(group) >= 120 {
+					break
+				}
+			}
+		}
+	}
+	return group
+}
+
+type orbitGramSpace struct {
+	n       int
+	k       int            // number of free orbit parameters
+	q0      [][]*big.Rat   // particular symmetric Gram matrix
+	fMats   [][][]*big.Rat // nullspace symmetric basis matrices F_0..F_{k-1}
+	freeRep [][2]int       // representative entry (r, c) where Q(t)[r][c] == t[idx]
+}
+
+// buildOrbitGramAffineSpace builds the exact rational affine space of
+// G-invariant (permutation + sign-flip) symmetric Gram matrices Q satisfying
+// v^T Q v = target over basis.
+func buildOrbitGramAffineSpace(target *ratPoly, basis [][]int) (*orbitGramSpace, bool) {
+	m := len(basis)
+	nv := len(target.vars)
+	if m == 0 {
+		return nil, false
+	}
+
+	basisIdx := make(map[string]int, m)
+	for i, b := range basis {
+		basisIdx[monoKey(b)] = i
+	}
+
+	signMasks := detectSignSymmetries(target)
+	permGroup := detectPermSymmetries(target)
+
+	// Filter permGroup to those that preserve the chosen basis.
+	var basisPerms [][]int
+	permBuf := make([]int, nv)
+	for _, perm := range permGroup {
+		bp := make([]int, m)
+		ok := true
+		for i, b := range basis {
+			for j := 0; j < nv; j++ {
+				permBuf[j] = b[perm[j]]
+			}
+			idx, exists := basisIdx[monoKey(permBuf)]
+			if !exists {
+				ok = false
+				break
+			}
+			bp[i] = idx
+		}
+		if ok {
+			basisPerms = append(basisPerms, bp)
+		}
+	}
+	if len(basisPerms) == 0 {
+		id := make([]int, m)
+		for i := 0; i < m; i++ {
+			id[i] = i
+		}
+		basisPerms = [][]int{id}
+	}
+
+	// Compute sign character signature for each basis element.
+	signChars := make([]string, m)
+	for i, b := range basis {
+		var bm uint64
+		for j, e := range b {
+			if (e & 1) != 0 {
+				bm |= 1 << uint(j)
+			}
+		}
+		var sb strings.Builder
+		for _, sm := range signMasks {
+			x := bm & sm
+			par := 0
+			for x != 0 {
+				x &= x - 1
+				par ^= 1
+			}
+			if par != 0 {
+				sb.WriteByte('1')
+			} else {
+				sb.WriteByte('0')
+			}
+		}
+		signChars[i] = sb.String()
+	}
+
+	// Partition unordered pairs (i <= j) into orbits; pairs with mismatched sign
+	// characters are forced to 0 (orbit = -1).
+	pairOrbit := make([][]int, m)
+	for i := 0; i < m; i++ {
+		pairOrbit[i] = make([]int, m)
+		for j := 0; j < m; j++ {
+			pairOrbit[i][j] = -1
+		}
+	}
+	orbitMap := make(map[[2]int]int)
+	var orbitReps [][2]int
+	for i := 0; i < m; i++ {
+		for j := i; j < m; j++ {
+			if signChars[i] != signChars[j] {
+				continue
+			}
+			best := [2]int{i, j}
+			for _, bp := range basisPerms {
+				a, b := bp[i], bp[j]
+				if a > b {
+					a, b = b, a
+				}
+				if a < best[0] || (a == best[0] && b < best[1]) {
+					best = [2]int{a, b}
+				}
+			}
+			oid, ok := orbitMap[best]
+			if !ok {
+				oid = len(orbitReps)
+				orbitMap[best] = oid
+				orbitReps = append(orbitReps, best)
+			}
+			pairOrbit[i][j] = oid
+			pairOrbit[j][i] = oid
+		}
+	}
+	numOrbits := len(orbitReps)
+	if numOrbits == 0 {
+		return nil, false
+	}
+
+	// Collect polynomial matching equations per monomial key.
+	eqCoeffs := make(map[string]map[int]int64)
+	for i := 0; i < m; i++ {
+		for j := i; j < m; j++ {
+			oid := pairOrbit[i][j]
+			if oid < 0 {
+				continue
+			}
+			k := monoKey(addExps(basis[i], basis[j]))
+			row, ok := eqCoeffs[k]
+			if !ok {
+				row = make(map[int]int64)
+				eqCoeffs[k] = row
+			}
+			if i == j {
+				row[oid] += 1
+			} else {
+				row[oid] += 2
+			}
+		}
+	}
+	// Every nonzero target monomial must be covered.
+	for k, c := range target.terms {
+		if c != nil && c.Sign() != 0 {
+			if _, ok := eqCoeffs[k]; !ok {
+				return nil, false
+			}
+		}
+	}
+
+	// Build sorted unique rows for exact rational RREF.
+	keys := make([]string, 0, len(eqCoeffs))
+	for k := range eqCoeffs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	// Deduplicate identical linear equations (orbit-symmetric monomials yield same row).
+	seenRow := make(map[string]bool, len(keys))
+	var mat [][]*big.Rat
+	for _, k := range keys {
+		rc := eqCoeffs[k]
+		rhs := new(big.Rat)
+		if tc, ok := target.terms[k]; ok && tc != nil {
+			rhs.Set(tc)
+		}
+		// Build canonical signature for deduplication.
+		var sig strings.Builder
+		for o := 0; o < numOrbits; o++ {
+			if v := rc[o]; v != 0 {
+				fmt.Fprintf(&sig, "%d:%d;", o, v)
+			}
+		}
+		sig.WriteByte('=')
+		sig.WriteString(rhs.RatString())
+		s := sig.String()
+		if seenRow[s] {
+			continue
+		}
+		seenRow[s] = true
+
+		row := make([]*big.Rat, numOrbits+1)
+		for o := 0; o < numOrbits; o++ {
+			row[o] = big.NewRat(rc[o], 1)
+		}
+		row[numOrbits] = rhs
+		mat = append(mat, row)
+	}
+
+	// Exact Zero-Point Facial Reduction (lossless SDP reduction):
+	// For any rational point x* with target(x*) == 0, every PSD Gram matrix Q
+	// satisfying v^T Q v = target MUST satisfy v(x*)^T Q v(x*) = 0 <=> Q v(x*) = 0.
+	// Adding Q v(x*) = 0 eliminates tangent/rank-deficient zero-interior directions
+	// cleanly in exact rational arithmetic before SDP!
+	if nv > 0 && nv <= 6 {
+		var testPts [][]*big.Rat
+		addPt := func(ints []int64) {
+			pt := make([]*big.Rat, nv)
+			for i, v := range ints {
+				pt[i] = big.NewRat(v, 1)
+			}
+			testPts = append(testPts, pt)
+		}
+		// Diagonal points: (1,...,1), (-1,...,-1), (1,-1,1,-1,...)
+		ones := make([]int64, nv)
+		negOnes := make([]int64, nv)
+		alt := make([]int64, nv)
+		for i := 0; i < nv; i++ {
+			ones[i] = 1
+			negOnes[i] = -1
+			if i%2 == 0 {
+				alt[i] = 1
+			} else {
+				alt[i] = -1
+			}
+		}
+		addPt(ones)
+		addPt(negOnes)
+		if nv >= 2 {
+			addPt(alt)
+		}
+		// All nonzero binary points {0, 1}^n for nv <= 5.
+		if nv <= 5 {
+			lim := 1 << uint(nv)
+			for mask := 1; mask < lim; mask++ {
+				if mask == lim-1 {
+					continue // already added (1,...,1)
+				}
+				pt := make([]int64, nv)
+				for i := 0; i < nv; i++ {
+					if (mask & (1 << uint(i))) != 0 {
+						pt[i] = 1
+					}
+				}
+				addPt(pt)
+			}
+		}
+		// Signed 2-sparse points e_i - e_j.
+		for i := 0; i < nv; i++ {
+			for j := i + 1; j < nv; j++ {
+				pt := make([]int64, nv)
+				pt[i] = 1
+				pt[j] = -1
+				addPt(pt)
+			}
+		}
+
+		facialAdded := 0
+		maxFacial := 2 * numOrbits
+		for _, pt := range testPts {
+			val := target.eval(pt)
+			if val.Sign() < 0 {
+				// Strict negative evaluation proves target is NOT SOS!
+				return nil, false
+			}
+			if val.Sign() != 0 {
+				continue
+			}
+			// Evaluate basis vector v(pt).
+			vEval := make([]*big.Rat, m)
+			allZero := true
+			for i, b := range basis {
+				prod := big.NewRat(1, 1)
+				for j, e := range b {
+					for t := 0; t < e; t++ {
+						prod.Mul(prod, pt[j])
+					}
+				}
+				vEval[i] = prod
+				if prod.Sign() != 0 {
+					allZero = false
+				}
+			}
+			if allZero {
+				continue
+			}
+			for i := 0; i < m && facialAdded < maxFacial; i++ {
+				row := make([]*big.Rat, numOrbits+1)
+				for o := 0; o <= numOrbits; o++ {
+					row[o] = new(big.Rat)
+				}
+				nonZero := false
+				for j := 0; j < m; j++ {
+					oid := pairOrbit[i][j]
+					if oid < 0 || vEval[j].Sign() == 0 {
+						continue
+					}
+					row[oid].Add(row[oid], vEval[j])
+					nonZero = true
+				}
+				if !nonZero {
+					continue
+				}
+				var sig strings.Builder
+				hasAny := false
+				for o := 0; o < numOrbits; o++ {
+					if row[o].Sign() != 0 {
+						hasAny = true
+						fmt.Fprintf(&sig, "%d:%s;", o, row[o].RatString())
+					}
+				}
+				if !hasAny {
+					continue
+				}
+				sig.WriteString("=0")
+				s := sig.String()
+				if seenRow[s] {
+					continue
+				}
+				seenRow[s] = true
+				mat = append(mat, row)
+				facialAdded++
+			}
+		}
+	}
+
+	// Exact rational Gauss-Jordan elimination (RREF) on mat (rows x (numOrbits+1)).
+	numRows := len(mat)
+	pivColOfRow := make([]int, numRows)
+	for i := range pivColOfRow {
+		pivColOfRow[i] = -1
+	}
+	isPivotCol := make([]bool, numOrbits)
+	r := 0
+	for col := 0; col < numOrbits && r < numRows; col++ {
+		piv := -1
+		for i := r; i < numRows; i++ {
+			if mat[i][col].Sign() != 0 {
+				piv = i
+				break
+			}
+		}
+		if piv == -1 {
+			continue
+		}
+		mat[r], mat[piv] = mat[piv], mat[r]
+		inv := new(big.Rat).Inv(mat[r][col])
+		for j := col; j <= numOrbits; j++ {
+			if mat[r][j].Sign() != 0 {
+				mat[r][j].Mul(mat[r][j], inv)
+			}
+		}
+		for i := 0; i < numRows; i++ {
+			if i == r || mat[i][col].Sign() == 0 {
+				continue
+			}
+			factor := new(big.Rat).Set(mat[i][col])
+			for j := col; j <= numOrbits; j++ {
+				if mat[r][j].Sign() != 0 {
+					sub := new(big.Rat).Mul(factor, mat[r][j])
+					mat[i][j].Sub(mat[i][j], sub)
+				}
+			}
+		}
+		pivColOfRow[r] = col
+		isPivotCol[col] = true
+		r++
+	}
+	rank := r
+	// Check consistency: remaining rows must have 0 RHS.
+	for i := rank; i < numRows; i++ {
+		if mat[i][numOrbits].Sign() != 0 {
+			return nil, false
+		}
+	}
+
+	var freeCols []int
+	for col := 0; col < numOrbits; col++ {
+		if !isPivotCol[col] {
+			freeCols = append(freeCols, col)
+		}
+	}
+	K := len(freeCols)
+
+	// Reconstruct orbit vector x0 (freeCols = 0) and nullspace vectors V_0..V_{K-1}.
+	orbitVecToMat := func(vec []*big.Rat) [][]*big.Rat {
+		Q := make([][]*big.Rat, m)
+		for i := 0; i < m; i++ {
+			Q[i] = make([]*big.Rat, m)
+			for j := 0; j < m; j++ {
+				oid := pairOrbit[i][j]
+				if oid < 0 {
+					Q[i][j] = new(big.Rat)
+				} else {
+					Q[i][j] = new(big.Rat).Set(vec[oid])
+				}
+			}
+		}
+		return Q
+	}
+
+	x0 := make([]*big.Rat, numOrbits)
+	for o := 0; o < numOrbits; o++ {
+		x0[o] = new(big.Rat)
+	}
+	for i := 0; i < rank; i++ {
+		x0[pivColOfRow[i]] = new(big.Rat).Set(mat[i][numOrbits])
+	}
+	q0 := orbitVecToMat(x0)
+
+	fMats := make([][][]*big.Rat, K)
+	freeRep := make([][2]int, K)
+	for fi, fcol := range freeCols {
+		v := make([]*big.Rat, numOrbits)
+		for o := 0; o < numOrbits; o++ {
+			v[o] = new(big.Rat)
+		}
+		v[fcol] = big.NewRat(1, 1)
+		for i := 0; i < rank; i++ {
+			if mat[i][fcol].Sign() != 0 {
+				v[pivColOfRow[i]] = new(big.Rat).Neg(mat[i][fcol])
+			}
+		}
+		fMats[fi] = orbitVecToMat(v)
+		freeRep[fi] = orbitReps[fcol]
+	}
+
+	return &orbitGramSpace{
+		n:       m,
+		k:       K,
+		q0:      q0,
+		fMats:   fMats,
+		freeRep: freeRep,
+	}, true
+}
+
+// jacobiEigenSym computes all eigenvalues and orthonormal eigenvectors (columns
+// of evecs) of a symmetric float64 matrix A using cyclic/max-offdiag Jacobi
+// rotations (pure Go stdlib, accurate to ~1e-14).
+func jacobiEigenSym(A [][]float64) (evals []float64, evecs [][]float64) {
+	m := len(A)
+	a := make([][]float64, m)
+	v := make([][]float64, m)
+	scale := 0.0
+	for i := 0; i < m; i++ {
+		a[i] = make([]float64, m)
+		v[i] = make([]float64, m)
+		v[i][i] = 1.0
+		for j := 0; j < m; j++ {
+			a[i][j] = 0.5 * (A[i][j] + A[j][i])
+			if av := math.Abs(a[i][j]); av > scale {
+				scale = av
+			}
+		}
+	}
+	if scale < 1.0 {
+		scale = 1.0
+	}
+	tol := 1e-14 * scale
+	maxRot := 50 * m * m
+	if maxRot < 60 {
+		maxRot = 60
+	}
+
+	for rot := 0; rot < maxRot; rot++ {
+		p, q := 0, 1
+		maxOff := 0.0
+		for i := 0; i < m; i++ {
+			for j := i + 1; j < m; j++ {
+				if av := math.Abs(a[i][j]); av > maxOff {
+					maxOff = av
+					p, q = i, j
+				}
+			}
+		}
+		if maxOff <= tol {
+			break
+		}
+		apq := a[p][q]
+		diff := a[q][q] - a[p][p]
+		var t float64
+		if math.Abs(apq) < 1e-30*math.Abs(diff) {
+			t = apq / diff
+		} else {
+			tau := diff / (2.0 * apq)
+			if tau >= 0 {
+				t = 1.0 / (tau + math.Sqrt(1.0+tau*tau))
+			} else {
+				t = -1.0 / (-tau + math.Sqrt(1.0+tau*tau))
+			}
+		}
+		c := 1.0 / math.Sqrt(1.0+t*t)
+		s := t * c
+
+		a[p][p] -= t * apq
+		a[q][q] += t * apq
+		a[p][q] = 0.0
+		a[q][p] = 0.0
+
+		for k := 0; k < m; k++ {
+			if k == p || k == q {
+				continue
+			}
+			akp, akq := a[k][p], a[k][q]
+			a[k][p] = c*akp - s*akq
+			a[p][k] = a[k][p]
+			a[k][q] = s*akp + c*akq
+			a[q][k] = a[k][q]
+		}
+		for k := 0; k < m; k++ {
+			vkp, vkq := v[k][p], v[k][q]
+			v[k][p] = c*vkp - s*vkq
+			v[k][q] = s*vkp + c*vkq
+		}
+	}
+
+	evals = make([]float64, m)
+	for i := 0; i < m; i++ {
+		evals[i] = a[i][i]
+	}
+	return evals, v
+}
+
+// bestRatApprox returns the exact rational approximation to x with denominator
+// <= maxDen via continued fractions (including semi-convergent clamping).
+func bestRatApprox(x float64, maxDen int64) *big.Rat {
+	if math.IsNaN(x) || math.IsInf(x, 0) || math.Abs(x) > 1e9 {
+		return new(big.Rat)
+	}
+	neg := x < 0
+	if neg {
+		x = -x
+	}
+	if maxDen <= 1 {
+		n := int64(math.Round(x))
+		if neg {
+			n = -n
+		}
+		return big.NewRat(n, 1)
+	}
+
+	// Fast snap for near-integers.
+	if math.Abs(x-math.Round(x)) < 1e-11 {
+		n := int64(math.Round(x))
+		if neg {
+			n = -n
+		}
+		return big.NewRat(n, 1)
+	}
+
+	var p0, q0 int64 = 0, 1
+	var p1, q1 int64 = 1, 0
+	rem := x
+	for iter := 0; iter < 40; iter++ {
+		a := int64(math.Floor(rem))
+		p2 := a*p1 + p0
+		q2 := a*q1 + q0
+		if q2 > maxDen {
+			// Best admissible semi-convergent: largest k with k*q1 + q0 <= maxDen.
+			k := (maxDen - q0) / q1
+			if k >= 1 {
+				ps := k*p1 + p0
+				qs := k*q1 + q0
+				errPrev := math.Abs(x - float64(p1)/float64(q1))
+				errSemi := math.Abs(x - float64(ps)/float64(qs))
+				if errSemi < errPrev {
+					p1, q1 = ps, qs
+				}
+			}
+			break
+		}
+		p0, q0 = p1, q1
+		p1, q1 = p2, q2
+		frac := rem - float64(a)
+		if frac < 1e-12 {
+			break
+		}
+		rem = 1.0 / frac
+		if rem > 1e12 {
+			break
+		}
+	}
+	if q1 == 0 {
+		q1 = 1
+	}
+	if neg {
+		p1 = -p1
+	}
+	return big.NewRat(p1, q1)
+}
+
+func matFrobDot(A, B [][]float64) float64 {
+	s := 0.0
+	for i := range A {
+		for j := range A[i] {
+			s += A[i][j] * B[i][j]
+		}
+	}
+	return s
+}
+
+func ratMatToFloat(Q [][]*big.Rat) [][]float64 {
+	m := len(Q)
+	out := make([][]float64, m)
+	for i := 0; i < m; i++ {
+		out[i] = make([]float64, m)
+		for j := 0; j < m; j++ {
+			f, _ := Q[i][j].Float64()
+			out[i][j] = f
+		}
+	}
+	return out
+}
+
+func evalRatGram(space *orbitGramSpace, params []*big.Rat) [][]*big.Rat {
+	m := space.n
+	Q := make([][]*big.Rat, m)
+	for i := 0; i < m; i++ {
+		Q[i] = make([]*big.Rat, m)
+		for j := 0; j < m; j++ {
+			sum := new(big.Rat).Set(space.q0[i][j])
+			for k := 0; k < space.k; k++ {
+				if params[k].Sign() != 0 && space.fMats[k][i][j].Sign() != 0 {
+					sum.Add(sum, new(big.Rat).Mul(params[k], space.fMats[k][i][j]))
+				}
+			}
+			Q[i][j] = sum
+		}
+	}
+	return Q
+}
+
+func evalFloatGram(q0 [][]float64, fMats [][][]float64, t []float64) [][]float64 {
+	m := len(q0)
+	Q := make([][]float64, m)
+	for i := 0; i < m; i++ {
+		Q[i] = make([]float64, m)
+		copy(Q[i], q0[i])
+	}
+	for k, tk := range t {
+		if tk == 0 {
+			continue
+		}
+		fk := fMats[k]
+		for i := 0; i < m; i++ {
+			for j := 0; j < m; j++ {
+				Q[i][j] += tk * fk[i][j]
+			}
+		}
+	}
+	return Q
+}
+
+// tryOrbitSDPSOS finds an exact rational PSD Gram matrix in the symmetry-orbit
+// affine space of target over basis via exact RREF, float64 Dykstra alternating
+// projections + concave λ_min Polyak supergradient ascent, continued-fraction
+// exact rational rounding, exact LDL^T verification, and exact polynomial check.
+func tryOrbitSDPSOS(target *ratPoly, basis [][]int) ([]kernel.SOSTerm, bool) {
+	space, ok := buildOrbitGramAffineSpace(target, basis)
+	if !ok {
+		return nil, false
+	}
+
+	verifyRatParams := func(params []*big.Rat) ([]kernel.SOSTerm, bool) {
+		Q := evalRatGram(space, params)
+		L, D, okL := exactLDLT(Q)
+		if !okL {
+			return nil, false
+		}
+		terms := gramToSOSTerms(target.vars, basis, L, D)
+		if !verifySOSTermsExact(target, terms) {
+			return nil, false
+		}
+		return terms, true
+	}
+
+	// Fast check: particular solution Q_0 (t = 0).
+	zeros := make([]*big.Rat, space.k)
+	for i := range zeros {
+		zeros[i] = new(big.Rat)
+	}
+	if terms, ok := verifyRatParams(zeros); ok {
+		return terms, true
+	}
+	if space.k == 0 || space.k > 35 {
+		return nil, false
+	}
+
+	tryRound := func(t []float64, exhaustive bool) ([]kernel.SOSTerm, bool) {
+		dens := []int64{1, 2, 3, 4, 6, 8, 12, 24, 60, 120}
+		if exhaustive {
+			dens = append(dens, 240, 480, 1000)
+		}
+		params := make([]*big.Rat, space.k)
+		for _, maxDen := range dens {
+			for i := 0; i < space.k; i++ {
+				params[i] = bestRatApprox(t[i], maxDen)
+			}
+			if terms, ok := verifyRatParams(params); ok {
+				return terms, true
+			}
+		}
+		// For small K <= 3 on tight boundary solutions, test +/- 1/d neighbor grid.
+		if exhaustive && space.k <= 3 {
+			for _, d := range []int64{2, 3, 4, 6} {
+				base := make([]*big.Rat, space.k)
+				for i := 0; i < space.k; i++ {
+					base[i] = bestRatApprox(t[i], d)
+				}
+				step := big.NewRat(1, d)
+				shifts := []*big.Rat{big.NewRat(0, 1), step, new(big.Rat).Neg(step)}
+				var dfs func(idx int) ([]kernel.SOSTerm, bool)
+				dfs = func(idx int) ([]kernel.SOSTerm, bool) {
+					if idx == space.k {
+						return verifyRatParams(params)
+					}
+					for _, sh := range shifts {
+						params[idx] = new(big.Rat).Add(base[idx], sh)
+						if terms, ok := dfs(idx + 1); ok {
+							return terms, true
+						}
+					}
+					return nil, false
+				}
+				if terms, ok := dfs(0); ok {
+					return terms, true
+				}
+			}
+		}
+		return nil, false
+	}
+
+	m := space.n
+	q0F := ratMatToFloat(space.q0)
+	fMatsF := make([][][]float64, space.k)
+	for k := 0; k < space.k; k++ {
+		fMatsF[k] = ratMatToFloat(space.fMats[k])
+	}
+
+	// Build Frobenius-orthonormal basis U_0..U_{uCount-1} of span(F_0..F_{K-1}).
+	var uBasis [][][]float64
+	for k := 0; k < space.k; k++ {
+		u := make([][]float64, m)
+		for i := 0; i < m; i++ {
+			u[i] = make([]float64, m)
+			copy(u[i], fMatsF[k][i])
+		}
+		for _, prev := range uBasis {
+			dot := matFrobDot(u, prev)
+			for i := 0; i < m; i++ {
+				for j := 0; j < m; j++ {
+					u[i][j] -= dot * prev[i][j]
+				}
+			}
+		}
+		norm := math.Sqrt(matFrobDot(u, u))
+		if norm > 1e-12 {
+			inv := 1.0 / norm
+			for i := 0; i < m; i++ {
+				for j := 0; j < m; j++ {
+					u[i][j] *= inv
+				}
+			}
+			uBasis = append(uBasis, u)
+		}
+	}
+
+	projectAffine := func(W [][]float64) [][]float64 {
+		diff := make([][]float64, m)
+		for i := 0; i < m; i++ {
+			diff[i] = make([]float64, m)
+			for j := 0; j < m; j++ {
+				diff[i][j] = W[i][j] - q0F[i][j]
+			}
+		}
+		out := make([][]float64, m)
+		for i := 0; i < m; i++ {
+			out[i] = make([]float64, m)
+			copy(out[i], q0F[i])
+		}
+		for _, u := range uBasis {
+			dot := matFrobDot(diff, u)
+			for i := 0; i < m; i++ {
+				for j := 0; j < m; j++ {
+					out[i][j] += dot * u[i][j]
+				}
+			}
+		}
+		return out
+	}
+
+	projectPSD := func(Y [][]float64) ([][]float64, float64) {
+		evals, evecs := jacobiEigenSym(Y)
+		minEv := evals[0]
+		for _, ev := range evals {
+			if ev < minEv {
+				minEv = ev
+			}
+		}
+		Z := make([][]float64, m)
+		for i := 0; i < m; i++ {
+			Z[i] = make([]float64, m)
+		}
+		for c := 0; c < m; c++ {
+			if evals[c] <= 0 {
+				continue
+			}
+			lam := evals[c]
+			for i := 0; i < m; i++ {
+				vi := lam * evecs[i][c]
+				for j := i; j < m; j++ {
+					Z[i][j] += vi * evecs[j][c]
+				}
+			}
+		}
+		for i := 0; i < m; i++ {
+			for j := 0; j < i; j++ {
+				Z[i][j] = Z[j][i]
+			}
+		}
+		return Z, minEv
+	}
+
+	extractT := func(X [][]float64) []float64 {
+		t := make([]float64, space.k)
+		for k, rep := range space.freeRep {
+			t[k] = X[rep[0]][rep[1]]
+		}
+		return t
+	}
+
+	// Fast 1D exact concave maximization when K == 1 (common after symmetry + facial reduction,
+	// e.g. Cirtoaje cyclic quartic where K=2 drops to K=1 and unique optimum is on the boundary).
+	if space.k == 1 {
+		eval1D := func(x float64) (minEv, deriv float64) {
+			Q := evalFloatGram(q0F, fMatsF, []float64{x})
+			evals, evecs := jacobiEigenSym(Q)
+			minIdx := 0
+			for i := 1; i < m; i++ {
+				if evals[i] < evals[minIdx] {
+					minIdx = i
+				}
+			}
+			fk := fMatsF[0]
+			d := 0.0
+			for i := 0; i < m; i++ {
+				vi := evecs[i][minIdx]
+				if vi == 0 {
+					continue
+				}
+				rs := 0.0
+				for j := 0; j < m; j++ {
+					rs += fk[i][j] * evecs[j][minIdx]
+				}
+				d += vi * rs
+			}
+			return evals[minIdx], d
+		}
+		ev0, d0 := eval1D(0.0)
+		if ev0 > -1e-9 {
+			if terms, ok := tryRound([]float64{0.0}, true); ok {
+				return terms, true
+			}
+		}
+		if math.Abs(d0) > 1e-18 {
+			dir := 1.0
+			if d0 < 0 {
+				dir = -1.0
+			}
+			lo, hi := 0.0, 0.0
+			step := 1.0
+			bracketed := false
+			for i := 0; i < 40; i++ {
+				cand := dir * step
+				evC, dC := eval1D(cand)
+				if evC > -1e-7 {
+					if terms, ok := tryRound([]float64{cand}, false); ok {
+						return terms, true
+					}
+				}
+				if (dir > 0 && dC <= 0) || (dir < 0 && dC >= 0) {
+					if dir > 0 {
+						lo, hi = 0.0, cand
+					} else {
+						lo, hi = cand, 0.0
+					}
+					bracketed = true
+					break
+				}
+				step *= 2.0
+			}
+			if bracketed {
+				bestX := 0.5 * (lo + hi)
+				bestEv := -1e30
+				for iter := 0; iter < 65; iter++ {
+					mid := 0.5 * (lo + hi)
+					evM, dM := eval1D(mid)
+					if evM > bestEv {
+						bestEv = evM
+						bestX = mid
+					}
+					if evM > 1e-6 {
+						if terms, ok := tryRound([]float64{mid}, false); ok {
+							return terms, true
+						}
+					}
+					if dM > 0 {
+						lo = mid
+					} else if dM < 0 {
+						hi = mid
+					} else {
+						bestX = mid
+						bestEv = evM
+						break
+					}
+					if hi-lo < 1e-14 {
+						break
+					}
+				}
+				if bestEv > -1e-6 {
+					if terms, ok := tryRound([]float64{bestX}, true); ok {
+						return terms, true
+					}
+				}
+			}
+		}
+	}
+
+	// Stage 1: Dykstra's alternating projection between affine space A and S_+^m.
+	X := make([][]float64, m)
+	P := make([][]float64, m)
+	R := make([][]float64, m)
+	for i := 0; i < m; i++ {
+		X[i] = make([]float64, m)
+		P[i] = make([]float64, m)
+		R[i] = make([]float64, m)
+		copy(X[i], q0F[i])
+	}
+	bestT := make([]float64, space.k)
+	bestMinEv := -1e30
+
+	for iter := 0; iter < 1500; iter++ {
+		Y := make([][]float64, m)
+		for i := 0; i < m; i++ {
+			Y[i] = make([]float64, m)
+			for j := 0; j < m; j++ {
+				Y[i][j] = X[i][j] + P[i][j]
+			}
+		}
+		Z, _ := projectPSD(Y)
+		for i := 0; i < m; i++ {
+			for j := 0; j < m; j++ {
+				P[i][j] = Y[i][j] - Z[i][j]
+			}
+		}
+		W := make([][]float64, m)
+		for i := 0; i < m; i++ {
+			W[i] = make([]float64, m)
+			for j := 0; j < m; j++ {
+				W[i][j] = Z[i][j] + R[i][j]
+			}
+		}
+		X = projectAffine(W)
+		for i := 0; i < m; i++ {
+			for j := 0; j < m; j++ {
+				R[i][j] = W[i][j] - X[i][j]
+			}
+		}
+
+		if iter%25 == 24 || iter == 1499 {
+			evals, _ := jacobiEigenSym(X)
+			minEv := evals[0]
+			for _, ev := range evals {
+				if ev < minEv {
+					minEv = ev
+				}
+			}
+			tCur := extractT(X)
+			if minEv > bestMinEv {
+				bestMinEv = minEv
+				copy(bestT, tCur)
+			}
+			if minEv > -1e-7 {
+				if terms, ok := tryRound(tCur, false); ok {
+					return terms, true
+				}
+				if minEv > -1e-10 {
+					break
+				}
+			}
+		}
+	}
+
+	if bestMinEv > -1e-5 {
+		if terms, ok := tryRound(bestT, true); ok {
+			return terms, true
+		}
+	}
+
+	// Stage 2: Concave λ_min(Q(t)) Polyak supergradient ascent (pushes into
+	// strict PSD interior when feasible, or tightly onto the feasible boundary).
+	t := make([]float64, space.k)
+	copy(t, bestT)
+	g := make([]float64, space.k)
+	for step := 0; step < 600; step++ {
+		Q := evalFloatGram(q0F, fMatsF, t)
+		evals, evecs := jacobiEigenSym(Q)
+		minIdx := 0
+		for i := 1; i < m; i++ {
+			if evals[i] < evals[minIdx] {
+				minIdx = i
+			}
+		}
+		minEv := evals[minIdx]
+		if minEv > bestMinEv {
+			bestMinEv = minEv
+			copy(bestT, t)
+			if minEv > -1e-7 {
+				if terms, ok := tryRound(t, false); ok {
+					return terms, true
+				}
+			}
+		}
+
+		// Supergradient g_k = v_min^T F_k v_min.
+		gNorm2 := 0.0
+		for k := 0; k < space.k; k++ {
+			fk := fMatsF[k]
+			val := 0.0
+			for i := 0; i < m; i++ {
+				vi := evecs[i][minIdx]
+				if vi == 0 {
+					continue
+				}
+				rowSum := 0.0
+				for j := 0; j < m; j++ {
+					rowSum += fk[i][j] * evecs[j][minIdx]
+				}
+				val += vi * rowSum
+			}
+			g[k] = val
+			gNorm2 += val * val
+		}
+		if gNorm2 < 1e-22 {
+			break
+		}
+		var alpha float64
+		if minEv < 0 {
+			// Exact Polyak step toward f* >= 0 without boundary overshoot.
+			alpha = (-minEv) / gNorm2
+			if alpha > 2.0/math.Sqrt(gNorm2) {
+				alpha = 2.0 / math.Sqrt(gNorm2)
+			}
+		} else {
+			// Already PSD; nudge slightly deeper into interior for simpler rationals.
+			alpha = (0.05 / (1.0 + float64(step)/20.0)) / math.Sqrt(gNorm2)
+		}
+		for k := 0; k < space.k; k++ {
+			t[k] += alpha * g[k]
+		}
+		if step%30 == 29 && bestMinEv > -1e-6 {
+			if terms, ok := tryRound(bestT, false); ok {
+				return terms, true
+			}
+		}
+	}
+
+	if bestMinEv > -1e-4 {
+		if terms, ok := tryRound(bestT, true); ok {
+			return terms, true
+		}
+	}
 	return nil, false
 }
 
@@ -1076,9 +2483,27 @@ func SynthesizeSOS(polyRaw, lbRaw string, vars []string) sosSynthResult {
 		}
 	}
 	halfDeg := deg / 2
-	basis := buildMonomialBasis(len(vars), halfDeg)
-	constraints := buildGramConstraints(basis)
-	freePairs := collectFreePairs(constraints)
+
+	synthWithTightBasis := func(lb *big.Rat) ([]kernel.SOSTerm, bool) {
+		target := p.sub(newRatPolyConst(vars, lb))
+		if npBasis, okNP := buildNewtonPolytopeBasis(target, 20); okNP && len(npBasis) > 0 {
+			constraints := buildGramConstraints(npBasis)
+			freePairs := collectFreePairs(constraints)
+			if terms, ok := trySynthesizeForBound(p, lb, npBasis, constraints, freePairs); ok {
+				return terms, true
+			}
+		}
+		// Fallback to full degree <= halfDeg basis when compact.
+		if len(vars) <= 3 && halfDeg <= 2 {
+			basis := buildMonomialBasis(len(vars), halfDeg)
+			constraints := buildGramConstraints(basis)
+			freePairs := collectFreePairs(constraints)
+			if terms, ok := trySynthesizeForBound(p, lb, basis, constraints, freePairs); ok {
+				return terms, true
+			}
+		}
+		return nil, false
+	}
 
 	lbTrim := strings.ToLower(strings.TrimSpace(lbRaw))
 	if lbTrim == "auto" {
@@ -1101,7 +2526,7 @@ func SynthesizeSOS(polyRaw, lbRaw string, vars []string) sosSynthResult {
 			candidates = append(candidates, big.NewRat(0, 1))
 		}
 		for _, lb := range candidates {
-			if terms, ok := trySynthesizeForBound(p, lb, basis, constraints, freePairs); ok {
+			if terms, ok := synthWithTightBasis(lb); ok {
 				return sosSynthResult{
 					found:      true,
 					lowerBound: lb,
@@ -1137,7 +2562,7 @@ func SynthesizeSOS(polyRaw, lbRaw string, vars []string) sosSynthResult {
 	}
 
 	// 2. Synthesize exact rational SOS decomposition p - lb = sum c_i q_i^2.
-	if terms, ok := trySynthesizeForBound(p, lb, basis, constraints, freePairs); ok {
+	if terms, ok := synthWithTightBasis(lb); ok {
 		return sosSynthResult{
 			found:      true,
 			lowerBound: lb,

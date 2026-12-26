@@ -15,6 +15,8 @@ func TestHuntCounterexampleFibFactChoose(t *testing.T) {
 		{"fib_double_trap", "∀ n : Nat, noetherFib (n + 1) = 2 * noetherFib n"},
 		{"fact_le_pow2_trap", "∀ n : Nat, noetherFact n ≤ 2 ^ n"},
 		{"choose_central_eq_pow2_trap", "∀ n : Nat, noetherChoose (2 * n) n = 2 ^ n"},
+		{"let_rec_fib_shifted_multiline", "let rec fib : Nat → Nat\n  | 0 => 0\n  | 1 => 1\n  | n + 2 => fib (n + 1) + fib n\n∀ (n : Nat), fib (n + 2) < 2 ^ n"},
+		{"let_rec_fib_shifted_folded", "let rec fib : Nat → Nat | 0 => 0 | 1 => 1 | n + 2 => fib (n + 1) + fib n; ∀ (n : Nat), fib (n + 2) < 2 ^ n"},
 	}
 
 	for _, tc := range falseClaims {
@@ -24,10 +26,14 @@ func TestHuntCounterexampleFibFactChoose(t *testing.T) {
 		}
 	}
 
-	// True identity must NOT trigger false positive.
-	trueStmt := "∀ n : Nat, noetherFib (n + 2) = noetherFib (n + 1) + noetherFib n"
-	if res := HuntCounterexample(trueStmt); !res.Supported || res.Found {
-		t.Fatalf("unexpected counterexample for true Fibonacci recurrence: %+v", res)
+	// True identities must NOT trigger false positives.
+	for _, trueStmt := range []string{
+		"∀ n : Nat, noetherFib (n + 2) = noetherFib (n + 1) + noetherFib n",
+		"let rec tri : Nat → Nat\n  | 0 => 0\n  | n + 1 => tri n + (n + 1)\n∀ (n : Nat), 8 * tri n + 1 = (2 * n + 1) * (2 * n + 1)",
+	} {
+		if res := HuntCounterexample(trueStmt); !res.Supported || res.Found {
+			t.Fatalf("unexpected counterexample for true recurrence %q: %+v", trueStmt, res)
+		}
 	}
 
 	leanBin, err := exec.LookPath("lean")
@@ -35,7 +41,7 @@ func TestHuntCounterexampleFibFactChoose(t *testing.T) {
 		t.Skip("lean not installed on PATH")
 	}
 
-	// Verify end-to-end 0-call Lean 4 refutation of all 3 false claims!
+	// Verify end-to-end 0-call Lean 4 refutation of all false claims!
 	lib := NewLemmaLibrary()
 	for _, tc := range falseClaims {
 		out, err := ProveConjectureLoop(context.Background(), LeanConjecture{

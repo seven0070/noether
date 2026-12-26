@@ -31,6 +31,16 @@ import (
 // Every candidate is numerically and/or algebraically checked for soundness in
 // Go before emitting tactics so false claims cleanly return ("", false).
 func SynthesizeCombGraphProof(stmt string) (string, bool) {
+	if tac, ok := synthesizeCombGraphCore(stmt); ok {
+		return tac, true
+	}
+	if tac, ok := SynthesizeRecurrenceProof(stmt); ok {
+		return tac, true
+	}
+	return "", false
+}
+
+func synthesizeCombGraphCore(stmt string) (string, bool) {
 	// Fast reject constructs outside combinatorics, recurrences, binomials, and extremal/Ramsey graphs.
 	if strings.Contains(stmt, "NoetherPrime") {
 		return "", false

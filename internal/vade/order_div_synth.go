@@ -87,6 +87,20 @@ func SynthesizeOrderDivProof(stmt string) (string, bool) {
 		}
 	}
 
+	// Engine 5: Parametric Polynomial Factorization Witness (`∃ u v, ... ∧ u * v = P`).
+	if (strings.Contains(stmt, "∃") || strings.Contains(stmt, "exists")) &&
+		!strings.Contains(stmt, "∣") &&
+		!strings.Contains(stmt, "%") &&
+		!strings.Contains(stmt, "/") &&
+		!strings.Contains(stmt, "NoetherPrime") &&
+		!strings.Contains(stmt, "Nat.gcd") &&
+		!strings.Contains(stmt, "noether") &&
+		!strings.Contains(stmt, "Bool") {
+		if proof, ok := odSynthPolyFactorWitness(parsed); ok {
+			return proof, true
+		}
+	}
+
 	return "", false
 }
 
@@ -1271,7 +1285,7 @@ func odExprToRatPoly(e odExpr, vars []string, allowSub bool, maxPow int) (*ratPo
 					return nil, false
 				}
 				prod := l.mul(r)
-				if len(prod.terms) > 128 || prod.totalDegree() > 14 {
+				if len(prod.terms) > 256 || prod.totalDegree() > 16 {
 					return nil, false
 				}
 				return prod, true
@@ -1291,7 +1305,7 @@ func odExprToRatPoly(e odExpr, vars []string, allowSub bool, maxPow int) (*ratPo
 				res := newRatPolyConst(vars, big.NewRat(1, 1))
 				for i := 0; i < exp; i++ {
 					res = res.mul(base)
-					if len(res.terms) > 128 || res.totalDegree() > 14 {
+					if len(res.terms) > 256 || res.totalDegree() > 16 {
 						return nil, false
 					}
 				}
@@ -1593,26 +1607,78 @@ func odSynthPolyIdeal(parsed odParsedStmt) (string, bool) {
 		return "", false
 	}
 
-	// Every hypothesis must be a pure polynomial equality H_i = R_i.
+	// Partition hypotheses into polynomial equalities `H_i = R_i` (ideal generators)
+	// and nonzero disequality/strict-order hypotheses `L_j ≠ R_j`, `¬(L_j = R_j)`,
+	// `L_j < R_j`, `L_j > R_j` (integral-domain saturation factors).
+	type neqFactor struct {
+		hypName string
+		left    odExpr
+		right   odExpr
+		poly    *ratPoly
+	}
+	var eqHyps []odHyp
 	gens := make([]*ratPoly, 0, len(pref.Hyps))
+	var neqs []neqFactor
 	for _, h := range pref.Hyps {
-		hCmp, isCmp := h.Prop.(odCmpProp)
-		if !isCmp || hCmp.Op != "=" {
-			return "", false
+		if hCmp, isCmp := h.Prop.(odCmpProp); isCmp {
+			switch hCmp.Op {
+			case "=":
+				pL, ok1 := odExprToRatPoly(hCmp.Left, vars, allowSub, 8)
+				pR, ok2 := odExprToRatPoly(hCmp.Right, vars, allowSub, 8)
+				if !ok1 || !ok2 {
+					return "", false
+				}
+				g := pL.sub(pR)
+				if g.totalDegree() > 12 {
+					return "", false
+				}
+				if g.totalDegree() > maxDeg {
+					maxDeg = g.totalDegree()
+				}
+				eqHyps = append(eqHyps, h)
+				gens = append(gens, g)
+				continue
+			case "≠", "<", ">":
+				pL, ok1 := odExprToRatPoly(hCmp.Left, vars, allowSub, 8)
+				pR, ok2 := odExprToRatPoly(hCmp.Right, vars, allowSub, 8)
+				if ok1 && ok2 {
+					f := pL.sub(pR)
+					if len(f.terms) > 0 && f.totalDegree() <= 6 {
+						if f.totalDegree() > maxDeg {
+							maxDeg = f.totalDegree()
+						}
+						neqs = append(neqs, neqFactor{hypName: h.Name, left: hCmp.Left, right: hCmp.Right, poly: f})
+					}
+				}
+				continue
+			case "≤", "≥":
+				// Extra non-equality order bounds can be safely ignored if ideal membership holds.
+				continue
+			default:
+				return "", false
+			}
 		}
-		pL, ok1 := odExprToRatPoly(hCmp.Left, vars, allowSub, 8)
-		pR, ok2 := odExprToRatPoly(hCmp.Right, vars, allowSub, 8)
-		if !ok1 || !ok2 {
-			return "", false
+		if hNot, isNot := h.Prop.(odNotProp); isNot {
+			if hCmp, isCmp := hNot.Sub.(odCmpProp); isCmp && hCmp.Op == "=" {
+				pL, ok1 := odExprToRatPoly(hCmp.Left, vars, allowSub, 8)
+				pR, ok2 := odExprToRatPoly(hCmp.Right, vars, allowSub, 8)
+				if ok1 && ok2 {
+					f := pL.sub(pR)
+					if len(f.terms) > 0 && f.totalDegree() <= 6 {
+						if f.totalDegree() > maxDeg {
+							maxDeg = f.totalDegree()
+						}
+						neqs = append(neqs, neqFactor{hypName: h.Name, left: hCmp.Left, right: hCmp.Right, poly: f})
+					}
+				}
+				continue
+			}
 		}
-		g := pL.sub(pR)
-		if g.totalDegree() > 12 {
-			return "", false
-		}
-		if g.totalDegree() > maxDeg {
-			maxDeg = g.totalDegree()
-		}
-		gens = append(gens, g)
+		return "", false
+	}
+
+	if len(gens) == 0 {
+		return "", false
 	}
 
 	// Guard against linear-only claims so linear escalation tests stay untouched.
@@ -1620,24 +1686,137 @@ func odSynthPolyIdeal(parsed odParsedStmt) (string, bool) {
 		return "", false
 	}
 
-	// Exact ideal membership verification over Q[vars] (100% sound over Z and N).
-	if !odIdealContains(gens, target) {
-		return "", false
-	}
-
-	lines := pref.introHeader()
-	if dom == odTypeInt {
-		lines = append(lines, "grind")
+	// Fast path: direct exact ideal membership over Q[vars] (100% sound over Z and N).
+	if odIdealContains(gens, target) {
+		lines := pref.introHeader()
+		if dom == odTypeInt {
+			lines = append(lines, "grind")
+			return strings.Join(lines, "\n"), true
+		}
+		for i, h := range eqHyps {
+			hi := odFresh(pref.Used, fmt.Sprintf("_od_hi%d", i))
+			lines = append(lines, fmt.Sprintf("have %s := congrArg Int.ofNat %s", hi, h.Name))
+		}
+		lines = append(lines, "apply Int.ofNat.inj", "grind")
 		return strings.Join(lines, "\n"), true
 	}
 
-	// For Nat polynomial implications, lift every hypothesis to Int via congrArg Int.ofNat
-	// and close the goal with `apply Int.ofNat.inj; grind`.
-	for i, h := range pref.Hyps {
-		hi := odFresh(pref.Used, fmt.Sprintf("_od_hi%d", i))
-		lines = append(lines, fmt.Sprintf("have %s := congrArg Int.ofNat %s", hi, h.Name))
+	// Integral-domain saturation path: check whether `(∏ f_j) * target ∈ ⟨gens⟩`
+	// for nonzero disequality factors `f_j = L_j - R_j ≠ 0`!
+	if len(neqs) == 0 {
+		return "", false
 	}
-	lines = append(lines, "apply Int.ofNat.inj", "grind")
+
+	var candChains [][]int
+	// 1. Single factor f_j
+	for j := range neqs {
+		if neqs[j].poly.totalDegree()+target.totalDegree() <= 12 {
+			candChains = append(candChains, []int{j})
+		}
+	}
+	// 2. Square f_j^2
+	for j := range neqs {
+		if 2*neqs[j].poly.totalDegree()+target.totalDegree() <= 12 {
+			candChains = append(candChains, []int{j, j})
+		}
+	}
+	// 3. Pairwise products f_i * f_j
+	for i := 0; i < len(neqs); i++ {
+		for j := i + 1; j < len(neqs); j++ {
+			if neqs[i].poly.totalDegree()+neqs[j].poly.totalDegree()+target.totalDegree() <= 12 {
+				candChains = append(candChains, []int{i, j})
+			}
+		}
+	}
+	// 4. Full product of all neq factors (up to 4 factors)
+	if len(neqs) >= 3 && len(neqs) <= 4 {
+		degSum := target.totalDegree()
+		allIdx := make([]int, len(neqs))
+		for i := range neqs {
+			degSum += neqs[i].poly.totalDegree()
+			allIdx[i] = i
+		}
+		if degSum <= 12 {
+			candChains = append(candChains, allIdx)
+		}
+	}
+
+	var winningChain []int
+	for _, chain := range candChains {
+		prod := target.clone()
+		okDeg := true
+		for _, idx := range chain {
+			prod = prod.mul(neqs[idx].poly)
+			if prod.totalDegree() > 12 || len(prod.terms) > 200 {
+				okDeg = false
+				break
+			}
+		}
+		if !okDeg {
+			continue
+		}
+		if odIdealContains(gens, prod) {
+			winningChain = chain
+			break
+		}
+	}
+	if len(winningChain) == 0 {
+		return "", false
+	}
+
+	used := odCopyUsed(pref.Used)
+	renderIntExpr := func(e odExpr) string {
+		s := odRenderExpr(e)
+		if dom == odTypeInt {
+			return "(" + s + ")"
+		}
+		return fmt.Sprintf("((%s : Nat) : Int)", s)
+	}
+
+	targetDiffExpr := fmt.Sprintf("(%s - %s)", renderIntExpr(conclCmp.Left), renderIntExpr(conclCmp.Right))
+	factorExprs := make([]string, len(winningChain))
+	for i, idx := range winningChain {
+		nf := neqs[idx]
+		factorExprs[i] = fmt.Sprintf("(%s - %s)", renderIntExpr(nf.left), renderIntExpr(nf.right))
+	}
+
+	// Build right-associated product `f_0 * (f_1 * ... * targetDiffExpr)`.
+	suffixExprs := make([]string, len(winningChain)+1)
+	suffixExprs[len(winningChain)] = targetDiffExpr
+	for i := len(winningChain) - 1; i >= 0; i-- {
+		suffixExprs[i] = fmt.Sprintf("(%s * %s)", factorExprs[i], suffixExprs[i+1])
+	}
+
+	lines := pref.introHeader()
+	if dom == odTypeNat {
+		for i, h := range eqHyps {
+			hi := odFresh(used, fmt.Sprintf("_od_hi%d", i))
+			lines = append(lines, fmt.Sprintf("have %s := congrArg Int.ofNat %s", hi, h.Name))
+		}
+	}
+
+	curZeroHyp := odFresh(used, "_od_hprod")
+	lines = append(lines, fmt.Sprintf("have %s : %s = (0 : Int) := by grind", curZeroHyp, suffixExprs[0]))
+
+	for i := range winningChain {
+		hne := odFresh(used, fmt.Sprintf("_od_hne%d", i))
+		nextZeroHyp := odFresh(used, fmt.Sprintf("_od_hr%d", i))
+		hz := odFresh(used, "_od_hz")
+		lines = append(lines,
+			fmt.Sprintf("have %s : %s ≠ (0 : Int) := by omega", hne, factorExprs[i]),
+			fmt.Sprintf("have %s : %s = (0 : Int) := by", nextZeroHyp, suffixExprs[i+1]),
+			fmt.Sprintf("  rcases Int.mul_eq_zero.mp %s with %s | %s", curZeroHyp, hz, hz),
+			fmt.Sprintf("  · exact absurd %s %s", hz, hne),
+			fmt.Sprintf("  · exact %s", hz),
+		)
+		curZeroHyp = nextZeroHyp
+	}
+
+	if dom == odTypeInt {
+		lines = append(lines, "omega")
+	} else {
+		lines = append(lines, "apply Int.ofNat.inj", "grind")
+	}
 	return strings.Join(lines, "\n"), true
 }
 
@@ -1973,9 +2152,221 @@ func odSoundCheckGeomDiv(pref odPrefix, lhs, rhs odExpr) bool {
 	return dfs(0)
 }
 
+// odPolyDivExactInt performs exact multivariate polynomial division P / D over
+// Z[vars] using grevlex leading-term division. Because a single nonzero
+// polynomial D is a Gröbner basis of ⟨D⟩ in Q[vars] and by Gauss's Lemma
+// P = D * Q in Z[vars] iff Q ∈ Z[vars], this is a 100% sound and complete
+// decision procedure for exact polynomial divisibility in Z[vars].
+func odPolyDivExactInt(P, D *ratPoly) (*ratPoly, bool) {
+	if P == nil || D == nil {
+		return nil, false
+	}
+	for _, c := range P.terms {
+		if c != nil && !c.IsInt() {
+			return nil, false
+		}
+	}
+	for _, c := range D.terms {
+		if c != nil && !c.IsInt() {
+			return nil, false
+		}
+	}
+	if len(D.terms) == 0 {
+		if len(P.terms) == 0 {
+			return newRatPoly(P.vars), true
+		}
+		return nil, false
+	}
+	if len(P.terms) == 0 {
+		return newRatPoly(P.vars), true
+	}
+
+	cur := P.clone()
+	q := newRatPoly(P.vars)
+	dExp, dCoeff := odLeadingTerm(D)
+	for step := 0; len(cur.terms) > 0 && step < 400; step++ {
+		cExp, cCoeff := odLeadingTerm(cur)
+		if !odMonoDivides(dExp, cExp) {
+			return nil, false
+		}
+		mExp := odMonoSub(cExp, dExp)
+		mCoeff := new(big.Rat).Quo(cCoeff, dCoeff)
+		if !mCoeff.IsInt() {
+			return nil, false
+		}
+		q.addExp(mExp, mCoeff)
+		cur = odSubScaledMonoMul(cur, mExp, mCoeff, D)
+		if len(cur.terms) > 300 || odPolyCoeffTooLarge(cur, 256) {
+			return nil, false
+		}
+	}
+	if len(cur.terms) != 0 {
+		return nil, false
+	}
+	// Exact algebraic multiplication verification: P == D * Q identically.
+	if len(P.sub(D.mul(q)).terms) != 0 {
+		return nil, false
+	}
+	return q, true
+}
+
+// odRenderIntRatPoly renders an integer-coefficient ratPoly as a valid Lean 4
+// Int expression (with `^` for exponents >= 2).
+func odRenderIntRatPoly(p *ratPoly) (string, bool) {
+	keys := sortedMonoKeys(p)
+	if len(keys) == 0 {
+		return "(0 : Int)", true
+	}
+	nv := len(p.vars)
+	type item struct {
+		exps  []int
+		deg   int
+		key   string
+		coeff *big.Int
+	}
+	items := make([]item, 0, len(keys))
+	for _, k := range keys {
+		c := p.terms[k]
+		if c == nil || c.Sign() == 0 {
+			continue
+		}
+		if !c.IsInt() {
+			return "", false
+		}
+		exps := parseMonoKey(k, nv)
+		deg := 0
+		for _, e := range exps {
+			deg += e
+		}
+		items = append(items, item{exps: exps, deg: deg, key: k, coeff: new(big.Int).Set(c.Num())})
+	}
+	if len(items) == 0 {
+		return "(0 : Int)", true
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].deg != items[j].deg {
+			return items[i].deg > items[j].deg
+		}
+		for idx := 0; idx < nv; idx++ {
+			if items[i].exps[idx] != items[j].exps[idx] {
+				return items[i].exps[idx] > items[j].exps[idx]
+			}
+		}
+		return items[i].key < items[j].key
+	})
+
+	var sb strings.Builder
+	for idx, it := range items {
+		neg := it.coeff.Sign() < 0
+		absC := new(big.Int).Abs(it.coeff)
+		var factors []string
+		for vi, e := range it.exps {
+			if e == 1 {
+				factors = append(factors, p.vars[vi])
+			} else if e > 1 {
+				factors = append(factors, fmt.Sprintf("%s ^ %d", p.vars[vi], e))
+			}
+		}
+		var termStr string
+		if len(factors) == 0 {
+			termStr = fmt.Sprintf("(%s : Int)", absC.String())
+		} else {
+			monom := strings.Join(factors, " * ")
+			if absC.Cmp(big.NewInt(1)) == 0 {
+				termStr = "(" + monom + ")"
+			} else {
+				termStr = fmt.Sprintf("(%s * %s)", absC.String(), monom)
+			}
+		}
+		if idx == 0 {
+			if neg {
+				sb.WriteString("(-" + termStr + ")")
+			} else {
+				sb.WriteString(termStr)
+			}
+		} else {
+			if neg {
+				sb.WriteString(" - " + termStr)
+			} else {
+				sb.WriteString(" + " + termStr)
+			}
+		}
+	}
+	return sb.String(), true
+}
+
+// odTryExactPolyDiv checks whether `D ∣ P` holds identically as an exact
+// multivariate polynomial division over Z[vars] (for Int) or N[vars] (for Nat
+// when the exact quotient has all nonnegative integer coefficients), supporting
+// up to 12 variables.
+func odTryExactPolyDiv(pref odPrefix, lhs, rhs odExpr, isInt bool) (string, bool) {
+	if len(pref.Binders) == 0 || len(pref.Binders) > 12 {
+		return "", false
+	}
+	vars := make([]string, 0, len(pref.Binders))
+	seen := make(map[string]bool, len(pref.Binders))
+	wantDom := odTypeNat
+	if isInt {
+		wantDom = odTypeInt
+	}
+	for _, b := range pref.Binders {
+		if b.Type != wantDom {
+			// Skip if a variable of the wrong type is actually mentioned in lhs/rhs.
+			if odExprMentionsVar(lhs, b.Name) || odExprMentionsVar(rhs, b.Name) {
+				return "", false
+			}
+			continue
+		}
+		if !seen[b.Name] {
+			seen[b.Name] = true
+			vars = append(vars, b.Name)
+		}
+	}
+	if len(vars) == 0 {
+		return "", false
+	}
+
+	pD, okD := odExprToRatPoly(lhs, vars, isInt, 10)
+	pP, okP := odExprToRatPoly(rhs, vars, isInt, 10)
+	if !okD || !okP {
+		return "", false
+	}
+	// Require genuinely polynomial divisibility (avoid trivial constant claims).
+	if pD.totalDegree() == 0 && pP.totalDegree() < 2 {
+		return "", false
+	}
+
+	q, okDiv := odPolyDivExactInt(pP, pD)
+	if !okDiv {
+		return "", false
+	}
+
+	lines := pref.introHeader()
+	if isInt {
+		qStr, okR := odRenderIntRatPoly(q)
+		if !okR {
+			return "", false
+		}
+		lines = append(lines, fmt.Sprintf("refine ⟨%s, by grind⟩", qStr))
+		return strings.Join(lines, "\n"), true
+	}
+
+	// For Nat divisibility, the quotient must be a nonnegative integer polynomial
+	// so it is a valid Nat expression with no saturating subtraction.
+	if !isIntPolyAllNonneg(q) {
+		return "", false
+	}
+	qStr, okR := gcdDescentRenderRatPoly(q)
+	if !okR {
+		return "", false
+	}
+	lines = append(lines, fmt.Sprintf("refine ⟨%s, by apply Int.ofNat.inj; grind⟩", qStr))
+	return strings.Join(lines, "\n"), true
+}
+
 func odSynthGeomDiv(parsed odParsedStmt) (string, bool) {
 	pref := odPeelPrefix(parsed)
-	if len(pref.Binders) == 0 || len(pref.Binders) > 6 {
+	if len(pref.Binders) == 0 || len(pref.Binders) > 12 {
 		return "", false
 	}
 	for _, b := range pref.Binders {
@@ -1988,14 +2379,23 @@ func odSynthGeomDiv(parsed odParsedStmt) (string, bool) {
 		return "", false
 	}
 
+	lhs := odStripAscribe(concl.Left)
+	rhs := odStripAscribe(concl.Right)
+	isInt := odExprIsIntDomain(concl.Left, pref.BinderTypes) || odExprIsIntDomain(concl.Right, pref.BinderTypes)
+
+	// Family 2-Poly: General multivariate exact polynomial division D ∣ P in Z[vars] / N[vars] (up to 12 vars).
+	if proof, ok := odTryExactPolyDiv(pref, concl.Left, concl.Right, isInt); ok {
+		return proof, true
+	}
+
+	if len(pref.Binders) > 6 {
+		return "", false
+	}
+
 	// Soundness pre-check on concrete grid.
 	if !odSoundCheckGeomDiv(pref, concl.Left, concl.Right) {
 		return "", false
 	}
-
-	lhs := odStripAscribe(concl.Left)
-	rhs := odStripAscribe(concl.Right)
-	isInt := odExprIsIntDomain(concl.Left, pref.BinderTypes) || odExprIsIntDomain(concl.Right, pref.BinderTypes)
 
 	natVars := make([]string, 0, len(pref.Binders))
 	for _, b := range pref.Binders {
@@ -5281,43 +5681,140 @@ func odTryTernaryQuadDescent(pref odPrefix, aVar, bVar, cVar string, C1, C2, M i
 		return "", false
 	}
 	g := odGCD64(odGCD64(C1, C2), M)
-	c1, c2, m0 := C1/g, C2/g, M/g
+	c1, c2, c3 := C1/g, C2/g, M/g
 
-	// Search for a prime p ∈ [3..31] with odd valuation in m0, p ∤ c1, p ∤ c2,
-	// such that `c1 * r1^2 + c2 * r2^2 ≡ 0 (mod p) ⇒ r1 = 0 ∧ r2 = 0` over Z/pZ.
-	var chosenP, chosenQ, chosenM int64
-	for _, p := range odSmallPrimes {
-		if p < 3 || p > 31 {
-			continue
-		}
-		if m0%p != 0 || c1%p == 0 || c2%p == 0 {
-			continue
-		}
-		e, cofac := odValP(m0, p)
-		if e%2 == 0 {
-			continue
-		}
-		// Exact Z/pZ verification in Go:
-		onlyZero := true
-		for r1 := int64(0); r1 < p && onlyZero; r1++ {
+	// Complete odd-prime local obstruction search for `c1 * a^2 + c2 * b^2 = c3 * c^2`:
+	// For each odd prime p ∈ [3..31], factor out p^2 squares `c_i = p^(2*q_i) * p^(r_i) * m_i`
+	// with r_i ∈ {0, 1} and p ∤ m_i.
+	//   - Mode "rhs" (r1=0, r2=0, r3=1): m1*X^2 + m2*Y^2 = p*m3*Z^2;
+	//       check `(m1*r1^2 + m2*r2^2) % p == 0 ⇒ r1 = r2 = 0`.
+	//   - Mode "lhs" (r1=0, r2=1, r3=0, or swapped r1=1, r2=0, r3=0):
+	//       m1*X^2 + p*m2*Z^2 = m3*Y^2;
+	//       check `(m1*r1^2) % p == (m3*r2^2) % p ⇒ r1 = r2 = 0`.
+	//   - Two-odd modes (two of r1, r2, r3 equal 1, one equals 0):
+	//       one pre-step forces `p ∣ unique_even_var`, reducing cleanly to "rhs" or "lhs"!
+	checkModSumZero := func(p, k1, k2 int64) bool {
+		for r1 := int64(0); r1 < p; r1++ {
 			for r2 := int64(0); r2 < p; r2++ {
 				if r1 == 0 && r2 == 0 {
 					continue
 				}
-				if (c1*r1*r1+c2*r2*r2)%p == 0 {
-					onlyZero = false
-					break
+				if (k1*r1*r1+k2*r2*r2)%p == 0 {
+					return false
 				}
 			}
 		}
-		if onlyZero {
-			chosenP = p
-			chosenQ = e / 2
-			chosenM = cofac
-			break
+		return true
+	}
+	checkModEqZero := func(p, k1, k2 int64) bool {
+		for r1 := int64(0); r1 < p; r1++ {
+			for r2 := int64(0); r2 < p; r2++ {
+				if r1 == 0 && r2 == 0 {
+					continue
+				}
+				if (k1*r1*r1)%p == (k2*r2*r2)%p {
+					return false
+				}
+			}
+		}
+		return true
+	}
+
+	type ternaryPlan struct {
+		p      int64
+		mode   string // "rhs" (m1*X^2 + m2*Y^2 = p*m3*Z^2) or "lhs" (m1*X^2 + p*m2*Z^2 = m3*Y^2)
+		twoOdd bool   // true if an initial step forces p | Z before entering descent
+		swapAB bool   // true if (aVar, c1) and (bVar, c2) were swapped
+		xVar   string
+		yVar   string
+		zVar   string
+		sX     int64 // square-part scale on xVar
+		sY     int64 // square-part scale on yVar
+		sZ     int64 // square-part scale on zVar
+		mX     int64 // p-free coeff of X^2
+		mY     int64 // p-free coeff of Y^2
+		mZ     int64 // p-free coeff of Z^2 (multiplied by p in descent equation)
+	}
+
+	var plan *ternaryPlan
+	for _, p := range odSmallPrimes {
+		if p < 3 || p > 31 {
+			continue
+		}
+		if c1%p != 0 && c2%p != 0 && c3%p != 0 {
+			continue
+		}
+		e1, m1 := odValP(c1, p)
+		e2, m2 := odValP(c2, p)
+		e3, m3 := odValP(c3, p)
+		r1, r2, r3 := e1%2, e2%2, e3%2
+		q1, q2, q3 := e1/2, e2/2, e3/2
+		s1, s2, s3 := odPow64(p, q1), odPow64(p, q2), odPow64(p, q3)
+
+		// Single-odd cases (1 of r1, r2, r3 is 1):
+		if r1 == 0 && r2 == 0 && r3 == 1 {
+			if checkModSumZero(p, m1, m2) {
+				plan = &ternaryPlan{
+					p: p, mode: "rhs", twoOdd: false, swapAB: false,
+					xVar: aVar, yVar: bVar, zVar: cVar,
+					sX: s1, sY: s2, sZ: s3, mX: m1, mY: m2, mZ: m3,
+				}
+				break
+			}
+		} else if r1 == 0 && r2 == 1 && r3 == 0 {
+			if checkModEqZero(p, m1, m3) {
+				plan = &ternaryPlan{
+					p: p, mode: "lhs", twoOdd: false, swapAB: false,
+					xVar: aVar, yVar: cVar, zVar: bVar,
+					sX: s1, sY: s3, sZ: s2, mX: m1, mY: m3, mZ: m2,
+				}
+				break
+			}
+		} else if r1 == 1 && r2 == 0 && r3 == 0 {
+			if checkModEqZero(p, m2, m3) {
+				plan = &ternaryPlan{
+					p: p, mode: "lhs", twoOdd: false, swapAB: true,
+					xVar: bVar, yVar: cVar, zVar: aVar,
+					sX: s2, sY: s3, sZ: s1, mX: m2, mY: m3, mZ: m1,
+				}
+				break
+			}
+		} else if r1 == 1 && r2 == 1 && r3 == 0 {
+			// p*m1*(s1*a)^2 + p*m2*(s2*b)^2 = m3*(s3*c)^2 -> p | s3*c -> s3*c = p*Z'
+			// => m1*X^2 + m2*Y^2 = p*m3*Z'^2 ("rhs")!
+			if checkModSumZero(p, m1, m2) {
+				plan = &ternaryPlan{
+					p: p, mode: "rhs", twoOdd: true, swapAB: false,
+					xVar: aVar, yVar: bVar, zVar: cVar,
+					sX: s1, sY: s2, sZ: s3, mX: m1, mY: m2, mZ: m3,
+				}
+				break
+			}
+		} else if r1 == 0 && r2 == 1 && r3 == 1 {
+			// m1*(s1*a)^2 + p*m2*(s2*b)^2 = p*m3*(s3*c)^2 -> p | s1*a -> s1*a = p*Z'
+			// => m2*(s2*b)^2 + p*m1*Z'^2 = m3*(s3*c)^2 ("lhs")!
+			if checkModEqZero(p, m2, m3) {
+				plan = &ternaryPlan{
+					p: p, mode: "lhs", twoOdd: true, swapAB: true,
+					xVar: bVar, yVar: cVar, zVar: aVar,
+					sX: s2, sY: s3, sZ: s1, mX: m2, mY: m3, mZ: m1,
+				}
+				break
+			}
+		} else if r1 == 1 && r2 == 0 && r3 == 1 {
+			// p*m1*(s1*a)^2 + m2*(s2*b)^2 = p*m3*(s3*c)^2 -> p | s2*b -> s2*b = p*Z'
+			// => m1*(s1*a)^2 + p*m2*Z'^2 = m3*(s3*c)^2 ("lhs")!
+			if checkModEqZero(p, m1, m3) {
+				plan = &ternaryPlan{
+					p: p, mode: "lhs", twoOdd: true, swapAB: false,
+					xVar: aVar, yVar: cVar, zVar: bVar,
+					sX: s1, sY: s3, sZ: s2, mX: m1, mY: m3, mZ: m2,
+				}
+				break
+			}
 		}
 	}
-	if chosenP == 0 {
+	if plan == nil {
 		return "", false
 	}
 
@@ -5328,7 +5825,7 @@ func odTryTernaryQuadDescent(pref odPrefix, aVar, bVar, cVar string, C1, C2, M i
 				if a == 0 && b == 0 && c == 0 {
 					continue
 				}
-				if c1*a*a+c2*b*b == m0*c*c {
+				if c1*a*a+c2*b*b == c3*c*c {
 					return "", false
 				}
 			}
@@ -5336,9 +5833,14 @@ func odTryTernaryQuadDescent(pref odPrefix, aVar, bVar, cVar string, C1, C2, M i
 	}
 
 	used := odCopyUsed(pref.Used)
-	ha0 := odFresh(used, "_od_ha0")
-	hb0 := odFresh(used, "_od_hb0")
-	hc0 := odFresh(used, "_od_hc0")
+	hx0Out := odFresh(used, "_od_ha0")
+	hy0Out := odFresh(used, "_od_hb0")
+	hz0Out := odFresh(used, "_od_hc0")
+	zeroMap := map[string]string{
+		plan.xVar: hx0Out,
+		plan.yVar: hy0Out,
+		plan.zVar: hz0Out,
+	}
 	var finalClose string
 	if introEq {
 		if !odHasZeroContradiction(pref.Hyps, []string{aVar, bVar, cVar}, isInt) {
@@ -5346,21 +5848,20 @@ func odTryTernaryQuadDescent(pref odPrefix, aVar, bVar, cVar string, C1, C2, M i
 		}
 		if isInt {
 			finalClose = fmt.Sprintf("have _od_za : %s = 0 := Int.natAbs_eq_zero.mp %s\nhave _od_zb : %s = 0 := Int.natAbs_eq_zero.mp %s\nhave _od_zc : %s = 0 := Int.natAbs_eq_zero.mp %s\nomega",
-				aVar, ha0, bVar, hb0, cVar, hc0)
+				plan.xVar, hx0Out, plan.yVar, hy0Out, plan.zVar, hz0Out)
 		} else {
 			finalClose = "omega"
 		}
 	} else {
-		fc, okC := odBuildZeroConcl(pref.Concl, map[string]string{aVar: ha0, bVar: hb0, cVar: hc0}, isInt)
+		fc, okC := odBuildZeroConcl(pref.Concl, zeroMap, isInt)
 		if !okC {
 			return "", false
 		}
 		finalClose = fc
 	}
 
-	p := chosenP
-	m := chosenM
-	scale := odPow64(p, chosenQ)
+	p := plan.p
+	mX, mY, mZ := plan.mX, plan.mY, plan.mZ
 
 	hmod2 := odFresh(used, "_od_hmod2")
 	hmod1 := odFresh(used, "_od_hmod1")
@@ -5376,6 +5877,7 @@ func odTryTernaryQuadDescent(pref odPrefix, aVar, bVar, cVar string, C1, C2, M i
 	h0 := odFresh(used, "_od_h0")
 	hm1 := odFresh(used, "_od_hm1")
 	hred1 := odFresh(used, "_od_hred1")
+	hred2 := odFresh(used, "_od_hred2")
 	hxm := odFresh(used, "_od_hxm")
 	hym := odFresh(used, "_od_hym")
 	xp := odFresh(used, "_od_xp")
@@ -5395,83 +5897,220 @@ func odTryTernaryQuadDescent(pref odPrefix, aVar, bVar, cVar string, C1, C2, M i
 	hy0 := odFresh(used, "_od_hy0")
 	hz0 := odFresh(used, "_od_hz0")
 	hcanon := odFresh(used, "_od_hcanon")
-	hcScaled := odFresh(used, "_od_hcsc")
+	hxScaled := odFresh(used, "_od_hxsc")
+	hyScaled := odFresh(used, "_od_hysc")
+	hzScaled := odFresh(used, "_od_hzsc")
 
 	lines := pref.introHeader()
 	if introEq {
 		lines = append(lines, fmt.Sprintf("intro %s", eqHypName))
 	}
 
-	lines = append(lines,
-		fmt.Sprintf("have %s : ∀ (_r1 _r2 : Fin %d), (%d * (_r1.val * _r1.val) + %d * (_r2.val * _r2.val)) %% %d = 0 → _r1.val = 0 ∧ _r2.val = 0 := by decide",
-			hmod2, p, c1, c2, p),
-		fmt.Sprintf("have %s : ∀ (_r : Fin %d), (%d * (_r.val * _r.val)) %% %d = 0 → _r.val = 0 := by decide",
-			hmod1, p, m, p),
-		fmt.Sprintf("have %s : ∀ (%s %s %s %s : Nat), %s + %s + %s ≤ %s → %d * (%s * %s) + %d * (%s * %s) = %d * (%d * (%s * %s)) → %s = 0 ∧ %s = 0 ∧ %s = 0 := by",
-			hdesc, sVar, xVar, yVar, zVar, xVar, yVar, zVar, sVar, c1, xVar, xVar, c2, yVar, yVar, p, m, zVar, zVar, xVar, yVar, zVar),
-		fmt.Sprintf("  intro %s", sVar),
-		fmt.Sprintf("  induction %s with", sVar),
-		fmt.Sprintf("  | zero => intro %s %s %s %s _; omega", xVar, yVar, zVar, hs),
-		fmt.Sprintf("  | succ %s %s =>", mInd, ihVar),
-		fmt.Sprintf("    intro %s %s %s %s %s", xVar, yVar, zVar, hs, heq),
-		fmt.Sprintf("    by_cases %s : %s + %s + %s = 0", h0, xVar, yVar, zVar),
-		"    · omega",
-		fmt.Sprintf("    · have %s : (%d * ((%s %% %d) * (%s %% %d)) + %d * ((%s %% %d) * (%s %% %d))) %% %d = 0 := by",
-			hm1, c1, xVar, p, xVar, p, c2, yVar, p, yVar, p, p),
-		fmt.Sprintf("        have %s : (%d * ((%s %% %d) * (%s %% %d)) + %d * ((%s %% %d) * (%s %% %d))) %% %d = (%d * (%s * %s) + %d * (%s * %s)) %% %d := by simp only [Nat.add_mod, Nat.mul_mod, Nat.mod_mod]",
-			hred1, c1, xVar, p, xVar, p, c2, yVar, p, yVar, p, p, c1, xVar, xVar, c2, yVar, yVar, p),
-		fmt.Sprintf("        rw [%s, %s, Nat.mul_mod_right]", hred1, heq),
-		fmt.Sprintf("      have ⟨%s, %s⟩ := %s ⟨%s %% %d, Nat.mod_lt %s (by decide)⟩ ⟨%s %% %d, Nat.mod_lt %s (by decide)⟩ %s",
-			hxm, hym, hmod2, xVar, p, xVar, yVar, p, yVar, hm1),
-		fmt.Sprintf("      obtain ⟨%s, %s⟩ := Nat.dvd_of_mod_eq_zero %s", xp, hxp, hxm),
-		fmt.Sprintf("      obtain ⟨%s, %s⟩ := Nat.dvd_of_mod_eq_zero %s", yp, hyp, hym),
-		fmt.Sprintf("      have %s : %d * (%d * (%d * (%s * %s) + %d * (%s * %s))) = %d * (%d * (%s * %s)) := by",
-			heq1, p, p, c1, xp, xp, c2, yp, yp, p, m, zVar, zVar),
-		fmt.Sprintf("        apply Int.ofNat.inj; have _hi := congrArg Int.ofNat %s; have _hxi := congrArg Int.ofNat %s; have _hyi := congrArg Int.ofNat %s; grind", heq, hxp, hyp),
-		fmt.Sprintf("      have %s : %d * (%d * (%s * %s) + %d * (%s * %s)) = %d * (%s * %s) := Nat.eq_of_mul_eq_mul_left (by decide) %s",
-			heq2, p, c1, xp, xp, c2, yp, yp, m, zVar, zVar, heq1),
-		fmt.Sprintf("      have %s : (%d * ((%s %% %d) * (%s %% %d))) %% %d = 0 := by",
-			hmz, m, zVar, p, zVar, p, p),
-		fmt.Sprintf("        have %s : (%d * ((%s %% %d) * (%s %% %d))) %% %d = (%d * (%s * %s)) %% %d := by simp only [Nat.mul_mod, Nat.mod_mod]",
-			hredz, m, zVar, p, zVar, p, p, m, zVar, zVar, p),
-		fmt.Sprintf("        rw [%s, ← %s, Nat.mul_mod_right]", hredz, heq2),
-		fmt.Sprintf("      have %s := %s ⟨%s %% %d, Nat.mod_lt %s (by decide)⟩ %s", hzm, hmod1, zVar, p, zVar, hmz),
-		fmt.Sprintf("      obtain ⟨%s, %s⟩ := Nat.dvd_of_mod_eq_zero %s", zp, hzp, hzm),
-		fmt.Sprintf("      have %s : %d * (%d * (%s * %s) + %d * (%s * %s)) = %d * (%d * (%d * (%s * %s))) := by",
-			heq3, p, c1, xp, xp, c2, yp, yp, p, p, m, zp, zp),
-		fmt.Sprintf("        apply Int.ofNat.inj; have _hi := congrArg Int.ofNat %s; have _hzi := congrArg Int.ofNat %s; grind", heq2, hzp),
-		fmt.Sprintf("      have %s : %d * (%s * %s) + %d * (%s * %s) = %d * (%d * (%s * %s)) := Nat.eq_of_mul_eq_mul_left (by decide) %s",
-			heq4, c1, xp, xp, c2, yp, yp, p, m, zp, zp, heq3),
-		fmt.Sprintf("      have ⟨%s, %s, %s⟩ := %s %s %s %s (by omega) %s", hx0, hy0, hz0, ihVar, xp, yp, zp, heq4),
-		"      omega",
-	)
-
-	aNat, bNat, cNat := aVar, bVar, cVar
-	if isInt {
-		aNat = aVar + ".natAbs"
-		bNat = bVar + ".natAbs"
-		cNat = cVar + ".natAbs"
+	if plan.mode == "rhs" {
+		// Equation: mX * x^2 + mY * y^2 = p * (mZ * z^2)
 		lines = append(lines,
-			fmt.Sprintf("have %s : %d * (%s * %s) + %d * (%s * %s) = %d * (%d * ((%d * %s) * (%d * %s))) := by",
-				hcanon, c1, aNat, aNat, c2, bNat, bNat, p, m, scale, cNat, scale, cNat),
-			"  apply Int.ofNat.inj",
-			fmt.Sprintf("  have _ha : ((%s : Int)) ^ 2 = %s ^ 2 := by\n    rcases Int.natAbs_eq %s with _h | _h\n    · rw [← _h]\n    · rw [_h]; grind", aNat, aVar, aVar),
-			fmt.Sprintf("  have _hb : ((%s : Int)) ^ 2 = %s ^ 2 := by\n    rcases Int.natAbs_eq %s with _h | _h\n    · rw [← _h]\n    · rw [_h]; grind", bNat, bVar, bVar),
-			fmt.Sprintf("  have _hc : ((%s : Int)) ^ 2 = %s ^ 2 := by\n    rcases Int.natAbs_eq %s with _h | _h\n    · rw [← _h]\n    · rw [_h]; grind", cNat, cVar, cVar),
-			"  grind",
+			fmt.Sprintf("have %s : ∀ (_r1 _r2 : Fin %d), (%d * (_r1.val * _r1.val) + %d * (_r2.val * _r2.val)) %% %d = 0 → _r1.val = 0 ∧ _r2.val = 0 := by decide",
+				hmod2, p, mX, mY, p),
+			fmt.Sprintf("have %s : ∀ (_r : Fin %d), (%d * (_r.val * _r.val)) %% %d = 0 → _r.val = 0 := by decide",
+				hmod1, p, mZ, p),
+			fmt.Sprintf("have %s : ∀ (%s %s %s %s : Nat), %s + %s + %s ≤ %s → %d * (%s * %s) + %d * (%s * %s) = %d * (%d * (%s * %s)) → %s = 0 ∧ %s = 0 ∧ %s = 0 := by",
+				hdesc, sVar, xVar, yVar, zVar, xVar, yVar, zVar, sVar, mX, xVar, xVar, mY, yVar, yVar, p, mZ, zVar, zVar, xVar, yVar, zVar),
+			fmt.Sprintf("  intro %s", sVar),
+			fmt.Sprintf("  induction %s with", sVar),
+			fmt.Sprintf("  | zero => intro %s %s %s %s _; omega", xVar, yVar, zVar, hs),
+			fmt.Sprintf("  | succ %s %s =>", mInd, ihVar),
+			fmt.Sprintf("    intro %s %s %s %s %s", xVar, yVar, zVar, hs, heq),
+			fmt.Sprintf("    by_cases %s : %s + %s + %s = 0", h0, xVar, yVar, zVar),
+			"    · omega",
+			fmt.Sprintf("    · have %s : (%d * ((%s %% %d) * (%s %% %d)) + %d * ((%s %% %d) * (%s %% %d))) %% %d = 0 := by",
+				hm1, mX, xVar, p, xVar, p, mY, yVar, p, yVar, p, p),
+			fmt.Sprintf("        have %s : (%d * ((%s %% %d) * (%s %% %d)) + %d * ((%s %% %d) * (%s %% %d))) %% %d = (%d * (%s * %s) + %d * (%s * %s)) %% %d := by simp only [Nat.add_mod, Nat.mul_mod, Nat.mod_mod]",
+				hred1, mX, xVar, p, xVar, p, mY, yVar, p, yVar, p, p, mX, xVar, xVar, mY, yVar, yVar, p),
+			fmt.Sprintf("        rw [%s, %s, Nat.mul_mod_right]", hred1, heq),
+			fmt.Sprintf("      have ⟨%s, %s⟩ := %s ⟨%s %% %d, Nat.mod_lt %s (by decide)⟩ ⟨%s %% %d, Nat.mod_lt %s (by decide)⟩ %s",
+				hxm, hym, hmod2, xVar, p, xVar, yVar, p, yVar, hm1),
+			fmt.Sprintf("      obtain ⟨%s, %s⟩ := Nat.dvd_of_mod_eq_zero %s", xp, hxp, hxm),
+			fmt.Sprintf("      obtain ⟨%s, %s⟩ := Nat.dvd_of_mod_eq_zero %s", yp, hyp, hym),
+			fmt.Sprintf("      have %s : %d * (%d * (%d * (%s * %s) + %d * (%s * %s))) = %d * (%d * (%s * %s)) := by",
+				heq1, p, p, mX, xp, xp, mY, yp, yp, p, mZ, zVar, zVar),
+			fmt.Sprintf("        apply Int.ofNat.inj; have _hi := congrArg Int.ofNat %s; have _hxi := congrArg Int.ofNat %s; have _hyi := congrArg Int.ofNat %s; grind", heq, hxp, hyp),
+			fmt.Sprintf("      have %s : %d * (%d * (%s * %s) + %d * (%s * %s)) = %d * (%s * %s) := Nat.eq_of_mul_eq_mul_left (by decide) %s",
+				heq2, p, mX, xp, xp, mY, yp, yp, mZ, zVar, zVar, heq1),
+			fmt.Sprintf("      have %s : (%d * ((%s %% %d) * (%s %% %d))) %% %d = 0 := by",
+				hmz, mZ, zVar, p, zVar, p, p),
+			fmt.Sprintf("        have %s : (%d * ((%s %% %d) * (%s %% %d))) %% %d = (%d * (%s * %s)) %% %d := by simp only [Nat.mul_mod, Nat.mod_mod]",
+				hredz, mZ, zVar, p, zVar, p, p, mZ, zVar, zVar, p),
+			fmt.Sprintf("        rw [%s, ← %s, Nat.mul_mod_right]", hredz, heq2),
+			fmt.Sprintf("      have %s := %s ⟨%s %% %d, Nat.mod_lt %s (by decide)⟩ %s", hzm, hmod1, zVar, p, zVar, hmz),
+			fmt.Sprintf("      obtain ⟨%s, %s⟩ := Nat.dvd_of_mod_eq_zero %s", zp, hzp, hzm),
+			fmt.Sprintf("      have %s : %d * (%d * (%s * %s) + %d * (%s * %s)) = %d * (%d * (%d * (%s * %s))) := by",
+				heq3, p, mX, xp, xp, mY, yp, yp, p, p, mZ, zp, zp),
+			fmt.Sprintf("        apply Int.ofNat.inj; have _hi := congrArg Int.ofNat %s; have _hzi := congrArg Int.ofNat %s; grind", heq2, hzp),
+			fmt.Sprintf("      have %s : %d * (%s * %s) + %d * (%s * %s) = %d * (%d * (%s * %s)) := Nat.eq_of_mul_eq_mul_left (by decide) %s",
+				heq4, mX, xp, xp, mY, yp, yp, p, mZ, zp, zp, heq3),
+			fmt.Sprintf("      have ⟨%s, %s, %s⟩ := %s %s %s %s (by omega) %s", hx0, hy0, hz0, ihVar, xp, yp, zp, heq4),
+			"      omega",
 		)
 	} else {
+		// Mode "lhs": mX * x^2 + p * (mZ * z^2) = mY * y^2
 		lines = append(lines,
-			fmt.Sprintf("have %s : %d * (%s * %s) + %d * (%s * %s) = %d * (%d * ((%d * %s) * (%d * %s))) := by",
-				hcanon, c1, aNat, aNat, c2, bNat, bNat, p, m, scale, cNat, scale, cNat),
-			fmt.Sprintf("  apply Int.ofNat.inj; have _hi := congrArg Int.ofNat %s; grind", eqHypName),
+			fmt.Sprintf("have %s : ∀ (_r1 _r2 : Fin %d), (%d * (_r1.val * _r1.val)) %% %d = (%d * (_r2.val * _r2.val)) %% %d → _r1.val = 0 ∧ _r2.val = 0 := by decide",
+				hmod2, p, mX, p, mY, p),
+			fmt.Sprintf("have %s : ∀ (_r : Fin %d), (%d * (_r.val * _r.val)) %% %d = 0 → _r.val = 0 := by decide",
+				hmod1, p, mZ, p),
+			fmt.Sprintf("have %s : ∀ (%s %s %s %s : Nat), %s + %s + %s ≤ %s → %d * (%s * %s) + %d * (%d * (%s * %s)) = %d * (%s * %s) → %s = 0 ∧ %s = 0 ∧ %s = 0 := by",
+				hdesc, sVar, xVar, yVar, zVar, xVar, yVar, zVar, sVar, mX, xVar, xVar, p, mZ, zVar, zVar, mY, yVar, yVar, xVar, yVar, zVar),
+			fmt.Sprintf("  intro %s", sVar),
+			fmt.Sprintf("  induction %s with", sVar),
+			fmt.Sprintf("  | zero => intro %s %s %s %s _; omega", xVar, yVar, zVar, hs),
+			fmt.Sprintf("  | succ %s %s =>", mInd, ihVar),
+			fmt.Sprintf("    intro %s %s %s %s %s", xVar, yVar, zVar, hs, heq),
+			fmt.Sprintf("    by_cases %s : %s + %s + %s = 0", h0, xVar, yVar, zVar),
+			"    · omega",
+			fmt.Sprintf("    · have %s : (%d * ((%s %% %d) * (%s %% %d))) %% %d = (%d * ((%s %% %d) * (%s %% %d))) %% %d := by",
+				hm1, mX, xVar, p, xVar, p, p, mY, yVar, p, yVar, p, p),
+			fmt.Sprintf("        have %s : (%d * ((%s %% %d) * (%s %% %d))) %% %d = (%d * (%s * %s) + %d * (%d * (%s * %s))) %% %d := by",
+				hred1, mX, xVar, p, xVar, p, p, mX, xVar, xVar, p, mZ, zVar, zVar, p),
+			"          rw [Nat.add_mul_mod_self_left]; simp only [Nat.mul_mod, Nat.mod_mod]",
+			fmt.Sprintf("        have %s : (%d * ((%s %% %d) * (%s %% %d))) %% %d = (%d * (%s * %s)) %% %d := by simp only [Nat.mul_mod, Nat.mod_mod]",
+				hred2, mY, yVar, p, yVar, p, p, mY, yVar, yVar, p),
+			fmt.Sprintf("        rw [%s, %s, ← %s]", hred1, heq, hred2),
+			fmt.Sprintf("      have ⟨%s, %s⟩ := %s ⟨%s %% %d, Nat.mod_lt %s (by decide)⟩ ⟨%s %% %d, Nat.mod_lt %s (by decide)⟩ %s",
+				hxm, hym, hmod2, xVar, p, xVar, yVar, p, yVar, hm1),
+			fmt.Sprintf("      obtain ⟨%s, %s⟩ := Nat.dvd_of_mod_eq_zero %s", xp, hxp, hxm),
+			fmt.Sprintf("      obtain ⟨%s, %s⟩ := Nat.dvd_of_mod_eq_zero %s", yp, hyp, hym),
+			fmt.Sprintf("      have %s : %d * (%d * (%d * (%s * %s)) + %d * (%s * %s)) = %d * (%d * (%d * (%s * %s))) := by",
+				heq1, p, p, mX, xp, xp, mZ, zVar, zVar, p, p, mY, yp, yp),
+			fmt.Sprintf("        apply Int.ofNat.inj; have _hi := congrArg Int.ofNat %s; have _hxi := congrArg Int.ofNat %s; have _hyi := congrArg Int.ofNat %s; grind", heq, hxp, hyp),
+			fmt.Sprintf("      have %s : %d * (%d * (%s * %s)) + %d * (%s * %s) = %d * (%d * (%s * %s)) := Nat.eq_of_mul_eq_mul_left (by decide) %s",
+				heq2, p, mX, xp, xp, mZ, zVar, zVar, p, mY, yp, yp, heq1),
+			fmt.Sprintf("      have %s : (%d * ((%s %% %d) * (%s %% %d))) %% %d = 0 := by",
+				hmz, mZ, zVar, p, zVar, p, p),
+			fmt.Sprintf("        have %s : (%d * ((%s %% %d) * (%s %% %d))) %% %d = (%d * (%d * (%s * %s)) + %d * (%s * %s)) %% %d := by",
+				hredz, mZ, zVar, p, zVar, p, p, p, mX, xp, xp, mZ, zVar, zVar, p),
+			"          rw [Nat.mul_add_mod]; simp only [Nat.mul_mod, Nat.mod_mod]",
+			fmt.Sprintf("        rw [%s, %s, Nat.mul_mod_right]", hredz, heq2),
+			fmt.Sprintf("      have %s := %s ⟨%s %% %d, Nat.mod_lt %s (by decide)⟩ %s", hzm, hmod1, zVar, p, zVar, hmz),
+			fmt.Sprintf("      obtain ⟨%s, %s⟩ := Nat.dvd_of_mod_eq_zero %s", zp, hzp, hzm),
+			fmt.Sprintf("      have %s : %d * (%d * (%s * %s) + %d * (%d * (%s * %s))) = %d * (%d * (%s * %s)) := by",
+				heq3, p, mX, xp, xp, p, mZ, zp, zp, p, mY, yp, yp),
+			fmt.Sprintf("        apply Int.ofNat.inj; have _hi := congrArg Int.ofNat %s; have _hzi := congrArg Int.ofNat %s; grind", heq2, hzp),
+			fmt.Sprintf("      have %s : %d * (%s * %s) + %d * (%d * (%s * %s)) = %d * (%s * %s) := Nat.eq_of_mul_eq_mul_left (by decide) %s",
+				heq4, mX, xp, xp, p, mZ, zp, zp, mY, yp, yp, heq3),
+			fmt.Sprintf("      have ⟨%s, %s, %s⟩ := %s %s %s %s (by omega) %s", hx0, hy0, hz0, ihVar, xp, yp, zp, heq4),
+			"      omega",
 		)
 	}
 
+	xNat, yNat, zNat := plan.xVar, plan.yVar, plan.zVar
+	if isInt {
+		xNat = plan.xVar + ".natAbs"
+		yNat = plan.yVar + ".natAbs"
+		zNat = plan.zVar + ".natAbs"
+	}
+	xTerm := fmt.Sprintf("(%d * %s)", plan.sX, xNat)
+	yTerm := fmt.Sprintf("(%d * %s)", plan.sY, yNat)
+	zTerm := fmt.Sprintf("(%d * %s)", plan.sZ, zNat)
+
+	emitNatAbsLift := func() []string {
+		return []string{
+			"  apply Int.ofNat.inj",
+			fmt.Sprintf("  have _ha : ((%s : Int)) ^ 2 = %s ^ 2 := by\n    rcases Int.natAbs_eq %s with _h | _h\n    · rw [← _h]\n    · rw [_h]; grind", xNat, plan.xVar, plan.xVar),
+			fmt.Sprintf("  have _hb : ((%s : Int)) ^ 2 = %s ^ 2 := by\n    rcases Int.natAbs_eq %s with _h | _h\n    · rw [← _h]\n    · rw [_h]; grind", yNat, plan.yVar, plan.yVar),
+			fmt.Sprintf("  have _hc : ((%s : Int)) ^ 2 = %s ^ 2 := by\n    rcases Int.natAbs_eq %s with _h | _h\n    · rw [← _h]\n    · rw [_h]; grind", zNat, plan.zVar, plan.zVar),
+			"  grind",
+		}
+	}
+
+	if !plan.twoOdd {
+		var canonEq string
+		if plan.mode == "rhs" {
+			canonEq = fmt.Sprintf("%d * (%s * %s) + %d * (%s * %s) = %d * (%d * (%s * %s))",
+				mX, xTerm, xTerm, mY, yTerm, yTerm, p, mZ, zTerm, zTerm)
+		} else {
+			canonEq = fmt.Sprintf("%d * (%s * %s) + %d * (%d * (%s * %s)) = %d * (%s * %s)",
+				mX, xTerm, xTerm, p, mZ, zTerm, zTerm, mY, yTerm, yTerm)
+		}
+		lines = append(lines, fmt.Sprintf("have %s : %s := by", hcanon, canonEq))
+		if isInt {
+			lines = append(lines, emitNatAbsLift()...)
+		} else {
+			lines = append(lines, fmt.Sprintf("  apply Int.ofNat.inj; have _hi := congrArg Int.ofNat %s; grind", eqHypName))
+		}
+		lines = append(lines,
+			fmt.Sprintf("have ⟨%s, %s, %s⟩ := %s (%s + %s + %s) %s %s %s (Nat.le_refl _) %s",
+				hxScaled, hyScaled, hzScaled, hdesc, xTerm, yTerm, zTerm, xTerm, yTerm, zTerm, hcanon),
+			fmt.Sprintf("have %s : %s = 0 := by omega", hx0Out, xNat),
+			fmt.Sprintf("have %s : %s = 0 := by omega", hy0Out, yNat),
+			fmt.Sprintf("have %s : %s = 0 := by omega", hz0Out, zNat),
+			finalClose,
+		)
+		return strings.Join(lines, "\n"), true
+	}
+
+	// Two-odd pre-step: force `p ∣ zTerm`, write `zTerm = p * zInit`, cancel `p`,
+	// and hand off directly to `hdesc`!
+	hpre := odFresh(used, "_od_hpre")
+	hmPre := odFresh(used, "_od_hmpre")
+	hredPre := odFresh(used, "_od_hredpre")
+	hzModPre := odFresh(used, "_od_hzmodpre")
+	zInit := odFresh(used, "_od_zinit")
+	hzInit := odFresh(used, "_od_hzinit")
+	hcanon1 := odFresh(used, "_od_hcanon1")
+
+	var preEq, canonEq, canon1Eq string
+	if plan.mode == "rhs" {
+		// p * (mX * X^2 + mY * Y^2) = mZ * Z^2
+		preEq = fmt.Sprintf("%d * (%d * (%s * %s) + %d * (%s * %s)) = %d * (%s * %s)",
+			p, mX, xTerm, xTerm, mY, yTerm, yTerm, mZ, zTerm, zTerm)
+		canon1Eq = fmt.Sprintf("%d * (%d * (%s * %s) + %d * (%s * %s)) = %d * (%d * (%d * (%s * %s)))",
+			p, mX, xTerm, xTerm, mY, yTerm, yTerm, p, p, mZ, zInit, zInit)
+		canonEq = fmt.Sprintf("%d * (%s * %s) + %d * (%s * %s) = %d * (%d * (%s * %s))",
+			mX, xTerm, xTerm, mY, yTerm, yTerm, p, mZ, zInit, zInit)
+	} else {
+		// p * (mX * X^2) + mZ * Z^2 = p * (mY * Y^2)
+		preEq = fmt.Sprintf("%d * (%d * (%s * %s)) + %d * (%s * %s) = %d * (%d * (%s * %s))",
+			p, mX, xTerm, xTerm, mZ, zTerm, zTerm, p, mY, yTerm, yTerm)
+		canon1Eq = fmt.Sprintf("%d * (%d * (%s * %s) + %d * (%d * (%s * %s))) = %d * (%d * (%s * %s))",
+			p, mX, xTerm, xTerm, p, mZ, zInit, zInit, p, mY, yTerm, yTerm)
+		canonEq = fmt.Sprintf("%d * (%s * %s) + %d * (%d * (%s * %s)) = %d * (%s * %s)",
+			mX, xTerm, xTerm, p, mZ, zInit, zInit, mY, yTerm, yTerm)
+	}
+
+	lines = append(lines, fmt.Sprintf("have %s : %s := by", hpre, preEq))
+	if isInt {
+		lines = append(lines, emitNatAbsLift()...)
+	} else {
+		lines = append(lines, fmt.Sprintf("  apply Int.ofNat.inj; have _hi := congrArg Int.ofNat %s; grind", eqHypName))
+	}
+
+	if plan.mode == "rhs" {
+		lines = append(lines,
+			fmt.Sprintf("have %s : (%d * ((%s %% %d) * (%s %% %d))) %% %d = 0 := by", hmPre, mZ, zTerm, p, zTerm, p, p),
+			fmt.Sprintf("  have %s : (%d * ((%s %% %d) * (%s %% %d))) %% %d = (%d * (%s * %s)) %% %d := by simp only [Nat.mul_mod, Nat.mod_mod]",
+				hredPre, mZ, zTerm, p, zTerm, p, p, mZ, zTerm, zTerm, p),
+			fmt.Sprintf("  rw [%s, ← %s, Nat.mul_mod_right]", hredPre, hpre),
+		)
+	} else {
+		lines = append(lines,
+			fmt.Sprintf("have %s : (%d * ((%s %% %d) * (%s %% %d))) %% %d = 0 := by", hmPre, mZ, zTerm, p, zTerm, p, p),
+			fmt.Sprintf("  have %s : (%d * ((%s %% %d) * (%s %% %d))) %% %d = (%d * (%d * (%s * %s)) + %d * (%s * %s)) %% %d := by",
+				hredPre, mZ, zTerm, p, zTerm, p, p, p, mX, xTerm, xTerm, mZ, zTerm, zTerm, p),
+			"    rw [Nat.mul_add_mod]; simp only [Nat.mul_mod, Nat.mod_mod]",
+			fmt.Sprintf("  rw [%s, %s, Nat.mul_mod_right]", hredPre, hpre),
+		)
+	}
 	lines = append(lines,
-		fmt.Sprintf("have ⟨%s, %s, %s⟩ := %s (%s + %s + %d * %s) %s %s (%d * %s) (Nat.le_refl _) %s",
-			ha0, hb0, hcScaled, hdesc, aNat, bNat, scale, cNat, aNat, bNat, scale, cNat, hcanon),
-		fmt.Sprintf("have %s : %s = 0 := by omega", hc0, cNat),
+		fmt.Sprintf("have %s := %s ⟨%s %% %d, Nat.mod_lt %s (by decide)⟩ %s", hzModPre, hmod1, zTerm, p, zTerm, hmPre),
+		fmt.Sprintf("obtain ⟨%s, %s⟩ := Nat.dvd_of_mod_eq_zero %s", zInit, hzInit, hzModPre),
+		fmt.Sprintf("have %s : %s := by", hcanon1, canon1Eq),
+		fmt.Sprintf("  apply Int.ofNat.inj; have _h1 := congrArg Int.ofNat %s; have _h2 := congrArg Int.ofNat %s; grind", hpre, hzInit),
+		fmt.Sprintf("have %s : %s := Nat.eq_of_mul_eq_mul_left (by decide) %s", hcanon, canonEq, hcanon1),
+		fmt.Sprintf("have ⟨%s, %s, %s⟩ := %s (%s + %s + %s) %s %s %s (Nat.le_refl _) %s",
+			hxScaled, hyScaled, hzScaled, hdesc, xTerm, yTerm, zInit, xTerm, yTerm, zInit, hcanon),
+		fmt.Sprintf("have %s : %s = 0 := by omega", hx0Out, xNat),
+		fmt.Sprintf("have %s : %s = 0 := by omega", hy0Out, yNat),
+		fmt.Sprintf("have %s : %s = 0 := by omega", hz0Out, zNat),
 		finalClose,
 	)
 	return strings.Join(lines, "\n"), true
@@ -5602,4 +6241,995 @@ func odTryFourVarQuadDescent(pref odPrefix, aVar, bVar, cVar, dVar string, C1, C
 		finalClose,
 	)
 	return strings.Join(lines, "\n"), true
+}
+
+// ============================================================================
+// Engine 5: Parametric Polynomial Factorization Witness (`∃ u v, ... ∧ u * v = P`)
+// ============================================================================
+
+func odExactIntSqrt(n *big.Int) (*big.Int, bool) {
+	if n == nil || n.Sign() < 0 {
+		return nil, false
+	}
+	r := new(big.Int).Sqrt(n)
+	if new(big.Int).Mul(r, r).Cmp(n) != 0 {
+		return nil, false
+	}
+	return r, true
+}
+
+// odExactPolySqrt computes an exact integer polynomial R ∈ Z[vars] satisfying
+// R * R == P identically, using greedy grevlex leading-term extraction.
+func odExactPolySqrt(P *ratPoly) (*ratPoly, bool) {
+	if P == nil {
+		return nil, false
+	}
+	if len(P.terms) == 0 {
+		return newRatPoly(P.vars), true
+	}
+	for _, c := range P.terms {
+		if c != nil && !c.IsInt() {
+			return nil, false
+		}
+	}
+	ltExp, ltCoeff := odLeadingTerm(P)
+	if ltCoeff == nil || ltCoeff.Sign() <= 0 || !ltCoeff.IsInt() {
+		return nil, false
+	}
+	rCoeff, okSq := odExactIntSqrt(ltCoeff.Num())
+	if !okSq {
+		return nil, false
+	}
+	halfExp := make([]int, len(ltExp))
+	for i, e := range ltExp {
+		if e%2 != 0 {
+			return nil, false
+		}
+		halfExp[i] = e / 2
+	}
+
+	R := newRatPoly(P.vars)
+	R.setExp(halfExp, new(big.Rat).SetInt(rCoeff))
+	twoLeadCoeff := new(big.Rat).SetInt(new(big.Int).Mul(big.NewInt(2), rCoeff))
+
+	for step := 0; step < 64; step++ {
+		rem := P.sub(R.mul(R))
+		if len(rem.terms) == 0 {
+			return R, true
+		}
+		rExp, rc := odLeadingTerm(rem)
+		if !odMonoDivides(halfExp, rExp) {
+			return nil, false
+		}
+		nExp := odMonoSub(rExp, halfExp)
+		nCoeff := new(big.Rat).Quo(rc, twoLeadCoeff)
+		if !nCoeff.IsInt() {
+			return nil, false
+		}
+		// Ensure progress strictly below halfExp.
+		if !odGrevlexGreater(halfExp, nExp) {
+			return nil, false
+		}
+		R.addExp(nExp, nCoeff)
+	}
+	if len(P.sub(R.mul(R)).terms) == 0 {
+		return R, true
+	}
+	return nil, false
+}
+
+func odIntDivisors(n int64, maxAbs int64) []int64 {
+	if n < 0 {
+		n = -n
+	}
+	if n == 0 || n > maxAbs {
+		return nil
+	}
+	var pos []int64
+	for d := int64(1); d*d <= n; d++ {
+		if n%d == 0 {
+			pos = append(pos, d)
+			if d*d != n {
+				pos = append(pos, n/d)
+			}
+		}
+	}
+	sort.Slice(pos, func(i, j int) bool { return pos[i] < pos[j] })
+	out := make([]int64, 0, 2*len(pos))
+	for _, d := range pos {
+		out = append(out, d, -d)
+	}
+	return out
+}
+
+// odFactorPolyCandidates generates exact integer polynomial factorizations
+// (A, B) with A * B == P in Z[vars] via:
+//  1. Quadratic discriminant poly-sqrt when a sum `u + v = S` or diff `v - u = D` is given
+//  2. Generalized Sophie-Germain / difference-of-squares factoring (1-var & 2-var)
+//  3. Univariate content, Rational Root Theorem linear factors, and Kronecker quadratic factors
+func odFactorPolyCandidates(P, pSum, pDiff *ratPoly) [][2]*ratPoly {
+	var cands [][2]*ratPoly
+	seen := make(map[string]bool)
+	addPair := func(a, b *ratPoly) {
+		if a == nil || b == nil {
+			return
+		}
+		for _, c := range a.terms {
+			if c != nil && !c.IsInt() {
+				return
+			}
+		}
+		for _, c := range b.terms {
+			if c != nil && !c.IsInt() {
+				return
+			}
+		}
+		if len(P.sub(a.mul(b)).terms) != 0 {
+			return
+		}
+		ka := a.format() + " || " + b.format()
+		if !seen[ka] {
+			seen[ka] = true
+			cands = append(cands, [2]*ratPoly{a, b})
+		}
+		kb := b.format() + " || " + a.format()
+		if !seen[kb] {
+			seen[kb] = true
+			cands = append(cands, [2]*ratPoly{b, a})
+		}
+	}
+
+	halfPoly := func(p *ratPoly) (*ratPoly, bool) {
+		out := newRatPoly(p.vars)
+		two := big.NewRat(2, 1)
+		for k, c := range p.terms {
+			if c == nil || c.Sign() == 0 {
+				continue
+			}
+			h := new(big.Rat).Quo(c, two)
+			if !h.IsInt() {
+				return nil, false
+			}
+			out.terms[k] = h
+		}
+		return out, true
+	}
+
+	// 1. Sum/Product quadratic discriminant: (u - v)^2 = S^2 - 4*P.
+	if pSum != nil {
+		fourP := P.mul(newRatPolyConst(P.vars, big.NewRat(4, 1)))
+		disc := pSum.mul(pSum).sub(fourP)
+		if R, ok := odExactPolySqrt(disc); ok {
+			if a, okA := halfPoly(pSum.sub(R)); okA {
+				if b, okB := halfPoly(pSum.add(R)); okB {
+					addPair(a, b)
+				}
+			}
+		}
+	}
+	// 1b. Diff/Product quadratic discriminant: (u + v)^2 = D^2 + 4*P.
+	if pDiff != nil {
+		fourP := P.mul(newRatPolyConst(P.vars, big.NewRat(4, 1)))
+		disc := pDiff.mul(pDiff).add(fourP)
+		if R, ok := odExactPolySqrt(disc); ok {
+			if a, okA := halfPoly(R.sub(pDiff)); okA {
+				if b, okB := halfPoly(R.add(pDiff)); okB {
+					addPair(a, b)
+				}
+			}
+		}
+	}
+
+	usedVars := ratPolyUsedVars(P)
+	nv := len(P.vars)
+	varIdx := make(map[string]int, nv)
+	for i, v := range P.vars {
+		varIdx[v] = i
+	}
+
+	// 2. Generalized Sophie-Germain & Difference-of-Squares (1-var and 2-var).
+	if len(usedVars) == 1 {
+		vi := varIdx[usedVars[0]]
+		deg := P.totalDegree()
+		coeffs := make([]*big.Int, deg+1)
+		for d := 0; d <= deg; d++ {
+			coeffs[d] = big.NewInt(0)
+		}
+		for k, c := range P.terms {
+			if c == nil || !c.IsInt() {
+				continue
+			}
+			exps := parseMonoKey(k, nv)
+			coeffs[exps[vi]] = new(big.Int).Set(c.Num())
+		}
+		mkUni := func(cs []*big.Int) *ratPoly {
+			rp := newRatPoly(P.vars)
+			for d, v := range cs {
+				if v != nil && v.Sign() != 0 {
+					e := make([]int, nv)
+					e[vi] = d
+					rp.setExp(e, new(big.Rat).SetInt(v))
+				}
+			}
+			return rp
+		}
+
+		// 2a. Biquadratic / Sophie-Germain: a*x^4 + b*x^2 + c
+		if deg == 4 && coeffs[3].Sign() == 0 && coeffs[1].Sign() == 0 && coeffs[4].Sign() > 0 && coeffs[0].Sign() > 0 {
+			if alpha, okA := odExactIntSqrt(coeffs[4]); okA {
+				if gamma, okC := odExactIntSqrt(coeffs[0]); okC {
+					// (alpha*x^2 + gamma)^2 - (beta*x)^2 = a*x^4 + (2*alpha*gamma - beta^2)*x^2 + c
+					beta2 := new(big.Int).Sub(new(big.Int).Mul(big.NewInt(2), new(big.Int).Mul(alpha, gamma)), coeffs[2])
+					if beta, okB := odExactIntSqrt(beta2); okB && beta.Sign() > 0 {
+						a := mkUni([]*big.Int{gamma, new(big.Int).Neg(beta), alpha})
+						b := mkUni([]*big.Int{gamma, beta, alpha})
+						addPair(a, b)
+					}
+				}
+			}
+		}
+		// 2b. Difference of squares: a*x^(2k) - c (or c - a*x^(2k))
+		if deg >= 2 && deg%2 == 0 {
+			onlyEnds := true
+			for d := 1; d < deg; d++ {
+				if coeffs[d].Sign() != 0 {
+					onlyEnds = false
+					break
+				}
+			}
+			if onlyEnds && coeffs[deg].Sign() > 0 && coeffs[0].Sign() < 0 {
+				if alpha, okA := odExactIntSqrt(coeffs[deg]); okA {
+					if gamma, okC := odExactIntSqrt(new(big.Int).Neg(coeffs[0])); okC {
+						half := deg / 2
+						cs1 := make([]*big.Int, half+1)
+						cs2 := make([]*big.Int, half+1)
+						for i := range cs1 {
+							cs1[i] = big.NewInt(0)
+							cs2[i] = big.NewInt(0)
+						}
+						cs1[half], cs1[0] = alpha, new(big.Int).Neg(gamma)
+						cs2[half], cs2[0] = alpha, gamma
+						addPair(mkUni(cs1), mkUni(cs2))
+					}
+				}
+			}
+		}
+
+		// 3a. Integer content factor (g, P/g).
+		var content *big.Int
+		for _, c := range coeffs {
+			if c.Sign() != 0 {
+				absC := new(big.Int).Abs(c)
+				if content == nil {
+					content = absC
+				} else {
+					content = new(big.Int).GCD(nil, nil, content, absC)
+				}
+			}
+		}
+		if content != nil && content.Cmp(big.NewInt(1)) > 0 {
+			gPoly := newRatPolyConst(P.vars, new(big.Rat).SetInt(content))
+			if q, ok := odPolyDivExactInt(P, gPoly); ok {
+				addPair(gPoly, q)
+			}
+		}
+
+		// 3b. Rational Root Theorem: exact linear factors (q*x - r) dividing P.
+		if deg >= 2 && deg <= 6 {
+			// Check x | P when constant term is 0.
+			if coeffs[0].Sign() == 0 {
+				xPoly := mkUni([]*big.Int{big.NewInt(0), big.NewInt(1)})
+				if q, ok := odPolyDivExactInt(P, xPoly); ok {
+					addPair(xPoly, q)
+				}
+			} else if coeffs[0].IsInt64() && coeffs[deg].IsInt64() {
+				pDivs := odIntDivisors(coeffs[0].Int64(), 4096)
+				qDivs := odIntDivisors(coeffs[deg].Int64(), 4096)
+				for _, qd := range qDivs {
+					if qd <= 0 {
+						continue
+					}
+					for _, pd := range pDivs {
+						if odGCD64(qd, func(x int64) int64 {
+							if x < 0 {
+								return -x
+							}
+							return x
+						}(pd)) != 1 {
+							continue
+						}
+						lin := mkUni([]*big.Int{big.NewInt(-pd), big.NewInt(qd)})
+						if q, ok := odPolyDivExactInt(P, lin); ok {
+							addPair(lin, q)
+						}
+					}
+				}
+			}
+		}
+
+		// 3c. Kronecker's exact quadratic factor finder (deg 4..6) over Z[x].
+		if deg >= 4 && deg <= 6 {
+			evalUni := func(xv int64) (int64, bool) {
+				acc := big.NewInt(0)
+				bx := big.NewInt(xv)
+				for d := deg; d >= 0; d-- {
+					acc.Mul(acc, bx)
+					acc.Add(acc, coeffs[d])
+				}
+				if !acc.IsInt64() {
+					return 0, false
+				}
+				return acc.Int64(), true
+			}
+			v0, ok0 := evalUni(0)
+			v1, ok1 := evalUni(1)
+			vm1, okm1 := evalUni(-1)
+			if ok0 && ok1 && okm1 && v0 != 0 && v1 != 0 && vm1 != 0 {
+				d0s := odIntDivisors(v0, 2000)
+				d1s := odIntDivisors(v1, 2000)
+				dm1s := odIntDivisors(vm1, 2000)
+				if len(d0s) > 0 && len(d1s) > 0 && len(dm1s) > 0 && len(d0s)*len(d1s)*len(dm1s) <= 40000 {
+					for _, d0 := range d0s {
+						for _, d1 := range d1s {
+							for _, dm1 := range dm1s {
+								if (d1+dm1)%2 != 0 {
+									continue
+								}
+								a0 := d0
+								a2 := (d1+dm1)/2 - d0
+								a1 := (d1 - dm1) / 2
+								if a2 <= 0 {
+									continue
+								}
+								quad := mkUni([]*big.Int{big.NewInt(a0), big.NewInt(a1), big.NewInt(a2)})
+								if q, ok := odPolyDivExactInt(P, quad); ok {
+									addPair(quad, q)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	} else if len(usedVars) == 2 && P.totalDegree() == 4 {
+		// 2c. Homogeneous bivariate Sophie-Germain: a*x^4 + b*x^2*y^2 + c*y^4.
+		v0, v1 := varIdx[usedVars[0]], varIdx[usedVars[1]]
+		e40, e22, e04 := make([]int, nv), make([]int, nv), make([]int, nv)
+		e40[v0] = 4
+		e22[v0], e22[v1] = 2, 2
+		e04[v1] = 4
+		c40, c22, c04 := P.terms[monoKey(e40)], P.terms[monoKey(e22)], P.terms[monoKey(e04)]
+		if c40 != nil && c04 != nil && c40.IsInt() && c04.IsInt() && (c22 == nil || c22.IsInt()) &&
+			c40.Sign() > 0 && c04.Sign() > 0 {
+			bVal := big.NewInt(0)
+			if c22 != nil {
+				bVal = c22.Num()
+			}
+			if alpha, okA := odExactIntSqrt(c40.Num()); okA {
+				if gamma, okC := odExactIntSqrt(c04.Num()); okC {
+					beta2 := new(big.Int).Sub(new(big.Int).Mul(big.NewInt(2), new(big.Int).Mul(alpha, gamma)), bVal)
+					if beta, okB := odExactIntSqrt(beta2); okB && beta.Sign() > 0 {
+						e20, e11, e02 := make([]int, nv), make([]int, nv), make([]int, nv)
+						e20[v0] = 2
+						e11[v0], e11[v1] = 1, 1
+						e02[v1] = 2
+						a := newRatPoly(P.vars)
+						a.setExp(e20, new(big.Rat).SetInt(alpha))
+						a.setExp(e11, new(big.Rat).SetInt(new(big.Int).Neg(beta)))
+						a.setExp(e02, new(big.Rat).SetInt(gamma))
+						b := newRatPoly(P.vars)
+						b.setExp(e20, new(big.Rat).SetInt(alpha))
+						b.setExp(e11, new(big.Rat).SetInt(beta))
+						b.setExp(e02, new(big.Rat).SetInt(gamma))
+						addPair(a, b)
+					}
+				}
+			}
+		}
+	}
+
+	return cands
+}
+
+// odSynthPolyFactorWitness proves parametric nontrivial factorization witness
+// theorems of the form `∀ vars : Int/Nat, hyps → ∃ u v : Int/Nat, ... ∧ u * v = P ∧ ...`
+// by factoring P in Z[vars], certifying every equality and threshold inequality
+// conjunct algebraically in Go, and emitting a pure-core Lean 4 `refine ⟨A, B, ...⟩`.
+func odSynthPolyFactorWitness(parsed odParsedStmt) (string, bool) {
+	pref := odPeelPrefix(parsed)
+	if len(pref.Binders) == 0 || len(pref.Binders) > 4 {
+		return "", false
+	}
+	var dom odTypeKind
+	outerVars := make([]string, 0, len(pref.Binders))
+	outerSeen := make(map[string]bool, len(pref.Binders))
+	for _, b := range pref.Binders {
+		if b.Type != odTypeInt && b.Type != odTypeNat {
+			return "", false
+		}
+		if dom == odTypeUnknown {
+			dom = b.Type
+		} else if b.Type != dom {
+			return "", false
+		}
+		if !outerSeen[b.Name] {
+			outerSeen[b.Name] = true
+			outerVars = append(outerVars, b.Name)
+		}
+	}
+	isInt := dom == odTypeInt
+
+	// Peel existential binders `∃ u v : T, body` (allowing nested `∃ u, ∃ v, body`).
+	var exBinders []odBinder
+	cur := pref.Concl
+	for {
+		ex, okEx := cur.(odExistsProp)
+		if !okEx {
+			break
+		}
+		for _, b := range ex.Binders {
+			if b.Type != odTypeUnknown && b.Type != dom {
+				return "", false
+			}
+			exBinders = append(exBinders, odBinder{Name: b.Name, Type: dom})
+		}
+		cur = ex.Body
+	}
+	if len(exBinders) != 2 {
+		return "", false
+	}
+	uVar, vVar := exBinders[0].Name, exBinders[1].Name
+	if uVar == vVar || outerSeen[uVar] || outerSeen[vVar] {
+		return "", false
+	}
+
+	// Flatten existential body conjunctions into atomic comparison conjuncts.
+	var conjuncts []odCmpProp
+	var flattenConcl func(p odProp) bool
+	flattenConcl = func(p odProp) bool {
+		if andP, isAnd := p.(odAndProp); isAnd {
+			return flattenConcl(andP.Left) && flattenConcl(andP.Right)
+		}
+		cmp, isCmp := p.(odCmpProp)
+		if !isCmp {
+			return false
+		}
+		conjuncts = append(conjuncts, cmp)
+		return true
+	}
+	if !flattenConcl(cur) || len(conjuncts) == 0 {
+		return "", false
+	}
+
+	allVars := append(append([]string(nil), outerVars...), uVar, vVar)
+
+	// Extract product equation `u * v = P` (required) and optional sum/diff `u + v = S` / `v - u = D`.
+	isUVProd := func(e odExpr) bool {
+		b, ok := odStripAscribe(e).(odBin)
+		if !ok || b.Op != "*" {
+			return false
+		}
+		return (odIsVar(b.Left, uVar) && odIsVar(b.Right, vVar)) ||
+			(odIsVar(b.Left, vVar) && odIsVar(b.Right, uVar))
+	}
+	isUVSum := func(e odExpr) bool {
+		b, ok := odStripAscribe(e).(odBin)
+		if !ok || b.Op != "+" {
+			return false
+		}
+		return (odIsVar(b.Left, uVar) && odIsVar(b.Right, vVar)) ||
+			(odIsVar(b.Left, vVar) && odIsVar(b.Right, uVar))
+	}
+	isVUDiff := func(e odExpr) (int, bool) {
+		b, ok := odStripAscribe(e).(odBin)
+		if !ok || b.Op != "-" {
+			return 0, false
+		}
+		if odIsVar(b.Left, vVar) && odIsVar(b.Right, uVar) {
+			return 1, true
+		}
+		if odIsVar(b.Left, uVar) && odIsVar(b.Right, vVar) {
+			return -1, true
+		}
+		return 0, false
+	}
+
+	var pProd, pSum, pDiff *ratPoly
+	for _, c := range conjuncts {
+		if c.Op != "=" {
+			continue
+		}
+		if isUVProd(c.Left) && !odExprMentionsVar(c.Right, uVar) && !odExprMentionsVar(c.Right, vVar) {
+			if pp, ok := odExprToRatPoly(c.Right, outerVars, isInt, 8); ok {
+				pProd = pp
+			}
+		} else if isUVProd(c.Right) && !odExprMentionsVar(c.Left, uVar) && !odExprMentionsVar(c.Left, vVar) {
+			if pp, ok := odExprToRatPoly(c.Left, outerVars, isInt, 8); ok {
+				pProd = pp
+			}
+		} else if isUVSum(c.Left) && !odExprMentionsVar(c.Right, uVar) && !odExprMentionsVar(c.Right, vVar) {
+			if ps, ok := odExprToRatPoly(c.Right, outerVars, isInt, 8); ok {
+				pSum = ps
+			}
+		} else if isUVSum(c.Right) && !odExprMentionsVar(c.Left, uVar) && !odExprMentionsVar(c.Left, vVar) {
+			if ps, ok := odExprToRatPoly(c.Left, outerVars, isInt, 8); ok {
+				pSum = ps
+			}
+		} else if sgn, okD := isVUDiff(c.Left); okD && !odExprMentionsVar(c.Right, uVar) && !odExprMentionsVar(c.Right, vVar) {
+			if pd, ok := odExprToRatPoly(c.Right, outerVars, isInt, 8); ok {
+				if sgn < 0 {
+					pd = pd.neg()
+				}
+				pDiff = pd
+			}
+		} else if sgn, okD := isVUDiff(c.Right); okD && !odExprMentionsVar(c.Left, uVar) && !odExprMentionsVar(c.Left, vVar) {
+			if pd, ok := odExprToRatPoly(c.Left, outerVars, isInt, 8); ok {
+				if sgn < 0 {
+					pd = pd.neg()
+				}
+				pDiff = pd
+			}
+		}
+	}
+	if pProd == nil || pProd.totalDegree() < 2 {
+		return "", false
+	}
+
+	// Extract constant lower bounds on outer variables from pref.Hyps.
+	constBounds := make(map[string]*big.Int, len(outerVars))
+	if !isInt {
+		for _, v := range outerVars {
+			constBounds[v] = big.NewInt(0)
+		}
+	}
+	setBound := func(v string, val *big.Int) {
+		if curB, ok := constBounds[v]; !ok || val.Cmp(curB) > 0 {
+			constBounds[v] = new(big.Int).Set(val)
+		}
+	}
+	for _, h := range pref.Hyps {
+		cmp, isCmp := h.Prop.(odCmpProp)
+		if !isCmp {
+			continue
+		}
+		var loE, hiE odExpr
+		var strict bool
+		switch cmp.Op {
+		case "≤":
+			loE, hiE = cmp.Left, cmp.Right
+		case "≥":
+			loE, hiE = cmp.Right, cmp.Left
+		case "<":
+			loE, hiE, strict = cmp.Left, cmp.Right, true
+		case ">":
+			loE, hiE, strict = cmp.Right, cmp.Left, true
+		default:
+			continue
+		}
+		if v, okV := odStripAscribe(hiE).(odVar); okV && outerSeen[v.Name] {
+			pLo, okL := odExprToRatPoly(loE, outerVars, isInt, 4)
+			if okL && pLo.totalDegree() == 0 {
+				val := big.NewInt(0)
+				if c, hasC := pLo.terms[monoKey(make([]int, len(outerVars)))]; hasC && c != nil && c.IsInt() {
+					val = new(big.Int).Set(c.Num())
+				}
+				if strict {
+					val.Add(val, big.NewInt(1))
+				}
+				setBound(v.Name, val)
+			}
+		}
+	}
+
+	// Convert every conjunct in the existential body into polynomials over allVars.
+	type parsedConj struct {
+		cmp odCmpProp
+		pL  *ratPoly
+		pR  *ratPoly
+	}
+	pConjs := make([]parsedConj, len(conjuncts))
+	for i, c := range conjuncts {
+		pL, okL := odExprToRatPoly(c.Left, allVars, isInt, 8)
+		pR, okR := odExprToRatPoly(c.Right, allVars, isInt, 8)
+		if !okL || !okR {
+			return "", false
+		}
+		pConjs[i] = parsedConj{cmp: c, pL: pL, pR: pR}
+	}
+
+	// Build candidate exact factorizations (A, B) with A * B == pProd.
+	candidates := odFactorPolyCandidates(pProd, pSum, pDiff)
+	if len(candidates) == 0 {
+		return "", false
+	}
+
+	used := odCopyUsed(pref.Used)
+	tVars := make([]string, len(outerVars))
+	htNames := make([]string, len(outerVars))
+	for i := range outerVars {
+		tVars[i] = odFresh(used, fmt.Sprintf("_od_t%d", i))
+		htNames[i] = odFresh(used, fmt.Sprintf("_od_ht%d", i))
+	}
+
+	// Build shifted substitution outerVars[i] = tVars[i] + c_i (when all outer vars are bounded).
+	allBounded := true
+	for _, v := range outerVars {
+		if _, okB := constBounds[v]; !okB {
+			allBounded = false
+			break
+		}
+	}
+	var shiftSubs []*ratPoly
+	if allBounded {
+		shiftSubs = make([]*ratPoly, len(outerVars))
+		for i, v := range outerVars {
+			sp := newRatPoly(tVars)
+			e := make([]int, len(tVars))
+			e[i] = 1
+			sp.setExp(e, big.NewRat(1, 1))
+			if b := constBounds[v]; b.Sign() != 0 {
+				sp.addExp(make([]int, len(tVars)), new(big.Rat).SetInt(b))
+			}
+			shiftSubs[i] = sp
+		}
+	}
+
+	// Test each candidate pair (A, B) against ALL conjuncts!
+	for _, cand := range candidates {
+		A, B := cand[0], cand[1]
+
+		// For Nat, require shifted A(t) and B(t) to have nonnegative integer coefficients
+		// so the emitted witness uses pure Nat arithmetic with zero subtraction.
+		var aNatStr, bNatStr string
+		if !isInt {
+			if !allBounded {
+				continue
+			}
+			aShift := substituteRatPoly(A, tVars, shiftSubs)
+			bShift := substituteRatPoly(B, tVars, shiftSubs)
+			if !isIntPolyAllNonneg(aShift) || !isIntPolyAllNonneg(bShift) {
+				continue
+			}
+			var okA, okB bool
+			aNatStr, okA = gcdDescentRenderRatPoly(aShift)
+			bNatStr, okB = gcdDescentRenderRatPoly(bShift)
+			if !okA || !okB {
+				continue
+			}
+		}
+
+		// Substitution map for allVars -> outerVars: outerVars[i] -> outerVars[i], u -> A, v -> B.
+		uvSubs := make([]*ratPoly, len(allVars))
+		for i := range outerVars {
+			vp := newRatPoly(outerVars)
+			e := make([]int, len(outerVars))
+			e[i] = 1
+			vp.setExp(e, big.NewRat(1, 1))
+			uvSubs[i] = vp
+		}
+		uvSubs[len(outerVars)] = A
+		uvSubs[len(outerVars)+1] = B
+
+		type leafPlan struct {
+			isEq         bool
+			useOmega     bool
+			loStr        string
+			hiStr        string
+			shiftedStr   string
+			zeroDiff     bool
+			sosScale     *big.Int
+			sosTerms     []intSOSTerm
+			sosRemNatStr string
+		}
+		leafPlans := make([]leafPlan, len(pConjs))
+		allOK := true
+		needShiftObtain := !isInt
+
+		aIntStr, okAI := odRenderIntRatPoly(A)
+		bIntStr, okBI := odRenderIntRatPoly(B)
+		if isInt && (!okAI || !okBI) {
+			continue
+		}
+
+		renderSubstExpr := func(e odExpr) string {
+			var subst func(x odExpr) string
+			subst = func(x odExpr) string {
+				switch n := x.(type) {
+				case odVar:
+					if n.Name == uVar {
+						if isInt {
+							return "(" + aIntStr + ")"
+						}
+						return "(" + aNatStr + ")"
+					}
+					if n.Name == vVar {
+						if isInt {
+							return "(" + bIntStr + ")"
+						}
+						return "(" + bNatStr + ")"
+					}
+					return n.Name
+				case odIntLit:
+					return n.Val.String()
+				case odNeg:
+					return fmt.Sprintf("(-(%s))", subst(n.Sub))
+				case odBin:
+					return fmt.Sprintf("(%s %s %s)", subst(n.Left), n.Op, subst(n.Right))
+				case odAscribe:
+					return subst(n.Expr)
+				default:
+					return odRenderExpr(x)
+				}
+			}
+			return subst(e)
+		}
+
+		for i, pc := range pConjs {
+			subL := substituteRatPoly(pc.pL, outerVars, uvSubs)
+			subR := substituteRatPoly(pc.pR, outerVars, uvSubs)
+			if pc.cmp.Op == "=" {
+				if len(subL.sub(subR).terms) != 0 {
+					allOK = false
+					break
+				}
+				leafPlans[i] = leafPlan{isEq: true}
+				continue
+			}
+
+			// Inequality conjunct: normalize to diff = hi - lo >= 0.
+			var pLo, pHi *ratPoly
+			var loE, hiE odExpr
+			var strict bool
+			switch pc.cmp.Op {
+			case "≤":
+				pLo, pHi, loE, hiE = subL, subR, pc.cmp.Left, pc.cmp.Right
+			case "≥":
+				pLo, pHi, loE, hiE = subR, subL, pc.cmp.Right, pc.cmp.Left
+			case "<":
+				pLo, pHi, loE, hiE, strict = subL, subR, pc.cmp.Left, pc.cmp.Right, true
+			case ">":
+				pLo, pHi, loE, hiE, strict = subR, subL, pc.cmp.Right, pc.cmp.Left, true
+			default:
+				allOK = false
+			}
+			if !allOK {
+				break
+			}
+			diff := pHi.sub(pLo)
+			if strict {
+				diff = diff.sub(newRatPolyConst(outerVars, big.NewRat(1, 1)))
+			}
+			if !allBounded {
+				allOK = false
+				break
+			}
+			diffShifted := substituteRatPoly(diff, tVars, shiftSubs)
+
+			// Render lo / hi strings with u, v replaced by witness expressions.
+			loS := renderSubstExpr(loE)
+			hiS := renderSubstExpr(hiE)
+			if strict {
+				loS = fmt.Sprintf("(%s + 1)", loS)
+			}
+
+			if isIntPolyAllNonneg(diffShifted) {
+				if isInt && pLo.totalDegree() <= 1 && pHi.totalDegree() <= 1 {
+					leafPlans[i] = leafPlan{isEq: false, useOmega: true}
+					continue
+				}
+				needShiftObtain = true
+				if len(diffShifted.terms) == 0 {
+					leafPlans[i] = leafPlan{isEq: false, loStr: loS, hiStr: hiS, zeroDiff: true}
+					continue
+				}
+				shStr, okSh := gcdDescentRenderRatPoly(diffShifted)
+				if !okSh {
+					allOK = false
+					break
+				}
+				leafPlans[i] = leafPlan{isEq: false, loStr: loS, hiStr: hiS, shiftedStr: shStr}
+				continue
+			}
+
+			// Fallback for multivariate shifted factor inequalities with negative cross terms
+			// (e.g. a^2 - 2*a*b + 2*b^2 - 2 = (t0 - t1)^2 + t1^2 + 4*t1 + 2):
+			// peel positive odd-degree Nat terms and certify the even-degree remainder via SOS!
+			posOdd := newRatPoly(tVars)
+			evenRem := newRatPoly(tVars)
+			for k, c := range diffShifted.terms {
+				if c == nil || c.Sign() == 0 {
+					continue
+				}
+				exps := parseMonoKey(k, len(tVars))
+				deg := 0
+				for _, e := range exps {
+					deg += e
+				}
+				if deg%2 == 1 && c.Sign() > 0 {
+					posOdd.terms[k] = new(big.Rat).Set(c)
+				} else {
+					evenRem.terms[k] = new(big.Rat).Set(c)
+				}
+			}
+			sosOK := false
+			if deg := evenRem.totalDegree(); deg >= 2 && deg <= 4 && deg%2 == 0 {
+				if npBasis, okNP := buildNewtonPolytopeBasis(evenRem, 14); okNP && len(npBasis) > 0 {
+					constraints := buildGramConstraints(npBasis)
+					freePairs := collectFreePairs(constraints)
+					if terms, okS := trySynthesizeForBound(evenRem, big.NewRat(0, 1), npBasis, constraints, freePairs); okS && len(terms) > 0 {
+						if sc, cl, okCl := clearSOSTermDenominators(terms, tVars); okCl && verifyClearedSOSIdentity(evenRem, sc, cl) {
+							remNatStr := ""
+							if len(posOdd.terms) > 0 {
+								if s, okR := gcdDescentRenderRatPoly(posOdd); okR {
+									remNatStr = s
+								} else {
+									okCl = false
+								}
+							}
+							if okCl {
+								needShiftObtain = true
+								leafPlans[i] = leafPlan{
+									isEq:         false,
+									loStr:        loS,
+									hiStr:        hiS,
+									sosScale:     sc,
+									sosTerms:     cl,
+									sosRemNatStr: remNatStr,
+								}
+								sosOK = true
+							}
+						}
+					}
+				}
+			}
+			if !sosOK {
+				allOK = false
+				break
+			}
+		}
+		if !allOK {
+			continue
+		}
+
+		// Build structural `refine ⟨A, B, <conj-holes>⟩` + per-leaf bullet proofs!
+		leafIdx := 0
+		holeTree, okTree := odBuildConjProof(cur, func(_ odProp) (string, bool) {
+			leafIdx++
+			return "?_", true
+		})
+		if !okTree || leafIdx != len(leafPlans) {
+			continue
+		}
+
+		lines := pref.introHeader()
+		if needShiftObtain {
+			for i, v := range outerVars {
+				b := constBounds[v]
+				if isInt {
+					var shExpr string
+					if b.Sign() == 0 {
+						shExpr = v
+					} else if b.Sign() > 0 {
+						shExpr = fmt.Sprintf("%s - %s", v, b.String())
+					} else {
+						shExpr = fmt.Sprintf("%s + %s", v, new(big.Int).Neg(b).String())
+					}
+					lines = append(lines, fmt.Sprintf("obtain ⟨%s, %s⟩ := Int.eq_ofNat_of_zero_le (show (0 : Int) ≤ %s by omega)",
+						tVars[i], htNames[i], shExpr))
+				} else {
+					if b.Sign() > 0 {
+						htiName := odFresh(used, fmt.Sprintf("_od_hti%d", i))
+						lines = append(lines,
+							fmt.Sprintf("obtain ⟨%s, %s⟩ := Nat.exists_eq_add_of_le (show %s ≤ %s by omega)",
+								tVars[i], htNames[i], b.String(), v),
+							fmt.Sprintf("have %s := congrArg Int.ofNat %s", htiName, htNames[i]),
+						)
+					} else {
+						lines = append(lines, fmt.Sprintf("let %s : Nat := %s", tVars[i], v))
+					}
+				}
+			}
+		}
+
+		witA, witB := aIntStr, bIntStr
+		if !isInt {
+			witA, witB = aNatStr, bNatStr
+		}
+		lines = append(lines, fmt.Sprintf("refine ⟨%s, %s, %s⟩", witA, witB, holeTree))
+
+		tCastMap := make(map[string]string, len(tVars))
+		for _, tv := range tVars {
+			tCastMap[tv] = fmt.Sprintf("(%s : Int)", tv)
+		}
+
+		for _, lp := range leafPlans {
+			if lp.isEq {
+				if isInt {
+					lines = append(lines, "· grind")
+				} else {
+					lines = append(lines, "· apply Int.ofNat.inj; grind")
+				}
+				continue
+			}
+			if lp.useOmega {
+				lines = append(lines, "· omega")
+				continue
+			}
+			if len(lp.sosTerms) > 0 {
+				var sumParts []string
+				var qExprs []string
+				for _, ct := range lp.sosTerms {
+					qExpr := formatIntRatPoly(ct.poly, tCastMap)
+					qExprs = append(qExprs, qExpr)
+					sq := fmt.Sprintf("((%s) * (%s))", qExpr, qExpr)
+					if ct.weight.Cmp(big.NewInt(1)) == 0 {
+						sumParts = append(sumParts, sq)
+					} else {
+						sumParts = append(sumParts, fmt.Sprintf("(%s * %s)", ct.weight.String(), sq))
+					}
+				}
+				if lp.sosRemNatStr != "" {
+					remTerm := fmt.Sprintf("((%s : Nat) : Int)", lp.sosRemNatStr)
+					if lp.sosScale.Cmp(big.NewInt(1)) != 0 {
+						remTerm = fmt.Sprintf("(%s * %s)", lp.sosScale.String(), remTerm)
+					}
+					sumParts = append(sumParts, remTerm)
+				}
+				var diffExpr string
+				if isInt {
+					diffExpr = fmt.Sprintf("((%s) - (%s))", lp.hiStr, lp.loStr)
+				} else {
+					diffExpr = fmt.Sprintf("(((%s : Nat) : Int) - ((%s : Nat) : Int))", lp.hiStr, lp.loStr)
+				}
+				if lp.sosScale.Cmp(big.NewInt(1)) != 0 {
+					diffExpr = fmt.Sprintf("(%s * %s)", lp.sosScale.String(), diffExpr)
+				}
+				lines = append(lines,
+					fmt.Sprintf("· have _od_hid : %s = %s := by grind", diffExpr, strings.Join(sumParts, " + ")),
+					"  have _od_hsq : ∀ _x : Int, (0 : Int) ≤ _x * _x := fun _x => by",
+					"    rcases Int.le_total 0 _x with _h | _h",
+					"    · exact Int.mul_nonneg _h _h",
+					"    · exact Int.mul_nonneg_of_nonpos_of_nonpos _h _h",
+				)
+				for qi, qe := range qExprs {
+					lines = append(lines, fmt.Sprintf("  have _od_s%d := _od_hsq (%s)", qi, qe))
+				}
+				if lp.sosRemNatStr != "" {
+					lines = append(lines, fmt.Sprintf("  have _od_hrem : (0 : Int) ≤ ((%s : Nat) : Int) := Int.natCast_nonneg _", lp.sosRemNatStr))
+				}
+				lines = append(lines, "  omega")
+				continue
+			}
+			if isInt {
+				if lp.zeroDiff {
+					lines = append(lines,
+						fmt.Sprintf("· have _od_hid : (%s) - (%s) = (0 : Int) := by grind", lp.hiStr, lp.loStr),
+						"  omega",
+					)
+				} else {
+					lines = append(lines,
+						fmt.Sprintf("· have _od_hnn : (0 : Int) ≤ ((%s : Nat) : Int) := Int.natCast_nonneg _", lp.shiftedStr),
+						fmt.Sprintf("  have _od_hid : (%s) - (%s) = ((%s : Nat) : Int) := by grind", lp.hiStr, lp.loStr, lp.shiftedStr),
+						"  omega",
+					)
+				}
+			} else {
+				if lp.zeroDiff {
+					lines = append(lines,
+						fmt.Sprintf("· have _od_hid : ((%s : Nat) : Int) - ((%s : Nat) : Int) = (0 : Int) := by grind", lp.hiStr, lp.loStr),
+						"  omega",
+					)
+				} else {
+					lines = append(lines,
+						fmt.Sprintf("· have _od_hnn : (0 : Int) ≤ ((%s : Nat) : Int) := Int.natCast_nonneg _", lp.shiftedStr),
+						fmt.Sprintf("  have _od_hid : ((%s : Nat) : Int) - ((%s : Nat) : Int) = ((%s : Nat) : Int) := by grind", lp.hiStr, lp.loStr, lp.shiftedStr),
+						"  omega",
+					)
+				}
+			}
+		}
+		return strings.Join(lines, "\n"), true
+	}
+
+	return "", false
 }

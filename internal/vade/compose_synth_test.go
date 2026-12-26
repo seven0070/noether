@@ -515,3 +515,118 @@ func TestComposeMixedNatIntSoundnessRegressions(t *testing.T) {
 		t.Fatalf("cmCallArgDomain(UnknownFn, 0) = %q, want empty", got)
 	}
 }
+
+func TestComposeStair35CrossDomainCombinatorsLiveLean(t *testing.T) {
+	leanBin := findLeanBinary(t)
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		stmt string
+	}{
+		// 6A: Mod-obstruction -> squared distance
+		{"s35_mod8_three_sq_dist", "∀ (x y z k : Int), (x * x + y * y + z * z - (8 * k + 7)) ^ 2 ≥ 1"},
+		{"s35_mod4_two_sq_gap", "∀ (x y z : Int), (x * x + y * y - 4 * z - 3) ^ 2 ≥ 1"},
+		{"s35_unseen_mod9_three_cubes_dist", "∀ (x y z k : Int), (x ^ 3 + y ^ 3 + z ^ 3 - (9 * k + 4)) ^ 2 ≥ 1"},
+
+		// 6B: Congruent / divisible / parity-forced squared & cubic gaps
+		{"s35_mod5_congruent_distinct_sos", "∀ (a b : Int), a % 5 = b % 5 → a ≠ b → a * a + b * b ≥ 2 * a * b + 25"},
+		{"s35_unseen_mod7_congruent_distinct_sos", "∀ (a b : Int), a % 7 = b % 7 → a ≠ b → a * a + b * b ≥ 2 * a * b + 49"},
+		{"s35_odd_sum_sharpened_amgm", "∀ (a b : Int), (a + b) % 2 = 1 → a * a + b * b ≥ 2 * a * b + 1"},
+		{"s35_unseen_odd_sum_double_amgm", "∀ (a b : Int), 2 ∣ (a + b + 1) → 2 * (a * a + b * b) ≥ (a + b) * (a + b) + 1"},
+		{"s35_even_gap_cubic_diff_min26", "∀ (a b : Int), a > b → b ≥ 1 → 2 ∣ (a - b) → a ^ 3 - b ^ 3 ≥ 26"},
+		{"s35_unseen_mod3_gap_cubic_diff_min63", "∀ (a b : Int), a > b → b ≥ 1 → 3 ∣ (a - b) → a ^ 3 - b ^ 3 ≥ 63"},
+
+		// 6C: Divisibility-forcing substitution -> gap
+		{"s35_mod3_sum_sq_gap9", "∀ (x y : Int), 3 ∣ (x * x + y * y) → (x ≠ 0 ∨ y ≠ 0) → x * x + y * y ≥ 9"},
+		{"s35_unseen_mod7_sum_sq_gap49", "∀ (x y : Int), 7 ∣ (x * x + y * y) → (x ≠ 0 ∨ y ≠ 0) → x * x + y * y ≥ 49"},
+
+		// 7A, 7B, 7C: Parity & multiplicative cancellation & monotone bounds
+		{"s35_odd_regular_edge_cap", "∀ (n k e : Nat), n ≥ 3 → n % 2 = 1 → 2 * e = n * k → k < n - 1 → 2 * e ≤ n * (n - 3)"},
+		{"s35_unseen_odd_regular_cap_n5", "∀ (n k e : Nat), n ≥ 5 → n % 2 = 1 → 2 * e = n * k → k < n - 3 → 2 * e ≤ n * (n - 5)"},
+		{"s35_triangle_free_odd_deg_prod", "∀ (n du dv : Nat), n % 2 = 1 → du + dv ≤ n → 4 * du * dv ≤ n * n - 1"},
+		{"s35_bipartite_unbalanced_reg", "∀ (a b k e : Nat), a > b → b ≥ 1 → e = a * k → e ≤ a * b → (k ≤ b ∧ 4 * a * k ≤ (a + b) * (a + b) - 1)"},
+		{"s35_graph_bipartite_edge_cap", "∀ (n a b e : Nat), n = a + b → e ≤ a * b → 4 * e ≤ n * n"},
+
+		// 8: Euclidean div-mod substitution
+		{"s35_euclid_div_rem_amgm", "∀ (n d : Nat), d > 0 → (n + 1) * (n + 1) ≥ 4 * d * (n / d) * (n % d + 1)"},
+		{"s35_unseen_euclid_div_rem_pure", "∀ (n d : Nat), d > 0 → n * n ≥ 4 * d * (n / d) * (n % d)"},
+
+		// 9: Power-of-b even-product division & floor
+		{"s35_pow2_choose2_div_floor", "∀ (k : Nat), (2 ^ k ∣ ((2 ^ (k + 1)) * (2 ^ (k + 1) - 1) / 2)) ∧ ((2 ^ (k + 1)) * (2 ^ (k + 1) - 1) / 2 ≥ 2 ^ (2 * k))"},
+		{"s35_unseen_pow3_div_floor", "∀ (k : Nat), (3 ^ k ∣ ((3 ^ (k + 1)) * (3 ^ (k + 1) - 1) / 3)) ∧ ((3 ^ (k + 1)) * (3 ^ (k + 1) - 1) / 3 ≥ 2 * 3 ^ (2 * k))"},
+
+		// 10 & 11 & Conjunctions: Fermat threshold, Coprime AM-GM, Consecutive odd cubes, Pell step+parity+min17, Safe linear leaf
+		{"s35_fermat_p5_unit_threshold", "∀ (a : Int), ¬ (5 ∣ a) → a ≥ 2 → (5 ∣ (a ^ 4 - 1) ∧ a ^ 4 - 1 ≥ 15)"},
+		{"s35_coprime_sum_prod_strict_amgm", "∀ (a b : Nat), Nat.gcd a b = 1 → a > 0 → b > 0 → a ≠ b → (Nat.gcd (a + b) (a * b) = 1 ∧ (a + b) * (a + b) ≥ 4 * a * b + 1)"},
+		{"s35_consec_odd_cubes_div_bound", "∀ (k : Int), k ≥ 1 → (4 * k ∣ ((2 * k - 1) ^ 3 + (2 * k + 1) ^ 3) ∧ (2 * k - 1) ^ 3 + (2 * k + 1) ^ 3 ≥ 28 * k)"},
+		{"s35_pell_step_parity_min17", "∀ (x y x1 y1 : Int), x ≥ 1 → y ≥ 1 → x * x - 2 * y * y = 1 → x1 = 3 * x + 4 * y → y1 = 2 * x + 3 * y → (x1 * x1 - 2 * y1 * y1 = 1 ∧ x1 % 2 = 1 ∧ x1 ≥ 17)"},
+		{"s35_unseen_pell5_min161", "∀ (x y x1 y1 : Int), x ≥ 1 → y ≥ 1 → x * x - 5 * y * y = 1 → x1 = 9 * x + 20 * y → y1 = 4 * x + 9 * y → (x1 * x1 - 5 * y1 * y1 = 1 ∧ x1 ≥ 161)"},
+		{"s35_unseen_mixed_conj_linear_leaf", "∀ (a : Int), ¬ (5 ∣ a) → a ≥ 2 → (5 ∣ (a ^ 4 - 1) ∧ 2 * a + 1 ≥ 5)"},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			res, ok := SynthesizeComposedProof(tc.stmt)
+			if !ok {
+				t.Fatalf("SynthesizeComposedProof declined %q: %s", tc.name, tc.stmt)
+			}
+			if err := VerifyCandidateProofBody(res.Tactic); err != nil {
+				t.Fatalf("anti-cheat guard rejected tactic for %q: %v\n%s", tc.name, err, res.Tactic)
+			}
+			out, err := ProveConjectureLoop(ctx, LeanConjecture{
+				Name:               tc.name,
+				Statement:          tc.stmt,
+				Domain:             "cross_domain_compose",
+				MaxAttempts:        1,
+				SkipCounterexample: true,
+			}, NewLemmaLibrary(), composeSynthTestProposer{t: t}, leanBin, t.TempDir())
+			if err != nil {
+				t.Fatalf("ProveConjectureLoop errored on %q: %v", tc.name, err)
+			}
+			if out.EpistemicStatus != "PROVED" || !out.VerifiedByLean || out.Attempts != 1 {
+				t.Fatalf("Lean 4 failed to verify %q: out=%+v\ntactic:\n%s", tc.name, out, res.Tactic)
+			}
+			if strings.Contains(out.Axioms, "sorryAx") || strings.Contains(out.Axioms, "ofReduceBool") || strings.Contains(out.Axioms, "trustCompiler") {
+				t.Fatalf("forbidden axioms for %q: %s", tc.name, out.Axioms)
+			}
+			t.Logf("%s PROVED in %dms | engines=%v | axioms=%s", tc.name, out.ElapsedMs, res.Engines, out.Axioms)
+		})
+	}
+
+	// Verify multi-line statement tolerance (`\n` whitespace).
+	multiline := "∀ (a b : Int),\n  a % 5 = b % 5 →\n  a ≠ b →\n  a * a + b * b ≥ 2 * a * b + 25"
+	if res, ok := SynthesizeComposedProof(multiline); !ok || VerifyCandidateProofBody(res.Tactic) != nil {
+		t.Fatalf("expected SynthesizeComposedProof to tolerate multiline statement, got ok=%v", ok)
+	}
+}
+
+func TestComposeStair35RejectsFalseTraps(t *testing.T) {
+	traps := []struct {
+		name string
+		stmt string
+	}{
+		{"false_mod4_gap_off_by_one", "∀ (x y z : Int), (x * x + y * y - 4 * z - 2) ^ 2 ≥ 1"},
+		{"false_mod5_gap26", "∀ (a b : Int), a % 5 = b % 5 → a ≠ b → a * a + b * b ≥ 2 * a * b + 26"},
+		{"false_distinct_int_sq_gap2", "∀ (a b : Int), a ≠ b → a * a + b * b ≥ 2 * a * b + 2"},
+		{"false_mod3_sum_sq_gap10", "∀ (x y : Int), 3 ∣ (x * x + y * y) → (x ≠ 0 ∨ y ≠ 0) → x * x + y * y ≥ 10"},
+		{"false_mod5_sum_sq_gap25", "∀ (x y : Int), 5 ∣ (x * x + y * y) → (x ≠ 0 ∨ y ≠ 0) → x * x + y * y ≥ 25"},
+		{"false_even_gap_cubic_27", "∀ (a b : Int), a > b → b ≥ 1 → 2 ∣ (a - b) → a ^ 3 - b ^ 3 ≥ 27"},
+		{"false_odd_deg_prod_sub2", "∀ (n du dv : Nat), n % 2 = 1 → du + dv ≤ n → 4 * du * dv ≤ n * n - 2"},
+		{"false_odd_deg_prod_no_parity", "∀ (n du dv : Nat), du + dv ≤ n → 4 * du * dv ≤ n * n - 1"},
+		{"false_odd_reg_cap_n4", "∀ (n k e : Nat), n ≥ 5 → n % 2 = 1 → 2 * e = n * k → k < n - 1 → 2 * e ≤ n * (n - 4)"},
+		{"false_pow2_sub2_at0", "∀ (k : Nat), (2 ^ k ∣ ((2 ^ (k + 1)) * (2 ^ (k + 1) - 2) / 2)) ∧ ((2 ^ (k + 1)) * (2 ^ (k + 1) - 2) / 2 ≥ 2 ^ (2 * k))"},
+		{"false_pell_min18", "∀ (x y x1 y1 : Int), x ≥ 1 → y ≥ 1 → x * x - 2 * y * y = 1 → x1 = 3 * x + 4 * y → y1 = 2 * x + 3 * y → (x1 * x1 - 2 * y1 * y1 = 1 ∧ x1 % 2 = 1 ∧ x1 ≥ 18)"},
+		{"false_fermat_p5_thresh16", "∀ (a : Int), ¬ (5 ∣ a) → a ≥ 2 → (5 ∣ (a ^ 4 - 1) ∧ a ^ 4 - 1 ≥ 16)"},
+		{"false_consec_cubes_bound29", "∀ (k : Int), k ≥ 1 → (4 * k ∣ ((2 * k - 1) ^ 3 + (2 * k + 1) ^ 3) ∧ (2 * k - 1) ^ 3 + (2 * k + 1) ^ 3 ≥ 29 * k)"},
+		{"false_mixed_conj_bad_linear_leaf", "∀ (a : Int), ¬ (5 ∣ a) → a ≥ 2 → (5 ∣ (a ^ 4 - 1) ∧ 2 * a + 1 ≥ 6)"},
+		{"false_trivial_linear_conj", "∀ (a b : Nat), a + b = b + a ∧ a + 0 = a"},
+	}
+	for _, tc := range traps {
+		if res, ok := SynthesizeComposedProof(tc.stmt); ok {
+			t.Errorf("SynthesizeComposedProof MUST reject %q (%s), got engines=%v tactic:\n%s",
+				tc.name, tc.stmt, res.Engines, res.Tactic)
+		}
+	}
+}

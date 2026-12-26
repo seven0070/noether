@@ -104,3 +104,113 @@ func TestSOSSynthRefutedFalseInequality(t *testing.T) {
 		t.Fatalf("expected counterexample detail, got %q", out.Detail)
 	}
 }
+
+func TestSOSSynthHomogeneousQuarticAMGM4Var(t *testing.T) {
+	dir := t.TempDir()
+	// 4-var quartic AM-GM: a^4 + b^4 + c^4 + d^4 - 4*a*b*c*d >= 0
+	// Notice a^2*b^2 has coeff 0, so exact degree-2 homogeneous Newton-polytope basis
+	// + symmetry-orbit SDP is required.
+	out, err := RunAlgebraTask(AlgebraTask{
+		Name:       "quartic_amgm_4var",
+		Kind:       "sos_synth",
+		Poly:       "a^4 + b^4 + c^4 + d^4 - 4*a*b*c*d",
+		LowerBound: "0",
+	}, dir)
+	if err != nil {
+		t.Fatalf("RunAlgebraTask: %v", err)
+	}
+	if out.EpistemicStatus != "PROVED" || !out.VerifiedByTCB {
+		t.Fatalf("expected PROVED+TCB, got %+v", out)
+	}
+	cert, err := kernel.ReadJSON(out.CertPath)
+	if err != nil {
+		t.Fatalf("ReadJSON: %v", err)
+	}
+	if err := kernel.Verify(cert); err != nil {
+		t.Fatalf("kernel.Verify rejected 4-var AM-GM cert: %v", err)
+	}
+}
+
+func TestSOSSynthCirtoajeCyclicQuartic(t *testing.T) {
+	dir := t.TempDir()
+	// Cirtoaje's inequality: (a^2 + b^2 + c^2)^2 - 3*(a^3*b + b^3*c + c^3*a) >= 0
+	// Unique rank-2 PSD Gram point on the boundary of the C_3-invariant Gram cone.
+	out, err := RunAlgebraTask(AlgebraTask{
+		Name:       "cirtoaje_cyclic_quartic",
+		Kind:       "sos_synth",
+		Poly:       "(a^2 + b^2 + c^2)^2 - 3*(a^3*b + b^3*c + c^3*a)",
+		LowerBound: "0",
+	}, dir)
+	if err != nil {
+		t.Fatalf("RunAlgebraTask: %v", err)
+	}
+	if out.EpistemicStatus != "PROVED" || !out.VerifiedByTCB {
+		t.Fatalf("expected PROVED+TCB, got %+v", out)
+	}
+	cert, err := kernel.ReadJSON(out.CertPath)
+	if err != nil {
+		t.Fatalf("ReadJSON: %v", err)
+	}
+	if err := kernel.Verify(cert); err != nil {
+		t.Fatalf("kernel.Verify rejected Cirtoaje cert: %v", err)
+	}
+}
+
+func TestSOSSynthUnseenHomogeneousAndRejections(t *testing.T) {
+	provedCases := []struct {
+		name string
+		poly string
+	}{
+		{"unseen_cyclic_quartic_slack", "(a^2 + b^2 + c^2)^2 - 2*(a^3*b + b^3*c + c^3*a)"},
+		{"unseen_sym_3var_quartic", "2*(a^4 + b^4 + c^4) + 3*(a^2*b^2 + b^2*c^2 + c^2*a^2) - 5*a*b*c*(a + b + c)"},
+		{"unseen_4var_amgm_slack", "a^4 + b^4 + c^4 + d^4 - 2*a*b*c*d"},
+	}
+	for _, tc := range provedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := RunAlgebraTask(AlgebraTask{
+				Name:       tc.name,
+				Kind:       "sos_synth",
+				Poly:       tc.poly,
+				LowerBound: "0",
+			}, t.TempDir())
+			if err != nil {
+				t.Fatalf("RunAlgebraTask: %v", err)
+			}
+			if out.EpistemicStatus != "PROVED" || !out.VerifiedByTCB {
+				t.Fatalf("expected PROVED+TCB for %s, got %+v", tc.name, out)
+			}
+			cert, err := kernel.ReadJSON(out.CertPath)
+			if err != nil {
+				t.Fatalf("ReadJSON: %v", err)
+			}
+			if err := kernel.Verify(cert); err != nil {
+				t.Fatalf("kernel.Verify rejected %s cert: %v", tc.name, err)
+			}
+		})
+	}
+
+	falseCases := []struct {
+		name string
+		poly string
+	}{
+		{"false_quartic_overclaim", "a^4 + b^4 - a^3*b - a*b^3 - (a - b)^4"},
+		{"false_cirtoaje_coeff4", "(a^2 + b^2 + c^2)^2 - 4*(a^3*b + b^3*c + c^3*a)"},
+		{"false_4var_amgm_coeff5", "a^4 + b^4 + c^4 + d^4 - 5*a*b*c*d"},
+	}
+	for _, tc := range falseCases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := RunAlgebraTask(AlgebraTask{
+				Name:       tc.name,
+				Kind:       "sos_synth",
+				Poly:       tc.poly,
+				LowerBound: "0",
+			}, t.TempDir())
+			if err != nil {
+				t.Fatalf("RunAlgebraTask: %v", err)
+			}
+			if out.EpistemicStatus != "REFUTED" || !out.VerifiedByTCB {
+				t.Fatalf("expected REFUTED+TCB for %s, got %+v", tc.name, out)
+			}
+		})
+	}
+}
