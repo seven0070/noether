@@ -89,9 +89,9 @@ func EnsureCoreDefsFor(preamble, extraStmt string) string {
 }
 
 // NoetherPrelude returns Noether's custom zero-Mathlib, pure-Lean-4 foundational
-// lemma library (60 lemmas covering Nat modular arithmetic, algebra, induction,
-// signed Int, divisibility/GCD, Prime numbers/Euclid's theorem, finite sums,
-// combinatorics, recurrences, finite pigeonhole, and finite graph theory).
+// lemma library (67 lemmas covering Nat modular arithmetic, algebra, induction,
+// signed Int, divisibility/GCD, Prime numbers/Euclid's theorem & Euclid's Lemma,
+// finite sums, combinatorics, recurrences, finite pigeonhole, and finite graph theory).
 // Every entry is verified against Lean 4 with standard axioms only by
 // TestNoetherPreludeAllVerifiedByLean.
 func NoetherPrelude() []VerifiedLemma {
@@ -462,6 +462,49 @@ func NoetherPrelude() []VerifiedLemma {
 			Statement: "∀ n : Nat, noetherDegSum (fun u v => decide (u ≠ v)) n = n * (n - 1)",
 			Domain:    "graph_theory",
 			ProofBody: "intro n\nunfold noetherDegSum noetherDeg\nhave hdeg : ∀ (m u : Nat), u < m → noetherSum (fun v => if decide (u ≠ v) then 1 else 0) m = m - 1 := by\n  intro m u hu\n  induction m with\n  | zero => omega\n  | succ k ih =>\n    simp only [noetherSum]\n    by_cases h : u = k\n    · subst h\n      have hlt : ∀ j : Nat, j ≤ u → noetherSum (fun v => if decide (u ≠ v) then 1 else 0) j = j := by\n        intro j hj\n        induction j with\n        | zero => rfl\n        | succ r ihr =>\n          simp only [noetherSum]\n          have hne : u ≠ r := by omega\n          have ih' := ihr (by omega)\n          rw [ih']\n          simp [hne]\n      rw [hlt u (Nat.le_refl u)]\n      simp\n    · have ih' := ih (by omega)\n      have hne : u ≠ k := h\n      rw [ih']\n      simp [hne]\n      omega\nhave hsum : ∀ j : Nat, j ≤ n → noetherSum (fun u => noetherSum (fun v => if decide (u ≠ v) then 1 else 0) n) j = j * (n - 1) := by\n  intro j hj\n  induction j with\n  | zero => simp [noetherSum]\n  | succ k ih =>\n    simp only [noetherSum, ih (by omega), hdeg n k (by omega), Nat.succ_mul]\nexact hsum n (Nat.le_refl n)",
+		},
+		// Prime Structure, Euclid's Lemma & Modular Arithmetic Core (Stair 26, zero Mathlib)
+		{
+			Name:      "noether_not_prime_of_dvd",
+			Statement: "∀ n d : Nat, 1 < d → d < n → d ∣ n → ¬ NoetherPrime n",
+			Domain:    "primes",
+			ProofBody: "intro n d h1 h2 hd hp\nrcases hp.2 d hd with rfl | rfl <;> omega",
+		},
+		{
+			Name:      "noether_prime_of_fin",
+			Statement: "∀ p : Nat, 2 ≤ p → (∀ d : Fin p, 2 ≤ d.val → p % d.val ≠ 0) → NoetherPrime p",
+			Domain:    "primes",
+			ProofBody: "intro p hp hnd\nrefine ⟨hp, fun d hd => ?_⟩\nrcases hd with ⟨k, hk⟩\nby_cases hd0 : d = 0\n· subst hd0; simp at hk; omega\nby_cases hd1 : d = 1\n· exact Or.inl hd1\nby_cases hdp : d = p\n· exact Or.inr hdp\nhave hle : d ≤ p := by\n  cases k with\n  | zero => simp at hk; omega\n  | succ m =>\n    have : d * (m + 1) = d * m + d := Nat.mul_succ d m\n    omega\nhave hlt : d < p := by omega\nhave hmod : p % d = 0 := by rw [hk]; exact Nat.mul_mod_right d k\nhave hge2 : 2 ≤ d := by omega\nexact False.elim (hnd ⟨d, hlt⟩ hge2 hmod)",
+		},
+		{
+			Name:      "noether_euclid_lemma",
+			Statement: "∀ p a b : Nat, NoetherPrime p → p ∣ a * b → p ∣ a ∨ p ∣ b",
+			Domain:    "primes",
+			ProofBody: "intro p a b hp hdvd\nhave hg : Nat.gcd p a ∣ p := Nat.gcd_dvd_left p a\nrcases hp.2 (Nat.gcd p a) hg with h1 | hp_eq\n· right\n  exact Nat.Coprime.dvd_of_dvd_mul_left h1 hdvd\n· left\n  rw [← hp_eq]\n  exact Nat.gcd_dvd_right p a",
+		},
+		{
+			Name:      "noether_prime_dvd_pow",
+			Statement: "∀ p a k : Nat, NoetherPrime p → p ∣ a ^ k → p ∣ a",
+			Domain:    "primes",
+			ProofBody: "intro p a k hp hdvd\ninduction k with\n| zero =>\n  simp only [Nat.pow_zero] at hdvd\n  have hle := Nat.le_of_dvd (by decide) hdvd\n  have := hp.1\n  omega\n| succ m ih =>\n  rw [Nat.pow_succ] at hdvd\n  rcases noether_euclid_lemma p (a ^ m) a hp hdvd with h1 | h2\n  · exact ih h1\n  · exact h2",
+		},
+		{
+			Name:      "noether_prime_sq_mod24",
+			Statement: "∀ p : Nat, NoetherPrime p → 5 ≤ p → (p * p) % 24 = 1",
+			Domain:    "primes",
+			ProofBody: "intro p hp h5\nhave h2 : p % 2 ≠ 0 := by\n  intro hmod\n  have hd : 2 ∣ p := Nat.dvd_of_mod_eq_zero hmod\n  rcases hp.2 2 hd with h | h <;> omega\nhave h3 : p % 3 ≠ 0 := by\n  intro hmod\n  have hd : 3 ∣ p := Nat.dvd_of_mod_eq_zero hmod\n  rcases hp.2 3 hd with h | h <;> omega\nhave h24 : p % 24 = 1 ∨ p % 24 = 5 ∨ p % 24 = 7 ∨ p % 24 = 11 ∨ p % 24 = 13 ∨ p % 24 = 17 ∨ p % 24 = 19 ∨ p % 24 = 23 := by omega\nrcases h24 with h | h | h | h | h | h | h | h <;> simp [Nat.mul_mod, h]",
+		},
+		{
+			Name:      "noether_fermat_little_5",
+			Statement: "∀ n : Nat, (n ^ 5) % 5 = n % 5",
+			Domain:    "number_theory",
+			ProofBody: "intro n\nhave hpow : n ^ 5 = n * n * n * n * n := by simp [Nat.pow_succ, Nat.mul_assoc]\nrw [hpow]\nhave h : n % 5 = 0 ∨ n % 5 = 1 ∨ n % 5 = 2 ∨ n % 5 = 3 ∨ n % 5 = 4 := by omega\nrcases h with h | h | h | h | h <;> simp [Nat.mul_mod, h]",
+		},
+		{
+			Name:      "noether_coprime_mul_dvd",
+			Statement: "∀ a b c : Nat, Nat.gcd a b = 1 → a ∣ c → b ∣ c → a * b ∣ c",
+			Domain:    "divisibility",
+			ProofBody: "intro a b c hcop ha hb\nexact Nat.Coprime.mul_dvd_of_dvd_of_dvd hcop ha hb",
 		},
 	}
 }

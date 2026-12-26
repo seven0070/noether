@@ -53,21 +53,23 @@ func (c callArith) eval(env map[string]*big.Int) (*big.Int, error) {
 	case "noetherFib":
 		n := vals[0].Int64()
 		if n > 1024 {
-			return nil, errCexUnsupported
+			return nil, errCexOverflow
 		}
 		return evalNoetherFib(n), nil
 	case "noetherFact":
 		n := vals[0].Int64()
 		if n > 15 {
-			return nil, errCexUnsupported
+			return nil, errCexOverflow
 		}
 		return evalNoetherFact(n), nil
 	case "noetherChoose":
 		n, k := vals[0].Int64(), vals[1].Int64()
 		if n > 25 || k > 25 {
-			return nil, errCexUnsupported
+			return nil, errCexOverflow
 		}
 		return evalNoetherChoose(n, k), nil
+	case "Nat.gcd":
+		return new(big.Int).GCD(nil, nil, vals[0], vals[1]), nil
 	default:
 		return nil, errCexUnsupported
 	}

@@ -1,6 +1,7 @@
 package vade
 
 import (
+	"errors"
 	"fmt"
 	"math/big"
 	"strings"
@@ -63,6 +64,9 @@ func HuntIntCounterexample(stmt string) CounterexampleResult {
 		}
 		okVal, evalErr := body.eval(env)
 		if evalErr != nil {
+			if errors.Is(evalErr, errCexOverflow) {
+				return
+			}
 			supported = false
 			return
 		}
