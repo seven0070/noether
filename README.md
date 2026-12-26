@@ -1,4 +1,4 @@
-# Noether v12.0
+# Noether v13.0
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
@@ -18,6 +18,66 @@ Every proof, numerical enclosure, simulation, combinatorial search result, and A
 | `UNKNOWN` | 0 | Incomplete, budget exhausted, drift violation, probabilistic-only result (e.g., BPSW `>= 2^64`), or unproved obligation. |
 
 When aggregating obligations into a `cert/v1` or `cert/v2` certificate's `overall_status`, the kernel selects the **weakest** rank (`UNKNOWN` always dominates; `REFUTED` is never hidden behind `PROVED`).
+
+---
+
+## What's New in v13.0 (6-Engine Zero-AI Symbolic Prover Suite & `Apex40` Putnam/IMO Benchmark, Stairs 28–32, PRs `#67–#71`)
+
+All built with **zero external Go dependencies**, **zero Mathlib**, **zero `sorry`**, **zero custom axioms**, and the **frozen TCB completely untouched** (`internal/kernel`, `internal/drat`, `internal/sat/rup`, `cmd/noether-verify`):
+
+### 1. Six-Engine Zero-AI Pure Core Lean 4 Symbolic Prover Suite ([`internal/vade/symbolic_engine.go`](internal/vade/symbolic_engine.go))
+
+`SynthesizeSymbolicProof` dispatches conjectures in deterministic priority order across six general symbolic proof engines (Tier 1.5 offline synthesis, with every emitted tactic independently anti-cheat checked, kernel-verified by Lean 4.37.1, and axiom-audited via `#print axioms`):
+
+| # | Engine ID | File | Core Mathematical Capabilities |
+|---:|---|---|---|
+| 1 | `quotient_ring` | [`quotient_synth.go`](internal/vade/quotient_synth.go) | Finite quotient-ring residue identities, Fermat/Euler modular theorems, CRT combinations, prime-power lifts, and Diophantine mod obstructions (`Nat` & `Int`). |
+| 2 | `gcd_descent` | [`gcd_descent_synth.go`](internal/vade/gcd_descent_synth.go) | Affine linear Bézout / Euclidean GCD, unimodular 2-var GCD shifts, homogeneous GCD-power divisibility, and arbitrary prime $k$-th root infinite descent. |
+| 3 | `algebraic_gap_cone_sos` | [`poly_ineq_synth.go`](internal/vade/poly_ineq_synth.go) | Linear GCD divisibility, conditional `Nat`-subtraction identities (Brahmagupta), symmetric & cyclic Gap-Cone inequalities, and exact rational Gram-matrix SOS over `Int`/`Nat`. |
+| 4 | `threshold_induction` | [`induct_ineq_synth.go`](internal/vade/induct_ineq_synth.go) | Thresholded polynomial-vs-exponential, exponential-vs-factorial, and generalized Bernoulli induction inequalities. |
+| 5 | `comb_graph` | [`comb_graph_synth.go`](internal/vade/comb_graph_synth.go) | Automated telescoping `noetherSum` induction, Fibonacci addition & divisibility laws, Pascal/Vandermonde/Hockey-Stick binomial identities, and Mantel/simple-graph extremal degree bounds. |
+| 6 | `order_div_descent` | [`order_div_synth.go`](internal/vade/order_div_synth.go) | **New in Stair 32:** (1) Exact grevlex Buchberger polynomial-hypothesis ideal / Pell norm invariance over `Int`/`Nat`; (2) geometric `(a-b) ∣ (a^n-b^n)`, odd-power `(a+b) ∣ (a^(2n+1)+b^(2n+1))`, even-diff, `(a-1) ∣ (a^n-1)`, and Mersenne `(c^a-1) ∣ (c^(a*b)-1)` induction; (3) strict monotone injection, discrete IVT, sum & finite-function Dirichlet pigeonhole, above/below-average bounds (`noetherSum` & `noetherDegSum`), and bipartite edge cap; (4) generalized squarefree-composite (`C1*a^k = C2*b^k`), ternary (`C1*a^2 + C2*b^2 = M*c^2`), and 4-var (`a^2+b^2+c^2 = M*d^2`) infinite descent. |
+
+### 2. Verified Live Offline Scorecards (`--proposer=offline --prelude=true --workers=4`, Lean 4.37.1, 0 AI Calls)
+
+| Suite | Problems | True Proved | False Traps Refuted (0-Call) | Combined Solved | `Unknown` | Axioms Audit | Wall Time |
+|---|---:|---:|---:|---:|---:|---|---:|
+| **`master50`** | 50 | **40 / 40 (100.00%)** | **10 / 10 (100.00%)** | **50 / 50 (100.0%)** | 0 | 50/50 standard only (`0 sorryAx`) | `56.7s` |
+| **`frontier30`** | 30 | **24 / 24 (100.00%)** | **6 / 6 (100.00%)** | **30 / 30 (100.0%)** | 0 | 30/30 standard only (`0 sorryAx`) | `47.9s` |
+| **`apex40`** | 40 | **17 / 32 (53.12%)** | **8 / 8 (100.00%)** | **25 / 40 (62.5%)** | 15 | 25/25 standard only (`0 sorryAx`) | `71.3s` |
+| **Combined** | **120** | **81 / 96 (84.38%)** | **24 / 24 (100.00%)** | **105 / 120 (87.5%)** | **15** | **105/105 standard only (`0 sorryAx`)** | **`175.9s`** |
+
+**`Apex40` Per-Domain Breakdown ([`internal/vade/benchmark_apex40.go`](internal/vade/benchmark_apex40.go)):**
+- `pell_diophantine`: **4/4** (`a40_pell_step_invariance`, `a40_pell_norm_doubling`, `a40_pell_brahmagupta_norm`, `a40_pell_neg_mod4_obstruction`)
+- `order_pigeonhole`: **4/4** (`a40_order_strict_mono_lower`, `a40_order_discrete_ivt`, `a40_order_dirichlet_pigeonhole`, `a40_order_above_average_exists`)
+- `geometric_divisibility`: **4/4** (`a40_geom_poly_factor_int`, `a40_geom_odd_power_sum_int`, `a40_geom_mersenne_dvd_nat`, `a40_geom_base_sub1_dvd_nat`)
+- `deep_descent_primes`: **2/4** (`a40_descent_sqrt6_irrational`, `a40_descent_ternary_quad_3`)
+- `extremal_graph_ramsey`: **2/4** (`a40_graph_bipartite_edge_cap`, `a40_graph_max_deg_ge_avg`)
+- `hard_inequalities_v2`: **1/4** (`a40_ineq_schur_deg2_nat`)
+- `deep_combinatorics`: **0/4** · `deep_number_theory`: **0/4**
+- `false_traps`: **8/8 refuted with 0 AI calls** (`n=40`, `p=11`, `x=-1, y=0`, `n=16`, `n=6`, `a=0, b=0, c=-1`, `a=1, b=2, c=2`, `p=19`)
+
+### 3. Reproducing the Live Offline Benchmarks
+
+```bash
+# Build static binary (zero external Go deps)
+CGO_ENABLED=0 go build -o bin/noether ./cmd/noether
+
+# Run Master50 (50/50), Frontier30 (30/30), and Apex40 (25/40) completely offline
+./bin/noether vade lean-bench --suite=master50   --proposer=offline --prelude=true --workers=4 --out=/tmp/bench_m50
+./bin/noether vade lean-bench --suite=frontier30 --proposer=offline --prelude=true --workers=4 --out=/tmp/bench_f30
+./bin/noether vade lean-bench --suite=apex40     --proposer=offline --prelude=true --workers=4 --out=/tmp/bench_a40
+```
+
+### 4. What Noether Can / Cannot Do Yet (Honest Scope)
+
+- **What it proves offline (0 AI calls, pure core Lean 4.37.1, 0 Mathlib):** All 100% of `Master50` (50/50) and `Frontier30` (30/30) plus 25/40 of `Apex40` — covering quotient-ring modular arithmetic & CRT, affine Bézout & GCD-power divisibility, symmetric/cyclic Gap-Cone & exact rational SOS inequalities, thresholded exponential/factorial induction, telescoping sums, Fibonacci/Pascal/Vandermonde combinatorics, Mantel & bipartite extremal graphs, Pell/polynomial-ideal norm invariance, geometric/Mersenne divisibility induction, discrete order theory/IVT/pigeonhole/average bounds, squarefree-composite & ternary/4-var quadratic infinite descent, and 24/24 zero-call false-trap refutations.
+- **What remains genuinely unproved offline (the 15 open `Apex40` Putnam/IMO challenges & beyond):**
+  - *Deep prime & number-theory theorems (6):* arbitrary-prime Fermat's Little Theorem (`a40_prime_fermat_little_gen`), Wilson's Theorem (`a40_prime_wilson_gen`), prime-square difference mod 24 (`a40_nt_prime_sq_diff_dvd24`), infinitely many primes $p \equiv 3 \pmod 4$ (`a40_nt_inf_primes_mod4_eq3`), Bézout's identity over `Int` (`a40_nt_bezout_int`), and sum-of-two-squares prime $p \equiv 3 \pmod 4$ descent (`a40_nt_sum_two_sq_prime3mod4`).
+  - *Extremal graph & Ramsey theory (2):* Turán's $K_4$-free theorem (`a40_graph_turan_k4_free`) and Ramsey $R(3,3) = 6$ (`a40_graph_ramsey_r33`).
+  - *Higher-dimensional / weighted inequalities (3):* 5-variable AM–GM (`a40_ineq_am_gm5_nat`), 3D Cauchy–Schwarz over `Int` (`a40_ineq_cauchy_schwarz_3d_int`), and weighted cubic AM–GM (`a40_ineq_weighted_am_gm_cubic`).
+  - *Deep combinatorial identities (4):* Fibonacci GCD theorem (`a40_comb_fib_gcd`), Cassini's identity over `Int` (`a40_comb_cassini_int`), weighted binomial sum (`a40_comb_weighted_binom_sum`), and Pascal absorption (`a40_comb_pascal_absorption`).
+  - *Open research conjectures:* General research-level conjectures outside the six deterministic symbolic families remain `UNKNOWN` offline and require AI-guided (`--proposer=http --escalate-model=...`) or human proof search.
 
 ---
 

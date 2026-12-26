@@ -13,6 +13,7 @@ const (
 	SymbolicEngineAlgebraicGapCone   = "algebraic_gap_cone_sos"
 	SymbolicEngineThresholdInduction = "threshold_induction"
 	SymbolicEngineCombGraph          = "comb_graph"
+	SymbolicEngineOrderDivDescent    = "order_div_descent"
 )
 
 // SymbolicEngineNames returns the ordered registry of Noether's zero-AI
@@ -24,6 +25,7 @@ func SymbolicEngineNames() []string {
 		SymbolicEngineAlgebraicGapCone,
 		SymbolicEngineThresholdInduction,
 		SymbolicEngineCombGraph,
+		SymbolicEngineOrderDivDescent,
 	}
 }
 
@@ -34,6 +36,7 @@ func SymbolicEngineNames() []string {
 //  3. algebraic_gap_cone_sos (`SynthesizeAlgebraicProof`)
 //  4. threshold_induction (`SynthesizeInductionProof`)
 //  5. comb_graph (`SynthesizeCombGraphProof`)
+//  6. order_div_descent (`SynthesizeOrderDivProof`)
 //
 // Every emitted tactic body is still independently anti-cheat checked,
 // kernel-verified by Lean 4, and axiom-audited via `#print axioms`.
@@ -52,6 +55,9 @@ func SynthesizeSymbolicProof(stmt string) (SymbolicEngineHit, bool) {
 	}
 	if tac, ok := SynthesizeCombGraphProof(stmt); ok {
 		return SymbolicEngineHit{Engine: SymbolicEngineCombGraph, Tactic: tac}, true
+	}
+	if tac, ok := SynthesizeOrderDivProof(stmt); ok {
+		return SymbolicEngineHit{Engine: SymbolicEngineOrderDivDescent, Tactic: tac}, true
 	}
 	return SymbolicEngineHit{}, false
 }
