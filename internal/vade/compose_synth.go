@@ -23,7 +23,7 @@ const composeMaxDepth = 2
 // composer to the 7 atomic symbolic engines (avoiding direct engine duplication
 // and making Stage-2 wiring recursion-free).
 func composeAtomicProbe(stmt string) (SymbolicEngineHit, bool) {
-	return SynthesizeSymbolicProof(stmt)
+	return SynthesizeAtomicSymbolicProof(stmt)
 }
 
 // SynthesizeComposedProof attempts to synthesize a self-contained pure core
