@@ -70,7 +70,7 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  lift               --name=<id> --a=1 --b=1 --colors=3 [--distinct=true|false] --slope=M --intercept=B --min-shift=C0 --out=<dir> [--backend=auto] [--use-lrat] [--lean-check] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-prove         (--conjectures=<file.json> | --name=<id> --statement=<prop>) [--domain=<d>] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--max-attempts=4] [--timeout=45] [--counterexample-first=true] [--decompose=true] [--max-sublemmas=3] [--max-context-lemmas=16] [--prelude=false] [--tree-search=false] [--workers=1] [--lean-bin=<path>] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-bench         [--suite=frontier|olympiad30|master50|int|all] [--baseline=<prev.json>] [--fail-on-regression=false] [--passes=1] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--workers=2] [--max-attempts=4] [--decompose=true] [--max-sublemmas=3] [--max-context-lemmas=16] [--prelude=false] [--tree-search=false] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--lean-bin=<path>] [--json]")
-	fmt.Fprintln(os.Stderr, "  lean-discover      [--domain=mixed|number_theory|algebra|int|divisibility|primes|sums|combinatorics|recurrences] [--rounds=3] [--per-round=4] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--workers=2] [--max-attempts=4] [--decompose=true] [--tree-search=false] [--prelude=true] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--lean-bin=<path>] [--json]")
+	fmt.Fprintln(os.Stderr, "  lean-discover      [--domain=mixed|number_theory|algebra|int|divisibility|primes|sums|combinatorics|recurrences|graph_theory] [--rounds=3] [--per-round=4] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--workers=2] [--max-attempts=4] [--decompose=true] [--tree-search=false] [--prelude=true] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--lean-bin=<path>] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-export        [--library=<lemmas.jsonl>] [--prelude=true] [--bundle=false] --out=<Theory.lean> [--lean-bin=<path>] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-verify-bundle --manifest=<Theory.lean.bundle.json> [--lean-bin=<path>] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-campaign      --workspace=<dir> [--domains=number_theory,int,divisibility,algebra] [--per-domain=3] [--proposer=offline|http] [--model=<id>] [--escalate-model=<id>] [--workers=2] [--prelude=true] [--seal-bundle=true] [--json]")
@@ -998,7 +998,7 @@ func cmdVADELeanDiscover(args []string) int {
 
 	fs := flag.NewFlagSet("vade lean-discover", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	domain := fs.String("domain", "mixed", "discovery domain: mixed|number_theory|algebra")
+	domain := fs.String("domain", "mixed", "discovery domain: mixed|number_theory|algebra|int|divisibility|primes|sums|combinatorics|recurrences|graph_theory")
 	rounds := fs.Int("rounds", 3, "number of autonomous discovery rounds (1..20)")
 	perRound := fs.Int("per-round", 4, "candidate conjectures per round (1..20)")
 	proposerKind := fs.String("proposer", "offline", "backend: offline|http")

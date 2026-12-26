@@ -34,22 +34,50 @@ var noetherCoreLeanDefs = []coreLeanDef{
 		Header: "def noetherChoose ",
 		Source: "def noetherChoose : Nat → Nat → Nat\n  | _, 0 => 1\n  | 0, _ + 1 => 0\n  | n + 1, k + 1 => noetherChoose n k + noetherChoose n (k + 1)\n",
 	},
+	{
+		Symbol: "noetherDeg",
+		Header: "def noetherDeg ",
+		Source: "def noetherDeg (adj : Nat → Nat → Bool) (n u : Nat) : Nat :=\n  noetherSum (fun v => if adj u v then 1 else 0) n\n",
+	},
+	{
+		Symbol: "noetherDegSum",
+		Header: "def noetherDegSum ",
+		Source: "def noetherDegSum (adj : Nat → Nat → Bool) (n : Nat) : Nat :=\n  noetherSum (fun u => noetherDeg adj n u) n\n",
+	},
 }
 
-// EnsureCoreDefs prepends any pure core Noether Lean 4 definitions (NoetherPrime,
-// noetherFact, noetherSum) referenced in src that are not already defined in src.
-// It is idempotent and adds zero overhead when none of those symbols are referenced.
+// EnsureCoreDefs prepends any pure core Noether Lean 4 definitions
+// (NoetherPrime, noetherFact, noetherSum, noetherFib, noetherChoose,
+// noetherDeg, noetherDegSum) referenced in src that are not already defined
+// in src. It is idempotent, resolves transitive dependencies between core
+// definitions, and adds zero overhead when none of those symbols are referenced.
 func EnsureCoreDefs(src string) string {
 	return EnsureCoreDefsFor(src, "")
 }
 
 // EnsureCoreDefsFor prepends any pure core Noether Lean 4 definitions referenced
-// in either preamble or extraStmt that are not already defined in preamble.
+// (directly or transitively) in either preamble or extraStmt that are not
+// already defined in preamble.
 func EnsureCoreDefsFor(preamble, extraStmt string) string {
 	combined := preamble + "\n" + extraStmt
+	needed := make([]bool, len(noetherCoreLeanDefs))
+	changed := true
+	for changed {
+		changed = false
+		for i, d := range noetherCoreLeanDefs {
+			if needed[i] || strings.Contains(preamble, d.Header) {
+				continue
+			}
+			if strings.Contains(combined, d.Symbol) {
+				needed[i] = true
+				combined += "\n" + d.Source
+				changed = true
+			}
+		}
+	}
 	var prefix strings.Builder
-	for _, d := range noetherCoreLeanDefs {
-		if strings.Contains(combined, d.Symbol) && !strings.Contains(preamble, d.Header) {
+	for i, d := range noetherCoreLeanDefs {
+		if needed[i] {
 			prefix.WriteString(d.Source)
 			prefix.WriteByte('\n')
 		}
@@ -61,8 +89,9 @@ func EnsureCoreDefsFor(preamble, extraStmt string) string {
 }
 
 // NoetherPrelude returns Noether's custom zero-Mathlib, pure-Lean-4 foundational
-// lemma library (35 lemmas covering Nat modular arithmetic, algebra, induction,
-// signed Int, divisibility/GCD, Prime numbers/Euclid's theorem, and finite sums).
+// lemma library (60 lemmas covering Nat modular arithmetic, algebra, induction,
+// signed Int, divisibility/GCD, Prime numbers/Euclid's theorem, finite sums,
+// combinatorics, recurrences, finite pigeonhole, and finite graph theory).
 // Every entry is verified against Lean 4 with standard axioms only by
 // TestNoetherPreludeAllVerifiedByLean.
 func NoetherPrelude() []VerifiedLemma {
@@ -402,6 +431,37 @@ func NoetherPrelude() []VerifiedLemma {
 			Statement: "∀ r n : Nat, noetherSum (fun k => noetherChoose (k + r) r) (n + 1) = noetherChoose (n + r + 1) (r + 1)",
 			Domain:    "combinatorics",
 			ProofBody: "intro r n\ninduction n with\n| zero =>\n  simp only [noetherSum, Nat.zero_add, noether_choose_self]\n| succ m ih =>\n  have hstep : noetherSum (fun k => noetherChoose (k + r) r) (m + 2) =\n      noetherSum (fun k => noetherChoose (k + r) r) (m + 1) + noetherChoose (m + 1 + r) r := rfl\n  rw [hstep, ih]\n  have heq : m + 1 + r = m + r + 1 := by omega\n  rw [heq]\n  have hp : noetherChoose (m + r + 1 + 1) (r + 1) = noetherChoose (m + r + 1) r + noetherChoose (m + r + 1) (r + 1) := rfl\n  rw [hp]\n  omega",
+		},
+		// Double Summation & Finite Graph Theory Core (Stair 24, zero Mathlib)
+		{
+			Name:      "noether_sum_swap",
+			Statement: "∀ (f : Nat → Nat → Nat) (m n : Nat), noetherSum (fun i => noetherSum (fun j => f i j) n) m = noetherSum (fun j => noetherSum (fun i => f i j) m) n",
+			Domain:    "sums",
+			ProofBody: "intro f m n\ninduction m with\n| zero =>\n  simp only [noetherSum]\n  symm\n  exact noether_sum_const 0 n\n| succ m ih =>\n  have hl : noetherSum (fun i => noetherSum (fun j => f i j) n) (m + 1) =\n      noetherSum (fun i => noetherSum (fun j => f i j) n) m + noetherSum (fun j => f m j) n := rfl\n  have hr : noetherSum (fun j => noetherSum (fun i => f i j) (m + 1)) n =\n      noetherSum (fun j => noetherSum (fun i => f i j) m + f m j) n := rfl\n  rw [hl, hr, noether_sum_add, ih]",
+		},
+		{
+			Name:      "noether_deg_le",
+			Statement: "∀ (adj : Nat → Nat → Bool) (n u : Nat), noetherDeg adj n u ≤ n",
+			Domain:    "graph_theory",
+			ProofBody: "intro adj n u\nunfold noetherDeg\nhave h := noether_sum_le_sum (fun v => if adj u v then 1 else 0) (fun _ => 1) n (fun v _ => by\n  cases adj u v <;> simp)\nrw [noether_sum_const] at h\nomega",
+		},
+		{
+			Name:      "noether_deg_irrefl_le",
+			Statement: "∀ (adj : Nat → Nat → Bool) (n u : Nat), u < n → adj u u = false → noetherDeg adj n u + 1 ≤ n",
+			Domain:    "graph_theory",
+			ProofBody: "intro adj n u hu hirr\nunfold noetherDeg\ninduction n with\n| zero => omega\n| succ m ih =>\n  simp only [noetherSum]\n  by_cases h : u = m\n  · subst h\n    simp only [hirr, Bool.false_eq_true, ↓reduceIte]\n    have hle := noether_deg_le adj u u\n    unfold noetherDeg at hle\n    omega\n  · have hum : u < m := by omega\n    have ihm := ih hum\n    cases adj u m <;> simp <;> omega",
+		},
+		{
+			Name:      "noether_handshaking_even",
+			Statement: "∀ (adj : Nat → Nat → Bool) (n : Nat), (∀ u v : Nat, adj u v = adj v u) → (∀ u : Nat, adj u u = false) → noetherDegSum adj n % 2 = 0",
+			Domain:    "graph_theory",
+			ProofBody: "intro adj n hsym hirr\nunfold noetherDegSum noetherDeg\ninduction n with\n| zero => rfl\n| succ m ih =>\n  have hstep : noetherSum (fun u => noetherSum (fun v => if adj u v then 1 else 0) (m + 1)) (m + 1) =\n      noetherSum (fun u => noetherSum (fun v => if adj u v then 1 else 0) m + (if adj u m then 1 else 0)) m +\n      (noetherSum (fun v => if adj m v then 1 else 0) m + (if adj m m then 1 else 0)) := rfl\n  rw [hstep, noether_sum_add]\n  have hdiag : (if adj m m then 1 else 0) = 0 := by simp [hirr m]\n  have hsym_sum : noetherSum (fun u => if adj u m then 1 else 0) m =\n      noetherSum (fun v => if adj m v then 1 else 0) m :=\n    noether_sum_congr_lt (fun u => if adj u m then 1 else 0) (fun v => if adj m v then 1 else 0) m (fun k _ => by\n      rw [hsym k m])\n  rw [hdiag, hsym_sum]\n  omega",
+		},
+		{
+			Name:      "noether_complete_deg_sum",
+			Statement: "∀ n : Nat, noetherDegSum (fun u v => decide (u ≠ v)) n = n * (n - 1)",
+			Domain:    "graph_theory",
+			ProofBody: "intro n\nunfold noetherDegSum noetherDeg\nhave hdeg : ∀ (m u : Nat), u < m → noetherSum (fun v => if decide (u ≠ v) then 1 else 0) m = m - 1 := by\n  intro m u hu\n  induction m with\n  | zero => omega\n  | succ k ih =>\n    simp only [noetherSum]\n    by_cases h : u = k\n    · subst h\n      have hlt : ∀ j : Nat, j ≤ u → noetherSum (fun v => if decide (u ≠ v) then 1 else 0) j = j := by\n        intro j hj\n        induction j with\n        | zero => rfl\n        | succ r ihr =>\n          simp only [noetherSum]\n          have hne : u ≠ r := by omega\n          have ih' := ihr (by omega)\n          rw [ih']\n          simp [hne]\n      rw [hlt u (Nat.le_refl u)]\n      simp\n    · have ih' := ih (by omega)\n      have hne : u ≠ k := h\n      rw [ih']\n      simp [hne]\n      omega\nhave hsum : ∀ j : Nat, j ≤ n → noetherSum (fun u => noetherSum (fun v => if decide (u ≠ v) then 1 else 0) n) j = j * (n - 1) := by\n  intro j hj\n  induction j with\n  | zero => simp [noetherSum]\n  | succ k ih =>\n    simp only [noetherSum, ih (by omega), hdeg n k (by omega), Nat.succ_mul]\nexact hsum n (Nat.le_refl n)",
 		},
 	}
 }

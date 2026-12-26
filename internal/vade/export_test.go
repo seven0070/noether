@@ -32,8 +32,8 @@ func TestExportVerifiedTheoryFullPrelude(t *testing.T) {
 	if rep.TheoremCount != added {
 		t.Fatalf("expected %d theorems exported, got %d", added, rep.TheoremCount)
 	}
-	if len(rep.CoreDefs) != 5 {
-		t.Fatalf("expected 5 core defs (NoetherPrime, noetherFact, noetherSum, noetherFib, noetherChoose), got %v", rep.CoreDefs)
+	if len(rep.CoreDefs) != 7 {
+		t.Fatalf("expected 7 core defs (NoetherPrime, noetherFact, noetherSum, noetherFib, noetherChoose, noetherDeg, noetherDegSum), got %v", rep.CoreDefs)
 	}
 
 	// Independently verify the emitted standalone file directly with `lean <file>`.
@@ -41,11 +41,32 @@ func TestExportVerifiedTheoryFullPrelude(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read exported file: %v", err)
 	}
-	if !strings.Contains(string(raw), "theorem noether_euclid_inf_primes") || !strings.Contains(string(raw), "theorem noether_gauss_sum") {
-		t.Fatalf("exported file missing expected Stair 16 theorems")
+	if !strings.Contains(string(raw), "theorem noether_euclid_inf_primes") ||
+		!strings.Contains(string(raw), "theorem noether_gauss_sum") ||
+		!strings.Contains(string(raw), "theorem noether_handshaking_even") {
+		t.Fatalf("exported file missing expected prelude theorems")
 	}
 	cmd := exec.Command(leanBin, outPath)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("standalone lean check failed on exported theory: %v\n%s", err, string(out))
 	}
 }
+
+func TestEnsureCoreDefsTransitiveDeps(t *testing.T) {
+	stmt := "theorem test_deg_sum : ∀ (adj : Nat → Nat → Bool) (n : Nat), noetherDegSum adj n = 0 := by sorry\n"
+	out := EnsureCoreDefs(stmt)
+	iSum := strings.Index(out, "def noetherSum ")
+	iDeg := strings.Index(out, "def noetherDeg ")
+	iDegSum := strings.Index(out, "def noetherDegSum ")
+	if iSum < 0 || iDeg < 0 || iDegSum < 0 {
+		t.Fatalf("expected transitive defs noetherSum, noetherDeg, and noetherDegSum to be emitted; got:\n%s", out)
+	}
+	if !(iSum < iDeg && iDeg < iDegSum) {
+		t.Fatalf("expected canonical dependency order noetherSum < noetherDeg < noetherDegSum, got indices %d, %d, %d", iSum, iDeg, iDegSum)
+	}
+	// Idempotency check.
+	if EnsureCoreDefs(out) != out {
+		t.Fatalf("EnsureCoreDefs is not idempotent on transitive defs")
+	}
+}
+
