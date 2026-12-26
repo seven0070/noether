@@ -2552,9 +2552,8 @@ func synthPolyEqualityOrInequality(stmt string) (string, bool) {
 
 		diff := pHi.sub(pLo)
 
-		// Guarded Int Path 1: If diff is ALREADY globally SOS over Int (e.g.
-		// Minkowski 2-var squared where extra nonnegativity hyps aren't needed),
-		// emit the direct global SOS certificate!
+		// Guarded Int Path 1: If diff is ALREADY globally SOS (or rational multiplier-SOS)
+		// over Int, emit the direct global certificate!
 		if deg := diff.totalDegree(); deg >= 2 && deg <= 6 && deg%2 == 0 {
 			if globalProof, okSOS := synthSOSLeanProof(order, loNode, hiNode, diff, true); okSOS {
 				idMap := make(map[string]string, len(order))
@@ -2575,10 +2574,25 @@ func synthPolyEqualityOrInequality(stmt string) (string, bool) {
 			}
 		}
 
-		// Guarded Int Path 2: Peel Int lower bounds (`v ≥ 0`, `v > 0`, `v ≥ c`,
+		// Guarded Int Path 2: Linear equality / hyperplane substitution (e.g. `u + v + w = 0` -> `w = -(u + v)`).
+		if proof, okEq := synthIntEqHyperplaneSub(order, topHypNames, rcasesLines, hyps, loNode, hiNode, usedInt); okEq {
+			return proof, true
+		}
+
+		// Guarded Int Path 3: Peel Int lower bounds (`v ≥ 0`, `v > 0`, `v ≥ c`,
 		// transitive `u ≤ v`) and lift into Nat Direct-Cone / Gap-Cone / Cyclic-Cone / SOS!
 		if allCmp {
 			if proof, okLift := synthIntLiftToNat(order, topHypNames, rcasesLines, hyps, loNode, hiNode, diff, usedInt); okLift {
+				return proof, true
+			}
+			// Guarded Int Path 4: Full linear cone basis inversion (`g_j = A_j x + b_j ≥ 0`
+			// with rank == n -> substitute `D * x = M (g - b)` into Nat cone/Gap-Cone/SOS!).
+			if proof, okCone := synthIntLinearConeSub(order, topHypNames, rcasesLines, hyps, loNode, hiNode, diff, usedInt); okCone {
+				return proof, true
+			}
+			// Guarded Int Path 5: Quadratic-constraint Lorentz / Aczél reverse Cauchy-Schwarz
+			// and S-procedure multiplier certificates (`diff = SOS + ∑ λ_i g_i`).
+			if proof, okQC := synthIntQuadConstraintCone(order, topHypNames, rcasesLines, hyps, loNode, hiNode, diff, usedInt); okQC {
 				return proof, true
 			}
 		}
@@ -3389,7 +3403,7 @@ func clearSOSTermDenominators(terms []kernel.SOSTerm, vars []string) (scale *big
 		prepped = append(prepped, prep{w: w, q: qInt})
 	}
 
-	if globalDenom.BitLen() > 40 {
+	if globalDenom.BitLen() > 64 {
 		return nil, nil, false
 	}
 
@@ -3603,13 +3617,12 @@ func synthSOSLeanProof(order []string, loNode, hiNode arithNode, diff *ratPoly, 
 	}
 	if len(sosTerms) == 0 && len(order) <= 4 {
 		res := SynthesizeSOS(diff.format(), "0", order)
-		if !res.found || len(res.terms) == 0 {
-			return "", false
+		if res.found && len(res.terms) > 0 {
+			sosTerms = res.terms
 		}
-		sosTerms = res.terms
 	}
 	if len(sosTerms) == 0 {
-		return "", false
+		return synthMultiplierSOSLeanProof(order, loNode, hiNode, diff, isInt)
 	}
 	scale, cleared, ok := clearSOSTermDenominators(sosTerms, order)
 	if !ok || !verifyClearedSOSIdentity(diff, scale, cleared) {
@@ -3669,15 +3682,1292 @@ func synthSOSLeanProof(order []string, loNode, hiNode arithNode, diff *ratPoly, 
 	sb.WriteString("  rcases Int.le_total 0 _x with _h | _h\n")
 	sb.WriteString("  · exact Int.mul_nonneg _h _h\n")
 	sb.WriteString("  · exact Int.mul_nonneg_of_nonpos_of_nonpos _h _h\n")
+	var termProofs []string
 	for i, qExpr := range qExprs {
 		sName := freshLocalName(fmt.Sprintf("_s%d", i), used)
 		fmt.Fprintf(&sb, "have %s := %s (%s)\n", sName, hsqName, qExpr)
+		if cleared[i].weight.Cmp(big.NewInt(1)) == 0 {
+			termProofs = append(termProofs, sName)
+		} else {
+			wName := freshLocalName(fmt.Sprintf("_w%d", i), used)
+			fmt.Fprintf(&sb, "have %s := Int.mul_nonneg (by decide : (0 : Int) ≤ %s) %s\n", wName, cleared[i].weight.String(), sName)
+			termProofs = append(termProofs, wName)
+		}
+	}
+	accName := termProofs[0]
+	for i := 1; i < len(termProofs); i++ {
+		nextName := freshLocalName(fmt.Sprintf("_acc%d", i), used)
+		fmt.Fprintf(&sb, "have %s := Int.add_nonneg %s %s\n", nextName, accName, termProofs[i])
+		accName = nextName
+	}
+	hprodName := freshLocalName("_hprodnn", used)
+	hdnnName := freshLocalName("_hdnn", used)
+	fmt.Fprintf(&sb, "have %s : (0 : Int) ≤ %s := %s.symm ▸ %s\n", hprodName, lhsScaled, hidName, accName)
+	if scale.Cmp(big.NewInt(1)) == 0 {
+		fmt.Fprintf(&sb, "have %s : (0 : Int) ≤ %s - %s := %s\n", hdnnName, hiInt, loInt, hprodName)
+	} else {
+		hnegName := freshLocalName("_hneg", used)
+		fmt.Fprintf(&sb, "have %s : (0 : Int) ≤ %s - %s := by\n", hdnnName, hiInt, loInt)
+		fmt.Fprintf(&sb, "  by_cases %s : %s - %s < 0\n", hnegName, hiInt, loInt)
+		fmt.Fprintf(&sb, "  · have _hbad := Int.mul_neg_of_pos_of_neg (by decide : (0 : Int) < %s) %s\n", scale.String(), hnegName)
+		sb.WriteString("    omega\n")
+		sb.WriteString("  · omega\n")
 	}
 	if isInt {
-		sb.WriteString("omega")
+		fmt.Fprintf(&sb, "exact Int.le_of_sub_nonneg %s", hdnnName)
 	} else {
-		fmt.Fprintf(&sb, "have %s : %s ≤ %s := by omega\n", hcastName, loInt, hiInt)
+		fmt.Fprintf(&sb, "have %s : %s ≤ %s := Int.le_of_sub_nonneg %s\n", hcastName, loInt, hiInt, hdnnName)
 		fmt.Fprintf(&sb, "exact Int.ofNat_le.mp %s", hcastName)
 	}
 	return sb.String(), true
+}
+
+// ============================================================================
+// Engine 5B: Artin / Reznick Multiplier-SOS Lean 4 Emission
+// ============================================================================
+
+func synthMultiplierSOSLeanProof(order []string, loNode, hiNode arithNode, diff *ratPoly, isInt bool) (string, bool) {
+	deg := diff.totalDegree()
+	if len(order) == 0 || len(order) > 4 || deg < 2 || deg > 6 || deg%2 != 0 {
+		return "", false
+	}
+	mult, hasConst, sqVarIdx, sosTerms, ok := synthesizeMultiplierSOS(diff)
+	if !ok || mult == nil || len(sosTerms) == 0 {
+		return "", false
+	}
+	lifted := mult.mul(diff)
+	scale, cleared, okC := clearSOSTermDenominators(sosTerms, order)
+	if !okC || !verifyClearedSOSIdentity(lifted, scale, cleared) {
+		return "", false
+	}
+
+	idMap := make(map[string]string, len(order))
+	castMap := make(map[string]string, len(order))
+	used := make(map[string]bool, len(order)+len(cleared)+16)
+	for _, v := range order {
+		idMap[v] = v
+		used[v] = true
+		if isInt {
+			castMap[v] = v
+		} else {
+			castMap[v] = fmt.Sprintf("(%s : Int)", v)
+		}
+	}
+
+	loStr := renderQuotArith(loNode, idMap, isInt)
+	hiStr := renderQuotArith(hiNode, idMap, isInt)
+	var loInt, hiInt string
+	if isInt {
+		loInt = loStr
+		hiInt = hiStr
+	} else {
+		loInt = fmt.Sprintf("((%s : Nat) : Int)", loStr)
+		hiInt = fmt.Sprintf("((%s : Nat) : Int)", hiStr)
+	}
+
+	var mParts []string
+	if hasConst {
+		mParts = append(mParts, "(1 : Int)")
+	}
+	for _, idx := range sqVarIdx {
+		vx := castMap[order[idx]]
+		mParts = append(mParts, fmt.Sprintf("(%s * %s)", vx, vx))
+	}
+	mExpr := strings.Join(mParts, " + ")
+
+	sumParts := make([]string, len(cleared))
+	qExprs := make([]string, len(cleared))
+	for i, ct := range cleared {
+		qExpr := formatIntRatPoly(ct.poly, castMap)
+		qExprs[i] = qExpr
+		sq := fmt.Sprintf("((%s) * (%s))", qExpr, qExpr)
+		if ct.weight.Cmp(big.NewInt(1)) == 0 {
+			sumParts[i] = sq
+		} else {
+			sumParts[i] = fmt.Sprintf("(%s * %s)", ct.weight.String(), sq)
+		}
+	}
+
+	lhsScaled := fmt.Sprintf("((%s) * (%s - %s))", mExpr, hiInt, loInt)
+	if scale.Cmp(big.NewInt(1)) != 0 {
+		lhsScaled = fmt.Sprintf("(%s * ((%s) * (%s - %s)))", scale.String(), mExpr, hiInt, loInt)
+	}
+
+	hsqName := freshLocalName("_hsq", used)
+	hmName := freshLocalName("_hm", used)
+	hmNN := freshLocalName("_hmnn", used)
+	hnm := freshLocalName("_hnm", used)
+	hidName := freshLocalName("_hid", used)
+	hprodNN := freshLocalName("_hprodnn", used)
+	hdNN := freshLocalName("_hdnn", used)
+	hcastName := freshLocalName("_hcast", used)
+
+	emitPosBranch := func(ind, hPos string) string {
+		var b strings.Builder
+		fmt.Fprintf(&b, "%shave %s : %s = %s := by grind only\n", ind, hidName, lhsScaled, strings.Join(sumParts, " + "))
+		for i, qExpr := range qExprs {
+			sName := freshLocalName(fmt.Sprintf("_s%d", i), used)
+			fmt.Fprintf(&b, "%shave %s := %s (%s)\n", ind, sName, hsqName, qExpr)
+		}
+		fmt.Fprintf(&b, "%shave %s : (0 : Int) ≤ (%s) * (%s - %s) := by omega\n", ind, hprodNN, mExpr, hiInt, loInt)
+		fmt.Fprintf(&b, "%shave %s : (0 : Int) ≤ (%s - %s) := %s _ _ %s %s\n", ind, hdNN, hiInt, loInt, hnm, hPos, hprodNN)
+		if isInt {
+			fmt.Fprintf(&b, "%somega", ind)
+		} else {
+			fmt.Fprintf(&b, "%shave %s : %s ≤ %s := by omega\n", ind, hcastName, loInt, hiInt)
+			fmt.Fprintf(&b, "%sexact Int.ofNat_le.mp %s", ind, hcastName)
+		}
+		return b.String()
+	}
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "intro %s\n", strings.Join(order, " "))
+	fmt.Fprintf(&sb, "have %s : ∀ _x : Int, (0 : Int) ≤ _x * _x := fun _x => by\n", hsqName)
+	sb.WriteString("  rcases Int.le_total 0 _x with _h | _h\n")
+	sb.WriteString("  · exact Int.mul_nonneg _h _h\n")
+	sb.WriteString("  · exact Int.mul_nonneg_of_nonpos_of_nonpos _h _h\n")
+	fmt.Fprintf(&sb, "have %s : ∀ _a _b : Int, (0 : Int) < _a → (0 : Int) ≤ _a * _b → (0 : Int) ≤ _b := fun _a _b _ha _hab => by\n", hnm)
+	sb.WriteString("  by_cases _hb : _b < 0\n")
+	sb.WriteString("  · have _hneg : _a * _b < 0 := Int.mul_neg_of_pos_of_neg _ha _hb\n")
+	sb.WriteString("    omega\n")
+	sb.WriteString("  · omega\n")
+	fmt.Fprintf(&sb, "let %s : Int := %s\n", hmName, mExpr)
+	for _, idx := range sqVarIdx {
+		vx := castMap[order[idx]]
+		ms := freshLocalName(fmt.Sprintf("_ms%d", idx), used)
+		fmt.Fprintf(&sb, "have %s := %s (%s)\n", ms, hsqName, vx)
+	}
+	if hasConst {
+		hmPos := freshLocalName("_hmpos", used)
+		fmt.Fprintf(&sb, "have %s : (0 : Int) < %s := by dsimp [%s]; omega\n", hmPos, hmName, hmName)
+		sb.WriteString(emitPosBranch("", fmt.Sprintf("(by dsimp [%s] at %s; exact %s)", hmName, hmPos, hmPos)))
+		return sb.String(), true
+	}
+
+	fmt.Fprintf(&sb, "have %s : (0 : Int) ≤ %s := by dsimp [%s]; omega\n", hmNN, hmName, hmName)
+	hm0 := freshLocalName("_hm0", used)
+	hmPos := freshLocalName("_hmpos", used)
+	fmt.Fprintf(&sb, "by_cases %s : %s = 0\n", hm0, hmName)
+	// Zero branch: every x_i in sqVarIdx equals 0.
+	sb.WriteString("· ")
+	var zRWs []string
+	for k, idx := range sqVarIdx {
+		vx := castMap[order[idx]]
+		zsq := freshLocalName(fmt.Sprintf("_hzs%d", k), used)
+		zv := freshLocalName(fmt.Sprintf("_hz%d", k), used)
+		if k > 0 {
+			sb.WriteString("  ")
+		}
+		fmt.Fprintf(&sb, "have %s : (%s) * (%s) = 0 := by dsimp [%s] at %s; omega\n", zsq, vx, vx, hmName, hm0)
+		fmt.Fprintf(&sb, "  have %s : %s = 0 := (Int.mul_eq_zero.mp %s).elim id id\n", zv, vx, zsq)
+		zRWs = append(zRWs, zv)
+	}
+	// Compute face restriction polynomial (which synthesizeMultiplierSOS proved is all-nonneg even-power).
+	inS := make(map[int]bool, len(sqVarIdx))
+	for _, idx := range sqVarIdx {
+		inS[idx] = true
+	}
+	subs := make([]*ratPoly, len(order))
+	for i := range order {
+		if inS[i] {
+			subs[i] = newRatPoly(order)
+		} else {
+			p := newRatPoly(order)
+			e := make([]int, len(order))
+			e[i] = 1
+			p.setExp(e, big.NewRat(1, 1))
+			subs[i] = p
+		}
+	}
+	face := substituteRatPoly(diff, order, subs)
+	if len(face.terms) == 0 {
+		hface := freshLocalName("_hface", used)
+		fmt.Fprintf(&sb, "  have %s : %s - %s = 0 := by rw [%s]; grind only\n", hface, hiInt, loInt, strings.Join(zRWs, ", "))
+		if isInt {
+			sb.WriteString("  omega\n")
+		} else {
+			fmt.Fprintf(&sb, "  have %s : %s ≤ %s := by omega\n", hcastName, loInt, hiInt)
+			fmt.Fprintf(&sb, "  exact Int.ofNat_le.mp %s\n", hcastName)
+		}
+	} else {
+		// Emit nonneg proof for each surviving even-power term.
+		var fParts []string
+		var fProofs []string
+		for _, k := range sortedMonoKeys(face) {
+			c := face.terms[k]
+			exps := parseMonoKey(k, len(order))
+			termE := fmt.Sprintf("(%s : Int)", c.Num().String())
+			termP := fmt.Sprintf("(by decide : (0 : Int) ≤ %s)", c.Num().String())
+			for i, ex := range exps {
+				vx := castMap[order[i]]
+				for j := 0; j < ex/2; j++ {
+					sqE := fmt.Sprintf("((%s) * (%s))", vx, vx)
+					sqP := fmt.Sprintf("(%s (%s))", hsqName, vx)
+					termE = fmt.Sprintf("(%s * %s)", termE, sqE)
+					termP = fmt.Sprintf("(Int.mul_nonneg %s %s)", termP, sqP)
+				}
+			}
+			fParts = append(fParts, termE)
+			fProofs = append(fProofs, termP)
+		}
+		faceSumE := strings.Join(fParts, " + ")
+		faceSumP := fProofs[0]
+		for _, fp := range fProofs[1:] {
+			faceSumP = fmt.Sprintf("(Int.add_nonneg %s %s)", faceSumP, fp)
+		}
+		hface := freshLocalName("_hface", used)
+		fmt.Fprintf(&sb, "  have %s : %s - %s = %s := by rw [%s]; grind only\n", hface, hiInt, loInt, faceSumE, strings.Join(zRWs, ", "))
+		hfnn := freshLocalName("_hfnn", used)
+		fmt.Fprintf(&sb, "  have %s : (0 : Int) ≤ %s - %s := %s.symm ▸ %s\n", hfnn, hiInt, loInt, hface, faceSumP)
+		if isInt {
+			sb.WriteString("  omega\n")
+		} else {
+			fmt.Fprintf(&sb, "  have %s : %s ≤ %s := by omega\n", hcastName, loInt, hiInt)
+			fmt.Fprintf(&sb, "  exact Int.ofNat_le.mp %s\n", hcastName)
+		}
+	}
+	// Positive branch.
+	sb.WriteString("· ")
+	fmt.Fprintf(&sb, "have %s : (0 : Int) < %s := by omega\n", hmPos, hmName)
+	posBody := emitPosBranch("  ", fmt.Sprintf("(by dsimp [%s] at %s; exact %s)", hmName, hmPos, hmPos))
+	sb.WriteString(posBody)
+	return sb.String(), true
+}
+
+// ============================================================================
+// Engine 5C: Linear Equality / Hyperplane Substitution over `Int`
+// ============================================================================
+
+func ratPolyToIntArithNode(p *ratPoly) arithNode {
+	keys := sortedMonoKeys(p)
+	if len(keys) == 0 {
+		return intLit{val: big.NewInt(0)}
+	}
+	nv := len(p.vars)
+	var acc arithNode
+	for idx, k := range keys {
+		c := p.terms[k]
+		num := new(big.Int).Set(c.Num())
+		neg := num.Sign() < 0
+		absNum := new(big.Int).Abs(num)
+		exps := parseMonoKey(k, nv)
+		var term arithNode
+		for i, e := range exps {
+			for j := 0; j < e; j++ {
+				vr := varRef{name: p.vars[i]}
+				if term == nil {
+					term = vr
+				} else {
+					term = binArith{op: tokStar, left: term, right: vr, signed: true}
+				}
+			}
+		}
+		if term == nil {
+			term = intLit{val: absNum}
+		} else if absNum.Cmp(big.NewInt(1)) != 0 {
+			term = binArith{op: tokStar, left: intLit{val: absNum}, right: term, signed: true}
+		}
+		if idx == 0 {
+			if neg {
+				acc = negArith{sub: term}
+			} else {
+				acc = term
+			}
+		} else {
+			if neg {
+				acc = binArith{op: tokMinus, left: acc, right: term, signed: true}
+			} else {
+				acc = binArith{op: tokPlus, left: acc, right: term, signed: true}
+			}
+		}
+	}
+	return acc
+}
+
+func synthIntEqHyperplaneSub(order, topHypNames, rcasesLines []string, hyps []peeledCmpHyp, loNode, hiNode arithNode, used map[string]bool) (string, bool) {
+	if len(order) < 2 {
+		return "", false
+	}
+	idMap := make(map[string]string, len(order))
+	for _, v := range order {
+		idMap[v] = v
+	}
+
+	for hiIdx, h := range hyps {
+		if h.cmp.op != tokEq {
+			continue
+		}
+		pL, okL := arithToRatPoly(h.cmp.left, order)
+		pR, okR := arithToRatPoly(h.cmp.right, order)
+		if !okL || !okR {
+			continue
+		}
+		eqPoly := pL.sub(pR)
+		if eqPoly.totalDegree() != 1 {
+			continue
+		}
+
+		// Find any variable v with unit integer coefficient ±1.
+		for vi, v := range order {
+			coeff, okC := extractPureLinearVarCoeff(eqPoly, v)
+			if !okC || coeff == nil {
+				continue
+			}
+			absC := new(big.Int).Abs(coeff)
+			if absC.Cmp(big.NewInt(1)) != 0 {
+				continue
+			}
+			// eqPoly = coeff * v + rest = 0 => v = -rest / coeff.
+			vPoly := newRatPoly(order)
+			e := make([]int, len(order))
+			e[vi] = 1
+			vPoly.setExp(e, big.NewRat(1, 1))
+			rest := eqPoly.sub(vPoly.mul(newRatPolyConst(order, new(big.Rat).SetInt(coeff))))
+			subRat := rest.mul(newRatPolyConst(order, new(big.Rat).SetInt(new(big.Int).Neg(coeff))))
+
+			// Remaining variables (order without v).
+			remVars := make([]string, 0, len(order)-1)
+			for j, u := range order {
+				if j != vi {
+					remVars = append(remVars, u)
+				}
+			}
+			subRed, okRest := restrictRatPoly(subRat, remVars)
+			if !okRest {
+				continue
+			}
+			// Ensure all coefficients are integers.
+			allInt := true
+			for _, c := range subRed.terms {
+				if !c.IsInt() {
+					allInt = false
+					break
+				}
+			}
+			if !allInt {
+				continue
+			}
+
+			subNode := ratPolyToIntArithNode(subRed)
+			subExpr := renderQuotArith(subNode, idMap, true)
+			subLo := substSingleVar(loNode, v, subNode)
+			subHi := substSingleVar(hiNode, v, subNode)
+
+			remIdMap := make(map[string]string, len(remVars))
+			for _, u := range remVars {
+				remIdMap[u] = u
+			}
+			subLoStr := renderQuotArith(subLo, remIdMap, true)
+			subHiStr := renderQuotArith(subHi, remIdMap, true)
+
+			// Substitute v into remaining hypotheses.
+			var remHypStrs []string
+			var remHypOrigIdx []int
+			for hj, oh := range hyps {
+				if hj == hiIdx {
+					continue
+				}
+				ol := substSingleVar(oh.cmp.left, v, subNode)
+				or := substSingleVar(oh.cmp.right, v, subNode)
+				opStr := ""
+				switch oh.cmp.op {
+				case tokEq:
+					opStr = "="
+				case tokLe:
+					opStr = "≤"
+				case tokGe:
+					opStr = "≥"
+				case tokLt:
+					opStr = "<"
+				case tokGt:
+					opStr = ">"
+				default:
+					opStr = ""
+				}
+				if opStr == "" {
+					remHypStrs = nil
+					break
+				}
+				remHypStrs = append(remHypStrs, fmt.Sprintf("(%s) %s (%s)", renderQuotArith(ol, remIdMap, true), opStr, renderQuotArith(or, remIdMap, true)))
+				remHypOrigIdx = append(remHypOrigIdx, hj)
+			}
+			if len(remHypStrs) != len(hyps)-1 {
+				continue
+			}
+
+			// Build reduced Int theorem statement and recursively prove it!
+			var redStmt strings.Builder
+			fmt.Fprintf(&redStmt, "∀ (%s : Int), ", strings.Join(remVars, " "))
+			for _, hs := range remHypStrs {
+				fmt.Fprintf(&redStmt, "%s → ", hs)
+			}
+			fmt.Fprintf(&redStmt, "(%s) ≤ (%s)", subLoStr, subHiStr)
+
+			innerProof, okIn := synthPolyEqualityOrInequality(redStmt.String())
+			if !okIn {
+				continue
+			}
+
+			hRed := freshLocalName("_hred", used)
+			hSub := freshLocalName("_hsub", used)
+			hLoEq := freshLocalName("_hloeq", used)
+			hHiEq := freshLocalName("_hhieq", used)
+			hRes := freshLocalName("_hres", used)
+			loStr := renderQuotArith(loNode, idMap, true)
+			hiStr := renderQuotArith(hiNode, idMap, true)
+
+			var sb strings.Builder
+			fmt.Fprintf(&sb, "have %s : %s := by\n", hRed, redStmt.String())
+			sb.WriteString(indentBlock(innerProof, "  "))
+			sb.WriteByte('\n')
+			fmt.Fprintf(&sb, "intro %s %s\n", strings.Join(order, " "), strings.Join(topHypNames, " "))
+			for _, rc := range rcasesLines {
+				sb.WriteString(rc)
+				sb.WriteByte('\n')
+			}
+			fmt.Fprintf(&sb, "have %s : %s = %s := by omega\n", hSub, v, subExpr)
+			var argProofs []string
+			for k, hj := range remHypOrigIdx {
+				hp := freshLocalName(fmt.Sprintf("_hrh%d", k), used)
+				fmt.Fprintf(&sb, "have %s : %s := by rw [%s] at %s; grind only\n", hp, remHypStrs[k], hSub, hyps[hj].hypName)
+				argProofs = append(argProofs, hp)
+			}
+			if len(argProofs) > 0 {
+				fmt.Fprintf(&sb, "have %s := %s %s %s\n", hRes, hRed, strings.Join(remVars, " "), strings.Join(argProofs, " "))
+			} else {
+				fmt.Fprintf(&sb, "have %s := %s %s\n", hRes, hRed, strings.Join(remVars, " "))
+			}
+			fmt.Fprintf(&sb, "have %s : %s = %s := by rw [%s]; try grind only\n", hLoEq, loStr, subLoStr, hSub)
+			fmt.Fprintf(&sb, "have %s : %s = %s := by rw [%s]; try grind only\n", hHiEq, hiStr, subHiStr, hSub)
+			sb.WriteString("omega")
+			return sb.String(), true
+		}
+	}
+	return "", false
+}
+
+// ============================================================================
+// Engine 5D: Full Linear Cone Coordinate Substitution over `Int`
+// ============================================================================
+
+func invertRatMatrix(A [][]*big.Rat) ([][]*big.Rat, bool) {
+	n := len(A)
+	M := make([][]*big.Rat, n)
+	for i := 0; i < n; i++ {
+		M[i] = make([]*big.Rat, 2*n)
+		for j := 0; j < n; j++ {
+			M[i][j] = new(big.Rat).Set(A[i][j])
+			if i == j {
+				M[i][n+j] = big.NewRat(1, 1)
+			} else {
+				M[i][n+j] = new(big.Rat)
+			}
+		}
+	}
+	for c := 0; c < n; c++ {
+		piv := -1
+		for r := c; r < n; r++ {
+			if M[r][c].Sign() != 0 {
+				piv = r
+				break
+			}
+		}
+		if piv == -1 {
+			return nil, false
+		}
+		M[c], M[piv] = M[piv], M[c]
+		inv := new(big.Rat).Inv(M[c][c])
+		for j := c; j < 2*n; j++ {
+			if M[c][j].Sign() != 0 {
+				M[c][j].Mul(M[c][j], inv)
+			}
+		}
+		for r := 0; r < n; r++ {
+			if r == c || M[r][c].Sign() == 0 {
+				continue
+			}
+			f := new(big.Rat).Set(M[r][c])
+			for j := c; j < 2*n; j++ {
+				if M[c][j].Sign() != 0 {
+					M[r][j].Sub(M[r][j], new(big.Rat).Mul(f, M[c][j]))
+				}
+			}
+		}
+	}
+	invM := make([][]*big.Rat, n)
+	for i := 0; i < n; i++ {
+		invM[i] = make([]*big.Rat, n)
+		for j := 0; j < n; j++ {
+			invM[i][j] = M[i][n+j]
+		}
+	}
+	return invM, true
+}
+
+func synthIntLinearConeSub(order, topHypNames, rcasesLines []string, hyps []peeledCmpHyp, loNode, hiNode arithNode, diff *ratPoly, used map[string]bool) (string, bool) {
+	n := len(order)
+	if n < 2 || n > 5 || len(hyps) < n || diff.totalDegree() < 2 || diff.totalDegree() > 6 {
+		return "", false
+	}
+	type linHyp struct {
+		poly    *ratPoly // g(x) >= 0
+		row     []*big.Rat
+		bVal    *big.Rat // g(x) = sum row[i]*x_i + bVal
+		rawExpr string
+		hypName string
+	}
+	idMap := make(map[string]string, n)
+	for _, v := range order {
+		idMap[v] = v
+	}
+	var cands []linHyp
+	for _, h := range hyps {
+		if h.cmp.op == tokEq {
+			continue
+		}
+		loH, hiH, okN := normalizeCmpToLe(h.cmp, true)
+		if !okN {
+			continue
+		}
+		pLoH, ok1 := arithToRatPoly(loH, order)
+		pHiH, ok2 := arithToRatPoly(hiH, order)
+		if !ok1 || !ok2 {
+			continue
+		}
+		g := pHiH.sub(pLoH)
+		if g.totalDegree() != 1 {
+			continue
+		}
+		row := make([]*big.Rat, n)
+		for i := 0; i < n; i++ {
+			e := make([]int, n)
+			e[i] = 1
+			if c, ok := g.terms[monoKey(e)]; ok {
+				row[i] = new(big.Rat).Set(c)
+			} else {
+				row[i] = new(big.Rat)
+			}
+		}
+		bVal := new(big.Rat)
+		if c, ok := g.terms[monoKey(make([]int, n))]; ok {
+			bVal.Set(c)
+		}
+		rawExpr := fmt.Sprintf("(%s) - (%s)", renderQuotArith(hiH, idMap, true), renderQuotArith(loH, idMap, true))
+		cands = append(cands, linHyp{poly: g, row: row, bVal: bVal, rawExpr: rawExpr, hypName: h.hypName})
+	}
+	if len(cands) < n {
+		return "", false
+	}
+
+	// Prefer homogeneous linear inequalities (bVal == 0) first.
+	sort.SliceStable(cands, func(i, j int) bool {
+		iz := cands[i].bVal.Sign() == 0
+		jz := cands[j].bVal.Sign() == 0
+		return iz && !jz
+	})
+
+	// Enumerate up to 16 n-element combinations of linear hypotheses.
+	tried := 0
+	var chosen []int
+	var foundProof string
+	var foundOK bool
+	var dfs func(start, depth int)
+	dfs = func(start, depth int) {
+		if foundOK || tried >= 16 {
+			return
+		}
+		if depth == n {
+			tried++
+			A := make([][]*big.Rat, n)
+			for i, idx := range chosen {
+				A[i] = cands[idx].row
+			}
+			invA, okInv := invertRatMatrix(A)
+			if !okInv {
+				return
+			}
+			// x = invA * (g - b).
+			gVars := make([]string, n)
+			for j := 0; j < n; j++ {
+				gVars[j] = freshLocalName(fmt.Sprintf("_g%d", j), used)
+			}
+			subs := make([]*ratPoly, n)
+			for i := 0; i < n; i++ {
+				si := newRatPoly(gVars)
+				cConst := new(big.Rat)
+				for j := 0; j < n; j++ {
+					if invA[i][j].Sign() != 0 {
+						e := make([]int, n)
+						e[j] = 1
+						si.setExp(e, new(big.Rat).Set(invA[i][j]))
+						cConst.Sub(cConst, new(big.Rat).Mul(invA[i][j], cands[chosen[j]].bVal))
+					}
+				}
+				if cConst.Sign() != 0 {
+					si.setExp(make([]int, n), cConst)
+				}
+				subs[i] = si
+			}
+			qRat := substituteRatPoly(diff, gVars, subs)
+			if len(qRat.terms) == 0 {
+				return
+			}
+			// Clear scalar denominators of qRat to obtain integer polynomial scale * diff = qInt.
+			denomLCM := big.NewInt(1)
+			for _, c := range qRat.terms {
+				denomLCM = bigLCM(denomLCM, c.Denom())
+			}
+			if denomLCM.BitLen() > 32 {
+				return
+			}
+			scaleRat := new(big.Rat).SetInt(denomLCM)
+			qInt := newRatPoly(gVars)
+			overallGCD := new(big.Int).Set(denomLCM)
+			for k, c := range qRat.terms {
+				sc := new(big.Rat).Mul(c, scaleRat)
+				if !sc.IsInt() {
+					return
+				}
+				qInt.terms[k] = sc
+				overallGCD = new(big.Int).GCD(nil, nil, overallGCD, new(big.Int).Abs(sc.Num()))
+			}
+			scale := new(big.Int).Quo(denomLCM, overallGCD)
+			if overallGCD.Cmp(big.NewInt(1)) > 0 {
+				invG := new(big.Rat).SetFrac(big.NewInt(1), overallGCD)
+				for k, c := range qInt.terms {
+					qInt.terms[k] = new(big.Rat).Mul(c, invG)
+				}
+			}
+
+			qPos, qNeg, okSp := splitIntRatPoly(qInt)
+			if !okSp {
+				return
+			}
+			qLoNode := ratPolyToNatArithNode(qNeg)
+			qHiNode := ratPolyToNatArithNode(qPos)
+			innerProof, okIn := synthPolyInequalityCore(gVars, qLoNode, qHiNode, qNeg, qPos, false)
+			if !okIn {
+				return
+			}
+
+			gIdMap := make(map[string]string, n)
+			gCastMap := make(map[string]string, n)
+			gNatNames := make([]string, n)
+			for j := 0; j < n; j++ {
+				gIdMap[gVars[j]] = gVars[j]
+				gn := freshLocalName(fmt.Sprintf("_gn%d", j), used)
+				gNatNames[j] = gn
+				gCastMap[gVars[j]] = fmt.Sprintf("(%s : Int)", gn)
+			}
+			qLoNatStr := renderQuotArith(qLoNode, gIdMap, false)
+			qHiNatStr := renderQuotArith(qHiNode, gIdMap, false)
+			qLoIntStr := renderQuotArith(qLoNode, gCastMap, true)
+			qHiIntStr := renderQuotArith(qHiNode, gCastMap, true)
+			loStr := renderQuotArith(loNode, idMap, true)
+			hiStr := renderQuotArith(hiNode, idMap, true)
+
+			hCone := freshLocalName("_hcone", used)
+			hID := freshLocalName("_hid", used)
+			hQN := freshLocalName("_hqn", used)
+			hQI := freshLocalName("_hqi", used)
+			var sb strings.Builder
+			fmt.Fprintf(&sb, "have %s : ∀ %s : Nat, %s ≤ %s := by\n", hCone, strings.Join(gVars, " "), qLoNatStr, qHiNatStr)
+			sb.WriteString(indentBlock(innerProof, "  "))
+			sb.WriteByte('\n')
+			fmt.Fprintf(&sb, "intro %s %s\n", strings.Join(order, " "), strings.Join(topHypNames, " "))
+			for _, rc := range rcasesLines {
+				sb.WriteString(rc)
+				sb.WriteByte('\n')
+			}
+			rwEqs := make([]string, n)
+			for j := 0; j < n; j++ {
+				ch := cands[chosen[j]]
+				hnn := freshLocalName(fmt.Sprintf("_hgnn%d", j), used)
+				heq := freshLocalName(fmt.Sprintf("_hgeq%d", j), used)
+				rwEqs[j] = heq
+				fmt.Fprintf(&sb, "have %s : (0 : Int) ≤ %s := by omega\n", hnn, ch.rawExpr)
+				fmt.Fprintf(&sb, "let %s : Nat := (%s).toNat\n", gNatNames[j], ch.rawExpr)
+				fmt.Fprintf(&sb, "have %s : (%s : Int) = %s := Int.toNat_of_nonneg %s\n", heq, gNatNames[j], ch.rawExpr, hnn)
+			}
+			fmt.Fprintf(&sb, "have %s := %s %s\n", hQN, hCone, strings.Join(gNatNames, " "))
+			fmt.Fprintf(&sb, "have %s : ((%s : Nat) : Int) ≤ ((%s : Nat) : Int) := Int.ofNat_le.mpr %s\n", hQI, renderQuotArith(qLoNode, map[string]string{}, false), renderQuotArith(qHiNode, map[string]string{}, false), hQN)
+			// Rewrite directly with Int-rendered qLoIntStr / qHiIntStr (more robust across binder names).
+			sb.Reset()
+			fmt.Fprintf(&sb, "have %s : ∀ %s : Nat, %s ≤ %s := by\n", hCone, strings.Join(gVars, " "), qLoNatStr, qHiNatStr)
+			sb.WriteString(indentBlock(innerProof, "  "))
+			sb.WriteByte('\n')
+			fmt.Fprintf(&sb, "intro %s %s\n", strings.Join(order, " "), strings.Join(topHypNames, " "))
+			for _, rc := range rcasesLines {
+				sb.WriteString(rc)
+				sb.WriteByte('\n')
+			}
+			for j := 0; j < n; j++ {
+				ch := cands[chosen[j]]
+				hnn := freshLocalName(fmt.Sprintf("_hgnn%d", j), used)
+				heq := rwEqs[j]
+				fmt.Fprintf(&sb, "have %s : (0 : Int) ≤ %s := by omega\n", hnn, ch.rawExpr)
+				fmt.Fprintf(&sb, "let %s : Nat := (%s).toNat\n", gNatNames[j], ch.rawExpr)
+				fmt.Fprintf(&sb, "have %s : (%s : Int) = %s := Int.toNat_of_nonneg %s\n", heq, gNatNames[j], ch.rawExpr, hnn)
+			}
+			qNatLoInst := renderQuotArith(qLoNode, func() map[string]string {
+				m := make(map[string]string, n)
+				for j := 0; j < n; j++ {
+					m[gVars[j]] = gNatNames[j]
+				}
+				return m
+			}(), false)
+			qNatHiInst := renderQuotArith(qHiNode, func() map[string]string {
+				m := make(map[string]string, n)
+				for j := 0; j < n; j++ {
+					m[gVars[j]] = gNatNames[j]
+				}
+				return m
+			}(), false)
+			fmt.Fprintf(&sb, "have %s := %s %s\n", hQN, hCone, strings.Join(gNatNames, " "))
+			fmt.Fprintf(&sb, "have %s : ((%s : Nat) : Int) ≤ ((%s : Nat) : Int) := Int.ofNat_le.mpr %s\n", hQI, qNatLoInst, qNatHiInst, hQN)
+			diffLHS := fmt.Sprintf("((%s) - (%s))", hiStr, loStr)
+			if scale.Cmp(big.NewInt(1)) != 0 {
+				diffLHS = fmt.Sprintf("((%s : Int) * ((%s) - (%s)))", scale.String(), hiStr, loStr)
+			}
+			fmt.Fprintf(&sb, "have %s : %s = (%s) - (%s) := by rw [%s]; grind only\n", hID, diffLHS, qHiIntStr, qLoIntStr, strings.Join(rwEqs, ", "))
+			if scale.Cmp(big.NewInt(1)) == 0 {
+				sb.WriteString("have _hd : (0 : Int) ≤ (" + hiStr + ") - (" + loStr + ") := by grind\n")
+				sb.WriteString("omega")
+			} else {
+				hnm := freshLocalName("_hnm", used)
+				fmt.Fprintf(&sb, "have %s : ∀ _a _b : Int, (0 : Int) < _a → (0 : Int) ≤ _a * _b → (0 : Int) ≤ _b := fun _a _b _ha _hab => by\n", hnm)
+				sb.WriteString("  by_cases _hb : _b < 0\n")
+				sb.WriteString("  · have _hneg : _a * _b < 0 := Int.mul_neg_of_pos_of_neg _ha _hb\n")
+				sb.WriteString("    omega\n")
+				sb.WriteString("  · omega\n")
+				fmt.Fprintf(&sb, "have _hp : (0 : Int) ≤ %s := by grind\n", diffLHS)
+				fmt.Fprintf(&sb, "have _hd := %s (%s : Int) ((%s) - (%s)) (by decide) _hp\n", hnm, scale.String(), hiStr, loStr)
+				sb.WriteString("omega")
+			}
+			foundProof = sb.String()
+			foundOK = true
+			return
+		}
+		for i := start; i <= len(cands)-(n-depth); i++ {
+			chosen = append(chosen, i)
+			dfs(i+1, depth+1)
+			chosen = chosen[:len(chosen)-1]
+			if foundOK {
+				return
+			}
+		}
+	}
+	dfs(0, 0)
+	return foundProof, foundOK
+}
+
+// ============================================================================
+// Engine 5E: Quadratic-Constraint Lorentz/Aczél & S-Procedure Certificates
+// ============================================================================
+
+type lorentzHyp struct {
+	hypName string
+	gPoly   *ratPoly
+	gExpr   string
+	headVar int
+	headC   *big.Int // > 0
+	tailIdx []int
+	tailC   []*big.Int // > 0 (coefficient of -v^2)
+}
+
+func bigIntExactSqrt(n *big.Int) (*big.Int, bool) {
+	if n == nil || n.Sign() < 0 {
+		return nil, false
+	}
+	r := new(big.Int).Sqrt(n)
+	if new(big.Int).Mul(r, r).Cmp(n) == 0 {
+		return r, true
+	}
+	return nil, false
+}
+
+func parseLorentzConeHyp(h peeledCmpHyp, order []string, idMap map[string]string) (lorentzHyp, bool) {
+	if h.cmp.op == tokEq {
+		return lorentzHyp{}, false
+	}
+	loH, hiH, okN := normalizeCmpToLe(h.cmp, true)
+	if !okN {
+		return lorentzHyp{}, false
+	}
+	pLo, ok1 := arithToRatPoly(loH, order)
+	pHi, ok2 := arithToRatPoly(hiH, order)
+	if !ok1 || !ok2 {
+		return lorentzHyp{}, false
+	}
+	g := pHi.sub(pLo)
+	if g.totalDegree() != 2 || len(g.terms) < 2 {
+		return lorentzHyp{}, false
+	}
+	nv := len(order)
+	headVar := -1
+	var headC *big.Int
+	var tailIdx []int
+	var tailC []*big.Int
+
+	for _, k := range sortedMonoKeys(g) {
+		c := g.terms[k]
+		if !c.IsInt() || c.Sign() == 0 {
+			return lorentzHyp{}, false
+		}
+		exps := parseMonoKey(k, nv)
+		sqIdx := -1
+		for i, e := range exps {
+			if e == 2 && sqIdx == -1 {
+				sqIdx = i
+			} else if e != 0 {
+				return lorentzHyp{}, false // must be pure diagonal squares
+			}
+		}
+		if sqIdx < 0 {
+			return lorentzHyp{}, false
+		}
+		if c.Sign() > 0 {
+			if headVar != -1 {
+				return lorentzHyp{}, false // require unique positive timelike term
+			}
+			headVar = sqIdx
+			headC = new(big.Int).Set(c.Num())
+		} else {
+			tailIdx = append(tailIdx, sqIdx)
+			tailC = append(tailC, new(big.Int).Neg(c.Num()))
+		}
+	}
+	if headVar < 0 || len(tailIdx) == 0 {
+		return lorentzHyp{}, false
+	}
+	gExpr := fmt.Sprintf("((%s) - (%s))", renderQuotArith(hiH, idMap, true), renderQuotArith(loH, idMap, true))
+	return lorentzHyp{
+		hypName: h.hypName,
+		gPoly:   g,
+		gExpr:   gExpr,
+		headVar: headVar,
+		headC:   headC,
+		tailIdx: tailIdx,
+		tailC:   tailC,
+	}, true
+}
+
+func synthIntLorentzReverseCS(order, topHypNames, rcasesLines []string, hyps []peeledCmpHyp, loNode, hiNode arithNode, diff *ratPoly, used map[string]bool) (string, bool) {
+	if diff.totalDegree() != 4 || len(hyps) < 2 {
+		return "", false
+	}
+	nv := len(order)
+	idMap := make(map[string]string, nv)
+	for _, v := range order {
+		idMap[v] = v
+	}
+	var lhyps []lorentzHyp
+	for _, h := range hyps {
+		if lh, ok := parseLorentzConeHyp(h, order, idMap); ok {
+			lhyps = append(lhyps, lh)
+		}
+	}
+	if len(lhyps) < 2 {
+		return "", false
+	}
+
+	makeVar := func(idx int) *ratPoly {
+		p := newRatPoly(order)
+		e := make([]int, nv)
+		e[idx] = 1
+		p.setExp(e, big.NewRat(1, 1))
+		return p
+	}
+	makeSq := func(idx int, c *big.Int) *ratPoly {
+		p := newRatPoly(order)
+		e := make([]int, nv)
+		e[idx] = 2
+		p.setExp(e, new(big.Rat).SetInt(c))
+		return p
+	}
+
+	for a := 0; a < len(lhyps); a++ {
+		for b := a + 1; b < len(lhyps); b++ {
+			h1, h2 := lhyps[a], lhyps[b]
+			k := len(h1.tailIdx)
+			if len(h2.tailIdx) != k {
+				continue
+			}
+			// Require disjoint variable sets between the two Lorentz cones.
+			seen := map[int]bool{h1.headVar: true}
+			disjoint := true
+			for _, idx := range h1.tailIdx {
+				seen[idx] = true
+			}
+			if seen[h2.headVar] {
+				disjoint = false
+			}
+			for _, idx := range h2.tailIdx {
+				if seen[idx] {
+					disjoint = false
+				}
+			}
+			if !disjoint {
+				continue
+			}
+			p0, ok0 := bigIntExactSqrt(new(big.Int).Mul(h1.headC, h2.headC))
+			if !ok0 {
+				continue
+			}
+			// Match tail variables in order (checking rational square weights p_i = sqrt(c_i * d_i)).
+			pWeights := make([]*big.Int, k)
+			signs := make([]int64, k)
+			okW := true
+			for i := 0; i < k; i++ {
+				pi, okI := bigIntExactSqrt(new(big.Int).Mul(h1.tailC[i], h2.tailC[i]))
+				if !okI {
+					okW = false
+					break
+				}
+				pWeights[i] = pi
+				// Infer sign s_i ∈ {+1, -1} from coefficient of a0 * b0 * u_i * v_i in diff.
+				e := make([]int, nv)
+				e[h1.headVar]++
+				e[h2.headVar]++
+				e[h1.tailIdx[i]]++
+				e[h2.tailIdx[i]]++
+				tc := diff.terms[monoKey(e)]
+				want := new(big.Int).Mul(big.NewInt(2), new(big.Int).Mul(p0, pi))
+				if tc == nil || !tc.IsInt() {
+					okW = false
+					break
+				}
+				if tc.Num().Cmp(new(big.Int).Neg(want)) == 0 {
+					signs[i] = 1
+				} else if tc.Num().Cmp(want) == 0 {
+					signs[i] = -1
+				} else {
+					okW = false
+					break
+				}
+			}
+			if !okW {
+				continue
+			}
+
+			// Build U, V, dot, A, Z and verify exact algebraic identities.
+			U := newRatPoly(order)
+			V := newRatPoly(order)
+			dot := newRatPoly(order)
+			var uParts, vParts, dotParts []string
+			for i := 0; i < k; i++ {
+				U = U.add(makeSq(h1.tailIdx[i], h1.tailC[i]))
+				V = V.add(makeSq(h2.tailIdx[i], h2.tailC[i]))
+				u := order[h1.tailIdx[i]]
+				v := order[h2.tailIdx[i]]
+				if h1.tailC[i].Cmp(big.NewInt(1)) == 0 {
+					uParts = append(uParts, fmt.Sprintf("(%s * %s)", u, u))
+				} else {
+					uParts = append(uParts, fmt.Sprintf("(%s * (%s * %s))", h1.tailC[i].String(), u, u))
+				}
+				if h2.tailC[i].Cmp(big.NewInt(1)) == 0 {
+					vParts = append(vParts, fmt.Sprintf("(%s * %s)", v, v))
+				} else {
+					vParts = append(vParts, fmt.Sprintf("(%s * (%s * %s))", h2.tailC[i].String(), v, v))
+				}
+				coeff := new(big.Int).Mul(big.NewInt(signs[i]), pWeights[i])
+				term := makeVar(h1.tailIdx[i]).mul(makeVar(h2.tailIdx[i])).mul(newRatPolyConst(order, new(big.Rat).SetInt(coeff)))
+				dot = dot.add(term)
+				if coeff.Cmp(big.NewInt(1)) == 0 {
+					dotParts = append(dotParts, fmt.Sprintf("(%s * %s)", u, v))
+				} else if coeff.Cmp(big.NewInt(-1)) == 0 {
+					dotParts = append(dotParts, fmt.Sprintf("(-(%s * %s))", u, v))
+				} else {
+					dotParts = append(dotParts, fmt.Sprintf("((%s : Int) * (%s * %s))", coeff.String(), u, v))
+				}
+			}
+
+			// Verify S = U * V - dot^2 decomposes via exact Lagrange squares.
+			S := U.mul(V).sub(dot.mul(dot))
+			lagCheck := newRatPoly(order)
+			var lagParts []string
+			var lagExprs []string
+			lagOK := true
+			for i := 0; i < k; i++ {
+				for j := i + 1; j < k; j++ {
+					t1, ok1 := bigIntExactSqrt(new(big.Int).Mul(h1.tailC[i], h2.tailC[j]))
+					t2, ok2 := bigIntExactSqrt(new(big.Int).Mul(h1.tailC[j], h2.tailC[i]))
+					if !ok1 || !ok2 {
+						lagOK = false
+						break
+					}
+					sgn := signs[i] * signs[j]
+					q := makeVar(h1.tailIdx[i]).mul(makeVar(h2.tailIdx[j])).mul(newRatPolyConst(order, new(big.Rat).SetInt(t1)))
+					r := makeVar(h1.tailIdx[j]).mul(makeVar(h2.tailIdx[i])).mul(newRatPolyConst(order, new(big.Rat).SetInt(new(big.Int).Mul(big.NewInt(sgn), t2))))
+					diffQR := q.sub(r)
+					lagCheck = lagCheck.add(diffQR.mul(diffQR))
+					qe := formatIntRatPoly(diffQR, idMap)
+					lagExprs = append(lagExprs, qe)
+					lagParts = append(lagParts, fmt.Sprintf("((%s) * (%s))", qe, qe))
+				}
+				if !lagOK {
+					break
+				}
+			}
+			if !lagOK || len(S.sub(lagCheck).terms) != 0 {
+				continue
+			}
+
+			p0a0b0 := makeVar(h1.headVar).mul(makeVar(h2.headVar)).mul(newRatPolyConst(order, new(big.Rat).SetInt(p0)))
+			Z := h1.gPoly.mul(V).add(h2.gPoly.mul(U)).add(U.mul(V)).add(dot.mul(dot))
+			twoABDot := p0a0b0.mul(dot).mul(newRatPolyConst(order, big.NewRat(2, 1)))
+			if len(diff.sub(Z.sub(twoABDot)).terms) != 0 {
+				continue
+			}
+			// Double-check the core algebraic identity for Z^2 - (2*p0*a0*b0*dot)^2.
+			lhsSq := Z.mul(Z).sub(twoABDot.mul(twoABDot))
+			tGV := h1.gPoly.mul(V).sub(h2.gPoly.mul(U))
+			rhsSq := tGV.mul(tGV).add(S.mul(h1.gPoly.mul(h2.gPoly).mul(newRatPolyConst(order, big.NewRat(4, 1))).add(h1.gPoly.mul(V).mul(newRatPolyConst(order, big.NewRat(2, 1)))).add(h2.gPoly.mul(U).mul(newRatPolyConst(order, big.NewRat(2, 1)))).add(S)))
+			if len(lhsSq.sub(rhsSq).terms) != 0 {
+				continue
+			}
+
+			// Emit pure core Lean 4.37.1 proof!
+			loStr := renderQuotArith(loNode, idMap, true)
+			hiStr := renderQuotArith(hiNode, idMap, true)
+			uExpr := strings.Join(uParts, " + ")
+			vExpr := strings.Join(vParts, " + ")
+			dotExpr := strings.Join(dotParts, " + ")
+			a0v := order[h1.headVar]
+			b0v := order[h2.headVar]
+			abExpr := fmt.Sprintf("(%s * %s)", a0v, b0v)
+			if p0.Cmp(big.NewInt(1)) != 0 {
+				abExpr = fmt.Sprintf("((%s : Int) * (%s * %s))", p0.String(), a0v, b0v)
+			}
+
+			hsq := freshLocalName("_hsq", used)
+			g1N := freshLocalName("_g1", used)
+			g2N := freshLocalName("_g2", used)
+			uN := freshLocalName("_U", used)
+			vN := freshLocalName("_V", used)
+			dN := freshLocalName("_dot", used)
+			sN := freshLocalName("_S", used)
+			zN := freshLocalName("_Z", used)
+			xN := freshLocalName("_X", used)
+
+			var sb strings.Builder
+			fmt.Fprintf(&sb, "intro %s %s\n", strings.Join(order, " "), strings.Join(topHypNames, " "))
+			for _, rc := range rcasesLines {
+				sb.WriteString(rc)
+				sb.WriteByte('\n')
+			}
+			fmt.Fprintf(&sb, "have %s : ∀ _t : Int, (0 : Int) ≤ _t * _t := fun _t => by\n", hsq)
+			sb.WriteString("  rcases Int.le_total 0 _t with _h | _h\n")
+			sb.WriteString("  · exact Int.mul_nonneg _h _h\n")
+			sb.WriteString("  · exact Int.mul_nonneg_of_nonpos_of_nonpos _h _h\n")
+			fmt.Fprintf(&sb, "let %s : Int := %s\n", g1N, h1.gExpr)
+			fmt.Fprintf(&sb, "let %s : Int := %s\n", g2N, h2.gExpr)
+			fmt.Fprintf(&sb, "have _hg1 : (0 : Int) ≤ %s := by dsimp [%s]; omega\n", g1N, g1N)
+			fmt.Fprintf(&sb, "have _hg2 : (0 : Int) ≤ %s := by dsimp [%s]; omega\n", g2N, g2N)
+			fmt.Fprintf(&sb, "let %s : Int := %s\n", uN, uExpr)
+			fmt.Fprintf(&sb, "let %s : Int := %s\n", vN, vExpr)
+			fmt.Fprintf(&sb, "let %s : Int := %s\n", dN, dotExpr)
+			for _, idx := range h1.tailIdx {
+				fmt.Fprintf(&sb, "have _hu_%d := %s %s\n", idx, hsq, order[idx])
+			}
+			for _, idx := range h2.tailIdx {
+				fmt.Fprintf(&sb, "have _hv_%d := %s %s\n", idx, hsq, order[idx])
+			}
+			fmt.Fprintf(&sb, "have _hUnn : (0 : Int) ≤ %s := by dsimp [%s]; omega\n", uN, uN)
+			fmt.Fprintf(&sb, "have _hVnn : (0 : Int) ≤ %s := by dsimp [%s]; omega\n", vN, vN)
+			fmt.Fprintf(&sb, "let %s : Int := %s * %s - %s * %s\n", sN, uN, vN, dN, dN)
+			if len(lagParts) == 0 {
+				fmt.Fprintf(&sb, "have _hSnn : (0 : Int) ≤ %s := by dsimp [%s, %s, %s, %s]; grind only\n", sN, sN, uN, vN, dN)
+			} else {
+				fmt.Fprintf(&sb, "have _hSid : %s = %s := by dsimp [%s, %s, %s, %s]; grind only\n", sN, strings.Join(lagParts, " + "), sN, uN, vN, dN)
+				for i, le := range lagExprs {
+					fmt.Fprintf(&sb, "have _hl_%d := %s (%s)\n", i, hsq, le)
+				}
+				fmt.Fprintf(&sb, "have _hSnn : (0 : Int) ≤ %s := by omega\n", sN)
+			}
+			fmt.Fprintf(&sb, "let %s : Int := %s * %s + %s * %s + %s * %s + %s * %s\n", zN, g1N, vN, g2N, uN, uN, vN, dN, dN)
+			fmt.Fprintf(&sb, "let %s : Int := 2 * %s * %s\n", xN, abExpr, dN)
+			fmt.Fprintf(&sb, "have _hg1V := Int.mul_nonneg _hg1 _hVnn\n")
+			fmt.Fprintf(&sb, "have _hg2U := Int.mul_nonneg _hg2 _hUnn\n")
+			fmt.Fprintf(&sb, "have _hUV := Int.mul_nonneg _hUnn _hVnn\n")
+			fmt.Fprintf(&sb, "have _hdsq := %s %s\n", hsq, dN)
+			fmt.Fprintf(&sb, "have _hZnn : (0 : Int) ≤ %s := by dsimp [%s]; omega\n", zN, zN)
+			fmt.Fprintf(&sb, "have _hdiff_id : (%s) - (%s) = %s - %s := by dsimp [%s, %s, %s, %s, %s, %s, %s]; grind only\n", hiStr, loStr, zN, xN, zN, xN, g1N, g2N, uN, vN, dN)
+			fmt.Fprintf(&sb, "have _hX_le_Z : %s ≤ %s := by\n", xN, zN)
+			fmt.Fprintf(&sb, "  by_cases _hxn : %s ≤ 0\n", xN)
+			sb.WriteString("  · omega\n")
+			fmt.Fprintf(&sb, "  · have _hsq_id : %s * %s - %s * %s = (%s * %s - %s * %s) * (%s * %s - %s * %s) + %s * (4 * (%s * %s) + 2 * (%s * %s) + 2 * (%s * %s) + %s) := by\n",
+				zN, zN, xN, xN, g1N, vN, g2N, uN, g1N, vN, g2N, uN, sN, g1N, g2N, g1N, vN, g2N, uN, sN)
+			fmt.Fprintf(&sb, "      dsimp [%s, %s, %s, %s, %s, %s, %s, %s]; grind only\n", zN, xN, sN, g1N, g2N, uN, vN, dN)
+			fmt.Fprintf(&sb, "    have _hg1g2 := Int.mul_nonneg _hg1 _hg2\n")
+			fmt.Fprintf(&sb, "    have _ht1 := %s (%s * %s - %s * %s)\n", hsq, g1N, vN, g2N, uN)
+			fmt.Fprintf(&sb, "    have _ht2 := Int.mul_nonneg _hSnn (by omega : (0 : Int) ≤ 4 * (%s * %s) + 2 * (%s * %s) + 2 * (%s * %s) + %s)\n",
+				g1N, g2N, g1N, vN, g2N, uN, sN)
+			fmt.Fprintf(&sb, "    have _hsq_le : %s * %s ≤ %s * %s := by omega\n", xN, xN, zN, zN)
+			fmt.Fprintf(&sb, "    have _hdiff_fac : (%s - %s) * (%s + %s) = %s * %s - %s * %s := by grind only\n", zN, xN, zN, xN, zN, zN, xN, xN)
+			fmt.Fprintf(&sb, "    have _hxp : (0 : Int) < %s + %s := by omega\n", zN, xN)
+			fmt.Fprintf(&sb, "    by_cases _hbad : %s - %s < 0\n", zN, xN)
+			fmt.Fprintf(&sb, "    · have _hneg : (%s - %s) * (%s + %s) < 0 := Int.mul_neg_of_neg_of_pos _hbad _hxp\n", zN, xN, zN, xN)
+			sb.WriteString("      omega\n")
+			sb.WriteString("    · omega\n")
+			fmt.Fprintf(&sb, "have _hznx : (0 : Int) ≤ %s - %s := by omega\n", zN, xN)
+			fmt.Fprintf(&sb, "have _hdnn : (0 : Int) ≤ (%s) - (%s) := _hdiff_id.symm ▸ _hznx\n", hiStr, loStr)
+			sb.WriteString("exact Int.le_of_sub_nonneg _hdnn")
+			return sb.String(), true
+		}
+	}
+	return "", false
+}
+
+func synthIntQuadConstraintCone(order, topHypNames, rcasesLines []string, hyps []peeledCmpHyp, loNode, hiNode arithNode, diff *ratPoly, used map[string]bool) (string, bool) {
+	if proof, ok := synthIntLorentzReverseCS(order, topHypNames, rcasesLines, hyps, loNode, hiNode, diff, used); ok {
+		return proof, true
+	}
+	// General S-procedure multiplier certificate: diff = SOS + sum c_i * g_i (and c_ij * g_i * g_j).
+	deg := diff.totalDegree()
+	if deg < 2 || deg > 6 || deg%2 != 0 || len(hyps) == 0 || len(hyps) > 4 || len(order) > 6 {
+		return "", false
+	}
+	idMap := make(map[string]string, len(order))
+	for _, v := range order {
+		idMap[v] = v
+	}
+	type gFact struct {
+		poly *ratPoly
+		expr string
+		deg  int
+	}
+	var gFacts []gFact
+	for _, h := range hyps {
+		if h.cmp.op == tokEq {
+			continue
+		}
+		loH, hiH, okN := normalizeCmpToLe(h.cmp, true)
+		if !okN {
+			continue
+		}
+		pLo, ok1 := arithToRatPoly(loH, order)
+		pHi, ok2 := arithToRatPoly(hiH, order)
+		if !ok1 || !ok2 {
+			continue
+		}
+		g := pHi.sub(pLo)
+		d := g.totalDegree()
+		if d >= 2 && d <= deg {
+			gFacts = append(gFacts, gFact{
+				poly: g,
+				expr: fmt.Sprintf("((%s) - (%s))", renderQuotArith(hiH, idMap, true), renderQuotArith(loH, idMap, true)),
+				deg:  d,
+			})
+		}
+	}
+	if len(gFacts) == 0 {
+		return "", false
+	}
+	type mulTerm struct {
+		coeff *big.Int
+		poly  *ratPoly
+		expr  string
+		proof string
+	}
+	var cands [][]mulTerm
+	for gi, gf := range gFacts {
+		if gf.deg <= deg && gf.deg%2 == 0 {
+			for _, c := range []int64{1, 2} {
+				cb := big.NewInt(c)
+				cands = append(cands, []mulTerm{{
+					coeff: cb,
+					poly:  gf.poly.mul(newRatPolyConst(order, new(big.Rat).SetInt(cb))),
+					expr:  fmt.Sprintf("(%s * (%s))", cb.String(), gf.expr),
+					proof: fmt.Sprintf("(Int.mul_nonneg (by decide : (0 : Int) ≤ %s) _hgf%d)", cb.String(), gi),
+				}})
+			}
+		}
+	}
+	for i := 0; i < len(gFacts); i++ {
+		for j := i; j < len(gFacts); j++ {
+			if gFacts[i].deg+gFacts[j].deg == deg {
+				prod := gFacts[i].poly.mul(gFacts[j].poly)
+				cands = append(cands, []mulTerm{{
+					coeff: big.NewInt(1),
+					poly:  prod,
+					expr:  fmt.Sprintf("((%s) * (%s))", gFacts[i].expr, gFacts[j].expr),
+					proof: fmt.Sprintf("(Int.mul_nonneg _hgf%d _hgf%d)", i, j),
+				}})
+			}
+		}
+	}
+	loStr := renderQuotArith(loNode, idMap, true)
+	hiStr := renderQuotArith(hiNode, idMap, true)
+	for _, cand := range cands {
+		rem := diff
+		for _, mt := range cand {
+			rem = rem.sub(mt.poly)
+		}
+		if len(rem.terms) == 0 || rem.totalDegree()%2 != 0 {
+			continue
+		}
+		res := SynthesizeSOS(rem.format(), "0", order)
+		if !res.found || len(res.terms) == 0 {
+			continue
+		}
+		scale, cleared, okC := clearSOSTermDenominators(res.terms, order)
+		if !okC || !verifyClearedSOSIdentity(rem, scale, cleared) {
+			continue
+		}
+		hsq := freshLocalName("_hsq", used)
+		hid := freshLocalName("_hid", used)
+		hnm := freshLocalName("_hnm", used)
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "intro %s %s\n", strings.Join(order, " "), strings.Join(topHypNames, " "))
+		for _, rc := range rcasesLines {
+			sb.WriteString(rc)
+			sb.WriteByte('\n')
+		}
+		fmt.Fprintf(&sb, "have %s : ∀ _t : Int, (0 : Int) ≤ _t * _t := fun _t => by\n", hsq)
+		sb.WriteString("  rcases Int.le_total 0 _t with _h | _h\n")
+		sb.WriteString("  · exact Int.mul_nonneg _h _h\n")
+		sb.WriteString("  · exact Int.mul_nonneg_of_nonpos_of_nonpos _h _h\n")
+		var sumParts []string
+		var qExprs []string
+		for _, ct := range cleared {
+			qe := formatIntRatPoly(ct.poly, idMap)
+			qExprs = append(qExprs, qe)
+			sq := fmt.Sprintf("((%s) * (%s))", qe, qe)
+			if ct.weight.Cmp(big.NewInt(1)) == 0 {
+				sumParts = append(sumParts, sq)
+			} else {
+				sumParts = append(sumParts, fmt.Sprintf("(%s * %s)", ct.weight.String(), sq))
+			}
+		}
+		for i, gf := range gFacts {
+			fmt.Fprintf(&sb, "have _hgf%d : (0 : Int) ≤ %s := by omega\n", i, gf.expr)
+		}
+		for i, mt := range cand {
+			sumParts = append(sumParts, fmt.Sprintf("(%s * %s)", scale.String(), mt.expr))
+			fmt.Fprintf(&sb, "have _ex%d : (0 : Int) ≤ %s := %s\n", i, mt.expr, mt.proof)
+		}
+		lhsScaled := fmt.Sprintf("((%s) - (%s))", hiStr, loStr)
+		if scale.Cmp(big.NewInt(1)) != 0 {
+			lhsScaled = fmt.Sprintf("(%s * ((%s) - (%s)))", scale.String(), hiStr, loStr)
+		}
+		fmt.Fprintf(&sb, "have %s : %s = %s := by grind only\n", hid, lhsScaled, strings.Join(sumParts, " + "))
+		for i, qe := range qExprs {
+			fmt.Fprintf(&sb, "have _qs%d := %s (%s)\n", i, hsq, qe)
+		}
+		if scale.Cmp(big.NewInt(1)) == 0 {
+			sb.WriteString("omega")
+		} else {
+			fmt.Fprintf(&sb, "have %s : ∀ _a _b : Int, (0 : Int) < _a → (0 : Int) ≤ _a * _b → (0 : Int) ≤ _b := fun _a _b _ha _hab => by\n", hnm)
+			sb.WriteString("  by_cases _hb : _b < 0\n")
+			sb.WriteString("  · have _hneg : _a * _b < 0 := Int.mul_neg_of_pos_of_neg _ha _hb\n")
+			sb.WriteString("    omega\n")
+			sb.WriteString("  · omega\n")
+			fmt.Fprintf(&sb, "have _hp : (0 : Int) ≤ %s := by omega\n", lhsScaled)
+			fmt.Fprintf(&sb, "have _hd := %s (%s : Int) ((%s) - (%s)) (by decide) _hp\n", hnm, scale.String(), hiStr, loStr)
+			sb.WriteString("omega")
+		}
+		return sb.String(), true
+	}
+	return "", false
 }

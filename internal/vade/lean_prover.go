@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // LeanConjecture specifies a conjecture for the Stair 5 Lean 4 theorem & lemma engine.
@@ -431,9 +433,6 @@ func ValidateLeanStatement(stmt string) error {
 	if err := checkBalancedDelimiters(stripped); err != nil {
 		return err
 	}
-	if strings.Contains(stripped, ":=") {
-		return errors.New("forbidden `:=` in theorem statement")
-	}
 	if strings.ContainsRune(stripped, '#') {
 		return errors.New("forbidden `#` in theorem statement")
 	}
@@ -443,6 +442,290 @@ func ValidateLeanStatement(stmt string) error {
 	for _, tok := range reWordToken.FindAllString(stripped, -1) {
 		if forbiddenProofTokens[tok] {
 			return fmt.Errorf("forbidden token %q in theorem statement", tok)
+		}
+	}
+	if err := validateLeanLetBindings(stripped); err != nil {
+		return err
+	}
+	return nil
+}
+
+type stmtTokKind int
+
+const (
+	stmtTokWord stmtTokKind = iota
+	stmtTokAssign
+	stmtTokSemi
+	stmtTokColon
+	stmtTokOpen
+	stmtTokClose
+	stmtTokOther
+)
+
+type stmtTok struct {
+	kind          stmtTokKind
+	text          string
+	newlineBefore bool
+}
+
+var disallowedLetBinderNames = map[string]bool{
+	"rec": true, "mut": true, "in": true, "fun": true, "let": true,
+	"by": true, "if": true, "then": true, "else": true, "match": true,
+	"with": true, "have": true, "show": true, "from": true, "do": true,
+	"return": true, "forall": true, "exists": true,
+}
+
+func tokenizeLeanStatement(s string) []stmtTok {
+	var toks []stmtTok
+	n := len(s)
+	nl := false
+	for i := 0; i < n; {
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		if r == '\n' {
+			nl = true
+			i += sz
+			continue
+		}
+		if unicode.IsSpace(r) {
+			i += sz
+			continue
+		}
+		if i+1 < n {
+			two := s[i : i+2]
+			switch two {
+			case ":=":
+				toks = append(toks, stmtTok{kind: stmtTokAssign, text: ":=", newlineBefore: nl})
+				nl = false
+				i += 2
+				continue
+			case "->", "=>":
+				toks = append(toks, stmtTok{kind: stmtTokOther, text: two, newlineBefore: nl})
+				nl = false
+				i += 2
+				continue
+			}
+		}
+		switch s[i] {
+		case ';':
+			toks = append(toks, stmtTok{kind: stmtTokSemi, text: ";", newlineBefore: nl})
+			nl = false
+			i++
+			continue
+		case ':':
+			toks = append(toks, stmtTok{kind: stmtTokColon, text: ":", newlineBefore: nl})
+			nl = false
+			i++
+			continue
+		case '(', '[', '{':
+			toks = append(toks, stmtTok{kind: stmtTokOpen, text: s[i : i+1], newlineBefore: nl})
+			nl = false
+			i++
+			continue
+		case ')', ']', '}':
+			toks = append(toks, stmtTok{kind: stmtTokClose, text: s[i : i+1], newlineBefore: nl})
+			nl = false
+			i++
+			continue
+		}
+		if unicode.IsLetter(r) || r == '_' {
+			start := i
+			i += sz
+			for i < n {
+				r2, sz2 := utf8.DecodeRuneInString(s[i:])
+				if unicode.IsLetter(r2) || unicode.IsDigit(r2) || r2 == '_' || r2 == '\'' {
+					i += sz2
+				} else {
+					break
+				}
+			}
+			toks = append(toks, stmtTok{kind: stmtTokWord, text: s[start:i], newlineBefore: nl})
+			nl = false
+			continue
+		}
+		if unicode.IsDigit(r) {
+			start := i
+			i += sz
+			for i < n {
+				r2, sz2 := utf8.DecodeRuneInString(s[i:])
+				if unicode.IsDigit(r2) {
+					i += sz2
+				} else {
+					break
+				}
+			}
+			toks = append(toks, stmtTok{kind: stmtTokOther, text: s[start:i], newlineBefore: nl})
+			nl = false
+			continue
+		}
+		toks = append(toks, stmtTok{kind: stmtTokOther, text: s[i : i+sz], newlineBefore: nl})
+		nl = false
+		i += sz
+	}
+	return toks
+}
+
+func isValidLetStartToken(toks []stmtTok, i int) bool {
+	if i == 0 || toks[i].newlineBefore {
+		return true
+	}
+	prev := toks[i-1]
+	if prev.kind == stmtTokSemi || prev.kind == stmtTokOpen {
+		return true
+	}
+	switch prev.text {
+	case ",", "→", "->", "=>", "∧", "∨", "↔", "¬", "=", "≠", "≤", "<", "≥", ">", "+", "-", "*", "/", "^", "then", "else", "in":
+		return true
+	}
+	return false
+}
+
+// validateLeanLetBindings rejects standalone tactic keyword `by` and ensures
+// every `:=` token belongs to a well-formed local `let <ident> [binders] [: <type>] := <expr>`
+// binding that has both a non-empty RHS and a following body.
+func validateLeanLetBindings(stripped string) error {
+	toks := tokenizeLeanStatement(stripped)
+	for _, t := range toks {
+		if t.kind == stmtTokWord && t.text == "by" {
+			return errors.New("forbidden tactic keyword `by` in theorem statement")
+		}
+	}
+
+	hasAssign := false
+	for _, t := range toks {
+		if t.kind == stmtTokAssign {
+			hasAssign = true
+			break
+		}
+	}
+	if !hasAssign {
+		return nil
+	}
+
+	allowedAssign := make(map[int]bool)
+	for i := 0; i < len(toks); i++ {
+		if toks[i].kind != stmtTokWord || toks[i].text != "let" {
+			continue
+		}
+		if i+1 < len(toks) && toks[i+1].kind == stmtTokWord && toks[i+1].text == "rec" {
+			// `let rec` pattern definitions use `| pat => body`, not `:=`.
+			continue
+		}
+		if !isValidLetStartToken(toks, i) {
+			return errors.New("forbidden `:=` or misplaced local `let` in theorem statement")
+		}
+		if i+1 >= len(toks) || toks[i+1].kind != stmtTokWord || disallowedLetBinderNames[toks[i+1].text] || forbiddenProofTokens[toks[i+1].text] {
+			return errors.New("invalid local `let` binder name in theorem statement")
+		}
+		if i+2 < len(toks) && toks[i+2].text == "." {
+			return errors.New("qualified local `let` binder name is forbidden in theorem statement")
+		}
+
+		// Skip optional parameter binders before optional `: <type>` and `:=`.
+		j := i + 2
+		for j < len(toks) && toks[j].kind != stmtTokAssign && toks[j].kind != stmtTokColon {
+			switch toks[j].kind {
+			case stmtTokOpen:
+				depth := 1
+				k := j + 1
+				for k < len(toks) && depth > 0 {
+					if toks[k].kind == stmtTokAssign || toks[k].kind == stmtTokSemi {
+						return errors.New("forbidden token inside local `let` parameter binder")
+					}
+					if toks[k].kind == stmtTokOpen {
+						depth++
+					} else if toks[k].kind == stmtTokClose {
+						depth--
+					}
+					k++
+				}
+				if depth != 0 {
+					return errors.New("unclosed local `let` parameter binder")
+				}
+				j = k
+			case stmtTokWord:
+				if disallowedLetBinderNames[toks[j].text] || forbiddenProofTokens[toks[j].text] {
+					return fmt.Errorf("forbidden keyword %q in local `let` header", toks[j].text)
+				}
+				j++
+			default:
+				return fmt.Errorf("unexpected token %q in local `let` header", toks[j].text)
+			}
+		}
+
+		// Skip optional `: <type>` annotation up to top-level `:=`.
+		if j < len(toks) && toks[j].kind == stmtTokColon {
+			j++
+			typeStart := j
+			depth := 0
+			for j < len(toks) {
+				if depth == 0 && toks[j].kind == stmtTokAssign {
+					break
+				}
+				if toks[j].kind == stmtTokOpen {
+					depth++
+				} else if toks[j].kind == stmtTokClose {
+					if depth == 0 {
+						return errors.New("unexpected closing delimiter in local `let` type annotation")
+					}
+					depth--
+				} else if depth == 0 && toks[j].kind == stmtTokSemi {
+					return errors.New("missing `:=` in typed local `let` binding")
+				} else if depth > 0 && toks[j].kind == stmtTokAssign {
+					return errors.New("forbidden nested `:=` inside local `let` type annotation")
+				}
+				j++
+			}
+			if j == typeStart || j >= len(toks) || toks[j].kind != stmtTokAssign {
+				return errors.New("invalid or missing type annotation in local `let` binding")
+			}
+		}
+
+		if j >= len(toks) || toks[j].kind != stmtTokAssign {
+			return errors.New("expected `:=` in local `let` binding")
+		}
+		if j+1 >= len(toks) {
+			return errors.New("dangling local `let` binding without value or body")
+		}
+		next := toks[j+1]
+		if next.kind == stmtTokSemi || next.kind == stmtTokAssign || next.kind == stmtTokClose || (next.kind == stmtTokWord && next.text == "in") {
+			return errors.New("empty value in local `let` binding")
+		}
+
+		// Require a body following `;`, `in`, or a newline at the same delimiter depth.
+		depth := 0
+		hasBody := false
+		for k := j + 1; k < len(toks); k++ {
+			if depth == 0 && k > j+1 && toks[k].newlineBefore {
+				hasBody = true
+				break
+			}
+			if toks[k].kind == stmtTokOpen {
+				depth++
+				continue
+			}
+			if toks[k].kind == stmtTokClose {
+				if depth == 0 {
+					break
+				}
+				depth--
+				continue
+			}
+			if depth == 0 && (toks[k].kind == stmtTokSemi || (toks[k].kind == stmtTokWord && toks[k].text == "in")) {
+				if k+1 < len(toks) && toks[k+1].kind != stmtTokClose && toks[k+1].kind != stmtTokSemi {
+					hasBody = true
+				}
+				break
+			}
+		}
+		if !hasBody {
+			return errors.New("local `let` binding missing body")
+		}
+		allowedAssign[j] = true
+	}
+
+	for i, t := range toks {
+		if t.kind == stmtTokAssign && !allowedAssign[i] {
+			return errors.New("forbidden `:=` in theorem statement")
 		}
 	}
 	return nil
@@ -616,6 +899,12 @@ func (OfflineTacticProposer) Propose(ctx context.Context, conj LeanConjecture, p
 	}
 
 	symHit, hasSymHit := SynthesizeSymbolicProof(conj.Statement)
+	if statementContainsLetRec(conj.Statement) {
+		if alBody, ok := SynthesizeAlgebraListProofForTheorem(conj.Name, conj.Statement); ok {
+			symHit = SymbolicEngineHit{Engine: "algebra_list", Tactic: alBody}
+			hasSymHit = true
+		}
+	}
 
 	var exactHit string
 	if len(prior) > 0 {
@@ -992,7 +1281,7 @@ func ProveConjectureLoop(ctx context.Context, conj LeanConjecture, lib *LemmaLib
 	}
 	var cachedMod, cachedDir string
 	if len(prior) >= 2 && preamble != "" {
-		if mod, dir, cerr := defaultLeanPreambleCache.CompilePreamble(leanBin, preamble); cerr == nil {
+		if mod, dir, cerr := defaultLeanPreambleCache.CompilePreambleContext(ctx, leanBin, preamble); cerr == nil {
 			cachedMod, cachedDir = mod, dir
 		}
 	}
@@ -1065,9 +1354,9 @@ func ProveConjectureLoop(ctx context.Context, conj LeanConjecture, lib *LemmaLib
 
 		var out string
 		if cachedMod != "" {
-			out, err = RunLeanCheckWithLeanPath(leanBin, leanPath, conj.Name, cachedDir)
+			out, err = RunLeanCheckWithLeanPathContext(ctx, leanBin, leanPath, conj.Name, cachedDir)
 		} else {
-			out, err = RunLeanCheck(leanBin, leanPath, conj.Name)
+			out, err = RunLeanCheckContext(ctx, leanBin, leanPath, conj.Name)
 		}
 		if err != nil {
 			rawErr := err.Error()
@@ -1085,7 +1374,7 @@ func ProveConjectureLoop(ctx context.Context, conj LeanConjecture, lib *LemmaLib
 				preamble = EnsureCoreDefsFor(PreambleFor(prior), conj.Statement)
 				cachedMod, cachedDir = "", ""
 				if len(prior) >= 2 && preamble != "" {
-					if mod, dir, cerr := defaultLeanPreambleCache.CompilePreamble(leanBin, preamble); cerr == nil {
+					if mod, dir, cerr := defaultLeanPreambleCache.CompilePreambleContext(ctx, leanBin, preamble); cerr == nil {
 						cachedMod, cachedDir = mod, dir
 					}
 				}

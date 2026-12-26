@@ -38,6 +38,17 @@ import (
 // guard under Lean 4 total division semantics (`x / 0 = 0`), rejecting false claims
 // and missing positivity/nonzero hypotheses before synthesis.
 func SynthesizeRatFieldProof(stmt string) (string, bool) {
+	if strings.Contains(stmt, "let rec") && strings.Contains(stmt, "Rat") {
+		if body, ok := synthLetRecRatInduction(stmt); ok {
+			return body, true
+		}
+	}
+	if strings.Contains(stmt, "∧") || strings.Contains(stmt, "/\\") {
+		if body, ok := synthRatFieldConjunction(stmt); ok {
+			return body, true
+		}
+	}
+
 	parsed, ok := parseRatFieldStmt(stmt)
 	if !ok {
 		return "", false
@@ -1748,30 +1759,31 @@ type rfPolyFact struct {
 }
 
 type rfHypEnv struct {
-	vars        []string
-	used        map[string]bool
-	posVars     map[string]string // var -> proof of (0 : Rat) < var
-	nonnegVars  map[string]string // var -> proof of (0 : Rat) ≤ var
-	neZeroVars  map[string]string // var -> proof of var ≠ (0 : Rat)
-	posPolys    []rfPolyFact      // proofs of (0 : Rat) < poly
-	nonnegPolys []rfPolyFact      // proofs of (0 : Rat) ≤ poly
-	neZeroPolys []rfPolyFact      // proofs of poly ≠ (0 : Rat)
-	eqPolys     []rfPolyFact      // proofs of poly = (0 : Rat) (i.e. lhs = rhs)
-	setupLines  []string
-	needSq      bool
-	needSqPos   bool
-	needAddPosL bool
-	needAddPosR bool
-	needMulNe   bool
-	needPowPos  bool
-	needPowNe   bool
-	hsqName     string
-	hsqPosName  string
-	haddPosL    string
-	haddPosR    string
-	hmulNe      string
-	hpowPos     string
-	hpowNe      string
+	vars            []string
+	used            map[string]bool
+	posVars         map[string]string // var -> proof of (0 : Rat) < var
+	nonnegVars      map[string]string // var -> proof of (0 : Rat) ≤ var
+	neZeroVars      map[string]string // var -> proof of var ≠ (0 : Rat)
+	posPolys        []rfPolyFact      // proofs of (0 : Rat) < poly
+	nonnegPolys     []rfPolyFact      // proofs of (0 : Rat) ≤ poly
+	neZeroPolys     []rfPolyFact      // proofs of poly ≠ (0 : Rat)
+	eqPolys         []rfPolyFact      // proofs of poly = (0 : Rat) (i.e. lhs = rhs)
+	setupLines      []string
+	needSq          bool
+	needSqPos       bool
+	needAddPosL     bool
+	needAddPosR     bool
+	needMulNe       bool
+	needPowPos      bool
+	needPowNe       bool
+	hsqName         string
+	hsqPosName      string
+	haddPosL        string
+	haddPosR        string
+	hmulNe          string
+	hpowPos         string
+	hpowNe          string
+	extraHelperDefs []string
 }
 
 func newRFHypEnv(parsed *rfParsedStmt) *rfHypEnv {
@@ -1929,6 +1941,79 @@ func newRFHypEnv(parsed *rfParsedStmt) *rfHypEnv {
 		}
 	}
 
+	// Pass 2: Clear fractional inequality/equality hypotheses (e.g. `a / b < c / d`
+	// with `0 < b`, `0 < d`) once Pass 1 has certified denominator signs.
+	for _, h := range parsed.hyps {
+		if h.cmp.op == rfOpNe {
+			continue
+		}
+		fL, dL, okL := rfExprToSymFrac(h.cmp.left, parsed.vars)
+		fR, dR, okR := rfExprToSymFrac(h.cmp.right, parsed.vars)
+		if !okL || !okR {
+			continue
+		}
+		_, isOneL := rfPolyIsConst(fL.den)
+		_, isOneR := rfPolyIsConst(fR.den)
+		if len(dL) == 0 && len(dR) == 0 && isOneL && isOneR {
+			continue // already handled in Pass 1
+		}
+		var loE, hiE *rfExpr
+		isEqH := false
+		strictH := false
+		switch h.cmp.op {
+		case rfOpLt:
+			loE, hiE, strictH = h.cmp.left, h.cmp.right, true
+		case rfOpGt:
+			loE, hiE, strictH = h.cmp.right, h.cmp.left, true
+		case rfOpLe:
+			loE, hiE, strictH = h.cmp.left, h.cmp.right, false
+		case rfOpGe:
+			loE, hiE, strictH = h.cmp.right, h.cmp.left, false
+		case rfOpEq:
+			loE, hiE, isEqH = h.cmp.left, h.cmp.right, true
+		default:
+			continue
+		}
+		comp := newRFFracCompiler(env, !isEqH)
+		diffExpr := &rfExpr{kind: rfeSub, left: hiE, right: loE}
+		cf, okC := comp.compile(diffExpr)
+		if !okC || cf.isPoly {
+			continue
+		}
+		if defs := comp.emitFractionLemmas(); defs != "" {
+			env.extraHelperDefs = append(env.extraHelperDefs, defs)
+		}
+		for _, ln := range comp.lines {
+			env.setupLines = append(env.setupLines, ln)
+		}
+		diffStr := fmt.Sprintf("(%s - %s)", rfRenderExpr(hiE), rfRenderExpr(loE))
+		if isEqH {
+			hz := freshLocalName("_hfeq", env.used)
+			heq := freshLocalName("_heq", env.used)
+			env.setupLines = append(env.setupLines,
+				fmt.Sprintf("have %s : %s = (0 : Rat) := by grind", hz, diffStr),
+				fmt.Sprintf("have %s : %s = (0 : Rat) := by\n  have _hq0 : (%s) / (%s) = (0 : Rat) := by rw [← %s]; exact %s\n  have _hm : (%s) / (%s) * (%s) = (0 : Rat) := by rw [_hq0]; grind\n  have _hc : (%s) / (%s) * (%s) = %s := by rw [Rat.div_def, Rat.mul_assoc, Rat.inv_mul_cancel (%s) %s, Rat.mul_one]\n  rw [← _hc]; exact _hm",
+					heq, cf.numStr, cf.numStr, cf.denStr, cf.eqProof, hz, cf.numStr, cf.denStr, cf.denStr, cf.numStr, cf.denStr, cf.denStr, cf.numStr, cf.denStr, cf.denProof))
+			env.eqPolys = append(env.eqPolys, rfPolyFact{poly: cf.numPoly, proofName: heq, rawExpr: cf.numStr})
+		} else {
+			hd := freshLocalName("_hfdf", env.used)
+			hp := freshLocalName("_hpf", env.used)
+			if strictH {
+				env.setupLines = append(env.setupLines,
+					fmt.Sprintf("have %s : (0 : Rat) < %s := by grind", hd, diffStr),
+					fmt.Sprintf("have %s : (0 : Rat) < %s := by\n  have _hqp : (0 : Rat) < (%s) / (%s) := %s.symm ▸ %s\n  have _hm := Rat.mul_pos _hqp %s\n  have _hc : (%s) / (%s) * (%s) = %s := by rw [Rat.div_def, Rat.mul_assoc, Rat.inv_mul_cancel (%s) (Rat.ne_of_gt %s), Rat.mul_one]\n  exact _hc ▸ _hm",
+						hp, cf.numStr, cf.numStr, cf.denStr, cf.eqProof, hd, cf.denProof, cf.numStr, cf.denStr, cf.denStr, cf.numStr, cf.denStr, cf.denProof))
+				env.posPolys = append(env.posPolys, rfPolyFact{poly: cf.numPoly, proofName: hp, rawExpr: cf.numStr})
+			} else {
+				env.setupLines = append(env.setupLines,
+					fmt.Sprintf("have %s : (0 : Rat) ≤ %s := by grind", hd, diffStr),
+					fmt.Sprintf("have %s : (0 : Rat) ≤ %s := by\n  have _hqn : (0 : Rat) ≤ (%s) / (%s) := %s.symm ▸ %s\n  have _hm := Rat.mul_nonneg _hqn (Rat.le_of_lt %s)\n  have _hc : (%s) / (%s) * (%s) = %s := by rw [Rat.div_def, Rat.mul_assoc, Rat.inv_mul_cancel (%s) (Rat.ne_of_gt %s), Rat.mul_one]\n  exact _hc ▸ _hm",
+						hp, cf.numStr, cf.numStr, cf.denStr, cf.eqProof, hd, cf.denProof, cf.numStr, cf.denStr, cf.denStr, cf.numStr, cf.denStr, cf.denProof))
+				env.nonnegPolys = append(env.nonnegPolys, rfPolyFact{poly: cf.numPoly, proofName: hp, rawExpr: cf.numStr})
+			}
+		}
+	}
+
 	return env
 }
 
@@ -2023,6 +2108,12 @@ func (env *rfHypEnv) emitHelperLemmas() string {
 		sb.WriteString("  | succ _m _ih =>\n")
 		sb.WriteString("    have _h : _d ^ (_m + 1) = _d ^ _m * _d := by grind\n")
 		sb.WriteString("    rw [_h]; intro _h0; grind\n")
+	}
+	for _, def := range env.extraHelperDefs {
+		sb.WriteString(def)
+		if !strings.HasSuffix(def, "\n") {
+			sb.WriteByte('\n')
+		}
 	}
 	return sb.String()
 }
@@ -3264,6 +3355,9 @@ func synthRatFieldInequality(parsed *rfParsedStmt) (string, bool) {
 
 	polyCert, okCert := certifyRatPolySign(diffPoly, cf.numStr, strict, env)
 	if !okCert {
+		if upProof, okUP := synthUnitProductRat(parsed, loExpr, hiExpr, strict, env); okUP {
+			return upProof, true
+		}
 		return "", false
 	}
 
@@ -3591,18 +3685,42 @@ func certifyRatPolyCore(diff *ratPoly, targetExpr string, strict bool, env *rfHy
 	_ = posVars
 	_ = allowAnySign
 
-	// Tier 1: Direct positive/nonnegative orthant polynomial cone.
+	// Tier 1: Direct positive/nonnegative orthant polynomial cone & hypothesis matching.
 	if strict {
-		if pn, lines, ok := env.certifyPolyTermConePos(diff, targetExpr); ok {
+		if pn, lines, ok := env.certifyPolyPos(diff, targetExpr); ok {
 			return rfPolyCert{bodyLines: lines, proofName: pn}, true
 		}
-	} else if allNonneg && rfPolyAllCoeffsNonneg(redP) {
-		nnProofs := make([]string, len(activeVars))
-		for i, v := range activeVars {
-			nnProofs[i] = env.nonnegVars[v]
+	} else {
+		// Direct nonnegative multiple of a nonneg or strict-pos hypothesis polynomial.
+		for _, hf := range append(append([]rfPolyFact(nil), env.nonnegPolys...), env.posPolys...) {
+			if k, ok := rfPolyIsProportional(diff, hf.poly); ok && k.Sign() > 0 {
+				pn := freshLocalName("_hnn", env.used)
+				heq := freshLocalName("_heq", env.used)
+				hp := hf.proofName
+				for _, pf := range env.posPolys {
+					if pf.proofName == hf.proofName {
+						hp = fmt.Sprintf("(Rat.le_of_lt %s)", hf.proofName)
+						break
+					}
+				}
+				var line string
+				if k.Cmp(big.NewRat(1, 1)) == 0 {
+					line = fmt.Sprintf("have %s : (0 : Rat) ≤ %s := by\n  have %s : %s = %s := by grind only\n  exact %s.symm ▸ %s", pn, targetExpr, heq, targetExpr, hf.rawExpr, heq, hp)
+				} else {
+					kStr := rfFormatConstRat(k)
+					line = fmt.Sprintf("have %s : (0 : Rat) ≤ %s := by\n  have %s : %s = %s * %s := by grind only\n  exact %s.symm ▸ Rat.mul_nonneg (by grind : (0 : Rat) ≤ %s) %s", pn, targetExpr, heq, targetExpr, kStr, hf.rawExpr, heq, kStr, hp)
+				}
+				return rfPolyCert{bodyLines: []string{line}, proofName: pn}, true
+			}
 		}
-		hExpr, hProof := rfBuildHornerNonneg(redP, activeVars, nnProofs)
-		return wrapScaledNonnegCert(targetExpr, scale, hExpr, hProof, false, env), true
+		if allNonneg && rfPolyAllCoeffsNonneg(redP) {
+			nnProofs := make([]string, len(activeVars))
+			for i, v := range activeVars {
+				nnProofs[i] = env.nonnegVars[v]
+			}
+			hExpr, hProof := rfBuildHornerNonneg(redP, activeVars, nnProofs)
+			return wrapScaledNonnegCert(targetExpr, scale, hExpr, hProof, false, env), true
+		}
 	}
 
 	deg := redP.totalDegree()
@@ -4331,6 +4449,9 @@ func synthRatMonomialGroupedSOS(redP *ratPoly, signedVars, nonnegVars []string, 
 // (or `<` when strict) inside a clean `∀ _g0 _u0 ... : Rat, (0 : Rat) ≤/< _g0 → ...` lemma.
 func rfEmitGapBranchBody(gapPoly *ratPoly, diffAtGapExpr string, gapVars []string, strict bool) (string, bool) {
 	if !rfPolyAllCoeffsNonneg(gapPoly) {
+		if !strict {
+			return rfTryPolyaLinearMultBranch(gapPoly, diffAtGapExpr, gapVars)
+		}
 		return "", false
 	}
 	// Clear scalar denominators (gapPoly already has integer coeffs because redP does).
@@ -4406,6 +4527,130 @@ func rfEmitGapBranchBody(gapPoly *ratPoly, diffAtGapExpr string, gapVars []strin
 	sb.WriteString("  have _haddp : ∀ _a _b : Rat, (0 : Rat) < _a → (0 : Rat) ≤ _b → (0 : Rat) < _a + _b := by intro _a _b _ha _hb; grind\n")
 	fmt.Fprintf(&sb, "  exact _hid.symm ▸ _haddp _ _ %s %s", stP, remP)
 	return sb.String(), true
+}
+
+// rfTryPolyaLinearMultBranch tries multiplying a gap-cone polynomial that has
+// negative coefficients by a simple nonnegative linear sum M = ∑_{i ∈ S} g_i
+// such that (1) M * gapPoly has all nonnegative coefficients, and (2) setting
+// all g_i = 0 (i ∈ S) leaves gapPoly identically zero or all-nonnegative.
+// This is a general Pólya Positivstellensatz certificate on the orthant.
+func rfTryPolyaLinearMultBranch(gapPoly *ratPoly, diffAtGapExpr string, gapVars []string) (string, bool) {
+	nv := len(gapVars)
+	if nv < 2 || nv > 5 {
+		return "", false
+	}
+	// Build candidate variable-index subsets S ordered by size 1, 2, 3, nv
+	// (preferring subsets that exclude index 0 = anchor variable first).
+	var subsets [][]int
+	genSubsets := func(pool []int, sz int) {
+		cur := make([]int, sz)
+		var rec func(start, depth int)
+		rec = func(start, depth int) {
+			if depth == sz {
+				cp := make([]int, sz)
+				copy(cp, cur)
+				subsets = append(subsets, cp)
+				return
+			}
+			for i := start; i <= len(pool)-(sz-depth); i++ {
+				cur[depth] = pool[i]
+				rec(i+1, depth+1)
+			}
+		}
+		rec(0, 0)
+	}
+	tail := make([]int, 0, nv-1)
+	allIdx := make([]int, 0, nv)
+	for i := 0; i < nv; i++ {
+		allIdx = append(allIdx, i)
+		if i > 0 {
+			tail = append(tail, i)
+		}
+	}
+	for sz := 1; sz <= 3 && sz <= len(tail); sz++ {
+		genSubsets(tail, sz)
+	}
+	if len(allIdx) <= 4 {
+		genSubsets(allIdx, len(allIdx))
+	}
+
+	gpInt, _ := rfPolyContentClear(gapPoly)
+	for _, S := range subsets {
+		mPoly := newRatPoly(gpInt.vars)
+		for _, idx := range S {
+			mPoly = mPoly.add(rfPolyVar(gpInt.vars, idx))
+		}
+		lifted := mPoly.mul(gpInt)
+		if !rfPolyAllCoeffsNonneg(lifted) {
+			continue
+		}
+		// Compute face restriction gapPoly|_{g_i = 0 for i in S}.
+		inS := make(map[int]bool, len(S))
+		for _, idx := range S {
+			inS[idx] = true
+		}
+		subs := make([]*ratPoly, nv)
+		for i := 0; i < nv; i++ {
+			if inS[i] {
+				subs[i] = newRatPoly(gpInt.vars)
+			} else {
+				subs[i] = rfPolyVar(gpInt.vars, i)
+			}
+		}
+		face := substituteRatPoly(gpInt, gpInt.vars, subs)
+		faceZero := rfPolyIsZero(face)
+		if !faceZero && !rfPolyAllCoeffsNonneg(face) {
+			continue
+		}
+
+		// Build Lean proof body for this Pólya certificate.
+		nnNames := make([]string, nv)
+		for i := 0; i < nv; i++ {
+			nnNames[i] = fmt.Sprintf("_hn%d", i)
+		}
+		mExpr := gapVars[S[0]]
+		for _, idx := range S[1:] {
+			mExpr = fmt.Sprintf("(%s + %s)", mExpr, gapVars[idx])
+		}
+		liftE, liftP := rfBuildHornerNonneg(lifted, gapVars, nnNames)
+
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "  intro %s\n", strings.Join(gapVars, " "))
+		fmt.Fprintf(&sb, "  intro %s\n", strings.Join(nnNames, " "))
+		sb.WriteString("  dsimp only [_P]\n")
+		fmt.Fprintf(&sb, "  by_cases _hm0 : %s = (0 : Rat)\n", mExpr)
+		sb.WriteString("  · ")
+		var rwNames []string
+		for k, idx := range S {
+			hzName := fmt.Sprintf("_hz%d", k)
+			rwNames = append(rwNames, hzName)
+			if k > 0 {
+				sb.WriteString("    ")
+			}
+			fmt.Fprintf(&sb, "have %s : %s = (0 : Rat) := by grind\n", hzName, gapVars[idx])
+		}
+		if faceZero {
+			fmt.Fprintf(&sb, "    have _hface : %s = (0 : Rat) := by rw [%s]; grind only\n", diffAtGapExpr, strings.Join(rwNames, ", "))
+			sb.WriteString("    exact _hface.symm ▸ Rat.le_refl\n")
+		} else {
+			faceE, faceP := rfBuildHornerNonneg(face, gapVars, nnNames)
+			fmt.Fprintf(&sb, "    have _hface : %s = %s := by rw [%s]; grind only\n", diffAtGapExpr, faceE, strings.Join(rwNames, ", "))
+			fmt.Fprintf(&sb, "    exact _hface.symm ▸ %s\n", faceP)
+		}
+		fmt.Fprintf(&sb, "  · have _hm_pos : (0 : Rat) < %s := by grind\n", mExpr)
+		fmt.Fprintf(&sb, "    have _hlift : %s * (%s) = %s := by grind only\n", mExpr, diffAtGapExpr, liftE)
+		fmt.Fprintf(&sb, "    have _hlift_nn : (0 : Rat) ≤ %s * (%s) := _hlift.symm ▸ %s\n", mExpr, diffAtGapExpr, liftP)
+		sb.WriteString("    have _hpm : ∀ _a _b : Rat, (0 : Rat) < _a → (0 : Rat) ≤ _a * _b → (0 : Rat) ≤ _b := by\n")
+		sb.WriteString("      intro _a _b _ha _hab\n")
+		sb.WriteString("      have _hinv : (0 : Rat) ≤ _a⁻¹ := Rat.le_of_lt (Rat.inv_pos.mpr _ha)\n")
+		sb.WriteString("      have _hm := Rat.mul_nonneg _hinv _hab\n")
+		sb.WriteString("      have _hc : _a⁻¹ * (_a * _b) = _b := by\n")
+		sb.WriteString("        rw [← Rat.mul_assoc, Rat.inv_mul_cancel _a (Rat.ne_of_gt _ha), Rat.one_mul]\n")
+		sb.WriteString("      exact _hc ▸ _hm\n")
+		fmt.Fprintf(&sb, "    exact _hpm _ _ _hm_pos _hlift_nn")
+		return sb.String(), true
+	}
+	return "", false
 }
 
 func rfEmitRatPermLemma(lemmaName, predName string, redP *ratPoly, activeVars, pVars, permVars []string) string {
@@ -4977,4 +5222,1353 @@ func synthRatAsymmetric3GapCone(redP *ratPoly, activeVars []string, targetExpr s
 	sb.WriteString("      · " + strings.ReplaceAll(emitCall("_hb5", "_c", "_b", "_a", "_hc0"), "\n", "\n        "))
 
 	return rfWrapGapTopLemma(redP, activeVars, targetExpr, outerScale, strict, sb.String(), env), true
+}
+
+// ============================================================================
+// Section 8: Top-Level Conjunction Splitting (`∧`) over `Rat`
+// ============================================================================
+
+func parseRatFieldMultiStmt(stmt string) (vars []string, topHypNames []string, rcasesLines []string, hyps []rfNamedHyp, rawHypProps []*rfProp, concs []rfCmp, used map[string]bool, ok bool) {
+	if !strings.Contains(stmt, "Rat") {
+		return nil, nil, nil, nil, nil, nil, nil, false
+	}
+	for _, bad := range []string{"∃", "exists", "NoetherPrime", "∣", "%", "List", "Nat.gcd", "↔", "<->", "∨", "\\/", "fun ", "let ", "match ", " if ", "(if "} {
+		if strings.Contains(stmt, bad) {
+			return nil, nil, nil, nil, nil, nil, nil, false
+		}
+	}
+	toks, err := rfLex(stmt)
+	if err != nil {
+		return nil, nil, nil, nil, nil, nil, nil, false
+	}
+	p := &rfParser{toks: toks, vars: make(map[string]bool)}
+	order, err := p.parseForallRatVars()
+	if err != nil {
+		return nil, nil, nil, nil, nil, nil, nil, false
+	}
+	for _, v := range order {
+		p.vars[v] = true
+	}
+	prop, err := p.parseImp()
+	if err != nil || p.peek().kind != rftEOF {
+		return nil, nil, nil, nil, nil, nil, nil, false
+	}
+
+	used = make(map[string]bool, len(order)+64)
+	for _, v := range order {
+		used[v] = true
+	}
+
+	var flattenAnd func(hName string, pr *rfProp) bool
+	flattenAnd = func(hName string, pr *rfProp) bool {
+		switch pr.kind {
+		case rfPropCmp:
+			hyps = append(hyps, rfNamedHyp{name: hName, cmp: pr.cmp})
+			return true
+		case rfPropAnd:
+			hL := freshLocalName("_hl", used)
+			hR := freshLocalName("_hr", used)
+			rcasesLines = append(rcasesLines, fmt.Sprintf("rcases %s with ⟨%s, %s⟩", hName, hL, hR))
+			return flattenAnd(hL, pr.left) && flattenAnd(hR, pr.right)
+		default:
+			return false
+		}
+	}
+
+	cur := prop
+	for cur.kind == rfPropImp {
+		hName := freshLocalName(fmt.Sprintf("_hh%d", len(topHypNames)), used)
+		topHypNames = append(topHypNames, hName)
+		rawHypProps = append(rawHypProps, cur.left)
+		if !flattenAnd(hName, cur.left) {
+			return nil, nil, nil, nil, nil, nil, nil, false
+		}
+		cur = cur.right
+	}
+	if cur.kind != rfPropAnd {
+		return nil, nil, nil, nil, nil, nil, nil, false
+	}
+	var collectConcs func(pr *rfProp) bool
+	collectConcs = func(pr *rfProp) bool {
+		switch pr.kind {
+		case rfPropCmp:
+			if pr.cmp.op == rfOpNe {
+				return false
+			}
+			concs = append(concs, pr.cmp)
+			return true
+		case rfPropAnd:
+			return collectConcs(pr.left) && collectConcs(pr.right)
+		default:
+			return false
+		}
+	}
+	if !collectConcs(cur) || len(concs) < 2 || len(concs) > 8 {
+		return nil, nil, nil, nil, nil, nil, nil, false
+	}
+	return order, topHypNames, rcasesLines, hyps, rawHypProps, concs, used, true
+}
+
+func rfRenderCmp(c rfCmp) string {
+	op := "="
+	switch c.op {
+	case rfOpEq:
+		op = "="
+	case rfOpNe:
+		op = "≠"
+	case rfOpLe:
+		op = "≤"
+	case rfOpGe:
+		op = "≥"
+	case rfOpLt:
+		op = "<"
+	case rfOpGt:
+		op = ">"
+	}
+	return fmt.Sprintf("(%s) %s (%s)", rfRenderExpr(c.left), op, rfRenderExpr(c.right))
+}
+
+func rfRenderProp(pr *rfProp) string {
+	switch pr.kind {
+	case rfPropCmp:
+		return rfRenderCmp(pr.cmp)
+	case rfPropAnd:
+		return fmt.Sprintf("(%s ∧ %s)", rfRenderProp(pr.left), rfRenderProp(pr.right))
+	case rfPropImp:
+		return fmt.Sprintf("(%s → %s)", rfRenderProp(pr.left), rfRenderProp(pr.right))
+	default:
+		return "False"
+	}
+}
+
+func synthRatFieldConjunction(stmt string) (string, bool) {
+	vars, topHypNames, _, hyps, rawHypProps, concs, used, ok := parseRatFieldMultiStmt(stmt)
+	if !ok {
+		return "", false
+	}
+
+	subProofs := make([]string, len(concs))
+	subTypes := make([]string, len(concs))
+	var hypPrefix strings.Builder
+	for _, hp := range rawHypProps {
+		fmt.Fprintf(&hypPrefix, "%s → ", rfRenderProp(hp))
+	}
+
+	for i, conc := range concs {
+		usedCopy := make(map[string]bool, len(used))
+		for k, v := range used {
+			usedCopy[k] = v
+		}
+		sub := &rfParsedStmt{
+			vars:        vars,
+			topHypNames: topHypNames,
+			hyps:        hyps,
+			conc:        conc,
+			used:        usedCopy,
+		}
+		isEq := conc.op == rfOpEq
+		if !rfSoundnessCheck(sub, isEq) {
+			return "", false
+		}
+		subStmt := fmt.Sprintf("∀ (%s : Rat), %s%s", strings.Join(vars, " "), hypPrefix.String(), rfRenderCmp(conc))
+		subParsed, okSP := parseRatFieldStmt(subStmt)
+		if !okSP {
+			return "", false
+		}
+		var pr string
+		var okP bool
+		if isEq {
+			pr, okP = synthRatFieldIdentity(subParsed)
+		} else {
+			pr, okP = synthRatFieldInequality(subParsed)
+		}
+		if !okP {
+			return "", false
+		}
+		subProofs[i] = pr
+		subTypes[i] = subStmt
+	}
+
+	var sb strings.Builder
+	subNames := make([]string, len(concs))
+	for i := range concs {
+		sn := freshLocalName(fmt.Sprintf("_hconj%d", i), used)
+		subNames[i] = sn
+		fmt.Fprintf(&sb, "have %s : %s := by\n", sn, subTypes[i])
+		sb.WriteString(indentBlock(subProofs[i], "  "))
+		sb.WriteByte('\n')
+	}
+	if len(topHypNames) > 0 {
+		fmt.Fprintf(&sb, "intro %s %s\n", strings.Join(vars, " "), strings.Join(topHypNames, " "))
+	} else {
+		fmt.Fprintf(&sb, "intro %s\n", strings.Join(vars, " "))
+	}
+	args := strings.Join(vars, " ")
+	if len(topHypNames) > 0 {
+		args += " " + strings.Join(topHypNames, " ")
+	}
+	apps := make([]string, len(subNames))
+	for i, sn := range subNames {
+		apps[i] = fmt.Sprintf("(%s %s)", sn, args)
+	}
+	fmt.Fprintf(&sb, "exact ⟨%s⟩", strings.Join(apps, ", "))
+	return sb.String(), true
+}
+
+// ============================================================================
+// Section 9: Unit-Product (`∏ x_i = 1`) Dual Substitution & AM-GM Bridge
+// ============================================================================
+
+func rfPolyHomogDeg(p *ratPoly) (int, bool) {
+	if len(p.terms) == 0 {
+		return 0, false
+	}
+	nv := len(p.vars)
+	deg := -1
+	for k, c := range p.terms {
+		if c == nil || c.Sign() == 0 {
+			continue
+		}
+		exps := parseMonoKey(k, nv)
+		d := 0
+		for _, e := range exps {
+			d += e
+		}
+		if deg == -1 {
+			deg = d
+		} else if d != deg {
+			return 0, false
+		}
+	}
+	return deg, deg >= 0
+}
+
+func rfFlattenAddExpr(e *rfExpr) []*rfExpr {
+	if e.kind == rfeAdd {
+		return append(rfFlattenAddExpr(e.left), rfFlattenAddExpr(e.right)...)
+	}
+	return []*rfExpr{e}
+}
+
+func rfSubstituteExpr(e *rfExpr, rep map[string]*rfExpr) *rfExpr {
+	switch e.kind {
+	case rfeConst:
+		return e
+	case rfeVar:
+		if r, ok := rep[e.name]; ok {
+			return r
+		}
+		return e
+	case rfeNeg:
+		return &rfExpr{kind: rfeNeg, left: rfSubstituteExpr(e.left, rep)}
+	case rfeAdd:
+		return &rfExpr{kind: rfeAdd, left: rfSubstituteExpr(e.left, rep), right: rfSubstituteExpr(e.right, rep)}
+	case rfeSub:
+		return &rfExpr{kind: rfeSub, left: rfSubstituteExpr(e.left, rep), right: rfSubstituteExpr(e.right, rep)}
+	case rfeMul:
+		return &rfExpr{kind: rfeMul, left: rfSubstituteExpr(e.left, rep), right: rfSubstituteExpr(e.right, rep)}
+	case rfeDiv:
+		return &rfExpr{kind: rfeDiv, left: rfSubstituteExpr(e.left, rep), right: rfSubstituteExpr(e.right, rep)}
+	case rfeInv:
+		return &rfExpr{kind: rfeInv, left: rfSubstituteExpr(e.left, rep)}
+	case rfePow:
+		return &rfExpr{kind: rfePow, left: rfSubstituteExpr(e.left, rep), exp: e.exp}
+	default:
+		return e
+	}
+}
+
+func rfRatConstExpr(r *big.Rat) *rfExpr {
+	if r == nil || r.Sign() == 0 {
+		return &rfExpr{kind: rfeConst, val: big.NewInt(0)}
+	}
+	if r.IsInt() {
+		if r.Sign() < 0 {
+			return &rfExpr{kind: rfeNeg, left: &rfExpr{kind: rfeConst, val: new(big.Int).Abs(r.Num())}}
+		}
+		return &rfExpr{kind: rfeConst, val: new(big.Int).Set(r.Num())}
+	}
+	num := &rfExpr{kind: rfeConst, val: new(big.Int).Abs(r.Num())}
+	den := &rfExpr{kind: rfeConst, val: new(big.Int).Set(r.Denom())}
+	q := &rfExpr{kind: rfeDiv, left: num, right: den}
+	if r.Sign() < 0 {
+		return &rfExpr{kind: rfeNeg, left: q}
+	}
+	return q
+}
+
+func rfPolyToExpr(p *ratPoly) *rfExpr {
+	keys := sortedMonoKeys(p)
+	if len(keys) == 0 {
+		return &rfExpr{kind: rfeConst, val: big.NewInt(0)}
+	}
+	nv := len(p.vars)
+	var acc *rfExpr
+	for idx, k := range keys {
+		c := p.terms[k]
+		absC := new(big.Rat).Abs(c)
+		neg := c.Sign() < 0
+		exps := parseMonoKey(k, nv)
+		var term *rfExpr
+		if absC.Cmp(big.NewRat(1, 1)) != 0 {
+			term = rfRatConstExpr(absC)
+		}
+		for i, ex := range exps {
+			if ex == 0 {
+				continue
+			}
+			var vf *rfExpr = &rfExpr{kind: rfeVar, name: p.vars[i]}
+			if ex > 1 {
+				vf = &rfExpr{kind: rfePow, left: vf, exp: ex}
+			}
+			if term == nil {
+				term = vf
+			} else {
+				term = &rfExpr{kind: rfeMul, left: term, right: vf}
+			}
+		}
+		if term == nil {
+			term = rfRatConstExpr(absC)
+		}
+		if idx == 0 {
+			if neg {
+				acc = &rfExpr{kind: rfeNeg, left: term}
+			} else {
+				acc = term
+			}
+		} else {
+			if neg {
+				acc = &rfExpr{kind: rfeSub, left: acc, right: term}
+			} else {
+				acc = &rfExpr{kind: rfeAdd, left: acc, right: term}
+			}
+		}
+	}
+	return acc
+}
+
+func rfMatchUnitProdEq(eqPoly *ratPoly) bool {
+	nv := len(eqPoly.vars)
+	if nv < 2 || nv > 5 || len(eqPoly.terms) != 2 {
+		return false
+	}
+	allOne := make([]int, nv)
+	for i := range allOne {
+		allOne[i] = 1
+	}
+	kProd := monoKey(allOne)
+	kConst := monoKey(make([]int, nv))
+	cProd, okP := eqPoly.terms[kProd]
+	cConst, okC := eqPoly.terms[kConst]
+	if !okP || !okC || cProd.Sign() == 0 {
+		return false
+	}
+	return new(big.Rat).Add(cProd, cConst).Sign() == 0
+}
+
+func synthUnitProductRat(parsed *rfParsedStmt, loExpr, hiExpr *rfExpr, strict bool, env *rfHypEnv) (string, bool) {
+	if strict {
+		return "", false
+	}
+	n := len(parsed.vars)
+	if n < 2 || n > 5 {
+		return "", false
+	}
+	for _, v := range parsed.vars {
+		if _, ok := env.posVars[v]; !ok {
+			return "", false
+		}
+	}
+	hasUnitProd := false
+	for _, ef := range env.eqPolys {
+		if rfMatchUnitProdEq(ef.poly) {
+			hasUnitProd = true
+			break
+		}
+	}
+	if !hasUnitProd {
+		return "", false
+	}
+
+	cVal, isC := rfEvalConstExpr(loExpr)
+	if !isC || cVal.Sign() <= 0 {
+		return "", false
+	}
+
+	fSym, _, okF := rfExprToSymFrac(hiExpr, parsed.vars)
+	if !okF {
+		return "", false
+	}
+	dN, okDN := rfPolyHomogDeg(fSym.num)
+	dD, okDD := rfPolyHomogDeg(fSym.den)
+	if !okDN || !okDD {
+		return "", false
+	}
+	homogDeg := dN - dD
+	if homogDeg == 0 {
+		return "", false
+	}
+
+	useDual := homogDeg < 0
+	var targetVars []string
+	var dualExprs []*rfExpr
+	var dualTermsOrig []*rfExpr
+	var dualTermsNew []*rfExpr
+	var dualSumExpr *rfExpr
+	var workDeg int
+
+	if !useDual {
+		targetVars = append([]string(nil), parsed.vars...)
+		dualSumExpr = hiExpr
+		workDeg = homogDeg
+	} else {
+		targetVars = make([]string, n)
+		for i := 0; i < n; i++ {
+			targetVars[i] = freshLocalName(fmt.Sprintf("_y%d", i), env.used)
+		}
+		rep := make(map[string]*rfExpr, n)
+		for i, v := range parsed.vars {
+			rep[v] = &rfExpr{kind: rfeDiv, left: &rfExpr{kind: rfeConst, val: big.NewInt(1)}, right: &rfExpr{kind: rfeVar, name: targetVars[i]}}
+			var prod *rfExpr
+			for j, u := range parsed.vars {
+				if j == i {
+					continue
+				}
+				vu := &rfExpr{kind: rfeVar, name: u}
+				if prod == nil {
+					prod = vu
+				} else {
+					prod = &rfExpr{kind: rfeMul, left: prod, right: vu}
+				}
+			}
+			dualExprs = append(dualExprs, prod)
+		}
+		for _, t := range rfFlattenAddExpr(hiExpr) {
+			subT := rfSubstituteExpr(t, rep)
+			fs, _, okS := rfExprToSymFrac(subT, targetVars)
+			if !okS {
+				return "", false
+			}
+			minAll := -1
+			for k := range fs.num.terms {
+				exps := parseMonoKey(k, n)
+				m := exps[0]
+				for i := 1; i < n; i++ {
+					if exps[i] < m {
+						m = exps[i]
+					}
+				}
+				if minAll == -1 || m < minAll {
+					minAll = m
+				}
+			}
+			numP := fs.num
+			if minAll > 0 {
+				reduced := newRatPoly(targetVars)
+				for k, c := range fs.num.terms {
+					exps := parseMonoKey(k, n)
+					for i := 0; i < n; i++ {
+						exps[i] -= minAll
+					}
+					reduced.setExp(exps, c)
+				}
+				numP = reduced
+			}
+			var termNew *rfExpr
+			if c1, isOne := rfPolyIsConst(fs.den); isOne && c1.Cmp(big.NewRat(1, 1)) == 0 {
+				termNew = rfPolyToExpr(numP)
+			} else {
+				termNew = &rfExpr{kind: rfeDiv, left: rfPolyToExpr(numP), right: rfPolyToExpr(fs.den)}
+			}
+			dualTermsOrig = append(dualTermsOrig, t)
+			dualTermsNew = append(dualTermsNew, termNew)
+			if dualSumExpr == nil {
+				dualSumExpr = termNew
+			} else {
+				dualSumExpr = &rfExpr{kind: rfeAdd, left: dualSumExpr, right: termNew}
+			}
+		}
+		fd, _, okFD := rfExprToSymFrac(dualSumExpr, targetVars)
+		if !okFD {
+			return "", false
+		}
+		dn2, ok1 := rfPolyHomogDeg(fd.num)
+		dd2, ok2 := rfPolyHomogDeg(fd.den)
+		if !ok1 || !ok2 || dn2-dd2 <= 0 {
+			return "", false
+		}
+		workDeg = dn2 - dd2
+	}
+
+	if workDeg <= 0 || workDeg > 4 {
+		return "", false
+	}
+
+	sStr := "(" + strings.Join(targetVars, " + ") + ")"
+	pStr := "(" + strings.Join(targetVars, " * ") + ")"
+	nStr := fmt.Sprintf("(%d : Rat)", n)
+	cStr := rfFormatConstRat(cVal)
+	meanStr := fmt.Sprintf("(%s / %s)", sStr, nStr)
+	mStr := fmt.Sprintf("(%s * (%s) ^ %d)", cStr, meanStr, workDeg)
+	if workDeg == 1 {
+		mStr = fmt.Sprintf("(%s * %s)", cStr, meanStr)
+	}
+
+	posHyps := make([]string, n)
+	for i, v := range targetVars {
+		posHyps[i] = fmt.Sprintf("(0 : Rat) < %s", v)
+	}
+	mainStmt := fmt.Sprintf("∀ (%s : Rat), %s → %s ≤ %s",
+		strings.Join(targetVars, " "), strings.Join(posHyps, " → "), mStr, rfRenderExpr(dualSumExpr))
+	mainParsed, okMP := parseRatFieldStmt(mainStmt)
+	if !okMP || !rfSoundnessCheck(mainParsed, false) {
+		return "", false
+	}
+	mainProof, okMain := synthRatFieldInequality(mainParsed)
+	if !okMain {
+		return "", false
+	}
+
+	nPow := new(big.Int).Exp(big.NewInt(int64(n)), big.NewInt(int64(n)), nil)
+	amgmStmt := fmt.Sprintf("∀ (%s : Rat), %s → (%s : Rat) * %s ≤ (%s) ^ %d",
+		strings.Join(targetVars, " "), strings.Join(posHyps, " → "), nPow.String(), pStr, sStr, n)
+	amgmParsed, okAP := parseRatFieldStmt(amgmStmt)
+	if !okAP || !rfSoundnessCheck(amgmParsed, false) {
+		return "", false
+	}
+	amgmProof, okAMGM := synthRatFieldInequality(amgmParsed)
+	if !okAMGM {
+		return "", false
+	}
+
+	hMain := freshLocalName("_hmain", env.used)
+	hAMGM := freshLocalName("_hamgm", env.used)
+	hPowMono := freshLocalName("_hpow_lt", env.used)
+	hPowGe := freshLocalName("_hpow_ge", env.used)
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "have %s : %s := by\n", hMain, mainStmt)
+	sb.WriteString(indentBlock(mainProof, "  "))
+	sb.WriteByte('\n')
+	fmt.Fprintf(&sb, "have %s : %s := by\n", hAMGM, amgmStmt)
+	sb.WriteString(indentBlock(amgmProof, "  "))
+	sb.WriteByte('\n')
+	fmt.Fprintf(&sb, "have %s : ∀ (_u _v : Rat) (_k : Nat), (0 : Rat) < _u → _u < _v → 1 ≤ _k → _u ^ _k < _v ^ _k := by\n", hPowMono)
+	sb.WriteString("  have _hppos : ∀ (_w : Rat) (_n : Nat), (0 : Rat) < _w → (0 : Rat) < _w ^ _n := by\n")
+	sb.WriteString("    intro _w _n _hw\n")
+	sb.WriteString("    induction _n with\n")
+	sb.WriteString("    | zero => grind\n")
+	sb.WriteString("    | succ _j _ihj =>\n")
+	sb.WriteString("      have _he : _w ^ (_j + 1) = _w ^ _j * _w := by grind\n")
+	sb.WriteString("      rw [_he]; exact Rat.mul_pos _ihj _hw\n")
+	sb.WriteString("  intro _u _v _k _hu _huv _hk\n")
+	sb.WriteString("  induction _k with\n")
+	sb.WriteString("  | zero => omega\n")
+	sb.WriteString("  | succ _m _ih =>\n")
+	sb.WriteString("    cases _m with\n")
+	sb.WriteString("    | zero => simpa using _huv\n")
+	sb.WriteString("    | succ _m2 =>\n")
+	sb.WriteString("      have _hprev := _ih (by omega)\n")
+	sb.WriteString("      have _hv : (0 : Rat) < _v := by grind\n")
+	sb.WriteString("      have _hm1 : _u ^ (_m2 + 1) * _u < _v ^ (_m2 + 1) * _u := Rat.mul_lt_mul_of_pos_right _hprev _hu\n")
+	sb.WriteString("      have _hvp : (0 : Rat) < _v ^ (_m2 + 1) := _hppos _v (_m2 + 1) _hv\n")
+	sb.WriteString("      have _hm2 : _v ^ (_m2 + 1) * _u < _v ^ (_m2 + 1) * _v := Rat.mul_lt_mul_of_pos_left _huv _hvp\n")
+	sb.WriteString("      have _he1 : _u ^ (_m2 + 2) = _u ^ (_m2 + 1) * _u := by grind\n")
+	sb.WriteString("      have _he2 : _v ^ (_m2 + 2) = _v ^ (_m2 + 1) * _v := by grind\n")
+	sb.WriteString("      rw [_he1, _he2]; grind\n")
+	fmt.Fprintf(&sb, "have %s : ∀ (_t : Rat) (_k : Nat), (1 : Rat) ≤ _t → (1 : Rat) ≤ _t ^ _k := by\n", hPowGe)
+	sb.WriteString("  intro _t _k _ht\n")
+	sb.WriteString("  induction _k with\n")
+	sb.WriteString("  | zero => grind\n")
+	sb.WriteString("  | succ _m _ih =>\n")
+	sb.WriteString("    have _he : _t ^ (_m + 1) = _t ^ _m * _t := by grind\n")
+	sb.WriteString("    rw [_he]\n")
+	sb.WriteString("    have _h1 : (1 : Rat) * (1 : Rat) ≤ _t ^ _m * _t := Rat.le_trans (by have := Rat.mul_le_mul_of_nonneg_left _ht (by decide : (0 : Rat) ≤ 1); grind) (Rat.mul_le_mul_of_nonneg_right _ih (by grind))\n")
+	sb.WriteString("    grind\n")
+
+	var bodySB strings.Builder
+	if len(parsed.topHypNames) > 0 {
+		fmt.Fprintf(&bodySB, "intro %s %s\n", strings.Join(parsed.vars, " "), strings.Join(parsed.topHypNames, " "))
+	} else {
+		fmt.Fprintf(&bodySB, "intro %s\n", strings.Join(parsed.vars, " "))
+	}
+	for _, rc := range parsed.rcasesLines {
+		bodySB.WriteString(rc)
+		bodySB.WriteByte('\n')
+	}
+	for _, ln := range env.setupLines {
+		bodySB.WriteString(ln)
+		bodySB.WriteByte('\n')
+	}
+
+	var prodEqName string
+	for _, ef := range env.eqPolys {
+		if rfMatchUnitProdEq(ef.poly) {
+			prodEqName = ef.proofName
+			break
+		}
+	}
+	origProdStr := "(" + strings.Join(parsed.vars, " * ") + ")"
+
+	yPosNames := make([]string, 0, n)
+	if !useDual {
+		for _, v := range parsed.vars {
+			yPosNames = append(yPosNames, env.posVars[v])
+		}
+		fmt.Fprintf(&bodySB, "have _hprod1 : %s = (1 : Rat) := by grind\n", pStr)
+	} else {
+		for i, yv := range targetVars {
+			fmt.Fprintf(&bodySB, "let %s : Rat := %s\n", yv, rfRenderExpr(dualExprs[i]))
+			ypn := freshLocalName(fmt.Sprintf("_hyp%d", i), env.used)
+			yPosNames = append(yPosNames, ypn)
+			var factors []string
+			for j, u := range parsed.vars {
+				if j != i {
+					factors = append(factors, env.posVars[u])
+				}
+			}
+			pf := factors[0]
+			for _, f := range factors[1:] {
+				pf = fmt.Sprintf("(Rat.mul_pos %s %s)", pf, f)
+			}
+			fmt.Fprintf(&bodySB, "have %s : (0 : Rat) < %s := by dsimp [%s]; exact %s\n", ypn, yv, yv, pf)
+		}
+		var powCopies []string
+		for i := 0; i < n-1; i++ {
+			powCopies = append(powCopies, origProdStr)
+		}
+		fmt.Fprintf(&bodySB, "have _hprod1 : %s = (1 : Rat) := by\n", pStr)
+		fmt.Fprintf(&bodySB, "  have _hpr : %s = %s := by dsimp [%s]; grind only\n", pStr, strings.Join(powCopies, " * "), strings.Join(targetVars, ", "))
+		fmt.Fprintf(&bodySB, "  rw [_hpr, %s]; grind\n", prodEqName)
+		eqNames := make([]string, 0, len(dualTermsOrig))
+		for i := range dualTermsOrig {
+			tO := dualTermsOrig[i]
+			tN := dualTermsNew[i]
+			teq := freshLocalName(fmt.Sprintf("_hteq%d", i), env.used)
+			eqNames = append(eqNames, teq)
+			if tO.kind == rfeDiv && tN.kind == rfeDiv {
+				d1Str := rfRenderExpr(tO.right)
+				d2Str := rfRenderExpr(tN.right)
+				n1Str := rfRenderExpr(tO.left)
+				n2Str := rfRenderExpr(tN.left)
+				subMap := make(map[string]*rfExpr, n)
+				for j, yv := range targetVars {
+					subMap[yv] = dualExprs[j]
+				}
+				fL, _, _ := rfExprToSymFrac(&rfExpr{kind: rfeMul, left: tO.left, right: rfSubstituteExpr(tN.right, subMap)}, parsed.vars)
+				fR, _, _ := rfExprToSymFrac(&rfExpr{kind: rfeMul, left: rfSubstituteExpr(tN.left, subMap), right: tO.right}, parsed.vars)
+				d1F, _ := rfPolyHomogDeg(fL.num)
+				d2F, _ := rfPolyHomogDeg(fR.num)
+				kPow := 0
+				if d2F >= d1F && (d2F-d1F)%n == 0 {
+					kPow = (d2F - d1F) / n
+				}
+				var pFactor string
+				if kPow > 0 {
+					pcs := make([]string, kPow)
+					for r := 0; r < kPow; r++ {
+						pcs[r] = origProdStr
+					}
+					pFactor = "(" + strings.Join(pcs, " * ") + ")"
+				}
+				fmt.Fprintf(&bodySB, "have %s : %s = %s := by\n", teq, rfRenderExpr(tO), rfRenderExpr(tN))
+				fmt.Fprintf(&bodySB, "  have _hd1 : (0 : Rat) < %s := by\n", d1Str)
+				d1P, d1Ls, okD1 := env.certifyPolyPos(func() *ratPoly { fs, _, _ := rfExprToSymFrac(tO.right, parsed.vars); return fs.num }(), d1Str)
+				if okD1 {
+					for _, ln := range d1Ls {
+						bodySB.WriteString(indentBlock(ln, "    ") + "\n")
+					}
+					fmt.Fprintf(&bodySB, "    exact %s\n", d1P)
+				} else {
+					fmt.Fprintf(&bodySB, "    dsimp [%s]; grind\n", strings.Join(targetVars, ", "))
+				}
+				fmt.Fprintf(&bodySB, "  have _hd2 : (0 : Rat) < %s := by\n", d2Str)
+				envY := &rfHypEnv{
+					vars: targetVars, used: env.used,
+					posVars: make(map[string]string), nonnegVars: make(map[string]string), neZeroVars: make(map[string]string),
+					hsqName: env.hsqName, hsqPosName: env.hsqPosName, haddPosL: env.haddPosL, haddPosR: env.haddPosR,
+					hmulNe: env.hmulNe, hpowPos: env.hpowPos, hpowNe: env.hpowNe,
+				}
+				for j, yv := range targetVars {
+					envY.setVarPos(yv, yPosNames[j])
+				}
+				d2P, d2Ls, okD2 := envY.certifyPolyPos(func() *ratPoly { fs, _, _ := rfExprToSymFrac(tN.right, targetVars); return fs.num }(), d2Str)
+				env.needSq = env.needSq || envY.needSq
+				env.needSqPos = env.needSqPos || envY.needSqPos
+				env.needAddPosL = env.needAddPosL || envY.needAddPosL
+				env.needAddPosR = env.needAddPosR || envY.needAddPosR
+				env.needMulNe = env.needMulNe || envY.needMulNe
+				env.needPowPos = env.needPowPos || envY.needPowPos
+				env.needPowNe = env.needPowNe || envY.needPowNe
+				if okD2 {
+					for _, ln := range d2Ls {
+						bodySB.WriteString(indentBlock(ln, "    ") + "\n")
+					}
+					fmt.Fprintf(&bodySB, "    exact %s\n", d2P)
+				} else {
+					fmt.Fprintf(&bodySB, "    dsimp [%s]; grind\n", strings.Join(targetVars, ", "))
+				}
+				if pFactor != "" {
+					fmt.Fprintf(&bodySB, "  have _hcr : %s * (%s) = %s * (%s) := by\n", n1Str, d2Str, n2Str, d1Str)
+					fmt.Fprintf(&bodySB, "    have _hf : %s * (%s) = %s * (%s * (%s)) := by dsimp [%s]; grind only\n", n2Str, d1Str, pFactor, n1Str, d2Str, strings.Join(targetVars, ", "))
+					fmt.Fprintf(&bodySB, "    rw [_hf, %s]; grind only\n", prodEqName)
+				} else {
+					fmt.Fprintf(&bodySB, "  have _hcr : %s * (%s) = %s * (%s) := by dsimp [%s]; grind only\n", n1Str, d2Str, n2Str, d1Str, strings.Join(targetVars, ", "))
+				}
+				fmt.Fprintf(&bodySB, "  have _hd1n : %s ≠ 0 := Rat.ne_of_gt _hd1\n", d1Str)
+				fmt.Fprintf(&bodySB, "  have _hd2n : %s ≠ 0 := Rat.ne_of_gt _hd2\n", d2Str)
+				fmt.Fprintf(&bodySB, "  have _hdiv_eq : ∀ _a _b _c _d : Rat, _b ≠ 0 → _d ≠ 0 → _a * _d = _c * _b → _a / _b = _c / _d := by intro _a _b _c _d _hb _hd _hm; grind\n")
+				fmt.Fprintf(&bodySB, "  exact _hdiv_eq _ _ _ _ _hd1n _hd2n _hcr\n")
+			} else {
+				fmt.Fprintf(&bodySB, "have %s : %s = %s := by dsimp [%s]; grind\n", teq, rfRenderExpr(tO), rfRenderExpr(tN), strings.Join(targetVars, ", "))
+			}
+		}
+		fmt.Fprintf(&bodySB, "have _hsum_eq : %s = %s := by rw [%s]\n", rfRenderExpr(hiExpr), rfRenderExpr(dualSumExpr), strings.Join(eqNames, ", "))
+	}
+	// Emit helper lemmas AFTER certifyPolyPos has recorded all need* flags!
+	sb.WriteString(env.emitHelperLemmas())
+	sb.WriteString(bodySB.String())
+
+	fmt.Fprintf(&sb, "have _hSpos : (0 : Rat) < %s := by grind\n", sStr)
+	fmt.Fprintf(&sb, "have _hS_pow : (%s : Rat) ≤ (%s) ^ %d := by\n", nPow.String(), sStr, n)
+	fmt.Fprintf(&sb, "  have _h := %s %s %s\n", hAMGM, strings.Join(targetVars, " "), strings.Join(yPosNames, " "))
+	sb.WriteString("  rw [_hprod1] at _h; grind\n")
+	fmt.Fprintf(&sb, "have _hS_ge : %s ≤ %s := by\n", nStr, sStr)
+	sb.WriteString("  by_cases _h : " + nStr + " ≤ " + sStr + "\n")
+	sb.WriteString("  · exact _h\n")
+	fmt.Fprintf(&sb, "  · have _hlt : %s < %s := by grind\n", sStr, nStr)
+	fmt.Fprintf(&sb, "    have _hpl := %s %s %s %d _hSpos _hlt (by decide)\n", hPowMono, sStr, nStr, n)
+	fmt.Fprintf(&sb, "    have _hnp : (%s) ^ %d = (%s : Rat) := by grind only\n", nStr, n, nPow.String())
+	sb.WriteString("    grind\n")
+	fmt.Fprintf(&sb, "have _hmean_ge : (1 : Rat) ≤ %s := by\n", meanStr)
+	fmt.Fprintf(&sb, "  have _hm := Rat.mul_le_mul_of_nonneg_right _hS_ge (Rat.le_of_lt (Rat.inv_pos.mpr (by decide : (0 : Rat) < %s)))\n", nStr)
+	fmt.Fprintf(&sb, "  have _hc1 : %s * %s⁻¹ = (1 : Rat) := Rat.mul_inv_cancel %s (by decide)\n", nStr, nStr, nStr)
+	fmt.Fprintf(&sb, "  rw [_hc1, ← Rat.div_def] at _hm; exact _hm\n")
+	if workDeg == 1 {
+		fmt.Fprintf(&sb, "have _hM_ge : %s ≤ %s := by\n", cStr, mStr)
+		fmt.Fprintf(&sb, "  have _hm := Rat.mul_le_mul_of_nonneg_left _hmean_ge (by grind : (0 : Rat) ≤ %s)\n", cStr)
+		sb.WriteString("  grind\n")
+	} else {
+		fmt.Fprintf(&sb, "have _hpge := %s %s %d _hmean_ge\n", hPowGe, meanStr, workDeg)
+		fmt.Fprintf(&sb, "have _hM_ge : %s ≤ %s := by\n", cStr, mStr)
+		fmt.Fprintf(&sb, "  have _hm := Rat.mul_le_mul_of_nonneg_left _hpge (by grind : (0 : Rat) ≤ %s)\n", cStr)
+		sb.WriteString("  grind\n")
+	}
+	fmt.Fprintf(&sb, "have _hM_le := %s %s %s\n", hMain, strings.Join(targetVars, " "), strings.Join(yPosNames, " "))
+	if useDual {
+		sb.WriteString("rw [_hsum_eq]; exact Rat.le_trans _hM_ge _hM_le")
+	} else {
+		sb.WriteString("exact Rat.le_trans _hM_ge _hM_le")
+	}
+	return sb.String(), true
+}
+
+// ============================================================================
+// Section 10: `let rec` Rational Telescoping Sum & Product Induction
+// ============================================================================
+
+type lrRatExprKind int
+
+const (
+	lrRatConst lrRatExprKind = iota
+	lrRatOfNat
+	lrRatAdd
+	lrRatSub
+	lrRatMul
+	lrRatDiv
+	lrRatNeg
+)
+
+type lrRatExpr struct {
+	kind  lrRatExprKind
+	val   *big.Rat
+	aCoef int64
+	bCoef int64
+	left  *lrRatExpr
+	right *lrRatExpr
+}
+
+func (e *lrRatExpr) eval(n int64) *big.Rat {
+	switch e.kind {
+	case lrRatConst:
+		return new(big.Rat).Set(e.val)
+	case lrRatOfNat:
+		return big.NewRat(e.aCoef*n+e.bCoef, 1)
+	case lrRatNeg:
+		return new(big.Rat).Neg(e.left.eval(n))
+	case lrRatAdd:
+		return new(big.Rat).Add(e.left.eval(n), e.right.eval(n))
+	case lrRatSub:
+		return new(big.Rat).Sub(e.left.eval(n), e.right.eval(n))
+	case lrRatMul:
+		return new(big.Rat).Mul(e.left.eval(n), e.right.eval(n))
+	case lrRatDiv:
+		r := e.right.eval(n)
+		if r.Sign() == 0 {
+			return big.NewRat(0, 1)
+		}
+		return new(big.Rat).Quo(e.left.eval(n), r)
+	default:
+		return big.NewRat(0, 1)
+	}
+}
+
+func (e *lrRatExpr) toSymFrac(vName string) (rfSymFrac, []*ratPoly, bool) {
+	vars := []string{vName}
+	switch e.kind {
+	case lrRatConst:
+		return rfSymFrac{num: newRatPolyConst(vars, e.val), den: newRatPolyConst(vars, big.NewRat(1, 1))}, nil, true
+	case lrRatOfNat:
+		p := newRatPoly(vars)
+		if e.aCoef != 0 {
+			p.setExp([]int{1}, big.NewRat(e.aCoef, 1))
+		}
+		if e.bCoef != 0 {
+			p.setExp([]int{0}, big.NewRat(e.bCoef, 1))
+		}
+		return rfSymFrac{num: p, den: newRatPolyConst(vars, big.NewRat(1, 1))}, nil, true
+	case lrRatNeg:
+		f, ds, ok := e.left.toSymFrac(vName)
+		if !ok {
+			return rfSymFrac{}, nil, false
+		}
+		return rfSymFrac{num: f.num.neg(), den: f.den}, ds, true
+	case lrRatAdd, lrRatSub, lrRatMul, lrRatDiv:
+		fl, dl, okL := e.left.toSymFrac(vName)
+		fr, dr, okR := e.right.toSymFrac(vName)
+		if !okL || !okR {
+			return rfSymFrac{}, nil, false
+		}
+		ds := append(append([]*ratPoly(nil), dl...), dr...)
+		switch e.kind {
+		case lrRatAdd:
+			return rfFracAdd(fl, fr, nil), ds, true
+		case lrRatSub:
+			return rfFracSub(fl, fr, nil), ds, true
+		case lrRatMul:
+			return rfFracMul(fl, fr, nil), ds, true
+		case lrRatDiv:
+			if rfPolyIsZero(fr.num) {
+				return rfSymFrac{}, nil, false
+			}
+			ds = append(ds, fr.num)
+			q, okD := rfFracDiv(fl, fr, nil)
+			return q, ds, okD
+		}
+	}
+	return rfSymFrac{}, nil, false
+}
+
+func (e *lrRatExpr) shift(delta int64) *lrRatExpr {
+	switch e.kind {
+	case lrRatConst:
+		return e
+	case lrRatOfNat:
+		return &lrRatExpr{kind: lrRatOfNat, aCoef: e.aCoef, bCoef: e.bCoef + e.aCoef*delta}
+	case lrRatNeg:
+		return &lrRatExpr{kind: lrRatNeg, left: e.left.shift(delta)}
+	default:
+		return &lrRatExpr{kind: e.kind, left: e.left.shift(delta), right: e.right.shift(delta)}
+	}
+}
+
+func (e *lrRatExpr) toRFExpr(vName string) *rfExpr {
+	switch e.kind {
+	case lrRatConst:
+		return rfRatConstExpr(e.val)
+	case lrRatOfNat:
+		if e.aCoef == 0 {
+			return rfRatConstExpr(big.NewRat(e.bCoef, 1))
+		}
+		v := &rfExpr{kind: rfeVar, name: vName}
+		lin := v
+		if e.aCoef != 1 {
+			lin = &rfExpr{kind: rfeMul, left: rfRatConstExpr(big.NewRat(e.aCoef, 1)), right: v}
+		}
+		if e.bCoef == 0 {
+			return lin
+		}
+		return &rfExpr{kind: rfeAdd, left: lin, right: rfRatConstExpr(big.NewRat(e.bCoef, 1))}
+	case lrRatNeg:
+		return &rfExpr{kind: rfeNeg, left: e.left.toRFExpr(vName)}
+	case lrRatAdd:
+		return &rfExpr{kind: rfeAdd, left: e.left.toRFExpr(vName), right: e.right.toRFExpr(vName)}
+	case lrRatSub:
+		return &rfExpr{kind: rfeSub, left: e.left.toRFExpr(vName), right: e.right.toRFExpr(vName)}
+	case lrRatMul:
+		return &rfExpr{kind: rfeMul, left: e.left.toRFExpr(vName), right: e.right.toRFExpr(vName)}
+	case lrRatDiv:
+		return &rfExpr{kind: rfeDiv, left: e.left.toRFExpr(vName), right: e.right.toRFExpr(vName)}
+	default:
+		return &rfExpr{kind: rfeConst, val: big.NewInt(0)}
+	}
+}
+
+type lrRatParser struct {
+	s    string
+	pos  int
+	nVar string
+}
+
+func (p *lrRatParser) skipWS() {
+	for p.pos < len(p.s) && (p.s[p.pos] == ' ' || p.s[p.pos] == '\t' || p.s[p.pos] == '\n' || p.s[p.pos] == '\r') {
+		p.pos++
+	}
+}
+
+func (p *lrRatParser) peekByte() byte {
+	p.skipWS()
+	if p.pos >= len(p.s) {
+		return 0
+	}
+	return p.s[p.pos]
+}
+
+func (p *lrRatParser) eatStr(lit string) bool {
+	p.skipWS()
+	if strings.HasPrefix(p.s[p.pos:], lit) {
+		p.pos += len(lit)
+		return true
+	}
+	return false
+}
+
+func (p *lrRatParser) parseInt64() (int64, bool) {
+	p.skipWS()
+	start := p.pos
+	for p.pos < len(p.s) && p.s[p.pos] >= '0' && p.s[p.pos] <= '9' {
+		p.pos++
+	}
+	if p.pos == start {
+		return 0, false
+	}
+	v, err := strconv.ParseInt(p.s[start:p.pos], 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
+func (p *lrRatParser) parseLinNat() (int64, int64, bool) {
+	p.skipWS()
+	if p.peekByte() == '(' {
+		p.pos++
+		a, b, ok := p.parseLinNat()
+		if !ok || p.peekByte() != ')' {
+			return 0, 0, false
+		}
+		p.pos++
+		save := p.pos
+		if p.eatStr("+") {
+			a2, b2, ok2 := p.parseLinNat()
+			if ok2 {
+				return a + a2, b + b2, true
+			}
+			p.pos = save
+		}
+		return a, b, true
+	}
+	var a, b int64
+	if v, ok := p.parseInt64(); ok {
+		if p.eatStr("*") {
+			p.skipWS()
+			if strings.HasPrefix(p.s[p.pos:], p.nVar) && (p.pos+len(p.nVar) == len(p.s) || !unicode.IsLetter(rune(p.s[p.pos+len(p.nVar)]))) {
+				p.pos += len(p.nVar)
+				a = v
+			} else {
+				return 0, 0, false
+			}
+		} else {
+			b = v
+		}
+	} else {
+		p.skipWS()
+		if strings.HasPrefix(p.s[p.pos:], p.nVar) {
+			next := p.pos + len(p.nVar)
+			if next == len(p.s) || (!unicode.IsLetter(rune(p.s[next])) && !unicode.IsDigit(rune(p.s[next])) && p.s[next] != '_') {
+				p.pos = next
+				a = 1
+			} else {
+				return 0, 0, false
+			}
+		} else {
+			return 0, 0, false
+		}
+	}
+	if p.eatStr("+") {
+		a2, b2, ok2 := p.parseLinNat()
+		if !ok2 {
+			return 0, 0, false
+		}
+		return a + a2, b + b2, true
+	}
+	return a, b, true
+}
+
+func (p *lrRatParser) parseAdd() (*lrRatExpr, bool) {
+	l, ok := p.parseMul()
+	if !ok {
+		return nil, false
+	}
+	for {
+		if p.eatStr("+") {
+			r, okR := p.parseMul()
+			if !okR {
+				return nil, false
+			}
+			l = &lrRatExpr{kind: lrRatAdd, left: l, right: r}
+		} else if p.eatStr("-") {
+			r, okR := p.parseMul()
+			if !okR {
+				return nil, false
+			}
+			l = &lrRatExpr{kind: lrRatSub, left: l, right: r}
+		} else {
+			break
+		}
+	}
+	return l, true
+}
+
+func (p *lrRatParser) parseMul() (*lrRatExpr, bool) {
+	l, ok := p.parseAtom()
+	if !ok {
+		return nil, false
+	}
+	for {
+		if p.eatStr("*") {
+			r, okR := p.parseAtom()
+			if !okR {
+				return nil, false
+			}
+			l = &lrRatExpr{kind: lrRatMul, left: l, right: r}
+		} else if p.eatStr("/") {
+			r, okR := p.parseAtom()
+			if !okR {
+				return nil, false
+			}
+			l = &lrRatExpr{kind: lrRatDiv, left: l, right: r}
+		} else {
+			break
+		}
+	}
+	return l, true
+}
+
+func (p *lrRatParser) parseAtom() (*lrRatExpr, bool) {
+	p.skipWS()
+	if p.eatStr("-") {
+		in, ok := p.parseAtom()
+		if !ok {
+			return nil, false
+		}
+		return &lrRatExpr{kind: lrRatNeg, left: in}, true
+	}
+	if p.eatStr("(") {
+		save := p.pos
+		if p.eatStr("Rat.ofInt") && p.eatStr("(") && p.eatStr("Int.ofNat") {
+			a, b, okL := p.parseLinNat()
+			if okL && p.eatStr(")") && p.eatStr(")") {
+				return &lrRatExpr{kind: lrRatOfNat, aCoef: a, bCoef: b}, true
+			}
+			p.pos = save
+		}
+		if v, okI := p.parseInt64(); okI && p.eatStr(":") && p.eatStr("Rat") && p.eatStr(")") {
+			return &lrRatExpr{kind: lrRatConst, val: big.NewRat(v, 1)}, true
+		}
+		p.pos = save
+		inner, ok := p.parseAdd()
+		if !ok || !p.eatStr(")") {
+			return nil, false
+		}
+		return inner, true
+	}
+	if p.eatStr("Rat.ofInt") && p.eatStr("(") && p.eatStr("Int.ofNat") {
+		a, b, okL := p.parseLinNat()
+		if !okL || !p.eatStr(")") {
+			return nil, false
+		}
+		return &lrRatExpr{kind: lrRatOfNat, aCoef: a, bCoef: b}, true
+	}
+	if v, ok := p.parseInt64(); ok {
+		return &lrRatExpr{kind: lrRatConst, val: big.NewRat(v, 1)}, true
+	}
+	return nil, false
+}
+
+func parseLRRatExpr(src, nVar string) (*lrRatExpr, bool) {
+	p := &lrRatParser{s: strings.TrimSpace(src), nVar: nVar}
+	e, ok := p.parseAdd()
+	if !ok {
+		return nil, false
+	}
+	p.skipWS()
+	if p.pos != len(p.s) {
+		return nil, false
+	}
+	return e, true
+}
+
+func lrPolyPosOnNat(p *ratPoly) bool {
+	if len(p.terms) == 0 {
+		return false
+	}
+	c0 := p.terms[monoKey(make([]int, len(p.vars)))]
+	if c0 == nil || c0.Sign() <= 0 {
+		return false
+	}
+	return rfPolyAllCoeffsNonneg(p)
+}
+
+func synthLetRecRatInduction(stmt string) (string, bool) {
+	norm := strings.ReplaceAll(stmt, "\r\n", "\n")
+	idx := strings.Index(norm, "let rec ")
+	if idx < 0 {
+		return "", false
+	}
+	rest := strings.TrimSpace(norm[idx+len("let rec "):])
+	faIdx := strings.Index(rest, "∀")
+	if faIdx < 0 {
+		return "", false
+	}
+	defPart := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(rest[:faIdx]), ";"))
+	goalPart := strings.TrimSpace(rest[faIdx+len("∀"):])
+
+	colonIdx := strings.IndexByte(defPart, ':')
+	if colonIdx <= 0 {
+		return "", false
+	}
+	fnName := strings.TrimSpace(defPart[:colonIdx])
+	afterColon := strings.TrimSpace(defPart[colonIdx+1:])
+	if !strings.HasPrefix(afterColon, "Nat → Rat") && !strings.HasPrefix(afterColon, "Nat -> Rat") {
+		return "", false
+	}
+	arms := strings.Split(afterColon, "|")
+	if len(arms) != 3 {
+		return "", false
+	}
+	arm0 := strings.TrimSpace(arms[1])
+	arm1 := strings.TrimSpace(arms[2])
+	if !strings.HasPrefix(arm0, "0 =>") {
+		return "", false
+	}
+	baseRaw := strings.TrimSpace(strings.TrimPrefix(arm0, "0 =>"))
+	arrowIdx := strings.Index(arm1, "=>")
+	if arrowIdx <= 0 {
+		return "", false
+	}
+	pat1 := strings.TrimSpace(arm1[:arrowIdx])
+	stepRaw := strings.TrimSpace(arm1[arrowIdx+2:])
+	patParts := strings.Split(pat1, "+")
+	if len(patParts) != 2 || strings.TrimSpace(patParts[1]) != "1" {
+		return "", false
+	}
+	kVar := strings.TrimSpace(patParts[0])
+
+	recCall := fnName + " " + kVar
+	isMul := false
+	var termRaw string
+	stepOnLeft := false
+	switch {
+	case strings.HasPrefix(stepRaw, recCall+" + "):
+		termRaw = strings.TrimSpace(strings.TrimPrefix(stepRaw, recCall+" + "))
+		stepOnLeft = true
+	case strings.HasPrefix(stepRaw, recCall+" * "):
+		termRaw = strings.TrimSpace(strings.TrimPrefix(stepRaw, recCall+" * "))
+		isMul = true
+		stepOnLeft = true
+	case strings.HasSuffix(stepRaw, " + "+recCall):
+		termRaw = strings.TrimSpace(strings.TrimSuffix(stepRaw, " + "+recCall))
+	case strings.HasSuffix(stepRaw, " * "+recCall):
+		termRaw = strings.TrimSpace(strings.TrimSuffix(stepRaw, " * "+recCall))
+		isMul = true
+	default:
+		return "", false
+	}
+
+	commaIdx := strings.IndexByte(goalPart, ',')
+	if commaIdx <= 0 {
+		return "", false
+	}
+	binder := strings.Trim(strings.TrimSpace(goalPart[:commaIdx]), "()")
+	bParts := strings.Split(binder, ":")
+	if len(bParts) != 2 || strings.TrimSpace(bParts[1]) != "Nat" {
+		return "", false
+	}
+	nVar := strings.TrimSpace(bParts[0])
+	eqPart := strings.TrimSpace(goalPart[commaIdx+1:])
+	eqIdx := strings.IndexByte(eqPart, '=')
+	if eqIdx <= 0 {
+		return "", false
+	}
+	lhsGoal := strings.TrimSpace(eqPart[:eqIdx])
+	rhsGoal := strings.TrimSpace(eqPart[eqIdx+1:])
+	if lhsGoal != fnName+" "+nVar {
+		return "", false
+	}
+
+	baseExpr, okB := parseLRRatExpr(baseRaw, kVar)
+	termExpr, okT := parseLRRatExpr(termRaw, kVar)
+	closedExpr, okC := parseLRRatExpr(rhsGoal, nVar)
+	if !okB || !okT || !okC {
+		return "", false
+	}
+
+	// Exact *big.Rat numerical soundness guard for n = 0..12.
+	cur := baseExpr.eval(0)
+	if cur.Cmp(closedExpr.eval(0)) != 0 {
+		return "", false
+	}
+	for n := int64(0); n < 12; n++ {
+		tv := termExpr.eval(n)
+		if isMul {
+			cur = new(big.Rat).Mul(cur, tv)
+		} else {
+			cur = new(big.Rat).Add(cur, tv)
+		}
+		if cur.Cmp(closedExpr.eval(n+1)) != 0 {
+			return "", false
+		}
+	}
+
+	// Exact Q(_rn) symbolic verification of step identity and denominator positivity for _rn >= 0.
+	symVar := "_rn"
+	fClosed, densClosed, okFC := closedExpr.toSymFrac(symVar)
+	fClosedNext, densNext, okFN := closedExpr.shift(1).toSymFrac(symVar)
+	fTerm, densTerm, okFT := termExpr.toSymFrac(symVar)
+	if !okFC || !okFN || !okFT {
+		return "", false
+	}
+	var allDens []*ratPoly
+	allDens = append(allDens, densClosed...)
+	allDens = append(allDens, densNext...)
+	allDens = append(allDens, densTerm...)
+	for _, dp := range allDens {
+		if !lrPolyPosOnNat(dp) {
+			return "", false
+		}
+	}
+	var fLHS rfSymFrac
+	if isMul {
+		fLHS = rfFracMul(fClosed, fTerm, nil)
+	} else {
+		fLHS = rfFracAdd(fClosed, fTerm, nil)
+	}
+	diffStep := rfFracSub(fLHS, fClosedNext, nil)
+	if !rfPolyIsZero(diffStep.num) {
+		return "", false
+	}
+
+	var stepLHS *rfExpr
+	if isMul {
+		stepLHS = &rfExpr{kind: rfeMul, left: closedExpr.toRFExpr("_rx"), right: termExpr.toRFExpr("_rx")}
+	} else {
+		stepLHS = &rfExpr{kind: rfeAdd, left: closedExpr.toRFExpr("_rx"), right: termExpr.toRFExpr("_rx")}
+	}
+	stepRHS := closedExpr.shift(1).toRFExpr("_rx")
+	stepRatStmt := fmt.Sprintf("∀ (_rx : Rat), (0 : Rat) ≤ _rx → %s = %s", rfRenderExpr(stepLHS), rfRenderExpr(stepRHS))
+	stepRatProof, okSR := SynthesizeRatFieldProof(stepRatStmt)
+	if !okSR {
+		return "", false
+	}
+
+	var stepExprStr string
+	if isMul {
+		if stepOnLeft {
+			stepExprStr = fmt.Sprintf("_f %s * %s", kVar, termRaw)
+		} else {
+			stepExprStr = fmt.Sprintf("%s * _f %s", termRaw, kVar)
+		}
+	} else {
+		if stepOnLeft {
+			stepExprStr = fmt.Sprintf("_f %s + %s", kVar, termRaw)
+		} else {
+			stepExprStr = fmt.Sprintf("%s + _f %s", termRaw, kVar)
+		}
+	}
+
+	// Collect exact nonnegative integer constants used in base/zero and succ expressions so zero simp args go unused.
+	collectConst := func(e *lrRatExpr, out map[int64]bool) {
+		var walk func(*lrRatExpr)
+		walk = func(cur *lrRatExpr) {
+			if cur == nil {
+				return
+			}
+			if cur.kind == lrRatOfNat {
+				out[cur.bCoef] = true
+				return
+			}
+			walk(cur.left)
+			walk(cur.right)
+		}
+		walk(e)
+	}
+	zeroConsts := make(map[int64]bool)
+	collectConst(closedExpr, zeroConsts)
+	succConsts := make(map[int64]bool)
+	collectConst(termExpr, succConsts)
+	collectConst(closedExpr, succConsts)
+	collectConst(closedExpr.shift(1), succConsts)
+
+	var zeroConstKeys []int64
+	for c := range zeroConsts {
+		if c >= 0 && c <= 8 {
+			zeroConstKeys = append(zeroConstKeys, c)
+		}
+	}
+	sort.Slice(zeroConstKeys, func(i, j int) bool { return zeroConstKeys[i] < zeroConstKeys[j] })
+	var succConstKeys []int64
+	for c := range succConsts {
+		if c >= 1 && c <= 8 && c == 1 {
+			succConstKeys = append(succConstKeys, c)
+		}
+	}
+	sort.Slice(succConstKeys, func(i, j int) bool { return succConstKeys[i] < succConstKeys[j] })
+
+	var sb strings.Builder
+	sb.WriteString("have _rf_step : " + stepRatStmt + " := by\n")
+	sb.WriteString(indentBlock(stepRatProof, "  "))
+	sb.WriteByte('\n')
+	sb.WriteString("have _rf_cast_add : ∀ (_a _b : Nat), Rat.ofInt (Int.ofNat (_a + _b)) = Rat.ofInt (Int.ofNat _a) + Rat.ofInt (Int.ofNat _b) := by\n")
+	sb.WriteString("  intro _a _b\n")
+	sb.WriteString("  have _hi : Int.ofNat (_a + _b) = Int.ofNat _a + Int.ofNat _b := rfl\n")
+	sb.WriteString("  rw [_hi]; exact Rat.intCast_add (Int.ofNat _a) (Int.ofNat _b)\n")
+	sb.WriteString("have _rf_cast_nn : ∀ (_a : Nat), (0 : Rat) ≤ Rat.ofInt (Int.ofNat _a) := by\n")
+	sb.WriteString("  intro _a\n")
+	sb.WriteString("  induction _a with\n")
+	sb.WriteString("  | zero => show (0 : Rat) ≤ (0 : Rat); exact Rat.le_refl\n")
+	sb.WriteString("  | succ _m _ih =>\n")
+	sb.WriteString("    rw [_rf_cast_add _m 1]\n")
+	sb.WriteString("    exact Rat.add_nonneg _ih (by decide : (0 : Rat) ≤ Rat.ofInt (Int.ofNat 1))\n")
+	fmt.Fprintf(&sb, "have _rf_main : ∀ (_f : Nat → Rat), _f 0 = %s → (∀ (%s : Nat), _f (%s + 1) = %s) → ∀ (%s : Nat), _f %s = %s := by\n",
+		baseRaw, kVar, kVar, stepExprStr, nVar, nVar, rhsGoal)
+	fmt.Fprintf(&sb, "  intro _f _h0 _hstep %s\n", nVar)
+	fmt.Fprintf(&sb, "  induction %s with\n", nVar)
+	sb.WriteString("  | zero =>\n")
+	sb.WriteString("    rw [_h0]\n")
+	sb.WriteString("    simp only [Nat.zero_add]\n")
+	var zArgs []string
+	for _, c := range zeroConstKeys {
+		nm := fmt.Sprintf("_hz%d", c)
+		fmt.Fprintf(&sb, "    have %s : Rat.ofInt (Int.ofNat %d) = (%d : Rat) := rfl\n", nm, c, c)
+		zArgs = append(zArgs, nm)
+	}
+	if len(zArgs) > 0 {
+		fmt.Fprintf(&sb, "    rw [%s]; try (first | rfl | grind)\n", strings.Join(zArgs, ", "))
+	} else {
+		sb.WriteString("    try (first | rfl | grind)\n")
+	}
+	fmt.Fprintf(&sb, "  | succ %s _ih =>\n", kVar)
+	fmt.Fprintf(&sb, "    rw [_hstep %s, _ih]\n", kVar)
+	fmt.Fprintf(&sb, "    have _hnn : (0 : Rat) ≤ Rat.ofInt (Int.ofNat %s) := _rf_cast_nn %s\n", kVar, kVar)
+	fmt.Fprintf(&sb, "    have _hs := _rf_step (Rat.ofInt (Int.ofNat %s)) _hnn\n", kVar)
+	sb.WriteString("    have _hc1 : Rat.ofInt (Int.ofNat 1) = (1 : Rat) := rfl\n")
+	sb.WriteString("    simp only [Nat.add_assoc, _rf_cast_add, _hc1] at _hs ⊢\n")
+	sb.WriteString("    have _h11 : (1 : Rat) + (1 : Rat) = (2 : Rat) := by grind\n")
+	sb.WriteString("    simp only [_h11] at _hs ⊢\n")
+	sb.WriteString("    first | exact _hs | grind\n")
+	sb.WriteString("apply _rf_main\n")
+	sb.WriteString("· rfl\n")
+	sb.WriteString("· intro _; rfl")
+	return sb.String(), true
 }

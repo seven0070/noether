@@ -330,3 +330,106 @@ func TestRecurrenceSynthesizerRejectsFalseClaims(t *testing.T) {
 		})
 	}
 }
+
+func TestRecurrenceStair37GeneralZeroAI(t *testing.T) {
+	leanBin := findLeanBinary(t)
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		stmt string
+	}{
+		{
+			name: "s37_chebyshev_parametric_pell",
+			stmt: "let rec chebT : Int → Nat → Int\n  | _, 0 => 1\n  | x, 1 => x\n  | x, n + 2 => 2 * x * chebT x (n + 1) - chebT x n\nlet rec chebU : Int → Nat → Int\n  | _, 0 => 0\n  | _, 1 => 1\n  | x, n + 2 => 2 * x * chebU x (n + 1) - chebU x n\n∀ (x : Int) (n : Nat), (chebT x n) ^ 2 - (x ^ 2 - 1) * (chebU x n) ^ 2 = 1",
+		},
+		{
+			name: "s37_perrin_order3_mod2_period7",
+			stmt: "let rec perrin : Nat → Nat\n  | 0 => 3\n  | 1 => 0\n  | 2 => 2\n  | n + 3 => perrin (n + 1) + perrin n\n∀ (n : Nat), perrin (n + 7) % 2 = perrin n % 2",
+		},
+		{
+			name: "s37_unseen_padovan_mod2_period7",
+			stmt: "let rec pad : Nat → Nat | 0 => 1 | 1 => 1 | 2 => 1 | n + 3 => pad (n + 1) + pad n; ∀ (n : Nat), pad (n + 7) % 2 = pad n % 2",
+		},
+		{
+			name: "s37_nonlinear_sylvester_coprime",
+			stmt: "let rec sylv : Nat → Nat\n  | 0 => 2\n  | n + 1 => sylv n * sylv n - sylv n + 1\n∀ (n : Nat), Nat.gcd (sylv (n + 1)) (sylv n) = 1 ∧ sylv n ≥ 2",
+		},
+		{
+			name: "s37_unseen_nonlinear_prod_plus1",
+			stmt: "let rec qseq : Nat → Nat | 0 => 3 | n + 1 => qseq n * (qseq n + 1) + 1; ∀ (n : Nat), Nat.gcd (qseq (n + 1)) (qseq n) = 1 ∧ qseq n ≥ 3",
+		},
+		{
+			name: "s37_coupled3_orthogonal_sphere",
+			stmt: "∀ (orbX orbY orbZ : Nat → Int), (∀ k : Nat, orbX (k + 1) = 2 * orbX k + 2 * orbY k - orbZ k) → (∀ k : Nat, orbY (k + 1) = 2 * orbX k - orbY k + 2 * orbZ k) → (∀ k : Nat, orbZ (k + 1) = 2 * orbY k + 2 * orbZ k - orbX k) → ∀ (n : Nat), (orbX n) ^ 2 + (orbY n) ^ 2 + (orbZ n) ^ 2 = (9 : Int) ^ n * ((orbX 0) ^ 2 + (orbY 0) ^ 2 + (orbZ 0) ^ 2)",
+		},
+		{
+			name: "s37_unseen_coupled2_rotation_scaling",
+			stmt: "∀ (u v : Nat → Int), (∀ k : Nat, u (k + 1) = u k - 2 * v k) → (∀ k : Nat, v (k + 1) = 2 * u k + v k) → ∀ (n : Nat), (u n) ^ 2 + (v n) ^ 2 = (5 : Int) ^ n * ((u 0) ^ 2 + (v 0) ^ 2)",
+		},
+		{
+			name: "s37_stern_brocot_coprime_walk",
+			stmt: "∀ (sbP sbQ : Nat → Nat), sbP 0 = 1 → sbQ 0 = 1 → (∀ k : Nat, sbP (k + 1) = sbP k + 2 * sbQ k) → (∀ k : Nat, sbQ (k + 1) = sbP k + sbQ k) → ∀ (n : Nat), Nat.gcd (sbP n) (sbQ n) = 1",
+		},
+		{
+			name: "s37_unseen_unimodular_general_base",
+			stmt: "∀ (p q : Nat → Nat), (∀ k : Nat, p (k + 1) = 2 * p k + q k) → (∀ k : Nat, q (k + 1) = p k + q k) → ∀ (n : Nat), Nat.gcd (p n) (q n) = Nat.gcd (p 0) (q 0)",
+		},
+		{
+			name: "s37_factorial_weighted_telescoping",
+			stmt: "let rec fact : Nat → Nat\n  | 0 => 1\n  | n + 1 => (n + 1) * fact n\nlet rec wsum : Nat → Nat\n  | 0 => 0\n  | n + 1 => wsum n + (n + 1) * fact (n + 1)\n∀ (n : Nat), wsum n + 1 = fact (n + 1)",
+		},
+		{
+			name: "s37_pell2_odd_and_exp_growth",
+			stmt: "let rec px : Nat → Nat\n  | 0 => 1\n  | 1 => 3\n  | n + 2 => 6 * px (n + 1) - px n\n∀ (n : Nat), px n % 2 = 1 ∧ px n ≥ 3 ^ n",
+		},
+		{
+			name: "s37_unseen_pell3_exp_growth",
+			stmt: "let rec qx : Nat → Nat | 0 => 1 | 1 => 2 | n + 2 => 4 * qx (n + 1) - qx n; ∀ (n : Nat), qx n ≥ 2 ^ n",
+		},
+		{
+			name: "s37_recurrence_mod4_two_sq_gap",
+			stmt: "let rec wseq : Nat → Int\n  | 0 => 3\n  | 1 => 7\n  | n + 2 => 4 * wseq (n + 1) + wseq n\n∀ (n : Nat) (x y : Int), (wseq n - x * x - y * y) ^ 2 ≥ 1",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synth, ok := SynthesizeRecurrenceProof(tc.stmt)
+			if !ok {
+				t.Fatalf("expected SynthesizeRecurrenceProof to prove %q", tc.name)
+			}
+			if err := VerifyCandidateProofBody(synth); err != nil {
+				t.Fatalf("anti-cheat failed for %s: %v\n%s", tc.name, err, synth)
+			}
+			out, err := ProveConjectureLoop(ctx, LeanConjecture{
+				Name:               tc.name,
+				Statement:          tc.stmt,
+				Domain:             "recurrences_combinatorics",
+				MaxAttempts:        1,
+				SkipCounterexample: true,
+			}, NewLemmaLibrary(), OfflineTacticProposer{}, leanBin, t.TempDir())
+			if err != nil {
+				t.Fatalf("ProveConjectureLoop errored: %v", err)
+			}
+			if out.EpistemicStatus != "PROVED" || !out.VerifiedByLean || out.Attempts != 1 {
+				t.Fatalf("expected PROVED for %s, got %+v\nsynth:\n%s", tc.name, out, synth)
+			}
+			if strings.Contains(out.Axioms, "sorryAx") || strings.Contains(out.Axioms, "ofReduceBool") || strings.Contains(out.Axioms, "trustCompiler") {
+				t.Fatalf("forbidden axioms: %s", out.Axioms)
+			}
+		})
+	}
+
+	traps := []string{
+		"let rec perrin : Nat → Nat | 0 => 3 | 1 => 0 | 2 => 2 | n + 3 => perrin (n + 1) + perrin n; ∀ (n : Nat), perrin (n + 5) % 2 = perrin n % 2",
+		"let rec px : Nat → Nat | 0 => 1 | 1 => 3 | n + 2 => 6 * px (n + 1) - px n; ∀ (n : Nat), px n ≥ 6 ^ n",
+		"∀ (p q : Nat → Nat), p 0 = 1 → q 0 = 1 → (∀ k : Nat, p (k + 1) = 2 * p k + 2 * q k) → (∀ k : Nat, q (k + 1) = p k + 3 * q k) → ∀ (n : Nat), Nat.gcd (p n) (q n) = 1",
+		"let rec wseq : Nat → Int | 0 => 1 | 1 => 5 | n + 2 => 4 * wseq (n + 1) + wseq n; ∀ (n : Nat) (x y : Int), (wseq n - x * x - y * y) ^ 2 ≥ 1",
+	}
+	for _, stmt := range traps {
+		if synth, ok := SynthesizeRecurrenceProof(stmt); ok {
+			t.Errorf("must reject false claim %q, got:\n%s", stmt, synth)
+		}
+	}
+}

@@ -212,3 +212,61 @@ func TestGCDDescentSynthesizerStair35EnginesZeroAI(t *testing.T) {
 		})
 	}
 }
+
+func TestGcdDescentStair37IntIdealAndFermatZeroAI(t *testing.T) {
+	leanBin := findLeanBinary(t)
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		stmt string
+	}{
+		{"s37_int_gcd_signed_lincomb", "∀ (a b s t : Int), (Int.ofNat (Int.gcd a b)) ∣ (a * s - b * t)"},
+		{"s37_unseen_int_gcd_poly_ideal", "∀ (x y u v : Int), (Int.ofNat (Int.gcd x y)) ∣ (3 * x ^ 2 * u + 7 * y * v - 5 * x * y)"},
+		{"s37_fermat_adj_base2", "∀ (m : Nat), Nat.gcd (2 ^ (2 ^ m) + 1) (2 ^ (2 ^ (m + 1)) + 1) = 1"},
+		{"s37_unseen_fermat_gap2_base2", "∀ (m : Nat), Nat.gcd (2 ^ (2 ^ m) + 1) (2 ^ (2 ^ (m + 2)) + 1) = 1"},
+		{"s37_unseen_fermat_adj_base4", "∀ (m : Nat), Nat.gcd (4 ^ (2 ^ m) + 1) (4 ^ (2 ^ (m + 1)) + 1) = 1"},
+		{"s37_unseen_fermat_odd_base3", "∀ (m : Nat), Nat.gcd (3 ^ (2 ^ m) + 1) (3 ^ (2 ^ (m + 1)) + 1) = 2"},
+		{"s37_unseen_fermat_any_lt_base2", "∀ (m n : Nat), m < n → Nat.gcd (2 ^ (2 ^ m) + 1) (2 ^ (2 ^ n) + 1) = 1"},
+		{"s37_coprime_sqsum_prod_parity", "∀ (u v : Nat), Nat.gcd u v = 1 → u % 2 ≠ v % 2 → Nat.gcd (u * u + v * v) (u * v) = 1"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synth, ok := SynthesizeGCDDescentProof(tc.stmt)
+			if !ok {
+				t.Fatalf("expected SynthesizeGCDDescentProof to prove %q", tc.stmt)
+			}
+			if err := VerifyCandidateProofBody(synth); err != nil {
+				t.Fatalf("anti-cheat failed: %v\n%s", err, synth)
+			}
+			out, err := ProveConjectureLoop(ctx, LeanConjecture{
+				Name:               tc.name,
+				Statement:          tc.stmt,
+				Domain:             "number_theory",
+				MaxAttempts:        1,
+				SkipCounterexample: true,
+			}, NewLemmaLibrary(), gcdDescentSynthTestProposer{}, leanBin, t.TempDir())
+			if err != nil {
+				t.Fatalf("ProveConjectureLoop errored: %v", err)
+			}
+			if out.EpistemicStatus != "PROVED" || !out.VerifiedByLean || out.Attempts != 1 {
+				t.Fatalf("expected PROVED, got %+v\nsynth:\n%s", out, synth)
+			}
+			if strings.Contains(out.Axioms, "sorryAx") || strings.Contains(out.Axioms, "ofReduceBool") || strings.Contains(out.Axioms, "trustCompiler") {
+				t.Fatalf("forbidden axioms: %s", out.Axioms)
+			}
+		})
+	}
+
+	traps := []string{
+		"∀ (a b s : Int), (Int.ofNat (Int.gcd a b)) ∣ (a * s + 1)",
+		"∀ (m : Nat), Nat.gcd (3 ^ (2 ^ m) + 1) (3 ^ (2 ^ (m + 1)) + 1) = 1",
+		"∀ (m : Nat), Nat.gcd (2 ^ (2 ^ m) + 1) (2 ^ (2 ^ m) + 1) = 1",
+	}
+	for _, stmt := range traps {
+		if synth, ok := SynthesizeGCDDescentProof(stmt); ok {
+			t.Errorf("must reject false claim %q, got:\n%s", stmt, synth)
+		}
+	}
+}

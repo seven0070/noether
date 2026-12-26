@@ -40,6 +40,12 @@ func SynthesizeGCDDescentProof(stmt string) (string, bool) {
 	if body, ok := synthExponentAlignmentDiv(stmt); ok {
 		return body, true
 	}
+	if body, ok := synthIntGCDIdealDvd(stmt); ok {
+		return body, true
+	}
+	if body, ok := synthFermatAdjacentCoprime(stmt); ok {
+		return body, true
+	}
 	return "", false
 }
 
@@ -3691,6 +3697,519 @@ func synthExponentAlignmentDiv(stmt string) (string, bool) {
 		}
 	} else {
 		fmt.Fprintf(&sb, "rw [%s]\nexact %s", heq, hdvd)
+	}
+	return sb.String(), true
+}
+
+// ============================================================================
+// Engine 7: Signed Int.gcd Ideal Divisibility
+// (`∀ vars : Int, (Int.ofNat (Int.gcd A B)) ∣ P` for any `P ∈ ⟨A, B⟩`)
+// ============================================================================
+
+// normalizeIntGCDMethodSyntax rewrites method-style `x.gcd y` into `Int.gcd x y`
+// and `↑e` / `(e : Int)` around gcd calls cleanly for cmParseStatement.
+func extractIntGCDPair(e cmExpr) (cmExpr, cmExpr, bool) {
+	// Peel casts like `Int.ofNat (Int.gcd a b)` or `(Int.gcd a b : Int)` or `↑(Int.gcd a b)`.
+	switch x := e.(type) {
+	case cmCast:
+		return extractIntGCDPair(x.Sub)
+	case cmCall:
+		if (x.Fn == "Int.ofNat" || x.Fn == "Int.natCast") && len(x.Args) == 1 {
+			return extractIntGCDPair(x.Args[0])
+		}
+		if (x.Fn == "Int.gcd" || x.Fn == "Nat.gcd") && len(x.Args) == 2 {
+			return x.Args[0], x.Args[1], true
+		}
+	}
+	return nil, nil, false
+}
+
+func synthIntGCDIdealDvd(stmt string) (string, bool) {
+	if !strings.Contains(stmt, "gcd") || !strings.Contains(stmt, "∣") || !strings.Contains(stmt, "Int") {
+		return "", false
+	}
+	if strings.Contains(stmt, "∃") || strings.Contains(stmt, "NoetherPrime") || strings.Contains(stmt, "noether") {
+		return "", false
+	}
+	// Normalize Lean dot-method syntax `a.gcd b` -> `Int.gcd a b` ONLY when parsed cleanly.
+	parsed, ok := cmParseStatement(stmt)
+	if !ok {
+		return "", false
+	}
+	flat := cmFlatten(parsed)
+	if len(flat.Binders) < 2 {
+		return "", false
+	}
+	intVars := make([]string, 0, len(flat.Binders))
+	intSet := make(map[string]bool, len(flat.Binders))
+	for _, b := range flat.Binders {
+		if b.Type != "Int" {
+			return "", false
+		}
+		intVars = append(intVars, b.Name)
+		intSet[b.Name] = true
+	}
+	goalCmp, okG := flat.Goal.(cmCmp)
+	if !okG || goalCmp.Op != "∣" {
+		return "", false
+	}
+	argA, argB, okPair := extractIntGCDPair(goalCmp.Left)
+	if !okPair {
+		return "", false
+	}
+	pPoly, okP := cmExprToPoly(goalCmp.Right, intVars, true, map[string]string{})
+	if !okP {
+		return "", false
+	}
+
+	// Fast general case: argA and argB are variables (equal or distinct).
+	vA, okVA := argA.(cmVar)
+	vB, okVB := argB.(cmVar)
+	if !okVA || !okVB || !intSet[vA.Name] || !intSet[vB.Name] {
+		return "", false
+	}
+	varIdx := make(map[string]int, len(intVars))
+	for i, v := range intVars {
+		varIdx[v] = i
+	}
+	iA, iB := varIdx[vA.Name], varIdx[vB.Name]
+
+	// Partition every monomial of P into `A * Q_A + B * Q_B`.
+	// If any monomial has deg(A) == 0 && deg(B) == 0, P ∉ ⟨A, B⟩ -> reject!
+	qA := newRatPoly(intVars)
+	qB := newRatPoly(intVars)
+	nv := len(intVars)
+	for k, c := range pPoly.terms {
+		if c == nil || c.Sign() == 0 {
+			continue
+		}
+		exps := parseMonoKey(k, nv)
+		if exps[iA] >= 1 {
+			ne := make([]int, nv)
+			copy(ne, exps)
+			ne[iA]--
+			qA.addExp(ne, new(big.Rat).SetInt(c))
+		} else if exps[iB] >= 1 {
+			ne := make([]int, nv)
+			copy(ne, exps)
+			ne[iB]--
+			qB.addExp(ne, new(big.Rat).SetInt(c))
+		} else {
+			return "", false
+		}
+	}
+
+	env := cmMakeLocalEnv(flat, stmt)
+	used := make(map[string]bool, len(env.IntroNames)+16)
+	for _, nm := range env.IntroNames {
+		used[nm] = true
+	}
+	ka := freshLocalName("_hg_ka", used)
+	kb := freshLocalName("_hg_kb", used)
+	hka := freshLocalName("_hg_hka", used)
+	hkb := freshLocalName("_hg_hkb", used)
+	aN, bN := env.VarMap[vA.Name], env.VarMap[vB.Name]
+
+	renderQ := func(q *ratPoly) (string, bool) {
+		if len(q.terms) == 0 {
+			return "0", true
+		}
+		return formatIntRatPoly(q, env.VarMap), true
+	}
+	qAStr, _ := renderQ(qA)
+	qBStr, _ := renderQ(qB)
+
+	var witParts []string
+	if len(qA.terms) > 0 {
+		witParts = append(witParts, fmt.Sprintf("%s * (%s)", ka, qAStr))
+	}
+	if len(qB.terms) > 0 {
+		witParts = append(witParts, fmt.Sprintf("%s * (%s)", kb, qBStr))
+	}
+	wit := "0"
+	if len(witParts) > 0 {
+		wit = strings.Join(witParts, " + ")
+	}
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "intro %s\n", strings.Join(env.IntroNames, " "))
+	fmt.Fprintf(&sb, "obtain ⟨%s, %s⟩ := Int.gcd_dvd_left %s %s\n", ka, hka, aN, bN)
+	fmt.Fprintf(&sb, "obtain ⟨%s, %s⟩ := Int.gcd_dvd_right %s %s\n", kb, hkb, aN, bN)
+	fmt.Fprintf(&sb, "refine ⟨%s, ?_⟩\n", wit)
+	fmt.Fprintf(&sb, "have _hg_eq : %s = (%s) * (%s) + (%s) * (%s) := by grind\n",
+		cmRenderExpr(goalCmp.Right, env.VarMap), aN, qAStr, bN, qBStr)
+	fmt.Fprintf(&sb, "rw [_hg_eq]\n")
+	fmt.Fprintf(&sb, "have _hg_fin : (%s) * (%s) + (%s) * (%s) = (Int.ofNat (Int.gcd %s %s)) * (%s) := by\n",
+		aN, qAStr, bN, qBStr, aN, bN, wit)
+	fmt.Fprintf(&sb, "  have _h1 : %s = (Int.ofNat (Int.gcd %s %s)) * %s := %s\n", aN, aN, bN, ka, hka)
+	fmt.Fprintf(&sb, "  have _h2 : %s = (Int.ofNat (Int.gcd %s %s)) * %s := %s\n", bN, aN, bN, kb, hkb)
+	fmt.Fprintf(&sb, "  have _hsub : (%s) * (%s) + (%s) * (%s) = ((Int.ofNat (Int.gcd %s %s)) * %s) * (%s) + ((Int.ofNat (Int.gcd %s %s)) * %s) * (%s) := by\n",
+		aN, qAStr, bN, qBStr, aN, bN, ka, qAStr, aN, bN, kb, qBStr)
+	fmt.Fprintf(&sb, "    have := congrArg (· * (%s)) _h1; have := congrArg (· * (%s)) _h2; omega\n", qAStr, qBStr)
+	sb.WriteString("  rw [_hsub]; grind\n")
+	sb.WriteString("exact _hg_fin")
+	return sb.String(), true
+}
+
+// ============================================================================
+// Engine 8: Fermat-number / repeated-squaring coprimality
+// (`∀ m [k/n], [m < n →] Nat.gcd (b^(2^m) + 1) (b^(2^n) + 1) = g`)
+// ============================================================================
+
+type fermatTowerExpr struct {
+	baseLit   *big.Int // non-nil if constant base literal
+	baseVar   string   // non-empty if variable base
+	expVar    string   // m in 2^(m + off) or 2^(m + kVar + off)
+	expAddVar string   // optional kVar in m + kVar + off
+	expOffset int64    // >= 0
+	expNode   cmExpr   // raw exponent node inside 2^(...)
+}
+
+func matchFermatNumber(e cmExpr) (fermatTowerExpr, bool) {
+	b, ok := e.(cmBin)
+	if !ok || b.Op != "+" {
+		return fermatTowerExpr{}, false
+	}
+	var powExpr cmExpr
+	if lit, okL := b.Right.(cmIntLit); okL && lit.Val.Cmp(big.NewInt(1)) == 0 {
+		powExpr = b.Left
+	} else if lit, okL := b.Left.(cmIntLit); okL && lit.Val.Cmp(big.NewInt(1)) == 0 {
+		powExpr = b.Right
+	} else {
+		return fermatTowerExpr{}, false
+	}
+	pe, okP := powExpr.(cmBin)
+	if !okP || pe.Op != "^" {
+		return fermatTowerExpr{}, false
+	}
+	var ft fermatTowerExpr
+	if bl, okBL := pe.Left.(cmIntLit); okBL && bl.Val.Sign() >= 0 {
+		ft.baseLit = new(big.Int).Set(bl.Val)
+	} else if bv, okBV := pe.Left.(cmVar); okBV {
+		ft.baseVar = bv.Name
+	} else {
+		return fermatTowerExpr{}, false
+	}
+	ee, okE := pe.Right.(cmBin)
+	if !okE || ee.Op != "^" {
+		return fermatTowerExpr{}, false
+	}
+	two, ok2 := ee.Left.(cmIntLit)
+	if !ok2 || two.Val.Cmp(big.NewInt(2)) != 0 {
+		return fermatTowerExpr{}, false
+	}
+	// Parse linear exponent `v`, `v + c`, `v + k`, `v + k + c`, etc.
+	var vars []string
+	var constOff int64
+	var collect func(x cmExpr) bool
+	collect = func(x cmExpr) bool {
+		switch n := x.(type) {
+		case cmVar:
+			vars = append(vars, n.Name)
+			return true
+		case cmIntLit:
+			if !n.Val.IsInt64() || n.Val.Sign() < 0 {
+				return false
+			}
+			constOff += n.Val.Int64()
+			return true
+		case cmBin:
+			if n.Op != "+" {
+				return false
+			}
+			return collect(n.Left) && collect(n.Right)
+		default:
+			return false
+		}
+	}
+	if !collect(ee.Right) || len(vars) < 1 || len(vars) > 2 {
+		return fermatTowerExpr{}, false
+	}
+	ft.expVar = vars[0]
+	if len(vars) == 2 {
+		ft.expAddVar = vars[1]
+	}
+	ft.expOffset = constOff
+	ft.expNode = ee.Right
+	return ft, true
+}
+
+func synthFermatAdjacentCoprime(stmt string) (string, bool) {
+	if !strings.Contains(stmt, "Nat.gcd") || !strings.Contains(stmt, "^") {
+		return "", false
+	}
+	if strings.Contains(stmt, ": Int") || strings.Contains(stmt, "∃") || strings.Contains(stmt, "NoetherPrime") {
+		return "", false
+	}
+	parsed, ok := cmParseStatement(stmt)
+	if !ok {
+		return "", false
+	}
+	flat := cmFlatten(parsed)
+	if _, okNat := gcdAllBindersNat(flat.Binders); !okNat {
+		return "", false
+	}
+	goalCmp, okG := flat.Goal.(cmCmp)
+	if !okG || goalCmp.Op != "=" {
+		return "", false
+	}
+	var gcdCall cmCall
+	var target int64
+	if c, okC := goalCmp.Left.(cmCall); okC && c.Fn == "Nat.gcd" && len(c.Args) == 2 {
+		if l, okL := goalCmp.Right.(cmIntLit); okL && l.Val.IsInt64() {
+			gcdCall, target = c, l.Val.Int64()
+		} else {
+			return "", false
+		}
+	} else if c, okC := goalCmp.Right.(cmCall); okC && c.Fn == "Nat.gcd" && len(c.Args) == 2 {
+		if l, okL := goalCmp.Left.(cmIntLit); okL && l.Val.IsInt64() {
+			gcdCall, target = c, l.Val.Int64()
+		} else {
+			return "", false
+		}
+	} else {
+		return "", false
+	}
+
+	ftA, okA := matchFermatNumber(gcdCall.Args[0])
+	ftB, okB := matchFermatNumber(gcdCall.Args[1])
+	if !okA || !okB {
+		return "", false
+	}
+	// Require identical base.
+	if ftA.baseVar != ftB.baseVar {
+		return "", false
+	}
+	if ftA.baseVar == "" {
+		if ftA.baseLit == nil || ftB.baseLit == nil || ftA.baseLit.Cmp(ftB.baseLit) != 0 {
+			return "", false
+		}
+	}
+
+	// Determine parity of base (0 = even, 1 = odd, -1 = unknown).
+	baseParity := -1
+	baseIsZero := false
+	if ftA.baseVar == "" {
+		if ftA.baseLit.Sign() == 0 {
+			baseIsZero = true
+			baseParity = 0
+		} else {
+			baseParity = int(new(big.Int).Mod(ftA.baseLit, big.NewInt(2)).Int64())
+		}
+	} else {
+		for _, h := range flat.Hyps {
+			if hc, okC := h.(cmCmp); okC && hc.Op == "=" {
+				if bm, okM := hc.Left.(cmBin); okM && bm.Op == "%" {
+					if bv, okV := bm.Left.(cmVar); okV && bv.Name == ftA.baseVar {
+						if two, ok2 := bm.Right.(cmIntLit); ok2 && two.Val.Cmp(big.NewInt(2)) == 0 {
+							if rem, okR := hc.Right.(cmIntLit); okR && (rem.Val.Cmp(big.NewInt(0)) == 0 || rem.Val.Cmp(big.NewInt(1)) == 0) {
+								baseParity = int(rem.Val.Int64())
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if baseParity == 0 && target != 1 {
+		return "", false
+	}
+	if baseParity == 1 && target != 2 {
+		return "", false
+	}
+	if baseParity < 0 {
+		return "", false
+	}
+
+	// Identify smaller exponent `lo` and gap `d >= 1` (either constant or symbolic `k + c` or `n - m` with `m < n`).
+	env := cmMakeLocalEnv(flat, stmt)
+	loExpr, hiExpr := gcdCall.Args[0], gcdCall.Args[1]
+	loFT, hiFT := ftA, ftB
+	swapped := false
+	gapExpr := ""
+	gapPosProof := "by omega"
+	useDiffFromOrder := false
+	ordHypIdx := -1
+
+	if ftA.expAddVar == "" && ftB.expAddVar == "" && ftA.expVar == ftB.expVar {
+		if ftB.expOffset > ftA.expOffset {
+			gapExpr = fmt.Sprintf("%d", ftB.expOffset-ftA.expOffset)
+		} else if ftA.expOffset > ftB.expOffset {
+			swapped = true
+			loExpr, hiExpr, loFT, hiFT = hiExpr, loExpr, ftB, ftA
+			gapExpr = fmt.Sprintf("%d", ftA.expOffset-ftB.expOffset)
+		} else {
+			return "", false
+		}
+	} else if ftA.expAddVar == "" && ftB.expAddVar != "" && (ftA.expVar == ftB.expVar || ftA.expVar == ftB.expAddVar) && ftB.expOffset >= ftA.expOffset+1 {
+		kVar := ftB.expAddVar
+		if ftA.expVar == ftB.expAddVar {
+			kVar = ftB.expVar
+		}
+		gapExpr = fmt.Sprintf("(%s + %d)", env.VarMap[kVar], ftB.expOffset-ftA.expOffset)
+	} else if ftB.expAddVar == "" && ftA.expAddVar != "" && (ftB.expVar == ftA.expVar || ftB.expVar == ftA.expAddVar) && ftA.expOffset >= ftB.expOffset+1 {
+		swapped = true
+		loExpr, hiExpr, loFT, hiFT = hiExpr, loExpr, ftB, ftA
+		kVar := loFT.expAddVar
+		kOther := hiFT.expAddVar
+		if hiFT.expVar == loFT.expVar {
+			kOther = hiFT.expAddVar
+		} else {
+			kOther = hiFT.expVar
+		}
+		_ = kVar
+		gapExpr = fmt.Sprintf("(%s + %d)", env.VarMap[kOther], hiFT.expOffset-loFT.expOffset)
+	} else if ftA.expAddVar == "" && ftB.expAddVar == "" && ftA.expVar != ftB.expVar && ftA.expOffset == 0 && ftB.expOffset == 0 {
+		// Look for `ftA.expVar < ftB.expVar` or reverse in flat.Hyps.
+		for hi, h := range flat.Hyps {
+			hc, okC := h.(cmCmp)
+			if !okC {
+				continue
+			}
+			loV, hiV, okO := "", "", false
+			if hc.Op == "<" {
+				if v1, ok1 := hc.Left.(cmVar); ok1 {
+					if v2, ok2 := hc.Right.(cmVar); ok2 {
+						loV, hiV, okO = v1.Name, v2.Name, true
+					}
+				}
+			} else if hc.Op == ">" {
+				if v1, ok1 := hc.Right.(cmVar); ok1 {
+					if v2, ok2 := hc.Left.(cmVar); ok2 {
+						loV, hiV, okO = v1.Name, v2.Name, true
+					}
+				}
+			}
+			if !okO {
+				continue
+			}
+			if loV == ftA.expVar && hiV == ftB.expVar {
+				useDiffFromOrder = true
+				ordHypIdx = hi
+				gapExpr = fmt.Sprintf("(%s - %s)", env.VarMap[ftB.expVar], env.VarMap[ftA.expVar])
+				break
+			}
+			if loV == ftB.expVar && hiV == ftA.expVar {
+				swapped = true
+				loExpr, hiExpr, loFT, hiFT = hiExpr, loExpr, ftB, ftA
+				useDiffFromOrder = true
+				ordHypIdx = hi
+				gapExpr = fmt.Sprintf("(%s - %s)", env.VarMap[hiFT.expVar], env.VarMap[loFT.expVar])
+				break
+			}
+		}
+		if !useDiffFromOrder {
+			return "", false
+		}
+	} else {
+		return "", false
+	}
+
+	_ = loExpr
+	_ = hiExpr
+	bStr := ""
+	if loFT.baseVar != "" {
+		bStr = env.VarMap[loFT.baseVar]
+	} else {
+		bStr = loFT.baseLit.String()
+	}
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "intro %s\n", strings.Join(env.IntroNames, " "))
+	if baseIsZero {
+		// 0^(2^k) = 0 for all k since 2^k >= 1.
+		sb.WriteString("have _hf_z : ∀ _k : Nat, 0 ^ (2 ^ _k) = 0 := fun _k => Nat.zero_pow (Nat.two_pow_pos _k)\n")
+		sb.WriteString("simp [_hf_z]\n")
+		return sb.String(), true
+	}
+
+	loExpStr := cmRenderExpr(loFT.expNode, env.VarMap)
+	hiExpStr := cmRenderExpr(hiFT.expNode, env.VarMap)
+
+	if swapped {
+		sb.WriteString("rw [Nat.gcd_comm]\n")
+	}
+	if useDiffFromOrder {
+		fmt.Fprintf(&sb, "have _hf_pow : %s ^ (2 ^ (%s)) = (%s ^ (2 ^ (%s))) ^ (2 ^ (%s)) := by\n", bStr, hiExpStr, bStr, loExpStr, gapExpr)
+		fmt.Fprintf(&sb, "  rw [← Nat.pow_mul, ← Nat.pow_add, Nat.add_sub_cancel' (Nat.le_of_lt %s)]\n", env.HypNames[ordHypIdx])
+	} else {
+		fmt.Fprintf(&sb, "have _hf_exp : %s = %s + %s := by omega\n", hiExpStr, loExpStr, gapExpr)
+		fmt.Fprintf(&sb, "have _hf_pow : %s ^ (2 ^ (%s)) = (%s ^ (2 ^ (%s))) ^ (2 ^ (%s)) := by\n", bStr, hiExpStr, bStr, loExpStr, gapExpr)
+		sb.WriteString("  rw [_hf_exp, Nat.pow_add, Nat.pow_mul]\n")
+	}
+	sb.WriteString("rw [_hf_pow]\n")
+	// Prove core lemma: for any x >= 1 and d >= 1, x^(2^d) % (x+1) = 1.
+	sb.WriteString("have _hf_sq : ∀ _x : Nat, 1 ≤ _x → (_x ^ 2) % (_x + 1) = 1 := by\n")
+	sb.WriteString("  intro _x _hx\n")
+	sb.WriteString("  obtain ⟨_t, rfl⟩ := Nat.exists_eq_add_of_le _hx\n")
+	sb.WriteString("  have _he : (1 + _t) ^ 2 = (1 + _t + 1) * _t + 1 := by apply Int.ofNat.inj; grind\n")
+	sb.WriteString("  rw [_he, Nat.mul_add_mod]\n")
+	sb.WriteString("  exact Nat.mod_eq_of_lt (by omega)\n")
+	sb.WriteString("have _hf_mod : ∀ _x _d : Nat, 1 ≤ _x → 1 ≤ _d → (_x ^ (2 ^ _d)) % (_x + 1) = 1 := by\n")
+	sb.WriteString("  intro _x _d _hx _hd\n")
+	sb.WriteString("  obtain ⟨_u, rfl⟩ := Nat.exists_eq_add_of_le _hd\n")
+	sb.WriteString("  induction _u with\n")
+	sb.WriteString("  | zero => simpa using _hf_sq _x _hx\n")
+	sb.WriteString("  | succ _u _ih =>\n")
+	sb.WriteString("    have _h2 : 2 ^ (1 + (_u + 1)) = 2 ^ (1 + _u) + 2 ^ (1 + _u) := by\n")
+	sb.WriteString("      simp only [Nat.pow_add, Nat.pow_succ]; omega\n")
+	sb.WriteString("    rw [_h2, Nat.pow_add, Nat.mul_mod, _ih (by omega)]\n")
+	sb.WriteString("    exact Nat.mod_eq_of_lt (by omega)\n")
+	// Prove x >= 1 (for base >= 1).
+	if loFT.baseVar != "" {
+		fmt.Fprintf(&sb, "by_cases _hf_bz : %s = 0\n", bStr)
+		if baseParity == 0 {
+			sb.WriteString("· simp [_hf_bz, Nat.zero_pow (Nat.two_pow_pos _)]\n")
+		} else {
+			sb.WriteString("· omega\n")
+		}
+		fmt.Fprintf(&sb, "have _hf_xpos : 1 ≤ %s ^ (2 ^ (%s)) := Nat.one_le_pow _ _ (by omega)\n", bStr, loExpStr)
+	} else {
+		fmt.Fprintf(&sb, "have _hf_xpos : 1 ≤ %s ^ (2 ^ (%s)) := Nat.one_le_pow _ _ (by decide)\n", bStr, loExpStr)
+	}
+	fmt.Fprintf(&sb, "have _hf_dpos : 1 ≤ %s := %s\n", gapExpr, gapPosProof)
+	fmt.Fprintf(&sb, "have _hf_rem := _hf_mod (%s ^ (2 ^ (%s))) (%s) _hf_xpos _hf_dpos\n", bStr, loExpStr, gapExpr)
+	if baseParity == 1 {
+		sb.WriteString("have _hf_odd : ∀ _k : Nat, (" + bStr + " ^ _k) % 2 = 1 := by\n")
+		sb.WriteString("  intro _k; induction _k with\n")
+		sb.WriteString("  | zero => decide\n")
+		sb.WriteString("  | succ _k _ih => rw [Nat.pow_succ, Nat.mul_mod, _ih]\n")
+		fmt.Fprintf(&sb, "have _hf_xodd : (%s ^ (2 ^ (%s))) %% 2 = 1 := _hf_odd (2 ^ (%s))\n", bStr, loExpStr, loExpStr)
+		fmt.Fprintf(&sb, "generalize %s ^ (2 ^ (%s)) = _hf_x at _hf_xpos _hf_rem _hf_xodd ⊢\n", bStr, loExpStr)
+	} else {
+		fmt.Fprintf(&sb, "have _hf_b2 : 2 ∣ %s := by omega\n", bStr)
+		fmt.Fprintf(&sb, "have _hf_x2 : 2 ∣ %s ^ (2 ^ (%s)) := by\n", bStr, loExpStr)
+		fmt.Fprintf(&sb, "  obtain ⟨_q, _hq⟩ := Nat.exists_eq_add_of_le (Nat.one_le_pow %s 2 (by decide))\n", loExpStr)
+		fmt.Fprintf(&sb, "  rw [_hq, Nat.pow_add, Nat.pow_one]; exact Nat.dvd_trans _hf_b2 (Nat.dvd_mul_right _ _)\n")
+		fmt.Fprintf(&sb, "generalize %s ^ (2 ^ (%s)) = _hf_x at _hf_xpos _hf_rem _hf_x2 ⊢\n", bStr, loExpStr)
+	}
+	sb.WriteString("have _hf_dvd2 : Nat.gcd (_hf_x + 1) (_hf_x ^ (2 ^ (" + gapExpr + ")) + 1) ∣ 2 := by\n")
+	sb.WriteString("  have _h1 := Nat.gcd_dvd_left (_hf_x + 1) (_hf_x ^ (2 ^ (" + gapExpr + ")) + 1)\n")
+	sb.WriteString("  have _h2 := Nat.gcd_dvd_right (_hf_x + 1) (_hf_x ^ (2 ^ (" + gapExpr + ")) + 1)\n")
+	sb.WriteString("  have _hdm : _hf_x ^ (2 ^ (" + gapExpr + ")) = (_hf_x + 1) * (_hf_x ^ (2 ^ (" + gapExpr + ")) / (_hf_x + 1)) + 1 := by\n")
+	sb.WriteString("    have _h := Nat.div_add_mod (_hf_x ^ (2 ^ (" + gapExpr + "))) (_hf_x + 1); rw [_hf_rem] at _h; exact _h.symm\n")
+	sb.WriteString("  have _hmul : Nat.gcd (_hf_x + 1) (_hf_x ^ (2 ^ (" + gapExpr + ")) + 1) ∣ (_hf_x + 1) * (_hf_x ^ (2 ^ (" + gapExpr + ")) / (_hf_x + 1)) :=\n")
+	sb.WriteString("    Nat.dvd_trans _h1 (Nat.dvd_mul_right _ _)\n")
+	sb.WriteString("  have _hsum : Nat.gcd (_hf_x + 1) (_hf_x ^ (2 ^ (" + gapExpr + ")) + 1) ∣ (_hf_x + 1) * (_hf_x ^ (2 ^ (" + gapExpr + ")) / (_hf_x + 1)) + 2 := by\n")
+	sb.WriteString("    have _heq : _hf_x ^ (2 ^ (" + gapExpr + ")) + 1 = (_hf_x + 1) * (_hf_x ^ (2 ^ (" + gapExpr + ")) / (_hf_x + 1)) + 2 := by omega\n")
+	sb.WriteString("    exact Eq.mp (congrArg (Nat.gcd (_hf_x + 1) (_hf_x ^ (2 ^ (" + gapExpr + ")) + 1) ∣ ·) _heq) _h2\n")
+	sb.WriteString("  exact (Nat.dvd_add_right _hmul).mp _hsum\n")
+	if baseParity == 0 {
+		sb.WriteString("have _hf_n2 : ¬ (2 ∣ Nat.gcd (_hf_x + 1) (_hf_x ^ (2 ^ (" + gapExpr + ")) + 1)) := by\n")
+		sb.WriteString("  intro _hc; have _h := Nat.dvd_trans _hc (Nat.gcd_dvd_left _ _); omega\n")
+		sb.WriteString("have _hf_le := Nat.le_of_dvd (by decide) _hf_dvd2\n")
+		sb.WriteString("have _hf_pos : 0 < Nat.gcd (_hf_x + 1) (_hf_x ^ (2 ^ (" + gapExpr + ")) + 1) := Nat.gcd_pos_of_pos_left _ (by omega)\n")
+		sb.WriteString("omega")
+	} else {
+		sb.WriteString("have _hf_2l : 2 ∣ _hf_x + 1 := by omega\n")
+		sb.WriteString("have _hf_2r : 2 ∣ _hf_x ^ (2 ^ (" + gapExpr + ")) + 1 := by\n")
+		sb.WriteString("  have : (_hf_x ^ (2 ^ (" + gapExpr + "))) % 2 = 1 := by\n")
+		sb.WriteString("    clear _hf_rem _hf_dvd2 _hf_2l\n")
+		sb.WriteString("    induction (2 ^ (" + gapExpr + ")) with\n")
+		sb.WriteString("    | zero => rfl\n")
+		sb.WriteString("    | succ _k _ih => rw [Nat.pow_succ, Nat.mul_mod, _ih, _hf_xodd]\n")
+		sb.WriteString("  omega\n")
+		sb.WriteString("exact Nat.dvd_antisymm _hf_dvd2 (Nat.dvd_gcd _hf_2l _hf_2r)")
 	}
 	return sb.String(), true
 }

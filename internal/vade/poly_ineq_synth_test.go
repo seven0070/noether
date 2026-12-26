@@ -202,3 +202,70 @@ func TestAlgebraicSynthesizerStair35GeneralUpgradesZeroAI(t *testing.T) {
 		})
 	}
 }
+
+func TestAlgebraicSynthesizerStair37GeneralUpgradesZeroAI(t *testing.T) {
+	leanBin := findLeanBinary(t)
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		stmt string
+	}{
+		{"s37_motzkin_deg6_non_sos_int", "∀ (u v : Int), u ^ 4 * v ^ 2 + u ^ 2 * v ^ 4 + 1 ≥ 3 * u ^ 2 * v ^ 2"},
+		{"s37_homogeneous_motzkin_ternary_deg6", "∀ (x y z : Int), x ^ 4 * y ^ 2 + x ^ 2 * y ^ 4 + z ^ 6 ≥ 3 * x ^ 2 * y ^ 2 * z ^ 2"},
+		{"s37_asymmetric_coupled_quartic_sos", "∀ (a b c : Int), a ^ 4 + b ^ 4 + c ^ 4 + 2 * a ^ 2 * b ^ 2 + 2 * a ^ 2 * c ^ 2 + 4 * b ^ 2 * c ^ 2 ≥ 2 * a ^ 3 * b + 8 * a * b ^ 2 * c - 2 * a * b * c ^ 2"},
+		{"s37_zerosum_hyperplane_sextic_cone", "∀ (u v w : Int), u + v + w = 0 → 4 * (u ^ 6 + v ^ 6 + w ^ 6) ≥ (u ^ 2 + v ^ 2 + w ^ 2) ^ 3"},
+		{"s37_unseen_zerosum_quartic", "∀ (a b c : Int), a + b + c = 0 → 3 * (a ^ 4 + b ^ 4 + c ^ 4) ≥ (a ^ 2 + b ^ 2 + c ^ 2) ^ 2"},
+		{"s37_ordered_sector_cyclic_quartic", "∀ (p q r : Int), 0 ≤ p + q + r → r ≤ q → q ≤ p → p ^ 3 * q + q ^ 3 * r + r ^ 3 * p ≥ p * q ^ 3 + q * r ^ 3 + r * p ^ 3"},
+		{"s37_unseen_linear_cone_quad", "∀ (a b c : Int), 0 ≤ a + b + c → c ≤ b → b ≤ a → a ^ 2 + b ^ 2 + c ^ 2 ≥ a * b + b * c + c * a"},
+		{"s37_aczel_lorentz_reverse_cauchy_deg4", "∀ (a0 a1 a2 b0 b1 b2 : Int), a0 * a0 ≥ a1 * a1 + a2 * a2 → b0 * b0 ≥ b1 * b1 + b2 * b2 → (a0 * b0 - a1 * b1 - a2 * b2) ^ 2 ≥ (a0 * a0 - a1 * a1 - a2 * a2) * (b0 * b0 - b1 * b1 - b2 * b2)"},
+		{"s37_unseen_aczel_lorentz_3d", "∀ (a0 a1 a2 a3 b0 b1 b2 b3 : Int), a0 * a0 ≥ a1 * a1 + a2 * a2 + a3 * a3 → b0 * b0 ≥ b1 * b1 + b2 * b2 + b3 * b3 → (a0 * b0 - a1 * b1 - a2 * b2 - a3 * b3) ^ 2 ≥ (a0 * a0 - a1 * a1 - a2 * a2 - a3 * a3) * (b0 * b0 - b1 * b1 - b2 * b2 - b3 * b3)"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synth, ok := SynthesizeAlgebraicProof(tc.stmt)
+			if !ok {
+				t.Fatalf("expected SynthesizeAlgebraicProof to synthesize proof for %q", tc.stmt)
+			}
+			if err := VerifyCandidateProofBody(synth); err != nil {
+				t.Fatalf("synthesized proof failed anti-cheat guard: %v\n%s", err, synth)
+			}
+
+			out, err := ProveConjectureLoop(ctx, LeanConjecture{
+				Name:               tc.name,
+				Statement:          tc.stmt,
+				Domain:             "polynomial_inequality",
+				MaxAttempts:        1,
+				SkipCounterexample: true,
+			}, NewLemmaLibrary(), OfflineTacticProposer{}, leanBin, t.TempDir())
+			if err != nil {
+				t.Fatalf("ProveConjectureLoop errored: %v", err)
+			}
+			if out.EpistemicStatus != "PROVED" || !out.VerifiedByLean || out.Attempts != 1 {
+				t.Fatalf("expected PROVED on attempt 1 with 0 AI calls, got %+v\nsynthesized proof:\n%s", out, synth)
+			}
+			for _, bad := range []string{"sorryAx", "ofReduceBool", "trustCompiler"} {
+				if strings.Contains(out.Axioms, bad) {
+					t.Fatalf("proof depended on forbidden axiom %q: %s", bad, out.Axioms)
+				}
+			}
+		})
+	}
+
+	rejects := []struct {
+		name string
+		stmt string
+	}{
+		{"false_motzkin_coeff4", "∀ (u v : Int), u ^ 4 * v ^ 2 + u ^ 2 * v ^ 4 + 1 ≥ 4 * u ^ 2 * v ^ 2"},
+		{"false_aczel_opposite_light_cones", "∀ (a0 a1 b0 b1 : Int), a0 * a0 ≥ a1 * a1 → b0 * b0 ≥ b1 * b1 → a0 * b0 - a1 * b1 ≥ 0"},
+		{"false_ordered_sector_reversed", "∀ (p q r : Int), 0 ≤ p + q + r → r ≤ q → q ≤ p → p * q ^ 3 + q * r ^ 3 + r * p ^ 3 ≥ p ^ 3 * q + q ^ 3 * r + r ^ 3 * p"},
+	}
+	for _, tc := range rejects {
+		t.Run(tc.name, func(t *testing.T) {
+			if body, ok := SynthesizeAlgebraicProof(tc.stmt); ok {
+				t.Fatalf("SynthesizeAlgebraicProof MUST reject %q, got:\n%s", tc.stmt, body)
+			}
+		})
+	}
+}

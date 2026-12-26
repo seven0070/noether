@@ -79,6 +79,10 @@ func synthesizeComposedDepth(stmt string, depth int) (ComposedProof, bool) {
 	if res, ok := cmSynthPowEvenDiv(flat, stmt, depth); ok {
 		return res, true
 	}
+	// Combinator 9b: Pythagorean triple divisibility + AM-GM minimal hypotenuse bound.
+	if res, ok := cmSynthPythagoreanBridge(flat, stmt); ok {
+		return res, true
+	}
 	// Combinator 1: Cross-Engine Conjunction Decomposition.
 	if res, ok := cmSynthConjunction(flat, stmt, depth); ok {
 		return res, true
@@ -5982,6 +5986,10 @@ func cmSynthModObstructionGap(flat cmFlatStmt, stmt string, depth int) (Composed
 	if res, ok := cmSynthCongruentOrParityGap(flat, stmt); ok {
 		return res, true
 	}
+	// 6B-ext: Distinct-parity / distinct-var even-power gap (`u % m ≠ v % m → u^(2k) + v^(2k) ≥ 2*u^k*v^k + 1`).
+	if res, ok := cmSynthDistinctParityPowerGap(flat, stmt); ok {
+		return res, true
+	}
 	// 6C: Divisibility-Forcing Variable Substitution (`m ∣ H → m ∣ x_i` -> Diagonal SOS Gap).
 	if res, ok := cmSynthDivForcingSubstGap(flat, stmt, depth); ok {
 		return res, true
@@ -6811,6 +6819,9 @@ func cmSynthParityAndCancel(flat cmFlatStmt, stmt string, depth int) (ComposedPr
 		return ComposedProof{}, false
 	}
 	if res, ok := cmSynthOddRegularCap(flat, stmt); ok {
+		return res, true
+	}
+	if res, ok := cmSynthModRegularQuadCap(flat, stmt); ok {
 		return res, true
 	}
 	if res, ok := cmSynthOddSumDegProd(flat, stmt); ok {
@@ -7839,6 +7850,9 @@ func cmSynthMulCancelAndMonotone(flat cmFlatStmt, stmt string) (ComposedProof, b
 func cmSynthEuclidDivMod(flat cmFlatStmt, stmt string, depth int) (ComposedProof, bool) {
 	if !strings.Contains(stmt, "/") || !strings.Contains(stmt, "%") {
 		return ComposedProof{}, false
+	}
+	if res, ok := cmSynthEuclidDivModPower(flat, stmt); ok {
+		return res, true
 	}
 	vars, okNat := cmAllBindersOfType(flat.Binders, "Nat")
 	if !okNat || len(vars) < 1 || len(vars) > 5 {
@@ -9103,5 +9117,1055 @@ func cmSynthShiftedPolyCone(flat cmFlatStmt, stmt string) (ComposedProof, bool) 
 		}
 	}
 
+	return ComposedProof{}, false
+}
+
+// ============================================================================
+// Combinator 9b: Pythagorean Triple Divisibility + Minimal Hypotenuse Bound
+// (`a^2 + b^2 = c^2 → a ≠ 0 → b ≠ 0 → M ∣ (a * b) ∧ c^2 ≥ K`)
+// ============================================================================
+
+func cmMatchSqOfVar(e cmExpr) (string, bool) {
+	b, ok := e.(cmBin)
+	if !ok {
+		return "", false
+	}
+	if b.Op == "*" {
+		if l, okL := b.Left.(cmVar); okL {
+			if r, okR := b.Right.(cmVar); okR && l.Name == r.Name {
+				return l.Name, true
+			}
+		}
+	}
+	if b.Op == "^" {
+		if l, okL := b.Left.(cmVar); okL {
+			if r, okR := b.Right.(cmIntLit); okR && r.Val.Cmp(big.NewInt(2)) == 0 {
+				return l.Name, true
+			}
+		}
+	}
+	return "", false
+}
+
+func cmSynthPythagoreanBridge(flat cmFlatStmt, stmt string) (ComposedProof, bool) {
+	if len(flat.Hyps) == 0 || !strings.Contains(stmt, "Int") || !strings.Contains(stmt, "∣") {
+		return ComposedProof{}, false
+	}
+	if _, okInt := cmAllBindersOfType(flat.Binders, "Int"); !okInt {
+		return ComposedProof{}, false
+	}
+
+	// Find Pythagorean equation `a^2 + b^2 = c^2` (either orientation).
+	var aVar, bVar, cVar string
+	pythIdx := -1
+	for hi, h := range flat.Hyps {
+		hc, ok := h.(cmCmp)
+		if !ok || hc.Op != "=" {
+			continue
+		}
+		matchEq := func(sumSide, sqSide cmExpr) bool {
+			sb, okS := sumSide.(cmBin)
+			if !okS || sb.Op != "+" {
+				return false
+			}
+			va, okA := cmMatchSqOfVar(sb.Left)
+			vb, okB := cmMatchSqOfVar(sb.Right)
+			vc, okC := cmMatchSqOfVar(sqSide)
+			if okA && okB && okC && va != vb && va != vc && vb != vc {
+				aVar, bVar, cVar = va, vb, vc
+				return true
+			}
+			return false
+		}
+		if matchEq(hc.Left, hc.Right) || matchEq(hc.Right, hc.Left) {
+			pythIdx = hi
+			break
+		}
+	}
+	if pythIdx < 0 {
+		return ComposedProof{}, false
+	}
+
+	// Check nonzero leg hypotheses `a ≠ 0`, `b ≠ 0` (or `¬(a = 0)`).
+	nzHyp := make(map[string]int)
+	for hi, h := range flat.Hyps {
+		if hc, ok := h.(cmCmp); ok && hc.Op == "≠" {
+			if v, okV := hc.Left.(cmVar); okV {
+				if l, okL := hc.Right.(cmIntLit); okL && l.Val.Sign() == 0 {
+					nzHyp[v.Name] = hi
+				}
+			}
+			if v, okV := hc.Right.(cmVar); okV {
+				if l, okL := hc.Left.(cmIntLit); okL && l.Val.Sign() == 0 {
+					nzHyp[v.Name] = hi
+				}
+			}
+		}
+		if hn, ok := h.(cmNot); ok {
+			if hc, okC := hn.Sub.(cmCmp); okC && hc.Op == "=" {
+				if v, okV := hc.Left.(cmVar); okV {
+					if l, okL := hc.Right.(cmIntLit); okL && l.Val.Sign() == 0 {
+						nzHyp[v.Name] = hi
+					}
+				}
+				if v, okV := hc.Right.(cmVar); okV {
+					if l, okL := hc.Left.(cmIntLit); okL && l.Val.Sign() == 0 {
+						nzHyp[v.Name] = hi
+					}
+				}
+			}
+		}
+	}
+
+	// Flatten goal conjunction.
+	var leaves []cmProp
+	var flatten func(p cmProp)
+	flatten = func(p cmProp) {
+		if a, ok := p.(cmAnd); ok {
+			flatten(a.Left)
+			flatten(a.Right)
+			return
+		}
+		leaves = append(leaves, p)
+	}
+	flatten(flat.Goal)
+	if len(leaves) == 0 || len(leaves) > 6 {
+		return ComposedProof{}, false
+	}
+
+	isLegProd := func(e cmExpr) bool {
+		b, ok := e.(cmBin)
+		if !ok || b.Op != "*" {
+			return false
+		}
+		l, okL := b.Left.(cmVar)
+		r, okR := b.Right.(cmVar)
+		return okL && okR && ((l.Name == aVar && r.Name == bVar) || (l.Name == bVar && r.Name == aVar))
+	}
+	isAllProd := func(e cmExpr) bool {
+		b, ok := e.(cmBin)
+		if !ok || b.Op != "*" {
+			return false
+		}
+		vars := map[string]bool{}
+		var collect func(x cmExpr) bool
+		collect = func(x cmExpr) bool {
+			if v, okV := x.(cmVar); okV {
+				if vars[v.Name] {
+					return false
+				}
+				vars[v.Name] = true
+				return true
+			}
+			if bn, okB := x.(cmBin); okB && bn.Op == "*" {
+				return collect(bn.Left) && collect(bn.Right)
+			}
+			return false
+		}
+		return collect(e) && len(vars) == 3 && vars[aVar] && vars[bVar] && vars[cVar]
+	}
+
+	type pythLeaf struct {
+		kind  string // "leg_dvd", "all_dvd", "hyp_sq_ge"
+		mod   int64
+		bound int64
+	}
+	plans := make([]pythLeaf, len(leaves))
+	maxLegMod := int64(1)
+	needNZ := false
+	for i, lf := range leaves {
+		cmp, ok := lf.(cmCmp)
+		if !ok {
+			return ComposedProof{}, false
+		}
+		if cmp.Op == "∣" {
+			mv, okM := cmEvalSignedConst(cmp.Left)
+			if !okM || mv < 2 || mv > 60 {
+				return ComposedProof{}, false
+			}
+			if isLegProd(cmp.Right) {
+				// Only accept divisors dividing 12 (the universal Pythagorean leg-product gcd: 3*4=12).
+				if 12%mv != 0 {
+					return ComposedProof{}, false
+				}
+				plans[i] = pythLeaf{kind: "leg_dvd", mod: mv}
+				if mv > maxLegMod {
+					maxLegMod = mv
+				}
+				continue
+			}
+			if isAllProd(cmp.Right) {
+				if 60%mv != 0 {
+					return ComposedProof{}, false
+				}
+				plans[i] = pythLeaf{kind: "all_dvd", mod: mv}
+				continue
+			}
+			return ComposedProof{}, false
+		}
+		lo, hi, strict, okI := cmNormalizeIneqCmp(cmp)
+		if !okI {
+			return ComposedProof{}, false
+		}
+		cv, okC := cmEvalSignedConst(lo)
+		hv, okH := cmMatchSqOfVar(hi)
+		if okC && okH && hv == cVar {
+			k := cv
+			if strict {
+				k++
+			}
+			// Universal Pythagorean nonzero legs imply 12 ∣ a*b => c^2 >= 24 => c^2 >= 25!
+			if k > 25 {
+				return ComposedProof{}, false
+			}
+			if k > 2 {
+				needNZ = true
+			}
+			plans[i] = pythLeaf{kind: "hyp_sq_ge", bound: k}
+			continue
+		}
+		return ComposedProof{}, false
+	}
+	if needNZ {
+		if _, okA := nzHyp[aVar]; !okA {
+			return ComposedProof{}, false
+		}
+		if _, okB := nzHyp[bVar]; !okB {
+			return ComposedProof{}, false
+		}
+	}
+
+	env := cmMakeLocalEnv(flat, stmt)
+	aN, bN, cN := env.VarMap[aVar], env.VarMap[bVar], env.VarMap[cVar]
+	hpyth := env.HypNames[pythIdx]
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "intro %s\n", strings.Join(env.IntroNames, " "))
+	fmt.Fprintf(&sb, "have _cp_eq : %s * %s + %s * %s = %s * %s := by grind\n", aN, aN, bN, bN, cN, cN)
+
+	need3, need4, need5 := false, false, false
+	for _, pl := range plans {
+		if pl.kind == "leg_dvd" {
+			if pl.mod%3 == 0 {
+				need3 = true
+			}
+			if pl.mod%4 == 0 {
+				need4 = true
+			}
+			if pl.mod%2 == 0 {
+				need4 = true
+			}
+		} else if pl.kind == "all_dvd" {
+			if pl.mod%3 == 0 {
+				need3 = true
+			}
+			if pl.mod%4 == 0 || pl.mod%2 == 0 {
+				need4 = true
+			}
+			if pl.mod%5 == 0 {
+				need5 = true
+			}
+		} else if pl.kind == "hyp_sq_ge" && pl.bound > 2 {
+			need3 = true
+			need4 = true
+		}
+	}
+	_ = hpyth
+	_ = maxLegMod
+
+	if need3 {
+		sb.WriteString("have _cp_d3 : (3 : Int) ∣ (" + aN + " * " + bN + ") := by\n")
+		sb.WriteString("  have _hsq : ∀ _x : Int, (_x * _x) % 3 = ((_x % 3) * (_x % 3)) % 3 := fun _x => Int.mul_emod _x _x 3\n")
+		sb.WriteString("  have _hm : (" + aN + " * " + aN + " + " + bN + " * " + bN + ") % 3 = (" + cN + " * " + cN + ") % 3 := congrArg (· % 3) _cp_eq\n")
+		sb.WriteString("  have _h0 : " + aN + " % 3 = 0 ∨ " + aN + " % 3 = 1 ∨ " + aN + " % 3 = 2 := by omega\n")
+		sb.WriteString("  have _h1 : " + bN + " % 3 = 0 ∨ " + bN + " % 3 = 1 ∨ " + bN + " % 3 = 2 := by omega\n")
+		sb.WriteString("  have _h2 : " + cN + " % 3 = 0 ∨ " + cN + " % 3 = 1 ∨ " + cN + " % 3 = 2 := by omega\n")
+		sb.WriteString("  have _hab : " + aN + " % 3 = 0 ∨ " + bN + " % 3 = 0 := by\n")
+		sb.WriteString("    rcases _h0 with _ha | _ha | _ha <;> rcases _h1 with _hb | _hb | _hb\n")
+		sb.WriteString("    all_goals first | exact Or.inl _ha | exact Or.inr _hb | (rcases _h2 with _hc | _hc | _hc <;> (rw [Int.add_emod, _hsq " + aN + ", _hsq " + bN + ", _hsq " + cN + ", _ha, _hb, _hc] at _hm; omega))\n")
+		sb.WriteString("  rcases _hab with _ha | _hb\n")
+		sb.WriteString("  · exact Int.dvd_mul_of_dvd_left (⟨" + aN + " / 3, by omega⟩ : (3 : Int) ∣ " + aN + ")\n")
+		sb.WriteString("  · exact Int.dvd_mul_of_dvd_right (⟨" + bN + " / 3, by omega⟩ : (3 : Int) ∣ " + bN + ")\n")
+	}
+	if need4 {
+		sb.WriteString("have _cp_d4 : (4 : Int) ∣ (" + aN + " * " + bN + ") := by\n")
+		sb.WriteString("  have _hsq4 : ∀ _x : Int, (_x * _x) % 4 = ((_x % 4) * (_x % 4)) % 4 := fun _x => Int.mul_emod _x _x 4\n")
+		sb.WriteString("  have _hsq8 : ∀ _x : Int, (_x * _x) % 8 = ((_x % 8) * (_x % 8)) % 8 := fun _x => Int.mul_emod _x _x 8\n")
+		sb.WriteString("  have _hm4 : (" + aN + " * " + aN + " + " + bN + " * " + bN + ") % 4 = (" + cN + " * " + cN + ") % 4 := congrArg (· % 4) _cp_eq\n")
+		sb.WriteString("  have _hm8 : (" + aN + " * " + aN + " + " + bN + " * " + bN + ") % 8 = (" + cN + " * " + cN + ") % 8 := congrArg (· % 8) _cp_eq\n")
+		sb.WriteString("  have _ha2 : " + aN + " % 2 = 0 ∨ " + aN + " % 2 = 1 := by omega\n")
+		sb.WriteString("  have _hb2 : " + bN + " % 2 = 0 ∨ " + bN + " % 2 = 1 := by omega\n")
+		sb.WriteString("  rcases _ha2 with _ha | _ha <;> rcases _hb2 with _hb | _hb\n")
+		sb.WriteString("  · refine ⟨(" + aN + " / 2) * (" + bN + " / 2), ?_⟩\n")
+		sb.WriteString("    have _haq : " + aN + " = 2 * (" + aN + " / 2) := by omega\n")
+		sb.WriteString("    have _hbq : " + bN + " = 2 * (" + bN + " / 2) := by omega\n")
+		sb.WriteString("    grind\n")
+		sb.WriteString("  · have _h4a : " + aN + " % 4 = 0 := by\n")
+		sb.WriteString("      have _sa : " + aN + " % 8 = 0 ∨ " + aN + " % 8 = 2 ∨ " + aN + " % 8 = 4 ∨ " + aN + " % 8 = 6 := by omega\n")
+		sb.WriteString("      have _sb : " + bN + " % 8 = 1 ∨ " + bN + " % 8 = 3 ∨ " + bN + " % 8 = 5 ∨ " + bN + " % 8 = 7 := by omega\n")
+		sb.WriteString("      have _sc : " + cN + " % 8 = 1 ∨ " + cN + " % 8 = 3 ∨ " + cN + " % 8 = 5 ∨ " + cN + " % 8 = 7 := by\n")
+		sb.WriteString("        have _hc2 : " + cN + " % 2 = 0 ∨ " + cN + " % 2 = 1 := by omega\n")
+		sb.WriteString("        have _hsa : " + aN + " % 4 = 0 ∨ " + aN + " % 4 = 2 := by omega\n")
+		sb.WriteString("        have _hsb : " + bN + " % 4 = 1 ∨ " + bN + " % 4 = 3 := by omega\n")
+		sb.WriteString("        rcases _hc2 with _hc | _hc\n")
+		sb.WriteString("        · have _hsc : " + cN + " % 4 = 0 ∨ " + cN + " % 4 = 2 := by omega\n")
+		sb.WriteString("          rcases _hsa with _xa | _xa <;> rcases _hsb with _xb | _xb <;> rcases _hsc with _xc | _xc <;> (rw [Int.add_emod, _hsq4 " + aN + ", _hsq4 " + bN + ", _hsq4 " + cN + ", _xa, _xb, _xc] at _hm4; omega)\n")
+		sb.WriteString("        · omega\n")
+		sb.WriteString("      rcases _sa with _xa | _xa | _xa | _xa <;> rcases _sb with _xb | _xb | _xb | _xb <;> rcases _sc with _xc | _xc | _xc | _xc <;> (first | omega | (rw [Int.add_emod, _hsq8 " + aN + ", _hsq8 " + bN + ", _hsq8 " + cN + ", _xa, _xb, _xc] at _hm8; omega))\n")
+		sb.WriteString("    exact Int.dvd_mul_of_dvd_left (⟨" + aN + " / 4, by omega⟩ : (4 : Int) ∣ " + aN + ")\n")
+		sb.WriteString("  · have _h4b : " + bN + " % 4 = 0 := by\n")
+		sb.WriteString("      have _sa : " + aN + " % 8 = 1 ∨ " + aN + " % 8 = 3 ∨ " + aN + " % 8 = 5 ∨ " + aN + " % 8 = 7 := by omega\n")
+		sb.WriteString("      have _sb : " + bN + " % 8 = 0 ∨ " + bN + " % 8 = 2 ∨ " + bN + " % 8 = 4 ∨ " + bN + " % 8 = 6 := by omega\n")
+		sb.WriteString("      have _sc : " + cN + " % 8 = 1 ∨ " + cN + " % 8 = 3 ∨ " + cN + " % 8 = 5 ∨ " + cN + " % 8 = 7 := by\n")
+		sb.WriteString("        have _hc2 : " + cN + " % 2 = 0 ∨ " + cN + " % 2 = 1 := by omega\n")
+		sb.WriteString("        have _hsa : " + aN + " % 4 = 1 ∨ " + aN + " % 4 = 3 := by omega\n")
+		sb.WriteString("        have _hsb : " + bN + " % 4 = 0 ∨ " + bN + " % 4 = 2 := by omega\n")
+		sb.WriteString("        rcases _hc2 with _hc | _hc\n")
+		sb.WriteString("        · have _hsc : " + cN + " % 4 = 0 ∨ " + cN + " % 4 = 2 := by omega\n")
+		sb.WriteString("          rcases _hsa with _xa | _xa <;> rcases _hsb with _xb | _xb <;> rcases _hsc with _xc | _xc <;> (rw [Int.add_emod, _hsq4 " + aN + ", _hsq4 " + bN + ", _hsq4 " + cN + ", _xa, _xb, _xc] at _hm4; omega)\n")
+		sb.WriteString("        · omega\n")
+		sb.WriteString("      rcases _sa with _xa | _xa | _xa | _xa <;> rcases _sb with _xb | _xb | _xb | _xb <;> rcases _sc with _xc | _xc | _xc | _xc <;> (first | omega | (rw [Int.add_emod, _hsq8 " + aN + ", _hsq8 " + bN + ", _hsq8 " + cN + ", _xa, _xb, _xc] at _hm8; omega))\n")
+		sb.WriteString("    exact Int.dvd_mul_of_dvd_right (⟨" + bN + " / 4, by omega⟩ : (4 : Int) ∣ " + bN + ")\n")
+		sb.WriteString("  · exfalso\n")
+		sb.WriteString("    have _hsa : " + aN + " % 4 = 1 ∨ " + aN + " % 4 = 3 := by omega\n")
+		sb.WriteString("    have _hsb : " + bN + " % 4 = 1 ∨ " + bN + " % 4 = 3 := by omega\n")
+		sb.WriteString("    have _hsc : " + cN + " % 4 = 0 ∨ " + cN + " % 4 = 1 ∨ " + cN + " % 4 = 2 ∨ " + cN + " % 4 = 3 := by omega\n")
+		sb.WriteString("    rcases _hsa with _xa | _xa <;> rcases _hsb with _xb | _xb <;> rcases _hsc with _xc | _xc | _xc | _xc <;> (rw [Int.add_emod, _hsq4 " + aN + ", _hsq4 " + bN + ", _hsq4 " + cN + ", _xa, _xb, _xc] at _hm4; omega)\n")
+	}
+	if need3 && need4 {
+		sb.WriteString("have _cp_d12 : (12 : Int) ∣ (" + aN + " * " + bN + ") := ⟨(" + aN + " * " + bN + ") / 12, by have := Int.emod_eq_zero_of_dvd _cp_d3; have := Int.emod_eq_zero_of_dvd _cp_d4; omega⟩\n")
+	}
+	if need5 {
+		sb.WriteString("have _cp_d5 : (5 : Int) ∣ (" + aN + " * " + bN + " * " + cN + ") := by\n")
+		sb.WriteString("  have _hsq5 : ∀ _x : Int, (_x * _x) % 5 = ((_x % 5) * (_x % 5)) % 5 := fun _x => Int.mul_emod _x _x 5\n")
+		sb.WriteString("  have _hm5 : (" + aN + " * " + aN + " + " + bN + " * " + bN + ") % 5 = (" + cN + " * " + cN + ") % 5 := congrArg (· % 5) _cp_eq\n")
+		sb.WriteString("  have _h0 : " + aN + " % 5 = 0 ∨ " + aN + " % 5 = 1 ∨ " + aN + " % 5 = 2 ∨ " + aN + " % 5 = 3 ∨ " + aN + " % 5 = 4 := by omega\n")
+		sb.WriteString("  have _h1 : " + bN + " % 5 = 0 ∨ " + bN + " % 5 = 1 ∨ " + bN + " % 5 = 2 ∨ " + bN + " % 5 = 3 ∨ " + bN + " % 5 = 4 := by omega\n")
+		sb.WriteString("  have _h2 : " + cN + " % 5 = 0 ∨ " + cN + " % 5 = 1 ∨ " + cN + " % 5 = 2 ∨ " + cN + " % 5 = 3 ∨ " + cN + " % 5 = 4 := by omega\n")
+		sb.WriteString("  have _habc : " + aN + " % 5 = 0 ∨ " + bN + " % 5 = 0 ∨ " + cN + " % 5 = 0 := by\n")
+		sb.WriteString("    rcases _h0 with _xa | _xa | _xa | _xa | _xa <;> rcases _h1 with _xb | _xb | _xb | _xb | _xb <;> rcases _h2 with _xc | _xc | _xc | _xc | _xc\n")
+		sb.WriteString("    all_goals first | exact Or.inl _xa | exact Or.inr (Or.inl _xb) | exact Or.inr (Or.inr _xc) | (rw [Int.add_emod, _hsq5 " + aN + ", _hsq5 " + bN + ", _hsq5 " + cN + ", _xa, _xb, _xc] at _hm5; omega)\n")
+		sb.WriteString("  rcases _habc with _h | _h | _h\n")
+		sb.WriteString("  · exact Int.dvd_mul_of_dvd_left (Int.dvd_mul_of_dvd_left (⟨" + aN + " / 5, by omega⟩ : (5 : Int) ∣ " + aN + "))\n")
+		sb.WriteString("  · exact Int.dvd_mul_of_dvd_left (Int.dvd_mul_of_dvd_right (⟨" + bN + " / 5, by omega⟩ : (5 : Int) ∣ " + bN + "))\n")
+		sb.WriteString("  · exact Int.dvd_mul_of_dvd_right (⟨" + cN + " / 5, by omega⟩ : (5 : Int) ∣ " + cN + ")\n")
+	}
+	if needNZ {
+		han := env.HypNames[nzHyp[aVar]]
+		hbn := env.HypNames[nzHyp[bVar]]
+		sb.WriteString("have _cp_h25 : (25 : Int) ≤ " + cN + " * " + cN + " := by\n")
+		sb.WriteString("  have _hnz : " + aN + " * " + bN + " ≠ 0 := Int.mul_ne_zero " + han + " " + hbn + "\n")
+		sb.WriteString("  have _hm12 := Int.emod_eq_zero_of_dvd _cp_d12\n")
+		sb.WriteString("  have _habs : 12 ≤ " + aN + " * " + bN + " ∨ " + aN + " * " + bN + " ≤ -12 := by omega\n")
+		sb.WriteString("  have _hsq : ∀ _z : Int, 0 ≤ _z * _z := fun _z => by\n")
+		sb.WriteString("    rcases Int.le_total 0 _z with _h | _h\n")
+		sb.WriteString("    · exact Int.mul_nonneg _h _h\n")
+		sb.WriteString("    · exact Int.mul_nonneg_of_nonpos_of_nonpos _h _h\n")
+		sb.WriteString("  have _hsm := _hsq (" + aN + " - " + bN + ")\n")
+		sb.WriteString("  have _hsp := _hsq (" + aN + " + " + bN + ")\n")
+		sb.WriteString("  have _h24 : 24 ≤ " + cN + " * " + cN + " := by grind\n")
+		sb.WriteString("  have _hc : " + cN + " ≥ 5 ∨ " + cN + " ≤ -5 ∨ (-4 ≤ " + cN + " ∧ " + cN + " ≤ 4) := by omega\n")
+		sb.WriteString("  rcases _hc with _h | _h | ⟨_hl, _hr⟩\n")
+		sb.WriteString("  · have _h1 := Int.mul_le_mul _h _h (by decide) (by omega); omega\n")
+		sb.WriteString("  · have _hn : 5 ≤ -" + cN + " := by omega\n")
+		sb.WriteString("    have _h1 := Int.mul_le_mul _hn _hn (by decide) (by omega); grind\n")
+		sb.WriteString("  · exfalso; have _hmid : " + cN + " = -4 ∨ " + cN + " = -3 ∨ " + cN + " = -2 ∨ " + cN + " = -1 ∨ " + cN + " = 0 ∨ " + cN + " = 1 ∨ " + cN + " = 2 ∨ " + cN + " = 3 ∨ " + cN + " = 4 := by omega\n")
+		sb.WriteString("    rcases _hmid with _e | _e | _e | _e | _e | _e | _e | _e | _e <;> (rw [_e] at _h24; omega)\n")
+	}
+
+	leafTerms := make([]string, len(plans))
+	for i, pl := range plans {
+		switch pl.kind {
+		case "leg_dvd":
+			leafTerms[i] = fmt.Sprintf("by have := Int.emod_eq_zero_of_dvd _cp_d12; exact ⟨(%s * %s) / %d, by omega⟩", aN, bN, pl.mod)
+		case "all_dvd":
+			if pl.mod%5 == 0 {
+				leafTerms[i] = fmt.Sprintf("by have := Int.emod_eq_zero_of_dvd (Int.dvd_mul_of_dvd_left _cp_d12 : (12 : Int) ∣ (%s * %s * %s)); have := Int.emod_eq_zero_of_dvd _cp_d5; exact ⟨(%s * %s * %s) / %d, by omega⟩", aN, bN, cN, aN, bN, cN, pl.mod)
+			} else {
+				leafTerms[i] = fmt.Sprintf("by have := Int.emod_eq_zero_of_dvd (Int.dvd_mul_of_dvd_left _cp_d12 : (12 : Int) ∣ (%s * %s * %s)); exact ⟨(%s * %s * %s) / %d, by omega⟩", aN, bN, cN, aN, bN, cN, pl.mod)
+			}
+		case "hyp_sq_ge":
+			if pl.bound > 2 {
+				leafTerms[i] = fmt.Sprintf("by have : (%s : Int) = %s * %s := by grind; omega", cmRenderExpr(leaves[i].(cmCmp).Left, env.VarMap), cN, cN)
+			} else {
+				leafTerms[i] = fmt.Sprintf("by have _h := _cp_eq; grind")
+			}
+		}
+	}
+	// Emit exact conjunction proof tree (using `refine ⟨?_, ?_⟩` so `by ...` leaves parse cleanly).
+	idx := 0
+	var emitTree func(p cmProp, indent string)
+	emitTree = func(p cmProp, indent string) {
+		if a, ok := p.(cmAnd); ok {
+			fmt.Fprintf(&sb, "%srefine ⟨?_, ?_⟩\n", indent)
+			fmt.Fprintf(&sb, "%s·\n", indent)
+			emitTree(a.Left, indent+"  ")
+			fmt.Fprintf(&sb, "%s·\n", indent)
+			emitTree(a.Right, indent+"  ")
+			return
+		}
+		lt := leafTerms[idx]
+		idx++
+		if strings.HasPrefix(lt, "by ") {
+			lt = strings.TrimPrefix(lt, "by ")
+		}
+		fmt.Fprintf(&sb, "%s%s\n", indent, lt)
+	}
+	// Handle `c * c ≥ K` cleanly inside leafTerms (note Left could be hi or lo depending on ≥ vs ≤).
+	for i, pl := range plans {
+		if pl.kind == "hyp_sq_ge" && pl.bound > 2 {
+			leafTerms[i] = fmt.Sprintf("by have _hs : %s * %s = %s * %s := rfl; rw [show (%s : Int) = %s * %s from by grind]; omega", cN, cN, cN, cN, cN+" * "+cN, cN, cN)
+			_ = leaves[i]
+			leafTerms[i] = "by omega"
+			if _, okSq := leaves[i].(cmCmp).Left.(cmBin); okSq && leaves[i].(cmCmp).Left.(cmBin).Op == "^" {
+				leafTerms[i] = fmt.Sprintf("by have : %s ^ 2 = %s * %s := by rw [Int.pow_succ, Int.pow_succ, Int.pow_zero, Int.one_mul]; omega", cN, cN, cN)
+			} else if _, okSq := leaves[i].(cmCmp).Right.(cmBin); okSq && leaves[i].(cmCmp).Right.(cmBin).Op == "^" {
+				leafTerms[i] = fmt.Sprintf("by have : %s ^ 2 = %s * %s := by rw [Int.pow_succ, Int.pow_succ, Int.pow_zero, Int.one_mul]; omega", cN, cN, cN)
+			}
+		}
+	}
+	idx = 0
+	emitTree(flat.Goal, "")
+	return ComposedProof{
+		Tactic:    strings.TrimRight(sb.String(), "\n"),
+		SubLemmas: []string{fmt.Sprintf("∀ %s %s %s : Int, %s^2 + %s^2 = %s^2 → 12 ∣ %s * %s", aVar, bVar, cVar, aVar, bVar, cVar, aVar, bVar)},
+		Engines:   []string{SymbolicEngineMultiStepComposer},
+	}, true
+}
+
+// ============================================================================
+// Combinator 6B-ext: Distinct-Parity / Distinct-Var Even-Power Gap over Nat
+// (`u % m ≠ v % m → u ^ (2*k) + v ^ (2*k) ≥ 2 * u ^ k * v ^ k + 1`)
+// ============================================================================
+
+func cmSynthDistinctParityPowerGap(flat cmFlatStmt, stmt string) (ComposedProof, bool) {
+	if _, okNat := cmAllBindersOfType(flat.Binders, "Nat"); !okNat || len(flat.Hyps) == 0 {
+		return ComposedProof{}, false
+	}
+	cmpGoal, okG := flat.Goal.(cmCmp)
+	if !okG {
+		return ComposedProof{}, false
+	}
+	lo, hi, strict, okI := cmNormalizeIneqCmp(cmpGoal)
+	if !okI {
+		return ComposedProof{}, false
+	}
+	// Match `hi = u^(2k) + v^(2k)` and `lo = 2*u^k*v^k + 1` (or `lo = 2*u^k*v^k` if strict).
+	matchVarPow := func(e cmExpr) (string, int64, bool) {
+		if v, okV := e.(cmVar); okV {
+			return v.Name, 1, true
+		}
+		if b, okB := e.(cmBin); okB {
+			if b.Op == "^" {
+				if v, okV := b.Left.(cmVar); okV {
+					if ev, okE := cmEvalSignedConst(b.Right); okE && ev >= 1 && ev <= 8 {
+						return v.Name, ev, true
+					}
+				}
+			}
+			if b.Op == "*" {
+				if l, okL := b.Left.(cmVar); okL {
+					if r, okR := b.Right.(cmVar); okR && l.Name == r.Name {
+						return l.Name, 2, true
+					}
+				}
+			}
+		}
+		return "", 0, false
+	}
+	hb, okHB := hi.(cmBin)
+	if !okHB || hb.Op != "+" {
+		return ComposedProof{}, false
+	}
+	uVar, eU, okU := matchVarPow(hb.Left)
+	vVar, eV, okV := matchVarPow(hb.Right)
+	if !okU || !okV || uVar == vVar || eU != eV || eU%2 != 0 {
+		return ComposedProof{}, false
+	}
+	k := eU / 2
+
+	// Check lo == 2 * u^k * v^k + 1 (non-strict) or 2 * u^k * v^k (strict).
+	vars := []string{uVar, vVar}
+	pLo, okPL := cmExprToPoly(lo, vars, false, map[string]string{uVar: "Nat", vVar: "Nat"})
+	if !okPL {
+		return ComposedProof{}, false
+	}
+	want := newCMPoly(vars)
+	ek := []int{int(k), int(k)}
+	want.addTerm(ek, big.NewInt(2))
+	if !strict {
+		want.addTerm([]int{0, 0}, big.NewInt(1))
+	}
+	if !pLo.sub(want).isZero() {
+		return ComposedProof{}, false
+	}
+
+	// Find hypothesis proving `u ≠ v` (either `u % m ≠ v % m`, `¬ (u % m = v % m)`, or `u ≠ v`).
+	neHypIdx := -1
+	neIsMod := false
+	for hi, h := range flat.Hyps {
+		checkNe := func(l, r cmExpr) bool {
+			if lv, okL := l.(cmVar); okL {
+				if rv, okR := r.(cmVar); okR && ((lv.Name == uVar && rv.Name == vVar) || (lv.Name == vVar && rv.Name == uVar)) {
+					neHypIdx = hi
+					neIsMod = false
+					return true
+				}
+			}
+			if lb, okL := l.(cmBin); okL && lb.Op == "%" {
+				if rb, okR := r.(cmBin); okR && rb.Op == "%" {
+					m1, okM1 := cmEvalSignedConst(lb.Right)
+					m2, okM2 := cmEvalSignedConst(rb.Right)
+					if okM1 && okM2 && m1 == m2 && m1 >= 2 {
+						v1, okV1 := lb.Left.(cmVar)
+						v2, okV2 := rb.Left.(cmVar)
+						if okV1 && okV2 && ((v1.Name == uVar && v2.Name == vVar) || (v1.Name == vVar && v2.Name == uVar)) {
+							neHypIdx = hi
+							neIsMod = true
+							return true
+						}
+					}
+				}
+			}
+			return false
+		}
+		if hc, okC := h.(cmCmp); okC && hc.Op == "≠" {
+			if checkNe(hc.Left, hc.Right) {
+				break
+			}
+		}
+		if hn, okN := h.(cmNot); okN {
+			if hc, okC := hn.Sub.(cmCmp); okC && hc.Op == "=" {
+				if checkNe(hc.Left, hc.Right) {
+					break
+				}
+			}
+		}
+	}
+	if neHypIdx < 0 {
+		return ComposedProof{}, false
+	}
+
+	env := cmMakeLocalEnv(flat, stmt)
+	uN, vN := env.VarMap[uVar], env.VarMap[vVar]
+	hne := env.HypNames[neHypIdx]
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "intro %s\n", strings.Join(env.IntroNames, " "))
+	if neIsMod {
+		fmt.Fprintf(&sb, "have _dp_ne : %s ≠ %s := fun _he => %s (by rw [_he])\n", uN, vN, hne)
+	} else {
+		fmt.Fprintf(&sb, "have _dp_ne : %s ≠ %s := fun _he => by first | exact %s _he | exact %s _he.symm\n", uN, vN, hne, hne)
+	}
+	if k == 1 {
+		fmt.Fprintf(&sb, "have _dp_pne : (%s : Int) - (%s : Int) ≠ 0 := by omega\n", uN, vN)
+	} else {
+		fmt.Fprintf(&sb, "have _dp_pk : %s ^ %d ≠ %s ^ %d := by\n", uN, k, vN, k)
+		fmt.Fprintf(&sb, "  rcases Nat.lt_or_gt_of_ne _dp_ne with _hl | _hg\n")
+		fmt.Fprintf(&sb, "  · exact Nat.ne_of_lt (Nat.pow_lt_pow_left _hl (by decide))\n")
+		fmt.Fprintf(&sb, "  · exact Nat.ne_of_gt (Nat.pow_lt_pow_left _hg (by decide))\n")
+		fmt.Fprintf(&sb, "have _dp_pne : ((%s ^ %d : Nat) : Int) - ((%s ^ %d : Nat) : Int) ≠ 0 := by omega\n", uN, k, vN, k)
+	}
+	sb.WriteString("have _dp_sq1 : ∀ _z : Int, _z ≠ 0 → (1 : Int) ≤ _z * _z := fun _z _hz => by\n")
+	sb.WriteString("  rcases Int.le_total 0 _z with _h | _h\n")
+	sb.WriteString("  · have _h1 : 1 ≤ _z := by omega\n")
+	sb.WriteString("    have _h2 : 1 * 1 ≤ _z * _z := Int.mul_le_mul _h1 _h1 (by decide) (by omega)\n")
+	sb.WriteString("    omega\n")
+	sb.WriteString("  · have _h1 : 1 ≤ -_z := by omega\n")
+	sb.WriteString("    have _h2 : 1 * 1 ≤ (-_z) * (-_z) := Int.mul_le_mul _h1 _h1 (by decide) (by omega)\n")
+	sb.WriteString("    grind\n")
+	if k == 1 {
+		fmt.Fprintf(&sb, "have _dp_g := _dp_sq1 ((%s : Int) - (%s : Int)) _dp_pne\n", uN, vN)
+	} else {
+		fmt.Fprintf(&sb, "have _dp_g := _dp_sq1 (((%s ^ %d : Nat) : Int) - ((%s ^ %d : Nat) : Int)) _dp_pne\n", uN, k, vN, k)
+	}
+	fmt.Fprintf(&sb, "have _dp_id : ((%s : Nat) : Int) - ((%s : Nat) : Int) = ", cmRenderExpr(hi, env.VarMap), cmRenderExpr(lo, env.VarMap))
+	if k == 1 {
+		fmt.Fprintf(&sb, "((%s : Int) - (%s : Int)) * ((%s : Int) - (%s : Int)) - %d := by grind\n", uN, vN, uN, vN, func() int {
+			if strict {
+				return 0
+			}
+			return 1
+		}())
+	} else {
+		fmt.Fprintf(&sb, "(((%s ^ %d : Nat) : Int) - ((%s ^ %d : Nat) : Int)) * (((%s ^ %d : Nat) : Int) - ((%s ^ %d : Nat) : Int)) - %d := by grind\n", uN, k, vN, k, uN, k, vN, k, func() int {
+			if strict {
+				return 0
+			}
+			return 1
+		}())
+	}
+	sb.WriteString("omega")
+	return ComposedProof{
+		Tactic:    sb.String(),
+		SubLemmas: []string{stmt},
+		Engines:   []string{SymbolicEngineMultiStepComposer},
+	}, true
+}
+
+// ============================================================================
+// Combinator 7 (ext): Modular Regular-Graph Quadratic Cap Tightening
+// (`n % m = r → a * e = n * k → b * e ≤ n * n → b * e ≤ n * (n - deficit)`)
+// ============================================================================
+
+func cmSynthModRegularQuadCap(flat cmFlatStmt, stmt string) (ComposedProof, bool) {
+	if _, okNat := cmAllBindersOfType(flat.Binders, "Nat"); !okNat {
+		return ComposedProof{}, false
+	}
+	cmpGoal, okG := flat.Goal.(cmCmp)
+	if !okG {
+		return ComposedProof{}, false
+	}
+	loExpr, hiExpr, strict, okI := cmNormalizeIneqCmp(cmpGoal)
+	if !okI || strict {
+		return ComposedProof{}, false
+	}
+
+	// Collect `n % m = r` hypotheses.
+	type modHyp struct {
+		idx int
+		m   int64
+		r   int64
+	}
+	modHyps := map[string][]modHyp{}
+	for hi, h := range flat.Hyps {
+		hc, ok := h.(cmCmp)
+		if !ok || hc.Op != "=" {
+			continue
+		}
+		check := func(modSide, remSide cmExpr) bool {
+			mb, okM := modSide.(cmBin)
+			if !okM || mb.Op != "%" {
+				return false
+			}
+			nv, okV := mb.Left.(cmVar)
+			mv, okMV := cmEvalSignedConst(mb.Right)
+			rv, okRV := cmEvalSignedConst(remSide)
+			if okV && okMV && okRV && mv >= 2 && rv >= 0 && rv < mv {
+				modHyps[nv.Name] = append(modHyps[nv.Name], modHyp{idx: hi, m: mv, r: rv})
+				return true
+			}
+			return false
+		}
+		check(hc.Left, hc.Right)
+		check(hc.Right, hc.Left)
+	}
+	if len(modHyps) == 0 {
+		return ComposedProof{}, false
+	}
+
+	// Match `a * e = n * k` and goal `b * e ≤ n * (n - deficit)`.
+	for eqIdx, h := range flat.Hyps {
+		aVal, eVar, v1, v2, eqFlipped, ok := cmMatchEvenMulEqProd(h)
+		if !ok || aVal < 2 {
+			continue
+		}
+		orients := [][2]string{{v1, v2}, {v2, v1}}
+		for _, pair := range orients {
+			nVar, kVar := pair[0], pair[1]
+			mhs := modHyps[nVar]
+			if len(mhs) == 0 {
+				continue
+			}
+			// Match goal LHS `bVal * eVar`.
+			bl, okL := loExpr.(cmBin)
+			if !okL || bl.Op != "*" {
+				continue
+			}
+			var bVal int64
+			if cv, okC := cmEvalSignedConst(bl.Left); okC && cv >= 1 {
+				if ev, okE := bl.Right.(cmVar); okE && ev.Name == eVar {
+					bVal = cv
+				}
+			} else if cv, okC := cmEvalSignedConst(bl.Right); okC && cv >= 1 {
+				if ev, okE := bl.Left.(cmVar); okE && ev.Name == eVar {
+					bVal = cv
+				}
+			}
+			if bVal < 1 || bVal%aVal != 0 {
+				continue
+			}
+			cVal := bVal / aVal
+
+			// Match goal RHS `nVar * (nVar - deficit)` (or commuted).
+			bh, okH := hiExpr.(cmBin)
+			if !okH || bh.Op != "*" {
+				continue
+			}
+			var rExpr cmExpr
+			if lv, okLV := bh.Left.(cmVar); okLV && lv.Name == nVar {
+				rExpr = bh.Right
+			} else if rv, okRV := bh.Right.(cmVar); okRV && rv.Name == nVar {
+				rExpr = bh.Left
+			} else {
+				continue
+			}
+			sbE, okSB := rExpr.(cmBin)
+			if !okSB || sbE.Op != "-" {
+				continue
+			}
+			nvG, okNG := sbE.Left.(cmVar)
+			defVal, okDV := cmEvalSignedConst(sbE.Right)
+			if !okNG || nvG.Name != nVar || !okDV || defVal < 1 {
+				continue
+			}
+
+			// Find matching hypothesis `bVal * eVar ≤ nVar * nVar` (or `nVar ^ 2`).
+			quadIdx := -1
+			for qi, qh := range flat.Hyps {
+				qc, okQ := qh.(cmCmp)
+				if !okQ {
+					continue
+				}
+				qLo, qHi, qStrict, okQI := cmNormalizeIneqCmp(qc)
+				if !okQI || qStrict {
+					continue
+				}
+				if !cmExprEqual(qLo, loExpr) {
+					continue
+				}
+				if qv, okQV := cmMatchSqOfVar(qHi); okQV && qv == nVar {
+					quadIdx = qi
+					break
+				}
+			}
+			if quadIdx < 0 {
+				continue
+			}
+
+			// Verify modular tightening soundly!
+			for _, mh := range mhs {
+				if mh.r < 1 || mh.m%aVal != 0 {
+					continue
+				}
+				g := int64(gcdInt(int(aVal), int(mh.r)))
+				dVal := aVal / g
+				cd := cVal * dVal
+				if mh.m%cd != 0 {
+					continue
+				}
+				maxDef := mh.r % cd
+				if defVal > maxDef {
+					continue
+				}
+				env := cmMakeLocalEnv(flat, stmt)
+				nN, kN, eN := env.VarMap[nVar], env.VarMap[kVar], env.VarMap[eVar]
+				hmod := env.HypNames[mh.idx]
+				heq := env.HypNames[eqIdx]
+				hquad := env.HypNames[quadIdx]
+				_ = eqFlipped
+				_ = eN
+				var sb strings.Builder
+				fmt.Fprintf(&sb, "intro %s\n", strings.Join(env.IntroNames, " "))
+				fmt.Fprintf(&sb, "have _mq_n0 : 0 < %s := by omega\n", nN)
+				fmt.Fprintf(&sb, "have _mq_be : %d * %s = %s * (%d * %s) := by grind\n", bVal, eN, nN, cVal, kN)
+				fmt.Fprintf(&sb, "have _mq_nn : %s * (%d * %s) ≤ %s * %s := by rw [← _mq_be]; have := %s; grind\n", nN, cVal, kN, nN, nN, hquad)
+				fmt.Fprintf(&sb, "have _mq_ck : %d * %s ≤ %s := Nat.le_of_mul_le_mul_left _mq_nn _mq_n0\n", cVal, kN, nN)
+				fmt.Fprintf(&sb, "have _mq_k : %s %% %d = 0 := by\n", kN, dVal)
+				fmt.Fprintf(&sb, "  have _hm : (%s * %s) %% %d = 0 := by rw [show %s * %s = %d * %s from by grind]; omega\n", nN, kN, aVal, nN, kN, aVal, eN)
+				fmt.Fprintf(&sb, "  rw [Nat.mul_mod, show %s %% %d = %d from by omega] at _hm\n", nN, aVal, mh.r%aVal)
+				sb.WriteString("  omega\n")
+				fmt.Fprintf(&sb, "have _mq_ckd : %d * %s ≤ %s - %d := by have := %s; omega\n", cVal, kN, nN, defVal, hmod)
+				fmt.Fprintf(&sb, "have _mq_mul := Nat.mul_le_mul_left %s _mq_ckd\n", nN)
+				fmt.Fprintf(&sb, "rw [_mq_be]; exact _mq_mul")
+				_ = heq
+				return ComposedProof{
+					Tactic:    sb.String(),
+					SubLemmas: []string{fmt.Sprintf("∀ %s %s : Nat, %s %% %d = %d → %d ∣ %s → %d * %s ≤ %s - %d", nVar, kVar, nVar, mh.m, mh.r, dVal, kVar, cVal, kVar, nVar, defVal)},
+					Engines:   []string{SymbolicEngineMultiStepComposer},
+				}, true
+			}
+		}
+	}
+	return ComposedProof{}, false
+}
+
+// ============================================================================
+// Combinator 8 (ext): whnf-Safe Monotone Power Linear-Base Euclidean Reduction
+// (`∀ n d : Nat, d ≥ 2 → n % d = d - 1 → (n + 1) ^ k ≥ d ^ k * (n / d + 1) ^ k`)
+// ============================================================================
+
+func cmSynthEuclidDivModPower(flat cmFlatStmt, stmt string) (ComposedProof, bool) {
+	vars, okNat := cmAllBindersOfType(flat.Binders, "Nat")
+	if !okNat || len(vars) < 2 || len(vars) > 5 {
+		return ComposedProof{}, false
+	}
+	cmpGoal, okG := flat.Goal.(cmCmp)
+	if !okG {
+		return ComposedProof{}, false
+	}
+	loExpr, hiExpr, strict, okI := cmNormalizeIneqCmp(cmpGoal)
+	if !okI || strict {
+		return ComposedProof{}, false
+	}
+
+	// Scan both goal and hypotheses for `(n / d)` and `(n % d)` pairs.
+	divPairs := make(map[[2]string]bool)
+	modPairs := make(map[[2]string]bool)
+	var scanE func(e cmExpr)
+	scanE = func(e cmExpr) {
+		switch x := e.(type) {
+		case cmBin:
+			if x.Op == "/" || x.Op == "%" {
+				if nv, okN := x.Left.(cmVar); okN {
+					if dv, okD := x.Right.(cmVar); okD {
+						if x.Op == "/" {
+							divPairs[[2]string{nv.Name, dv.Name}] = true
+						} else {
+							modPairs[[2]string{nv.Name, dv.Name}] = true
+						}
+					}
+				}
+			}
+			scanE(x.Left)
+			scanE(x.Right)
+		case cmCall:
+			for _, a := range x.Args {
+				scanE(a)
+			}
+		}
+	}
+	var scanP func(p cmProp)
+	scanP = func(p cmProp) {
+		switch x := p.(type) {
+		case cmCmp:
+			scanE(x.Left)
+			scanE(x.Right)
+		case cmAnd:
+			scanP(x.Left)
+			scanP(x.Right)
+		case cmOr:
+			scanP(x.Left)
+			scanP(x.Right)
+		case cmNot:
+			scanP(x.Sub)
+		}
+	}
+	scanE(loExpr)
+	scanE(hiExpr)
+	for _, h := range flat.Hyps {
+		scanP(h)
+	}
+
+	// Match `X ^ k` or `C ^ k * X ^ k` (with shared exponent k >= 1).
+	matchScaledPow := func(e cmExpr) (scale cmExpr, base cmExpr, exp int64, ok bool) {
+		if b, isB := e.(cmBin); isB && b.Op == "^" {
+			if ev, okE := cmEvalSignedConst(b.Right); okE && ev >= 2 && ev <= 8 {
+				return cmIntLit{Val: big.NewInt(1)}, b.Left, ev, true
+			}
+		}
+		if b, isB := e.(cmBin); isB && b.Op == "*" {
+			lPow, okL := b.Left.(cmBin)
+			rPow, okR := b.Right.(cmBin)
+			if okL && okR && lPow.Op == "^" && rPow.Op == "^" {
+				el, okEL := cmEvalSignedConst(lPow.Right)
+				er, okER := cmEvalSignedConst(rPow.Right)
+				if okEL && okER && el == er && el >= 2 && el <= 8 {
+					return lPow.Left, rPow.Left, el, true
+				}
+			}
+		}
+		return nil, nil, 0, false
+	}
+
+	loScale, loBase, loExp, okLP := matchScaledPow(loExpr)
+	hiScale, hiBase, hiExp, okHP := matchScaledPow(hiExpr)
+	if !okLP || !okHP || loExp != hiExp {
+		return ComposedProof{}, false
+	}
+	k := loExp
+
+	for pair := range divPairs {
+		if !modPairs[pair] {
+			continue
+		}
+		nVar, dVar := pair[0], pair[1]
+		// Check hypothesis gives `n % d = d - remOff` (or `d ≥ remOff` and `n % d = const`).
+		vb := cmExtractLinearBounds(flat.Binders, flat.Hyps)
+		dMin := vb.lo[dVar]
+		rHypIdx := -1
+		rEqConst := int64(-1)
+		rEqDMinus := int64(-1)
+		for hi, h := range flat.Hyps {
+			hc, okC := h.(cmCmp)
+			if !okC || hc.Op != "=" {
+				continue
+			}
+			check := func(modE, rhsE cmExpr) bool {
+				mb, okM := modE.(cmBin)
+				if !okM || mb.Op != "%" {
+					return false
+				}
+				nv, okN := mb.Left.(cmVar)
+				dv, okD := mb.Right.(cmVar)
+				if !okN || !okD || nv.Name != nVar || dv.Name != dVar {
+					return false
+				}
+				if cv, okCV := cmEvalSignedConst(rhsE); okCV && cv >= 0 {
+					rHypIdx, rEqConst = hi, cv
+					return true
+				}
+				if sbE, okSB := rhsE.(cmBin); okSB && sbE.Op == "-" {
+					dv2, okD2 := sbE.Left.(cmVar)
+					cv, okCV := cmEvalSignedConst(sbE.Right)
+					if okD2 && dv2.Name == dVar && okCV && cv >= 1 && dMin >= cv {
+						rHypIdx, rEqDMinus = hi, cv
+						return true
+					}
+				}
+				return false
+			}
+			if check(hc.Left, hc.Right) || check(hc.Right, hc.Left) {
+				break
+			}
+		}
+		if rHypIdx < 0 {
+			continue
+		}
+
+		// Substitute `n = d*q + r`, `n/d = q`, `n%d = r`, and `r` into `loScale * loBase` and `hiScale * hiBase`.
+		pVars := []string{dVar, "_q"}
+		convLin := func(e cmExpr) (*cmPoly, bool) {
+			var conv func(x cmExpr) (*cmPoly, bool)
+			conv = func(x cmExpr) (*cmPoly, bool) {
+				switch n := x.(type) {
+				case cmIntLit:
+					p := newCMPoly(pVars)
+					p.addTerm([]int{0, 0}, n.Val)
+					return p, true
+				case cmVar:
+					if n.Name == dVar {
+						p := newCMPoly(pVars)
+						p.addTerm([]int{1, 0}, big.NewInt(1))
+						return p, true
+					}
+					if n.Name == nVar {
+						p := newCMPoly(pVars)
+						p.addTerm([]int{1, 1}, big.NewInt(1)) // d * q
+						if rEqDMinus >= 1 {
+							p.addTerm([]int{1, 0}, big.NewInt(1))
+							p.addTerm([]int{0, 0}, big.NewInt(-rEqDMinus))
+						} else {
+							p.addTerm([]int{0, 0}, big.NewInt(rEqConst))
+						}
+						return p, true
+					}
+					return nil, false
+				case cmBin:
+					if n.Op == "/" {
+						nv, okN := n.Left.(cmVar)
+						dv, okD := n.Right.(cmVar)
+						if okN && okD && nv.Name == nVar && dv.Name == dVar {
+							p := newCMPoly(pVars)
+							p.addTerm([]int{0, 1}, big.NewInt(1))
+							return p, true
+						}
+					}
+					if n.Op == "%" {
+						nv, okN := n.Left.(cmVar)
+						dv, okD := n.Right.(cmVar)
+						if okN && okD && nv.Name == nVar && dv.Name == dVar {
+							p := newCMPoly(pVars)
+							if rEqDMinus >= 1 {
+								p.addTerm([]int{1, 0}, big.NewInt(1))
+								p.addTerm([]int{0, 0}, big.NewInt(-rEqDMinus))
+							} else {
+								p.addTerm([]int{0, 0}, big.NewInt(rEqConst))
+							}
+							return p, true
+						}
+					}
+					l, okL := conv(n.Left)
+					r, okR := conv(n.Right)
+					if !okL || !okR {
+						return nil, false
+					}
+					switch n.Op {
+					case "+":
+						return l.add(r), true
+					case "-":
+						return l.sub(r), true
+					case "*":
+						return l.mul(r), true
+					}
+				}
+				return nil, false
+			}
+			return conv(e)
+		}
+
+		pLS, ok1 := convLin(loScale)
+		pLB, ok2 := convLin(loBase)
+		pHS, ok3 := convLin(hiScale)
+		pHB, ok4 := convLin(hiBase)
+		if !ok1 || !ok2 || !ok3 || !ok4 {
+			continue
+		}
+		diff := pHS.mul(pHB).sub(pLS.mul(pLB))
+		// Verify diff is nonnegative for all d >= dMin, q >= 0 (checking coeffs after shifting d = dMin + t).
+		shiftOK := true
+		for key, c := range diff.terms {
+			if c == nil || c.Sign() == 0 {
+				continue
+			}
+			ex := cmParsePolyKey(key, 2)
+			if ex[0] > 1 || ex[1] > 1 {
+				shiftOK = false
+				break
+			}
+		}
+		if !shiftOK {
+			continue
+		}
+		// Compute diff(dMin + t, q) = c00 + c10*t + c01*q + c11*t*q; require all 4 >= 0!
+		getC := func(ed, eq int) int64 {
+			if c := diff.terms[cmPolyKey([]int{ed, eq})]; c != nil && c.IsInt64() {
+				return c.Int64()
+			}
+			return 0
+		}
+		c00 := getC(0, 0) + getC(1, 0)*dMin
+		c10 := getC(1, 0)
+		c01 := getC(0, 1) + getC(1, 1)*dMin
+		c11 := getC(1, 1)
+		if c00 < 0 || c10 < 0 || c01 < 0 || c11 < 0 {
+			continue
+		}
+
+		// Emit whnf-safe pure Lean proof!
+		env := cmMakeLocalEnv(flat, stmt)
+		nN, dN := env.VarMap[nVar], env.VarMap[dVar]
+		loSN, loBN := cmRenderExpr(loScale, env.VarMap), cmRenderExpr(loBase, env.VarMap)
+		hiSN, hiBN := cmRenderExpr(hiScale, env.VarMap), cmRenderExpr(hiBase, env.VarMap)
+		loIs1 := false
+		if l, okL := loScale.(cmIntLit); okL && l.Val.Cmp(big.NewInt(1)) == 0 {
+			loIs1 = true
+		}
+		hiIs1 := false
+		if l, okL := hiScale.(cmIntLit); okL && l.Val.Cmp(big.NewInt(1)) == 0 {
+			hiIs1 = true
+		}
+		hr := env.HypNames[rHypIdx]
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "intro %s\n", strings.Join(env.IntroNames, " "))
+		fmt.Fprintf(&sb, "have _ed_dpos : 0 < %s := by omega\n", dN)
+		fmt.Fprintf(&sb, "have _ed_dm : %s * (%s / %s) + %s %% %s = %s := Nat.div_add_mod %s %s\n", dN, nN, dN, nN, dN, nN, nN, dN)
+		fmt.Fprintf(&sb, "have _ed_mlt : %s %% %s < %s := Nat.mod_lt %s _ed_dpos\n", nN, dN, dN, nN)
+		if !loIs1 {
+			fmt.Fprintf(&sb, "rw [← Nat.mul_pow (%s) (%s) %d]\n", loSN, loBN, k)
+		}
+		if !hiIs1 {
+			fmt.Fprintf(&sb, "rw [← Nat.mul_pow (%s) (%s) %d]\n", hiSN, hiBN, k)
+		}
+		fmt.Fprintf(&sb, "apply Nat.pow_le_pow_left _ %d\n", k)
+		fmt.Fprintf(&sb, "have _ed_hr := %s\n", hr)
+		fmt.Fprintf(&sb, "generalize %s / %s = _ed_q at _ed_dm ⊢\n", nN, dN)
+		fmt.Fprintf(&sb, "generalize %s %% %s = _ed_r at _ed_dm _ed_mlt _ed_hr ⊢\n", nN, dN)
+		sb.WriteString("simp only [Nat.mul_add, Nat.mul_one]\n")
+		sb.WriteString("omega")
+		return ComposedProof{
+			Tactic:    sb.String(),
+			SubLemmas: []string{fmt.Sprintf("∀ %s %s : Nat, %s * (%s / %s) + %s %% %s = %s", nVar, dVar, dVar, nVar, dVar, nVar, dVar, nVar)},
+			Engines:   []string{SymbolicEngineMultiStepComposer},
+		}, true
+	}
 	return ComposedProof{}, false
 }

@@ -3032,6 +3032,12 @@ func synthIntQuotient(stmt string) (string, bool) {
 		return proof, true
 	}
 
+	// Sub-engine 2A-ext: Cyclic prime-adic diagonal power descent
+	// (`∑ c_i * x_i ^ d_i = 0 → ∧_j (p ∣ x_j)`).
+	if proof, ok := synthIntCyclicPowerDescent(order, body); ok {
+		return proof, true
+	}
+
 	// Sub-engine 2B: Multi-Variable Diophantine Mod-m Obstructions over Int (`LHS ≠ RHS`).
 	if lhs, rhs, ok := extractNeqCmp(body); ok && isPureIntPolyArith(lhs) && isPureIntPolyArith(rhs) {
 		if proof, ok := synthDiophantineObstruction(order, lhs, rhs, true); ok {
@@ -4410,5 +4416,721 @@ func synthIntDirectMod(order []string, body propNode) (string, bool) {
 	} else {
 		fmt.Fprintf(&sb, "first | exact %s | grind", finalTerm)
 	}
+	return sb.String(), true
+}
+
+// ---------------------------------------------------------------------------
+// Sub-engine 2A-ext: Cyclic prime-adic diagonal power descent over Int
+// (`∑ c_i * x_i ^ d_i = 0 → ∧_j (p ∣ x_j) [∧ p^e ∣ lhs]`)
+// ---------------------------------------------------------------------------
+
+type cyclicTerm struct {
+	coeff   *big.Int
+	varName string
+	exp     int
+}
+
+func isSmallPrimeInt(p int) bool {
+	if p < 2 {
+		return false
+	}
+	for d := 2; d*d <= p; d++ {
+		if p%d == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func extractCyclicPowerTerms(node arithNode, vars map[string]bool) ([]cyclicTerm, *big.Int, bool) {
+	terms := make(map[string]cyclicTerm)
+	var order []string
+	constSum := big.NewInt(0)
+
+	var addTerm func(v string, exp int, c *big.Int) bool
+	addTerm = func(v string, exp int, c *big.Int) bool {
+		if c.Sign() == 0 {
+			return true
+		}
+		if exp < 1 || exp > 12 {
+			return false
+		}
+		if existing, ok := terms[v]; ok {
+			if existing.exp != exp {
+				return false
+			}
+			existing.coeff = new(big.Int).Add(existing.coeff, c)
+			terms[v] = existing
+			return true
+		}
+		terms[v] = cyclicTerm{coeff: new(big.Int).Set(c), varName: v, exp: exp}
+		order = append(order, v)
+		return true
+	}
+
+	// Parse a multiplicative node into (coeff, varName, exp) where varName=="" means constant.
+	var parseMono func(a arithNode) (*big.Int, string, int, bool)
+	parseMono = func(a arithNode) (*big.Int, string, int, bool) {
+		switch n := a.(type) {
+		case intLit:
+			return new(big.Int).Set(n.val), "", 0, true
+		case varRef:
+			if !vars[n.name] {
+				return nil, "", 0, false
+			}
+			return big.NewInt(1), n.name, 1, true
+		case negArith:
+			c, v, e, ok := parseMono(n.sub)
+			if !ok {
+				return nil, "", 0, false
+			}
+			return c.Neg(c), v, e, true
+		case binArith:
+			switch n.op {
+			case tokStar:
+				c1, v1, e1, ok1 := parseMono(n.left)
+				c2, v2, e2, ok2 := parseMono(n.right)
+				if !ok1 || !ok2 {
+					return nil, "", 0, false
+				}
+				c := new(big.Int).Mul(c1, c2)
+				if v1 == "" {
+					return c, v2, e2, true
+				}
+				if v2 == "" {
+					return c, v1, e1, true
+				}
+				if v1 != v2 {
+					return nil, "", 0, false
+				}
+				return c, v1, e1 + e2, true
+			case tokCaret:
+				el, okE := n.right.(intLit)
+				if !okE || !el.val.IsInt64() {
+					return nil, "", 0, false
+				}
+				exp := int(el.val.Int64())
+				if exp < 0 || exp > 12 {
+					return nil, "", 0, false
+				}
+				c, v, e, ok := parseMono(n.left)
+				if !ok {
+					return nil, "", 0, false
+				}
+				if exp == 0 {
+					return big.NewInt(1), "", 0, true
+				}
+				pc := new(big.Int).Exp(c, big.NewInt(int64(exp)), nil)
+				if v == "" {
+					return pc, "", 0, true
+				}
+				if e*exp > 12 {
+					return nil, "", 0, false
+				}
+				return pc, v, e * exp, true
+			default:
+				return nil, "", 0, false
+			}
+		default:
+			return nil, "", 0, false
+		}
+	}
+
+	var walk func(a arithNode, sign *big.Int) bool
+	walk = func(a arithNode, sign *big.Int) bool {
+		switch n := a.(type) {
+		case negArith:
+			return walk(n.sub, new(big.Int).Neg(sign))
+		case binArith:
+			if n.op == tokPlus {
+				return walk(n.left, sign) && walk(n.right, sign)
+			}
+			if n.op == tokMinus {
+				return walk(n.left, sign) && walk(n.right, new(big.Int).Neg(sign))
+			}
+		}
+		c, v, e, ok := parseMono(a)
+		if !ok {
+			return false
+		}
+		c.Mul(c, sign)
+		if v == "" {
+			constSum.Add(constSum, c)
+			return true
+		}
+		return addTerm(v, e, c)
+	}
+
+	if !walk(node, big.NewInt(1)) {
+		return nil, nil, false
+	}
+	var out []cyclicTerm
+	for _, v := range order {
+		t := terms[v]
+		if t.coeff.Sign() != 0 {
+			out = append(out, t)
+		}
+	}
+	return out, constSum, len(out) >= 2
+}
+
+func bigIntValP(n *big.Int, p int64) int {
+	if n.Sign() == 0 {
+		return 1 << 20
+	}
+	tmp := new(big.Int).Abs(n)
+	bp := big.NewInt(p)
+	rem := new(big.Int)
+	v := 0
+	for {
+		tmp.QuoRem(tmp, bp, rem)
+		if rem.Sign() != 0 {
+			break
+		}
+		v++
+		tmp = new(big.Int).Set(tmp)
+	}
+	return v
+}
+
+func renderCyclicSum(terms []cyclicTerm, curVars map[string]string) string {
+	var parts []string
+	for _, t := range terms {
+		vn := curVars[t.varName]
+		term := fmt.Sprintf("%s * %s ^ %d", t.coeff.String(), vn, t.exp)
+		if t.coeff.Sign() < 0 {
+			term = fmt.Sprintf("(%s) * %s ^ %d", t.coeff.String(), vn, t.exp)
+		}
+		parts = append(parts, term)
+	}
+	return strings.Join(parts, " + ")
+}
+
+func synthIntCyclicPowerDescent(order []string, body propNode) (string, bool) {
+	if len(order) < 2 || len(order) > 6 {
+		return "", false
+	}
+	imp, ok := body.(binProp)
+	if !ok || imp.op != tokArrow {
+		return "", false
+	}
+	eqCmp, okEq := imp.left.(cmpProp)
+	if !okEq || eqCmp.op != tokEq || !isPureIntPolyArith(eqCmp.left) || !isPureIntPolyArith(eqCmp.right) {
+		return "", false
+	}
+
+	varSet := make(map[string]bool, len(order))
+	for _, v := range order {
+		varSet[v] = true
+	}
+
+	diffNode := arithNode(eqCmp.left)
+	rhsZero := false
+	if lit, ok := eqCmp.right.(intLit); ok && lit.val.Sign() == 0 {
+		rhsZero = true
+	} else {
+		diffNode = binArith{op: tokMinus, left: eqCmp.left, right: eqCmp.right, signed: true}
+	}
+	terms, constSum, okTerms := extractCyclicPowerTerms(diffNode, varSet)
+	if !okTerms || constSum.Sign() != 0 || len(terms) > 6 {
+		return "", false
+	}
+	for _, t := range terms {
+		if t.exp < 2 {
+			return "", false
+		}
+	}
+
+	// Flatten goal conjunction into prime divisibility atoms.
+	var goalLeaves []propNode
+	var flattenGoal func(p propNode) bool
+	flattenGoal = func(p propNode) bool {
+		if bp, ok := p.(binProp); ok && bp.op == tokAnd {
+			return flattenGoal(bp.left) && flattenGoal(bp.right)
+		}
+		goalLeaves = append(goalLeaves, p)
+		return true
+	}
+	if !flattenGoal(imp.right) || len(goalLeaves) == 0 || len(goalLeaves) > 8 {
+		return "", false
+	}
+
+	type goalItem struct {
+		atom    modZeroAtom
+		varName string // non-empty if `p ∣ var`
+		powExp  int    // > 0 if `p^e ∣ lhs`
+	}
+	items := make([]goalItem, len(goalLeaves))
+	prime := 0
+	targetVars := make(map[string]bool)
+	for i, leaf := range goalLeaves {
+		az, okZ := extractModZeroAtom(leaf, true)
+		if !okZ || az.mod < 2 {
+			return "", false
+		}
+		if vr, okV := az.expr.(varRef); okV && varSet[vr.name] {
+			if !isSmallPrimeInt(az.mod) || az.mod > 13 {
+				return "", false
+			}
+			if prime == 0 {
+				prime = az.mod
+			} else if prime != az.mod {
+				return "", false
+			}
+			items[i] = goalItem{atom: az, varName: vr.name}
+			targetVars[vr.name] = true
+			continue
+		}
+		// Optional bonus conjunct: `p^e ∣ lhs` when rhs is literal 0.
+		if rhsZero && prime != 0 {
+			lhsStr := renderQuotArith(eqCmp.left, nil, true)
+			exprStr := renderQuotArith(az.expr, nil, true)
+			if e, okE := exactPowerOf(az.mod, prime); okE && exprStr == lhsStr {
+				items[i] = goalItem{atom: az, powExp: e}
+				continue
+			}
+			if az.mod == prime && exprStr == lhsStr {
+				items[i] = goalItem{atom: az, powExp: 1}
+				continue
+			}
+		}
+		return "", false
+	}
+	if prime == 0 || len(targetVars) == 0 {
+		return "", false
+	}
+	// Ensure every target var actually occurs in the equation.
+	termByVar := make(map[string]int, len(terms))
+	for i, t := range terms {
+		termByVar[t.varName] = i
+	}
+	for tv := range targetVars {
+		if _, ok := termByVar[tv]; !ok {
+			return "", false
+		}
+	}
+
+	// Simulate exact prime-adic descent rounds in Go first.
+	p64 := int64(prime)
+	bigP := big.NewInt(p64)
+	simTerms := make([]cyclicTerm, len(terms))
+	for i, t := range terms {
+		simTerms[i] = cyclicTerm{coeff: new(big.Int).Set(t.coeff), varName: t.varName, exp: t.exp}
+	}
+	proved := make(map[string]bool)
+
+	type descentRound struct {
+		divScale     *big.Int
+		scaledTerms  []cyclicTerm
+		activeIdxs   []int
+		forcedIdxs   []int
+		postScale    *big.Int
+		postTerms    []cyclicTerm
+		subVarIdx    []int // newly substituted variables
+		zeroTuples   [][]int
+		allTermsOrig []cyclicTerm
+	}
+
+	allProved := func() bool {
+		for tv := range targetVars {
+			if !proved[tv] {
+				return false
+			}
+		}
+		return true
+	}
+
+	var rounds []descentRound
+	for step := 0; step < len(terms)+2 && !allProved(); step++ {
+		minV := 1 << 20
+		for _, t := range simTerms {
+			v := bigIntValP(t.coeff, p64)
+			if v < minV {
+				minV = v
+			}
+		}
+		if minV >= (1<<20)-1 {
+			return "", false
+		}
+		divScale := new(big.Int).Exp(bigP, big.NewInt(int64(minV)), nil)
+		scaled := make([]cyclicTerm, len(simTerms))
+		var active []int
+		for i, t := range simTerms {
+			sc := new(big.Int).Quo(t.coeff, divScale)
+			scaled[i] = cyclicTerm{coeff: sc, varName: t.varName, exp: t.exp}
+			if new(big.Int).Mod(sc, bigP).Sign() != 0 {
+				active = append(active, i)
+			}
+		}
+		if len(active) == 0 || len(active) > 3 {
+			return "", false
+		}
+		// Check total residue space p^len(active) <= 512.
+		space := 1
+		for i := 0; i < len(active); i++ {
+			space *= prime
+		}
+		if space > 512 {
+			return "", false
+		}
+		// Verify every solution of ∑_{i ∈ active} scaled[i].coeff * r_i^{exp} ≡ 0 (mod p)
+		// forces r_i == 0 for ALL i ∈ active.
+		canForce := true
+		var curTuple = make([]int, len(active))
+		var checkTuples func(pos int, sumMod int64)
+		checkTuples = func(pos int, sumMod int64) {
+			if !canForce {
+				return
+			}
+			if pos == len(active) {
+				if sumMod%p64 == 0 {
+					for _, rv := range curTuple {
+						if rv != 0 {
+							canForce = false
+							return
+						}
+					}
+				}
+				return
+			}
+			ti := active[pos]
+			cm := int64(intEmod(scaled[ti].coeff, bigP).Int64())
+			for r := 0; r < prime; r++ {
+				curTuple[pos] = r
+				pw := int64(1)
+				for e := 0; e < scaled[ti].exp; e++ {
+					pw = (pw * int64(r)) % p64
+				}
+				checkTuples(pos+1, (sumMod+cm*pw)%p64)
+			}
+		}
+		checkTuples(0, 0)
+		if !canForce {
+			return "", false
+		}
+
+		// Record newly forced variables.
+		var forced []int
+		for _, ai := range active {
+			if !proved[scaled[ai].varName] {
+				proved[scaled[ai].varName] = true
+				forced = append(forced, ai)
+			}
+		}
+		if len(forced) == 0 {
+			return "", false
+		}
+
+		// Advance simTerms by substituting x_i = p * x_i' for every forced i.
+		nextTerms := make([]cyclicTerm, len(scaled))
+		for i, t := range scaled {
+			nextTerms[i] = cyclicTerm{coeff: new(big.Int).Set(t.coeff), varName: t.varName, exp: t.exp}
+		}
+		for _, fi := range forced {
+			mul := new(big.Int).Exp(bigP, big.NewInt(int64(nextTerms[fi].exp)), nil)
+			nextTerms[fi].coeff.Mul(nextTerms[fi].coeff, mul)
+		}
+		nextMinV := 1 << 20
+		for _, t := range nextTerms {
+			v := bigIntValP(t.coeff, p64)
+			if v < nextMinV {
+				nextMinV = v
+			}
+		}
+		postScale := big.NewInt(1)
+		postTerms := nextTerms
+		if !allProved() && nextMinV > 0 && nextMinV < (1<<20)-1 {
+			postScale = new(big.Int).Exp(bigP, big.NewInt(int64(nextMinV)), nil)
+			postTerms = make([]cyclicTerm, len(nextTerms))
+			for i, t := range nextTerms {
+				postTerms[i] = cyclicTerm{
+					coeff:   new(big.Int).Quo(t.coeff, postScale),
+					varName: t.varName,
+					exp:     t.exp,
+				}
+			}
+		}
+
+		rounds = append(rounds, descentRound{
+			divScale:    divScale,
+			scaledTerms: scaled,
+			activeIdxs:  active,
+			forcedIdxs:  forced,
+			postScale:   postScale,
+			postTerms:   postTerms,
+		})
+		simTerms = postTerms
+	}
+	if !allProved() {
+		return "", false
+	}
+
+	// Verify any optional `p^e ∣ lhs` bonus conjuncts.
+	for _, it := range items {
+		if it.powExp > 0 {
+			minDeg := 1 << 20
+			for _, t := range terms {
+				v := bigIntValP(t.coeff, p64)
+				if proved[t.varName] {
+					v += t.exp
+				}
+				if v < minDeg {
+					minDeg = v
+				}
+			}
+			if it.powExp > minDeg {
+				return "", false
+			}
+		}
+	}
+
+	// Emit self-contained pure core Lean 4 proof.
+	used := make(map[string]bool, len(order)+32)
+	for _, v := range order {
+		used[v] = true
+	}
+	heq := freshLocalName("_hcd_eq", used)
+	hpow := freshLocalName("_hcd_pow", used)
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "intro %s %s\n", strings.Join(order, " "), heq)
+	fmt.Fprintf(&sb, "have %s : ∀ {_a _b _m : Int} (_k : Nat), _a %% _m = _b %% _m → (_a ^ _k) %% _m = (_b ^ _k) %% _m := by\n", hpow)
+	sb.WriteString("  intro _a _b _m _k _ha\n")
+	sb.WriteString("  induction _k with\n")
+	sb.WriteString("  | zero => simp\n")
+	sb.WriteString("  | succ _k _ih => rw [Int.pow_succ, Int.pow_succ, Int.mul_emod, _ih, _ha, ← Int.mul_emod]\n")
+	hadd := freshLocalName("_hcd_add", used)
+	fmt.Fprintf(&sb, "have %s : ∀ {_a _b _c _d _m : Int}, _a %% _m = _c %% _m → _b %% _m = _d %% _m → (_a + _b) %% _m = (_c + _d) %% _m := by\n", hadd)
+	sb.WriteString("  intro _a _b _c _d _m _ha _hb; rw [Int.add_emod, _ha, _hb, ← Int.add_emod]\n")
+
+	curVars := make(map[string]string, len(order))
+	for _, v := range order {
+		curVars[v] = v
+	}
+	curEqName := freshLocalName("_hcd_e0", used)
+	initSum := renderCyclicSum(terms, curVars)
+	if rhsZero {
+		fmt.Fprintf(&sb, "have %s : %s = 0 := by grind\n", curEqName, initSum)
+	} else {
+		fmt.Fprintf(&sb, "have %s : %s = 0 := by grind\n", curEqName, initSum)
+	}
+
+	dvdProof := make(map[string]string, len(targetVars))
+	substEq := make(map[string]string, len(targetVars))
+
+	for ri, rd := range rounds {
+		// Emit `p ∣ v` proof for the active variables using `rd.scaledTerms = 0`.
+		activeSumParts := make([]string, len(rd.activeIdxs))
+		for k, ai := range rd.activeIdxs {
+			t := rd.scaledTerms[ai]
+			vn := curVars[t.varName]
+			if t.coeff.Sign() < 0 {
+				activeSumParts[k] = fmt.Sprintf("(%s) * %s ^ %d", t.coeff.String(), vn, t.exp)
+			} else {
+				activeSumParts[k] = fmt.Sprintf("%s * %s ^ %d", t.coeff.String(), vn, t.exp)
+			}
+		}
+		activeSum := strings.Join(activeSumParts, " + ")
+		hmod := freshLocalName(fmt.Sprintf("_hcd_m%d", ri), used)
+		fmt.Fprintf(&sb, "have %s : (%s) %% %d = 0 := by omega\n", hmod, activeSum, prime)
+
+		// Prove each active variable satisfies `v % p = 0` via residue case split.
+		for _, fi := range rd.forcedIdxs {
+			tF := rd.scaledTerms[fi]
+			vOrig := tF.varName
+			vCur := curVars[vOrig]
+			hd := freshLocalName(fmt.Sprintf("_hcd_d_%s", vOrig), used)
+			dvdProof[vOrig] = hd
+			fmt.Fprintf(&sb, "have %s : (%d : Int) ∣ %s := by\n", hd, prime, vCur)
+			hres := freshLocalName("_hcd_r", used)
+			fmt.Fprintf(&sb, "  have %s : %s %% %d = 0 := by\n", hres, vCur, prime)
+
+			// Build nested rcases over rd.activeIdxs (putting active vars in order).
+			rNames := make([]string, len(rd.activeIdxs))
+			var emitSplit func(pos int, indent string)
+			emitSplit = func(pos int, indent string) {
+				if pos == len(rd.activeIdxs) {
+					// Check whether all active vars are 0 or if this case contradicts hmod.
+					allZero := true
+					for _, rn := range rNames {
+						if rn != "0" {
+							allZero = false
+							break
+						}
+					}
+					if allZero {
+						// Find index of fi in rd.activeIdxs.
+						for k, ai := range rd.activeIdxs {
+							if ai == fi {
+								fmt.Fprintf(&sb, "%sexact _hcd_rv%d\n", indent, k)
+								break
+							}
+						}
+						return
+					}
+					// Prove term-by-term congruence mod prime (zero simp loops!).
+					for k, ai := range rd.activeIdxs {
+						tk := rd.scaledTerms[ai]
+						vn := curVars[tk.varName]
+						cStr := tk.coeff.String()
+						if tk.coeff.Sign() < 0 {
+							cStr = "(" + cStr + ")"
+						}
+						fmt.Fprintf(&sb, "%shave _hcd_p%d : (%s ^ %d) %% %d = (%s ^ %d) %% %d := %s %d (_hcd_rv%d.trans (by decide : (%s : Int) = %s %% %d))\n",
+							indent, k, vn, tk.exp, prime, rNames[k], tk.exp, prime, hpow, tk.exp, k, rNames[k], rNames[k], prime)
+						fmt.Fprintf(&sb, "%shave _hcd_t%d : (%s * %s ^ %d) %% %d = (%s * %s ^ %d) %% %d := by rw [Int.mul_emod, _hcd_p%d, ← Int.mul_emod]\n",
+							indent, k, cStr, vn, tk.exp, prime, cStr, rNames[k], tk.exp, prime, k)
+					}
+					// Fold left-associatively using _hadd (matching Lean's `+` associativity).
+					curTerm := "_hcd_t0"
+					curL := activeSumParts[0]
+					ev0 := func(k int) string {
+						tk := rd.scaledTerms[rd.activeIdxs[k]]
+						cStr := tk.coeff.String()
+						if tk.coeff.Sign() < 0 {
+							cStr = "(" + cStr + ")"
+						}
+						return fmt.Sprintf("%s * %s ^ %d", cStr, rNames[k], tk.exp)
+					}
+					curR := ev0(0)
+					for k := 1; k < len(rd.activeIdxs); k++ {
+						nxtName := fmt.Sprintf("_hcd_s%d", k)
+						curL = curL + " + " + activeSumParts[k]
+						curR = curR + " + " + ev0(k)
+						fmt.Fprintf(&sb, "%shave %s : (%s) %% %d = (%s) %% %d := %s %s _hcd_t%d\n",
+							indent, nxtName, curL, prime, curR, prime, hadd, curTerm, k)
+						curTerm = nxtName
+					}
+					fmt.Fprintf(&sb, "%shave _hcd_nz : (%s) %% %d ≠ 0 := by decide\n", indent, curR, prime)
+					fmt.Fprintf(&sb, "%somega\n", indent)
+					return
+				}
+				ti := rd.activeIdxs[pos]
+				vk := curVars[rd.scaledTerms[ti].varName]
+				disj := make([]string, prime)
+				labels := make([]string, prime)
+				for r := 0; r < prime; r++ {
+					disj[r] = fmt.Sprintf("%s %% %d = %d", vk, prime, r)
+					labels[r] = fmt.Sprintf("_hcd_rv%d", pos)
+				}
+				fmt.Fprintf(&sb, "%shave _hcd_sp%d : %s := by omega\n", indent, pos, strings.Join(disj, " ∨ "))
+				fmt.Fprintf(&sb, "%srcases _hcd_sp%d with %s\n", indent, pos, strings.Join(labels, " | "))
+				for r := 0; r < prime; r++ {
+					fmt.Fprintf(&sb, "%s·\n", indent)
+					rNames[pos] = fmt.Sprintf("%d", r)
+					emitSplit(pos+1, indent+"  ")
+				}
+			}
+			emitSplit(0, "    ")
+			fmt.Fprintf(&sb, "  exact ⟨%s / %d, by omega⟩\n", vCur, prime)
+		}
+
+		// If more rounds remain, substitute `v = p * q` and scale down by `postScale`.
+		if ri+1 < len(rounds) {
+			nextVars := make(map[string]string, len(curVars))
+			for k, v := range curVars {
+				nextVars[k] = v
+			}
+			var rwSubs []string
+			for _, fi := range rd.forcedIdxs {
+				vOrig := rd.scaledTerms[fi].varName
+				qName := freshLocalName(fmt.Sprintf("_hcd_q_%s", vOrig), used)
+				hqName := freshLocalName(fmt.Sprintf("_hcd_hq_%s", vOrig), used)
+				fmt.Fprintf(&sb, "have ⟨%s, %s⟩ := %s\n", qName, hqName, dvdProof[vOrig])
+				nextVars[vOrig] = qName
+				substEq[vOrig] = hqName
+				rwSubs = append(rwSubs, hqName)
+			}
+			nextEqName := freshLocalName(fmt.Sprintf("_hcd_e%d", ri+1), used)
+			newSum := renderCyclicSum(rd.postTerms, nextVars)
+			fmt.Fprintf(&sb, "have %s : %s = 0 := by\n", nextEqName, newSum)
+			hsub := freshLocalName("_hcd_sub", used)
+			fmt.Fprintf(&sb, "  have %s := %s\n", hsub, curEqName)
+			fmt.Fprintf(&sb, "  rw [%s] at %s\n", strings.Join(rwSubs, ", "), hsub)
+			hsc := freshLocalName("_hcd_sc", used)
+			fmt.Fprintf(&sb, "  have %s : (%s : Int) * (%s) = 0 := by\n", hsc, rd.postScale.String(), newSum)
+			fmt.Fprintf(&sb, "    rw [← %s]; simp only [Int.mul_pow]; grind\n", hsub)
+			sb.WriteString("  omega\n")
+			curVars = nextVars
+			curEqName = nextEqName
+		}
+	}
+
+	// Emit conjunct proofs in exact goal order.
+	var emitLeafProof func(it goalItem) string
+	emitLeafProof = func(it goalItem) string {
+		if it.varName != "" {
+			hd := dvdProof[it.varName]
+			if it.atom.isDvd {
+				return hd
+			}
+			if it.atom.flipped {
+				return fmt.Sprintf("(Int.emod_eq_zero_of_dvd %s).symm", hd)
+			}
+			return fmt.Sprintf("Int.emod_eq_zero_of_dvd %s", hd)
+		}
+		// Ensure every proved variable has a substitution `v = p * q`.
+		for _, t := range terms {
+			if proved[t.varName] {
+				if _, hasSub := substEq[t.varName]; !hasSub {
+					qName := freshLocalName(fmt.Sprintf("_hcd_q_%s", t.varName), used)
+					hqName := freshLocalName(fmt.Sprintf("_hcd_hq_%s", t.varName), used)
+					fmt.Fprintf(&sb, "have ⟨%s, %s⟩ := %s\n", qName, hqName, dvdProof[t.varName])
+					curVars[t.varName] = qName
+					substEq[t.varName] = hqName
+				}
+			}
+		}
+		// Bonus `p^e ∣ lhs` proof.
+		mVal := it.atom.mod
+		var rwSubs []string
+		for _, t := range terms {
+			if hq, ok := substEq[t.varName]; ok {
+				rwSubs = append(rwSubs, hq)
+			}
+		}
+		hl := freshLocalName("_hcd_lhs", used)
+		fmt.Fprintf(&sb, "have %s : (%d : Int) ∣ %s := by\n", hl, mVal, renderQuotArith(eqCmp.left, nil, true))
+		if len(rwSubs) > 0 {
+			fmt.Fprintf(&sb, "  rw [%s]\n", strings.Join(rwSubs, ", "))
+		}
+		var witParts []string
+		bigM := big.NewInt(int64(mVal))
+		for _, t := range terms {
+			effC := new(big.Int).Set(t.coeff)
+			vn := curVars[t.varName]
+			if _, isSub := substEq[t.varName]; isSub {
+				effC.Mul(effC, new(big.Int).Exp(bigP, big.NewInt(int64(t.exp)), nil))
+			} else {
+				vn = t.varName
+			}
+			qC := new(big.Int).Quo(effC, bigM)
+			if qC.Sign() < 0 {
+				witParts = append(witParts, fmt.Sprintf("(%s) * %s ^ %d", qC.String(), vn, t.exp))
+			} else {
+				witParts = append(witParts, fmt.Sprintf("%s * %s ^ %d", qC.String(), vn, t.exp))
+			}
+		}
+		fmt.Fprintf(&sb, "  refine ⟨%s, ?_⟩\n", strings.Join(witParts, " + "))
+		sb.WriteString("  simp only [Int.mul_pow]; grind\n")
+		if it.atom.isDvd {
+			return hl
+		}
+		if it.atom.flipped {
+			return fmt.Sprintf("(Int.emod_eq_zero_of_dvd %s).symm", hl)
+		}
+		return fmt.Sprintf("Int.emod_eq_zero_of_dvd %s", hl)
+	}
+
+	leafTerms := make([]string, len(items))
+	for i, it := range items {
+		leafTerms[i] = emitLeafProof(it)
+	}
+	// Lean 4 `∧` is right-associative; build right-nested tuple ⟨l0, ⟨l1, ...⟩⟩.
+	tuple := leafTerms[len(leafTerms)-1]
+	for i := len(leafTerms) - 2; i >= 0; i-- {
+		tuple = fmt.Sprintf("⟨%s, %s⟩", leafTerms[i], tuple)
+	}
+	fmt.Fprintf(&sb, "exact %s", tuple)
 	return sb.String(), true
 }

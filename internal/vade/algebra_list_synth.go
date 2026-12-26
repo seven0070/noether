@@ -36,6 +36,13 @@ import (
 //     satisfying assignments (with linear-pivot solving for equality
 //     hypotheses).
 func SynthesizeAlgebraListProof(stmt string) (string, bool) {
+	return SynthesizeAlgebraListProofForTheorem("", stmt)
+}
+
+// SynthesizeAlgebraListProofForTheorem is like SynthesizeAlgebraListProof,
+// additionally accepting the target theorem identifier so `let rec` list
+// induction proofs can qualify lifted definitions under `<thmName>__stmt.<fn>`.
+func SynthesizeAlgebraListProofForTheorem(thmName, stmt string) (string, bool) {
 	trimmed := strings.TrimSpace(stmt)
 	if trimmed == "" {
 		return "", false
@@ -46,6 +53,15 @@ func SynthesizeAlgebraListProof(stmt string) (string, bool) {
 	// Quick lexical guard: Engine #9 handles universal equational/structural/matrix
 	// goals, not existential witnesses.
 	if strings.Contains(trimmed, "∃") || strings.Contains(trimmed, "exists ") {
+		return "", false
+	}
+
+	if statementContainsLetRec(trimmed) {
+		if body, ok := alSynthLetRecList(thmName, trimmed); ok {
+			if err := VerifyCandidateProofBody(body); err == nil {
+				return body, true
+			}
+		}
 		return "", false
 	}
 
@@ -119,6 +135,10 @@ const (
 	alTokBoolOr   // ||
 	alTokBoolEq   // ==
 	alTokBang     // !
+	alTokLet      // let
+	alTokIn       // in
+	alTokSemi     // ;
+	alTokAssign   // :=
 )
 
 type alTok struct {
@@ -225,6 +245,10 @@ func alLex(src string) ([]alTok, bool) {
 				toks = append(toks, alTok{Kind: alTokBoolEq, Text: "=="})
 				i += 2
 				continue
+			case ":=":
+				toks = append(toks, alTok{Kind: alTokAssign, Text: ":="})
+				i += 2
+				continue
 			}
 		}
 
@@ -259,6 +283,10 @@ func alLex(src string) ([]alTok, bool) {
 			continue
 		case ':':
 			toks = append(toks, alTok{Kind: alTokColon, Text: ":"})
+			i++
+			continue
+		case ';':
+			toks = append(toks, alTok{Kind: alTokSemi, Text: ";"})
 			i++
 			continue
 		case '.':
@@ -341,6 +369,10 @@ func alLex(src string) ([]alTok, bool) {
 				toks = append(toks, alTok{Kind: alTokThen, Text: "then"})
 			case "else":
 				toks = append(toks, alTok{Kind: alTokElse, Text: "else"})
+			case "let":
+				toks = append(toks, alTok{Kind: alTokLet, Text: "let"})
+			case "in":
+				toks = append(toks, alTok{Kind: alTokIn, Text: "in"})
 			default:
 				toks = append(toks, alTok{Kind: alTokIdent, Text: word})
 			}
@@ -423,6 +455,7 @@ const (
 	alEForall
 	alEIf
 	alEAscribe
+	alELet
 )
 
 type alBinder struct {
@@ -444,6 +477,7 @@ type alExpr struct {
 	Cond    *alExpr
 	Then    *alExpr
 	Else    *alExpr
+	Val     *alExpr
 	Items   []*alExpr
 	Binders []alBinder
 	Body    *alExpr
@@ -614,6 +648,9 @@ func (p *alParser) parseArrow() (*alExpr, bool) {
 	if p.peek().Kind == alTokFun {
 		return p.parseLambda()
 	}
+	if p.peek().Kind == alTokLet {
+		return p.parseLet()
+	}
 	lhs, ok := p.parseOr()
 	if !ok {
 		return nil, false
@@ -629,12 +666,59 @@ func (p *alParser) parseArrow() (*alExpr, bool) {
 	return lhs, true
 }
 
+func (p *alParser) parseLet() (*alExpr, bool) {
+	if p.next().Kind != alTokLet {
+		return nil, false
+	}
+	if p.peek().Kind != alTokIdent || p.peek().Text == "rec" {
+		return nil, false
+	}
+	name := p.next().Text
+	var ty *alType
+	if p.peek().Kind == alTokColon {
+		p.next()
+		var ok bool
+		ty, ok = p.parseType()
+		if !ok {
+			return nil, false
+		}
+	}
+	if p.peek().Kind != alTokAssign {
+		return nil, false
+	}
+	p.next()
+	val, ok := p.parseExpr()
+	if !ok {
+		return nil, false
+	}
+	if p.peek().Kind != alTokSemi && p.peek().Kind != alTokIn {
+		return nil, false
+	}
+	p.next()
+	body, ok := p.parseExpr()
+	if !ok {
+		return nil, false
+	}
+	return &alExpr{Kind: alELet, Name: name, TypeAnn: ty, Val: val, Body: body}, true
+}
+
 func (p *alParser) parseLambda() (*alExpr, bool) {
 	if p.next().Kind != alTokFun {
 		return nil, false
 	}
 	var binders []alBinder
 	for p.peek().Kind != alTokFatArrow && p.peek().Kind != alTokEOF {
+		if p.peek().Kind == alTokColon {
+			p.next()
+			ty, ok := p.parseType()
+			if !ok || len(binders) == 0 {
+				return nil, false
+			}
+			for i := len(binders) - 1; i >= 0 && binders[i].Type == nil; i-- {
+				binders[i].Type = ty
+			}
+			break
+		}
 		if p.peek().Kind == alTokLParen {
 			p.next()
 			var names []string
@@ -710,6 +794,9 @@ func (p *alParser) parseAnd() (*alExpr, bool) {
 }
 
 func (p *alParser) parsePropNot() (*alExpr, bool) {
+	if p.peek().Kind == alTokForall {
+		return p.parseArrow()
+	}
 	if p.peek().Kind == alTokNot {
 		p.next()
 		sub, ok := p.parsePropNot()
@@ -1073,6 +1160,11 @@ func alCollectExprNames(e *alExpr, used map[string]bool) {
 		alCollectExprNames(e.Cond, used)
 		alCollectExprNames(e.Then, used)
 		alCollectExprNames(e.Else, used)
+	case alELet:
+		used[e.Name] = true
+		alCollectTypeNames(e.TypeAnn, used)
+		alCollectExprNames(e.Val, used)
+		alCollectExprNames(e.Body, used)
 	}
 }
 
@@ -1199,6 +1291,14 @@ func alExprContainsVar(e *alExpr, name string) bool {
 		return alExprContainsVar(e.Body, name)
 	case alEIf:
 		return alExprContainsVar(e.Cond, name) || alExprContainsVar(e.Then, name) || alExprContainsVar(e.Else, name)
+	case alELet:
+		if alExprContainsVar(e.Val, name) {
+			return true
+		}
+		if e.Name == name {
+			return false
+		}
+		return alExprContainsVar(e.Body, name)
 	}
 	return false
 }
@@ -1216,12 +1316,16 @@ const (
 )
 
 type alAlgPremise struct {
-	Name    string // Lean hypothesis name after intro/rcases
-	Expr    *alExpr
-	Quant   []string // Inner ∀ bound variable names (empty for local eq hyps)
-	LHS     *alExpr
-	RHS     *alExpr
-	IsQuant bool
+	Name      string // Lean hypothesis name after intro/rcases/have
+	DerivTerm string // Optional Lean term deriving this flattened premise (for `∀ x, P ∧ Q`)
+	Expr      *alExpr
+	Quant     []string // Inner ∀ bound variable names (empty for local eq hyps)
+	LHS       *alExpr
+	RHS       *alExpr
+	ImpLHS    *alExpr // Non-nil when premise is `ImpLHS = ImpRHS → LHS = RHS`
+	ImpRHS    *alExpr
+	IsImpl    bool
+	IsQuant   bool
 }
 
 type alAlgEq struct {
@@ -1241,6 +1345,7 @@ type alAlgProblem struct {
 	IntroSeq  []string // Lean intro names corresponding to tel.Items
 	RawPrems  []struct {
 		IntroName string
+		TopConjs  []string
 		Flattened []alAlgPremise
 	}
 	UsedNames map[string]bool
@@ -1318,6 +1423,24 @@ func alCollectAlgFreeElems(e *alExpr, roles map[string]alAlgRole, bound map[stri
 	}
 }
 
+func alSplitConjWithProj(e *alExpr, proj string) []struct {
+	expr *alExpr
+	proj string
+} {
+	if e == nil {
+		return nil
+	}
+	if e.Kind == alEBin && e.Op == "∧" {
+		l := alSplitConjWithProj(e.Left, proj+".1")
+		r := alSplitConjWithProj(e.Right, proj+".2")
+		return append(l, r...)
+	}
+	return []struct {
+		expr *alExpr
+		proj string
+	}{{expr: e, proj: proj}}
+}
+
 func alExtractAlgProblem(tel *alTelescope) (*alAlgProblem, bool) {
 	var carriers []string
 	for _, b := range tel.Binders {
@@ -1365,7 +1488,7 @@ func alExtractAlgProblem(tel *alTelescope) (*alAlgProblem, bool) {
 		return nil, false
 	}
 
-	// Build intro sequence and flatten premises.
+	// Build intro sequence and flatten premises (including `∀ x, P x ∧ Q x` and `∀ ..., e1 → e2`).
 	for _, item := range tel.Items {
 		if !item.IsPremise {
 			prob.IntroSeq = append(prob.IntroSeq, item.Binder.Name)
@@ -1375,10 +1498,12 @@ func alExtractAlgProblem(tel *alTelescope) (*alAlgProblem, bool) {
 		prob.IntroSeq = append(prob.IntroSeq, hName)
 		conjs := alSplitConj(item.Premise)
 		var flat []alAlgPremise
+		var topConjs []string
 		for ci, c := range conjs {
-			pName := hName
+			baseName := hName
 			if len(conjs) > 1 {
-				pName = alFreshName(prob.UsedNames, fmt.Sprintf("%s_%d", hName, ci))
+				baseName = alFreshName(prob.UsedNames, fmt.Sprintf("%s_%d", hName, ci))
+				topConjs = append(topConjs, baseName)
 			}
 			cur := c
 			var qvars []string
@@ -1396,31 +1521,69 @@ func alExtractAlgProblem(tel *alTelescope) (*alAlgProblem, bool) {
 				}
 				cur = cur.Body
 			}
-			if cur == nil || cur.Kind != alEBin || cur.Op != "=" {
-				return nil, false
+			innerConjs := alSplitConjWithProj(cur, "")
+			for ii, ic := range innerConjs {
+				pName := baseName
+				derivTerm := ""
+				if len(innerConjs) > 1 {
+					pName = alFreshName(prob.UsedNames, fmt.Sprintf("%s_%d", baseName, ii))
+					if len(qvars) > 0 {
+						qv := strings.Join(qvars, " ")
+						derivTerm = fmt.Sprintf("fun %s => (%s %s)%s", qv, baseName, qv, ic.proj)
+					} else {
+						derivTerm = baseName + ic.proj
+					}
+				}
+				body := ic.expr
+				var impLHS, impRHS *alExpr
+				isImpl := false
+				if body != nil && body.Kind == alEBin && body.Op == "→" && body.Left != nil && body.Right != nil {
+					if body.Left.Kind == alEBin && body.Left.Op == "=" &&
+						alParseAlgTerm(body.Left.Left, prob.Roles, bound) &&
+						alParseAlgTerm(body.Left.Right, prob.Roles, bound) {
+						impLHS = body.Left.Left
+						impRHS = body.Left.Right
+						body = body.Right
+						isImpl = true
+					} else {
+						return nil, false
+					}
+				}
+				if body == nil || body.Kind != alEBin || body.Op != "=" {
+					return nil, false
+				}
+				if !alParseAlgTerm(body.Left, prob.Roles, bound) || !alParseAlgTerm(body.Right, prob.Roles, bound) {
+					return nil, false
+				}
+				if len(qvars) > 0 {
+					alCollectAlgFreeElems(body.Left, prob.Roles, bound, prob.Constants)
+					alCollectAlgFreeElems(body.Right, prob.Roles, bound, prob.Constants)
+					if isImpl {
+						alCollectAlgFreeElems(impLHS, prob.Roles, bound, prob.Constants)
+						alCollectAlgFreeElems(impRHS, prob.Roles, bound, prob.Constants)
+					}
+				}
+				ap := alAlgPremise{
+					Name:      pName,
+					DerivTerm: derivTerm,
+					Expr:      ic.expr,
+					Quant:     qvars,
+					LHS:       body.Left,
+					RHS:       body.Right,
+					ImpLHS:    impLHS,
+					ImpRHS:    impRHS,
+					IsImpl:    isImpl,
+					IsQuant:   len(qvars) > 0,
+				}
+				flat = append(flat, ap)
+				prob.Premises = append(prob.Premises, ap)
 			}
-			if !alParseAlgTerm(cur.Left, prob.Roles, bound) || !alParseAlgTerm(cur.Right, prob.Roles, bound) {
-				return nil, false
-			}
-			if len(qvars) > 0 {
-				alCollectAlgFreeElems(cur.Left, prob.Roles, bound, prob.Constants)
-				alCollectAlgFreeElems(cur.Right, prob.Roles, bound, prob.Constants)
-			}
-			ap := alAlgPremise{
-				Name:    pName,
-				Expr:    c,
-				Quant:   qvars,
-				LHS:     cur.Left,
-				RHS:     cur.Right,
-				IsQuant: len(qvars) > 0,
-			}
-			flat = append(flat, ap)
-			prob.Premises = append(prob.Premises, ap)
 		}
 		prob.RawPrems = append(prob.RawPrems, struct {
 			IntroName string
+			TopConjs  []string
 			Flattened []alAlgPremise
-		}{IntroName: hName, Flattened: flat})
+		}{IntroName: hName, TopConjs: topConjs, Flattened: flat})
 	}
 
 	// Parse conclusion conjuncts.
@@ -1646,14 +1809,23 @@ func alEvalAlgTerm(e *alExpr, binVals map[string][][]int, unaryVals map[string][
 	return binVals[head.Name][v1][v2]
 }
 
+func alEvalAlgPremise(p alAlgPremise, binVals map[string][][]int, unaryVals map[string][]int, env map[string]int) bool {
+	if p.IsImpl {
+		if alEvalAlgTerm(p.ImpLHS, binVals, unaryVals, env) != alEvalAlgTerm(p.ImpRHS, binVals, unaryVals, env) {
+			return true
+		}
+	}
+	return alEvalAlgTerm(p.LHS, binVals, unaryVals, env) == alEvalAlgTerm(p.RHS, binVals, unaryVals, env)
+}
+
 func alCheckQuantPremise(p alAlgPremise, size int, binVals map[string][][]int, unaryVals map[string][]int, env map[string]int) bool {
 	if len(p.Quant) == 0 {
-		return alEvalAlgTerm(p.LHS, binVals, unaryVals, env) == alEvalAlgTerm(p.RHS, binVals, unaryVals, env)
+		return alEvalAlgPremise(p, binVals, unaryVals, env)
 	}
 	var rec func(idx int) bool
 	rec = func(idx int) bool {
 		if idx == len(p.Quant) {
-			return alEvalAlgTerm(p.LHS, binVals, unaryVals, env) == alEvalAlgTerm(p.RHS, binVals, unaryVals, env)
+			return alEvalAlgPremise(p, binVals, unaryVals, env)
 		}
 		vName := p.Quant[idx]
 		prev, hadPrev := env[vName]
@@ -1723,7 +1895,7 @@ func alTestSingleModelAssignment(prob *alAlgProblem, size int, binVals map[strin
 			rec = func(idx int) bool {
 				if idx == len(freeElems) {
 					for _, lp := range localPrems {
-						if alEvalAlgTerm(lp.LHS, binVals, unaryVals, env) != alEvalAlgTerm(lp.RHS, binVals, unaryVals, env) {
+						if !alEvalAlgPremise(lp, binVals, unaryVals, env) {
 							return true
 						}
 					}
@@ -1756,7 +1928,7 @@ func alTestSingleModelAssignment(prob *alAlgProblem, size int, binVals map[strin
 			}
 			okLocal := true
 			for _, lp := range localPrems {
-				if alEvalAlgTerm(lp.LHS, binVals, unaryVals, env) != alEvalAlgTerm(lp.RHS, binVals, unaryVals, env) {
+				if !alEvalAlgPremise(lp, binVals, unaryVals, env) {
 					okLocal = false
 					break
 				}
@@ -1934,6 +2106,14 @@ type alAlgCatalog struct {
 	LeftInvs     []alInvAx
 	RightInvs    []alInvAx
 	Involutions  []alIdAx // ∀ x, op x x = e
+	Idempotents  []alIdAx // ∀ x, op x x = x
+	SqDistrib    []alIdAx // ∀ x y, op (op x y) (op x y) = op (op x x) (op y y)
+	LeftCancel   []alIdAx // ∀ x y z, op x y = op x z → y = z
+	RightCancel  []alIdAx // ∀ x y z, op y x = op z x → y = z
+	MulLeftZero  []alIdAx // ∀ x, mul zero x = zero
+	MulRightZero []alIdAx // ∀ x, mul x zero = zero
+	MulNegLeft   []alInvAx
+	MulNegRight  []alInvAx
 	Interchanges []alInterchangeAx
 	LeftDistrib  []alDistribAx
 	RightDistrib []alDistribAx
@@ -2153,6 +2333,142 @@ func alMatchRightDistribDir(lhs, rhs *alExpr, qset map[string]bool) (string, str
 	return "", "", false
 }
 
+func alMatchIdempotentDir(lhs, rhs *alExpr, qset map[string]bool) (string, bool) {
+	op, a, b, ok := alIsBinCall(lhs)
+	if !ok || a.Kind != alEVar || b.Kind != alEVar || rhs.Kind != alEVar {
+		return "", false
+	}
+	if qset[a.Name] && a.Name == b.Name && rhs.Name == a.Name {
+		return op, true
+	}
+	return "", false
+}
+
+func alMatchZeroAbsorbLDir(lhs, rhs *alExpr, qset map[string]bool) (string, string, bool) {
+	op, a, b, ok := alIsBinCall(lhs)
+	if !ok || a.Kind != alEVar || b.Kind != alEVar || rhs.Kind != alEVar {
+		return "", "", false
+	}
+	if !qset[a.Name] && qset[b.Name] && rhs.Name == a.Name {
+		return op, a.Name, true
+	}
+	return "", "", false
+}
+
+func alMatchZeroAbsorbRDir(lhs, rhs *alExpr, qset map[string]bool) (string, string, bool) {
+	op, a, b, ok := alIsBinCall(lhs)
+	if !ok || a.Kind != alEVar || b.Kind != alEVar || rhs.Kind != alEVar {
+		return "", "", false
+	}
+	if qset[a.Name] && !qset[b.Name] && rhs.Name == b.Name {
+		return op, b.Name, true
+	}
+	return "", "", false
+}
+
+func alMatchMulNegLDir(lhs, rhs *alExpr, qset map[string]bool) (string, string, bool) {
+	// mul (neg x) y = neg (mul x y)
+	op1, a1, b1, ok1 := alIsBinCall(lhs)
+	neg2, inner2, ok2 := alIsUnaryCall(rhs)
+	if !ok1 || !ok2 || b1.Kind != alEVar {
+		return "", "", false
+	}
+	neg1, x1, okN := alIsUnaryCall(a1)
+	op2, x2, y2, okP := alIsBinCall(inner2)
+	if !okN || !okP || neg1 != neg2 || op1 != op2 || x1.Kind != alEVar || x2.Kind != alEVar || y2.Kind != alEVar {
+		return "", "", false
+	}
+	if qset[x1.Name] && qset[b1.Name] && x1.Name != b1.Name && x2.Name == x1.Name && y2.Name == b1.Name {
+		return op1, neg1, true
+	}
+	return "", "", false
+}
+
+func alMatchMulNegRDir(lhs, rhs *alExpr, qset map[string]bool) (string, string, bool) {
+	// mul x (neg y) = neg (mul x y)
+	op1, a1, b1, ok1 := alIsBinCall(lhs)
+	neg2, inner2, ok2 := alIsUnaryCall(rhs)
+	if !ok1 || !ok2 || a1.Kind != alEVar {
+		return "", "", false
+	}
+	neg1, y1, okN := alIsUnaryCall(b1)
+	op2, x2, y2, okP := alIsBinCall(inner2)
+	if !okN || !okP || neg1 != neg2 || op1 != op2 || y1.Kind != alEVar || x2.Kind != alEVar || y2.Kind != alEVar {
+		return "", "", false
+	}
+	if qset[a1.Name] && qset[y1.Name] && a1.Name != y1.Name && x2.Name == a1.Name && y2.Name == y1.Name {
+		return op1, neg1, true
+	}
+	return "", "", false
+}
+
+func alFlattenSameOp(e *alExpr, op string, out *[]string) bool {
+	if e == nil {
+		return false
+	}
+	if e.Kind == alEVar {
+		*out = append(*out, e.Name)
+		return true
+	}
+	bop, l, r, ok := alIsBinCall(e)
+	if !ok || bop != op {
+		return false
+	}
+	return alFlattenSameOp(l, op, out) && alFlattenSameOp(r, op, out)
+}
+
+func alMatchSqDistribDir(lhs, rhs *alExpr, qset map[string]bool) (string, bool) {
+	op1, _, _, ok1 := alIsBinCall(lhs)
+	op2, _, _, ok2 := alIsBinCall(rhs)
+	if !ok1 || !ok2 || op1 != op2 {
+		return "", false
+	}
+	var wl, wr []string
+	if !alFlattenSameOp(lhs, op1, &wl) || !alFlattenSameOp(rhs, op1, &wr) {
+		return "", false
+	}
+	if len(wl) != 4 || len(wr) != 4 {
+		return "", false
+	}
+	x, y := wl[0], wl[1]
+	if x == y || !qset[x] || !qset[y] {
+		return "", false
+	}
+	if wl[2] == x && wl[3] == y && wr[0] == x && wr[1] == x && wr[2] == y && wr[3] == y {
+		return op1, true
+	}
+	return "", false
+}
+
+func alMatchCancelImpl(pr alAlgPremise, qset map[string]bool) (op string, isLeft bool, ok bool) {
+	if !pr.IsImpl || pr.LHS.Kind != alEVar || pr.RHS.Kind != alEVar {
+		return "", false, false
+	}
+	op1, l1, r1, ok1 := alIsBinCall(pr.ImpLHS)
+	op2, l2, r2, ok2 := alIsBinCall(pr.ImpRHS)
+	if !ok1 || !ok2 || op1 != op2 {
+		return "", false, false
+	}
+	if l1.Kind != alEVar || r1.Kind != alEVar || l2.Kind != alEVar || r2.Kind != alEVar {
+		return "", false, false
+	}
+	z1, z2 := pr.LHS.Name, pr.RHS.Name
+	if z1 == z2 || !qset[z1] || !qset[z2] {
+		return "", false, false
+	}
+	if l1.Name == l2.Name && qset[l1.Name] && l1.Name != z1 && l1.Name != z2 {
+		if (r1.Name == z1 && r2.Name == z2) || (r1.Name == z2 && r2.Name == z1) {
+			return op1, true, true
+		}
+	}
+	if r1.Name == r2.Name && qset[r1.Name] && r1.Name != z1 && r1.Name != z2 {
+		if (l1.Name == z1 && l2.Name == z2) || (l1.Name == z2 && l2.Name == z1) {
+			return op1, false, true
+		}
+	}
+	return "", false, false
+}
+
 func alCatalogAxioms(prob *alAlgProblem) *alAlgCatalog {
 	cat := &alAlgCatalog{
 		Assoc: make(map[string]alAxMatch),
@@ -2168,6 +2484,22 @@ func alCatalogAxioms(prob *alAlgProblem) *alAlgCatalog {
 			qset[q] = true
 		}
 		matched := false
+		if pr.IsImpl {
+			if len(pr.Quant) == 3 {
+				if op, isLeft, ok := alMatchCancelImpl(pr, qset); ok {
+					if isLeft {
+						cat.LeftCancel = append(cat.LeftCancel, alIdAx{Op: op, HypName: pr.Name})
+					} else {
+						cat.RightCancel = append(cat.RightCancel, alIdAx{Op: op, HypName: pr.Name})
+					}
+					matched = true
+				}
+			}
+			if !matched {
+				cat.Unrecognized++
+			}
+			continue
+		}
 		if len(pr.Quant) == 3 {
 			if op, ok := alMatchAssocDir(pr.LHS, pr.RHS, qset); ok {
 				cat.Assoc[op] = alAxMatch{HypName: pr.Name, Flipped: false}
@@ -2192,6 +2524,24 @@ func alCatalogAxioms(prob *alAlgProblem) *alAlgCatalog {
 			if op, ok := alMatchCommDir(pr.LHS, pr.RHS, qset); ok {
 				cat.Comm[op] = alAxMatch{HypName: pr.Name, Flipped: false}
 				matched = true
+			} else if op, ok := alMatchSqDistribDir(pr.LHS, pr.RHS, qset); ok {
+				cat.SqDistrib = append(cat.SqDistrib, alIdAx{Op: op, HypName: pr.Name, Flipped: false})
+				matched = true
+			} else if op, ok := alMatchSqDistribDir(pr.RHS, pr.LHS, qset); ok {
+				cat.SqDistrib = append(cat.SqDistrib, alIdAx{Op: op, HypName: pr.Name, Flipped: true})
+				matched = true
+			} else if op, neg, ok := alMatchMulNegLDir(pr.LHS, pr.RHS, qset); ok {
+				cat.MulNegLeft = append(cat.MulNegLeft, alInvAx{Op: op, Inv: neg, HypName: pr.Name, Flipped: false})
+				matched = true
+			} else if op, neg, ok := alMatchMulNegLDir(pr.RHS, pr.LHS, qset); ok {
+				cat.MulNegLeft = append(cat.MulNegLeft, alInvAx{Op: op, Inv: neg, HypName: pr.Name, Flipped: true})
+				matched = true
+			} else if op, neg, ok := alMatchMulNegRDir(pr.LHS, pr.RHS, qset); ok {
+				cat.MulNegRight = append(cat.MulNegRight, alInvAx{Op: op, Inv: neg, HypName: pr.Name, Flipped: false})
+				matched = true
+			} else if op, neg, ok := alMatchMulNegRDir(pr.RHS, pr.LHS, qset); ok {
+				cat.MulNegRight = append(cat.MulNegRight, alInvAx{Op: op, Inv: neg, HypName: pr.Name, Flipped: true})
+				matched = true
 			}
 		} else if len(pr.Quant) == 1 {
 			if op, e, ok := alMatchLeftIDDir(pr.LHS, pr.RHS, qset); ok {
@@ -2205,6 +2555,18 @@ func alCatalogAxioms(prob *alAlgProblem) *alAlgCatalog {
 				matched = true
 			} else if op, e, ok := alMatchRightIDDir(pr.RHS, pr.LHS, qset); ok {
 				cat.RightIDs = append(cat.RightIDs, alIdAx{Op: op, Elem: e, HypName: pr.Name, Flipped: true})
+				matched = true
+			} else if op, z, ok := alMatchZeroAbsorbLDir(pr.LHS, pr.RHS, qset); ok {
+				cat.MulLeftZero = append(cat.MulLeftZero, alIdAx{Op: op, Elem: z, HypName: pr.Name, Flipped: false})
+				matched = true
+			} else if op, z, ok := alMatchZeroAbsorbLDir(pr.RHS, pr.LHS, qset); ok {
+				cat.MulLeftZero = append(cat.MulLeftZero, alIdAx{Op: op, Elem: z, HypName: pr.Name, Flipped: true})
+				matched = true
+			} else if op, z, ok := alMatchZeroAbsorbRDir(pr.LHS, pr.RHS, qset); ok {
+				cat.MulRightZero = append(cat.MulRightZero, alIdAx{Op: op, Elem: z, HypName: pr.Name, Flipped: false})
+				matched = true
+			} else if op, z, ok := alMatchZeroAbsorbRDir(pr.RHS, pr.LHS, qset); ok {
+				cat.MulRightZero = append(cat.MulRightZero, alIdAx{Op: op, Elem: z, HypName: pr.Name, Flipped: true})
 				matched = true
 			} else if op, inv, e, ok := alMatchLeftInvDir(pr.LHS, pr.RHS, qset); ok {
 				cat.LeftInvs = append(cat.LeftInvs, alInvAx{Op: op, Inv: inv, Elem: e, HypName: pr.Name, Flipped: false})
@@ -2223,6 +2585,12 @@ func alCatalogAxioms(prob *alAlgProblem) *alAlgCatalog {
 				matched = true
 			} else if op, e, ok := alMatchInvolutionDir(pr.RHS, pr.LHS, qset); ok {
 				cat.Involutions = append(cat.Involutions, alIdAx{Op: op, Elem: e, HypName: pr.Name, Flipped: true})
+				matched = true
+			} else if op, ok := alMatchIdempotentDir(pr.LHS, pr.RHS, qset); ok {
+				cat.Idempotents = append(cat.Idempotents, alIdAx{Op: op, HypName: pr.Name, Flipped: false})
+				matched = true
+			} else if op, ok := alMatchIdempotentDir(pr.RHS, pr.LHS, qset); ok {
+				cat.Idempotents = append(cat.Idempotents, alIdAx{Op: op, HypName: pr.Name, Flipped: true})
 				matched = true
 			}
 		} else if len(pr.Quant) == 4 {
@@ -2302,8 +2670,10 @@ func alCancelWord(w []alWordAtom) []alWordAtom {
 
 func alFreeAlgebraCheck(prob *alAlgProblem, cat *alAlgCatalog) bool {
 	// Only apply exact free-word decision check when there are NO local hyps,
-	// NO unrecognized axioms, and a single binary operation without rings/EH.
-	if cat.LocalHyps > 0 || cat.Unrecognized > 0 || len(prob.BinOps) != 1 || len(cat.Interchanges) > 0 {
+	// NO unrecognized axioms, NO extra equational laws (sq-distrib/idemp/cancel),
+	// and a single binary operation without rings/EH.
+	if cat.LocalHyps > 0 || cat.Unrecognized > 0 || len(prob.BinOps) != 1 || len(cat.Interchanges) > 0 ||
+		len(cat.SqDistrib) > 0 || len(cat.Idempotents) > 0 || len(cat.LeftCancel) > 0 || len(cat.RightCancel) > 0 {
 		return true
 	}
 	op := prob.BinOps[0]
@@ -2413,7 +2783,7 @@ func alFreeAlgebraCheck(prob *alAlgProblem, cat *alAlgCatalog) bool {
 func alSynthAbstractAlgebra(tel *alTelescope) (string, bool) {
 	prob, ok := alExtractAlgProblem(tel)
 	if !ok {
-		return "", false
+		return alSynthGroupHom(tel)
 	}
 	cat := alCatalogAxioms(prob)
 
@@ -2421,7 +2791,9 @@ func alSynthAbstractAlgebra(tel *alTelescope) (string, bool) {
 	hasStructure := len(cat.Assoc) > 0 || len(cat.Comm) > 0 ||
 		len(cat.LeftIDs) > 0 || len(cat.RightIDs) > 0 ||
 		len(cat.LeftInvs) > 0 || len(cat.RightInvs) > 0 ||
-		len(cat.Involutions) > 0 || len(cat.Interchanges) > 0 ||
+		len(cat.Involutions) > 0 || len(cat.Idempotents) > 0 ||
+		len(cat.SqDistrib) > 0 || len(cat.LeftCancel) > 0 ||
+		len(cat.RightCancel) > 0 || len(cat.Interchanges) > 0 ||
 		len(cat.LeftDistrib) > 0 || len(cat.RightDistrib) > 0 ||
 		cat.LocalHyps > 0
 	if !hasStructure {
@@ -2439,14 +2811,15 @@ func alSynthAbstractAlgebra(tel *alTelescope) (string, bool) {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "intro %s\n", strings.Join(prob.IntroSeq, " "))
 
-	// Split any conjunction premises via rcases.
+	// Split any top-level conjunction premises via rcases, then project inner `∀ x, P ∧ Q`.
 	for _, rp := range prob.RawPrems {
-		if len(rp.Flattened) > 1 {
-			names := make([]string, len(rp.Flattened))
-			for i, fp := range rp.Flattened {
-				names[i] = fp.Name
+		if len(rp.TopConjs) > 1 {
+			fmt.Fprintf(&sb, "rcases %s with ⟨%s⟩\n", rp.IntroName, strings.Join(rp.TopConjs, ", "))
+		}
+		for _, fp := range rp.Flattened {
+			if fp.DerivTerm != "" {
+				fmt.Fprintf(&sb, "have %s := %s\n", fp.Name, fp.DerivTerm)
 			}
-			fmt.Fprintf(&sb, "rcases %s with ⟨%s⟩\n", rp.IntroName, strings.Join(names, ", "))
 		}
 	}
 
@@ -2467,11 +2840,96 @@ func alSynthAbstractAlgebra(tel *alTelescope) (string, bool) {
 	linvH := make(map[string]string)    // op+"|"+inv+"|"+e -> (∀ x, op (inv x) x = e)
 	rinvH := make(map[string]string)    // op+"|"+inv+"|"+e -> (∀ x, op x (inv x) = e)
 	sqH := make(map[string]string)      // op+"|"+e -> (∀ x, op x x = e)
+	idemH := make(map[string]string)    // op -> (∀ x, op x x = x)
+	sqdH := make(map[string]string)     // op -> (∀ x y, op (op x y) (op x y) = op (op x x) (op y y))
 	ldistH := make(map[string]string)   // mul+"|"+add -> (∀ x y z, mul x (add y z) = add (mul x y) (mul x z))
 	rdistH := make(map[string]string)   // mul+"|"+add -> (∀ x y z, mul (add x y) z = add (mul x z) (mul y z))
 	lcancelH := make(map[string]string) // op -> (∀ u v w, op u v = op u w → v = w)
 	rcancelH := make(map[string]string) // op -> (∀ u v w, op v u = op w u → v = w)
 	invInvH := make(map[string]string)  // inv -> (∀ x, inv (inv x) = x)
+	invMulH := make(map[string]string)  // op+"|"+inv -> (∀ x y, inv (op x y) = op (inv y) (inv x))
+	mulLZH := make(map[string]string)   // mul+"|"+zero -> (∀ x, mul zero x = zero)
+	mulRZH := make(map[string]string)   // mul+"|"+zero -> (∀ x, mul x zero = zero)
+	mulNegLH := make(map[string]string) // mul+"|"+neg -> (∀ x y, mul (neg x) y = neg (mul x y))
+	mulNegRH := make(map[string]string) // mul+"|"+neg -> (∀ x y, mul x (neg y) = neg (mul x y))
+
+	for _, x := range cat.LeftCancel {
+		// Normalize variable order to `∀ u v w, op u v = op u w → v = w`.
+		nh := fresh("_al_lcancel")
+		fmt.Fprintf(&sb, "have %s : ∀ %s %s %s, %s %s %s = %s %s %s → %s = %s := by intro %s %s %s %s; grind\n",
+			nh, vU, vV, vW, x.Op, vU, vV, x.Op, vU, vW, vV, vW, vU, vV, vW, vH)
+		lcancelH[x.Op] = nh
+	}
+	for _, x := range cat.RightCancel {
+		nh := fresh("_al_rcancel")
+		fmt.Fprintf(&sb, "have %s : ∀ %s %s %s, %s %s %s = %s %s %s → %s = %s := by intro %s %s %s %s; grind\n",
+			nh, vU, vV, vW, x.Op, vV, vU, x.Op, vW, vU, vV, vW, vU, vV, vW, vH)
+		rcancelH[x.Op] = nh
+	}
+	for _, x := range cat.Idempotents {
+		if !x.Flipped {
+			idemH[x.Op] = x.HypName
+		} else {
+			nh := fresh("_al_idem")
+			fmt.Fprintf(&sb, "have %s : ∀ %s, %s %s %s = %s := fun %s => (%s %s).symm\n",
+				nh, vX, x.Op, vX, vX, vX, vX, x.HypName, vX)
+			idemH[x.Op] = nh
+		}
+	}
+	for _, x := range cat.SqDistrib {
+		if !x.Flipped {
+			sqdH[x.Op] = x.HypName
+		} else {
+			nh := fresh("_al_sqd")
+			fmt.Fprintf(&sb, "have %s : ∀ %s %s, %s (%s %s %s) (%s %s %s) = %s (%s %s %s) (%s %s %s) := by intro %s %s; grind\n",
+				nh, vX, vY, x.Op, x.Op, vX, vY, x.Op, vX, vY, x.Op, x.Op, vX, vX, x.Op, vY, vY, vX, vY)
+			sqdH[x.Op] = nh
+		}
+	}
+	for _, x := range cat.MulLeftZero {
+		key := x.Op + "|" + x.Elem
+		if !x.Flipped {
+			mulLZH[key] = x.HypName
+		} else {
+			nh := fresh("_al_mul_lz")
+			fmt.Fprintf(&sb, "have %s : ∀ %s, %s %s %s = %s := fun %s => (%s %s).symm\n",
+				nh, vX, x.Op, x.Elem, vX, x.Elem, vX, x.HypName, vX)
+			mulLZH[key] = nh
+		}
+	}
+	for _, x := range cat.MulRightZero {
+		key := x.Op + "|" + x.Elem
+		if !x.Flipped {
+			mulRZH[key] = x.HypName
+		} else {
+			nh := fresh("_al_mul_rz")
+			fmt.Fprintf(&sb, "have %s : ∀ %s, %s %s %s = %s := fun %s => (%s %s).symm\n",
+				nh, vX, x.Op, vX, x.Elem, x.Elem, vX, x.HypName, vX)
+			mulRZH[key] = nh
+		}
+	}
+	for _, x := range cat.MulNegLeft {
+		key := x.Op + "|" + x.Inv
+		if !x.Flipped {
+			mulNegLH[key] = x.HypName
+		} else {
+			nh := fresh("_al_mul_neg_l")
+			fmt.Fprintf(&sb, "have %s : ∀ %s %s, %s (%s %s) %s = %s (%s %s %s) := fun %s %s => (%s %s %s).symm\n",
+				nh, vX, vY, x.Op, x.Inv, vX, vY, x.Inv, x.Op, vX, vY, vX, vY, x.HypName, vX, vY)
+			mulNegLH[key] = nh
+		}
+	}
+	for _, x := range cat.MulNegRight {
+		key := x.Op + "|" + x.Inv
+		if !x.Flipped {
+			mulNegRH[key] = x.HypName
+		} else {
+			nh := fresh("_al_mul_neg_r")
+			fmt.Fprintf(&sb, "have %s : ∀ %s %s, %s %s (%s %s) = %s (%s %s %s) := fun %s %s => (%s %s %s).symm\n",
+				nh, vX, vY, x.Op, vX, x.Inv, vY, x.Inv, x.Op, vX, vY, vX, vY, x.HypName, vX, vY)
+			mulNegRH[key] = nh
+		}
+	}
 
 	for op, m := range cat.Assoc {
 		if !m.Flipped {
@@ -2649,6 +3107,34 @@ func alSynthAbstractAlgebra(tel *alTelescope) (string, bool) {
 		}
 	}
 
+	// Step 2.5: Monoid left/right inverse coincidence (`op l x = e ∧ op x r = e → l = r`).
+	for _, op := range prob.BinOps {
+		ha, hasAssoc := assocH[op]
+		if !hasAssoc {
+			continue
+		}
+		for _, e := range prob.Elems {
+			hlid, hasLid := lidH[op+"|"+e]
+			hrid, hasRid := ridH[op+"|"+e]
+			if !hasLid || !hasRid {
+				continue
+			}
+			nh := fresh("_al_lr_inv")
+			vL := fresh("_al_l")
+			vR := fresh("_al_r")
+			h1 := fresh("_al_h1")
+			h2 := fresh("_al_h2")
+			fmt.Fprintf(&sb, "have %s : ∀ %s %s %s, %s %s %s = %s → %s %s %s = %s → %s = %s := by\n",
+				nh, vL, vX, vR, op, vL, vX, e, op, vX, vR, e, vL, vR)
+			fmt.Fprintf(&sb, "  intro %s %s %s %s %s\n", vL, vX, vR, h1, h2)
+			fmt.Fprintf(&sb, "  calc %s = %s %s %s := (%s %s).symm\n", vL, op, vL, e, hrid, vL)
+			fmt.Fprintf(&sb, "    _ = %s %s (%s %s %s) := by rw [← %s]\n", op, vL, op, vX, vR, h2)
+			fmt.Fprintf(&sb, "    _ = %s (%s %s %s) %s := (%s _ _ _).symm\n", op, op, vL, vX, vR, ha)
+			fmt.Fprintf(&sb, "    _ = %s %s %s := by rw [%s]\n", op, e, vR, h1)
+			fmt.Fprintf(&sb, "    _ = %s := %s %s\n", vR, hlid, vR)
+		}
+	}
+
 	// Step 3: Group derivations (left-sided or right-sided) for each binary op.
 	for _, op := range prob.BinOps {
 		ha, hasAssoc := assocH[op]
@@ -2798,6 +3284,118 @@ func alSynthAbstractAlgebra(tel *alTelescope) (string, bool) {
 							op, vX, op, vY, op, inv, vY, inv, vX, ha, vY, inv, vY, inv, vX)
 						fmt.Fprintf(&sb, "    _ = %s (%s %s %s) (%s (%s %s) (%s %s)) := (%s _ _ _).symm\n",
 							op, op, vX, vY, op, inv, vY, inv, vX, ha)
+						invMulH[op+"|"+inv] = nh
+					}
+
+					// Step 3.5a: Group square-distributivity `(xy)^2 = x^2 y^2` ⇒ abelian.
+					if hsqd, hasSqd := sqdH[op]; hasSqd {
+						if _, hasComm := commH[op]; !hasComm {
+							nhNorm := fresh("_al_sqd_norm")
+							hT := fresh("_al_t")
+							fmt.Fprintf(&sb, "have %s : ∀ %s %s, %s %s (%s %s (%s %s %s)) = %s %s (%s %s (%s %s %s)) := by\n",
+								nhNorm, vX, vY, op, vX, op, vY, op, vX, vY, op, vX, op, vX, op, vY, vY)
+							fmt.Fprintf(&sb, "  intro %s %s; have %s := %s %s %s; simp only [%s] at %s; exact %s\n",
+								vX, vY, hT, hsqd, vX, vY, ha, hT, hT)
+							nhComm := fresh("_al_sqd_comm")
+							hT1 := fresh("_al_t1")
+							hT2 := fresh("_al_t2")
+							fmt.Fprintf(&sb, "have %s : ∀ %s %s, %s %s %s = %s %s %s := by\n",
+								nhComm, vX, vY, op, vX, vY, op, vY, vX)
+							fmt.Fprintf(&sb, "  intro %s %s\n", vX, vY)
+							fmt.Fprintf(&sb, "  have %s : %s %s (%s %s %s) = %s %s (%s %s %s) := %s %s _ _ (%s %s %s)\n",
+								hT1, op, vY, op, vX, vY, op, vX, op, vY, vY, hlc, vX, nhNorm, vX, vY)
+							fmt.Fprintf(&sb, "  have %s : %s (%s %s %s) %s = %s (%s %s %s) %s := by\n",
+								hT2, op, op, vY, vX, vY, op, op, vX, vY, vY)
+							fmt.Fprintf(&sb, "    calc %s (%s %s %s) %s = %s %s (%s %s %s) := %s %s %s %s\n",
+								op, op, vY, vX, vY, op, vY, op, vX, vY, ha, vY, vX, vY)
+							fmt.Fprintf(&sb, "      _ = %s %s (%s %s %s) := %s\n", op, vX, op, vY, vY, hT1)
+							fmt.Fprintf(&sb, "      _ = %s (%s %s %s) %s := (%s %s %s %s).symm\n",
+								op, op, vX, vY, vY, ha, vX, vY, vY)
+							fmt.Fprintf(&sb, "  exact (%s %s _ _ %s).symm\n", hrc, vY, hT2)
+							commH[op] = nhComm
+						}
+					}
+
+					// Step 3.5b: Braid/quaternion local relations `u(vu)=v, v(uv)=u ⇒ u^2=v^2 ∧ (u^2)^2=e`.
+					if hinvMul, hasIM := invMulH[op+"|"+inv]; hasIM {
+						type localABA struct {
+							u, v string
+							hyp  string
+						}
+						var abas []localABA
+						for _, pr := range prob.Premises {
+							if pr.IsQuant || pr.IsImpl {
+								continue
+							}
+							if u, v, ok := alMatchABARelation(pr.LHS, pr.RHS, op); ok {
+								abas = append(abas, localABA{u: u, v: v, hyp: pr.Name})
+							} else if u, v, ok := alMatchABARelation(pr.RHS, pr.LHS, op); ok {
+								nhFlip := fresh("_al_aba_f")
+								fmt.Fprintf(&sb, "have %s := %s.symm\n", nhFlip, pr.Name)
+								abas = append(abas, localABA{u: u, v: v, hyp: nhFlip})
+							}
+						}
+						for i := 0; i < len(abas); i++ {
+							for j := i + 1; j < len(abas); j++ {
+								if abas[i].u == abas[j].v && abas[i].v == abas[j].u {
+									u, v := abas[i].u, abas[i].v
+									h1n := fresh("_al_aba1")
+									h2n := fresh("_al_aba2")
+									hSqEq := fresh("_al_aba_sq")
+									hConjU := fresh("_al_aba_cu")
+									hConjSq := fresh("_al_aba_csq")
+									hInvSq := fresh("_al_aba_isq")
+									hOrd4U := fresh("_al_aba_o4u")
+									hOrd4V := fresh("_al_aba_o4v")
+									hTmp := fresh("_al_t")
+									fmt.Fprintf(&sb, "have %s : %s %s (%s %s %s) = %s := by have %s := %s; (try simp only [%s] at %s); exact %s\n",
+										h1n, op, u, op, v, u, v, hTmp, abas[i].hyp, ha, hTmp, hTmp)
+									fmt.Fprintf(&sb, "have %s : %s %s (%s %s %s) = %s := by have %s := %s; (try simp only [%s] at %s); exact %s\n",
+										h2n, op, v, op, u, v, u, hTmp, abas[j].hyp, ha, hTmp, hTmp)
+									fmt.Fprintf(&sb, "have %s : %s %s %s = %s %s %s := by\n", hSqEq, op, u, u, op, v, v)
+									fmt.Fprintf(&sb, "  calc %s %s %s = %s (%s %s (%s %s %s)) %s := by rw [%s]\n", op, u, u, op, op, v, op, u, v, u, h2n)
+									fmt.Fprintf(&sb, "    _ = %s %s (%s %s (%s %s %s)) := by simp only [%s]\n", op, v, op, u, op, v, u, ha)
+									fmt.Fprintf(&sb, "    _ = %s %s %s := by rw [%s]\n", op, v, v, h1n)
+									fmt.Fprintf(&sb, "have %s : %s (%s %s) (%s (%s %s) %s) = %s := by\n", hConjU, op, inv, v, op, inv, u, v, u)
+									fmt.Fprintf(&sb, "  apply %s %s\n", hlc, v)
+									fmt.Fprintf(&sb, "  calc %s %s (%s (%s %s) (%s (%s %s) %s)) = %s (%s %s (%s %s)) (%s (%s %s) %s) := (%s _ _ _).symm\n",
+										op, v, op, inv, v, op, inv, u, v, op, op, v, inv, v, op, inv, u, v, ha)
+									fmt.Fprintf(&sb, "    _ = %s %s (%s (%s %s) %s) := by rw [%s %s]\n", op, e, op, inv, u, v, hrinv, v)
+									fmt.Fprintf(&sb, "    _ = %s (%s %s) %s := %s _\n", op, inv, u, v, hlid)
+									fmt.Fprintf(&sb, "    _ = %s (%s %s) (%s %s (%s %s %s)) := congrArg (%s (%s %s)) %s.symm\n", op, inv, u, op, u, op, v, u, op, inv, u, h1n)
+									fmt.Fprintf(&sb, "    _ = %s (%s (%s %s) %s) (%s %s %s) := (%s _ _ _).symm\n", op, op, inv, u, u, op, v, u, ha)
+									fmt.Fprintf(&sb, "    _ = %s %s (%s %s %s) := by rw [%s %s]\n", op, e, op, v, u, hlinv, u)
+									fmt.Fprintf(&sb, "    _ = %s %s %s := %s _\n", op, v, u, hlid)
+									fmt.Fprintf(&sb, "have %s : %s (%s %s) (%s (%s (%s %s %s)) %s) = %s %s %s := by\n",
+										hConjSq, op, inv, v, op, inv, op, u, u, v, op, u, u)
+									fmt.Fprintf(&sb, "  calc %s (%s %s) (%s (%s (%s %s %s)) %s)\n", op, inv, v, op, inv, op, u, u, v)
+									fmt.Fprintf(&sb, "      = %s (%s %s) (%s (%s (%s %s) (%s %s)) %s) := by rw [%s %s %s]\n",
+										op, inv, v, op, op, inv, u, inv, u, v, hinvMul, u, u)
+									fmt.Fprintf(&sb, "    _ = %s (%s %s) (%s (%s %s) (%s (%s %s) %s)) := by rw [%s]\n",
+										op, inv, v, op, inv, u, op, inv, u, v, ha)
+									fmt.Fprintf(&sb, "    _ = %s (%s %s) (%s (%s %s) (%s %s (%s (%s %s) %s))) := congrArg (%s (%s %s)) (congrArg (%s (%s %s)) (%s (%s (%s %s) %s)).symm)\n",
+										op, inv, v, op, inv, u, op, e, op, inv, u, v, op, inv, v, op, inv, u, hlid, op, inv, u, v)
+									fmt.Fprintf(&sb, "    _ = %s (%s %s) (%s (%s %s) (%s (%s %s (%s %s)) (%s (%s %s) %s))) := congrArg (%s (%s %s)) (congrArg (%s (%s %s)) (congrArg (fun _z => %s _z (%s (%s %s) %s)) (%s %s).symm))\n",
+										op, inv, v, op, inv, u, op, op, v, inv, v, op, inv, u, v, op, inv, v, op, inv, u, op, op, inv, u, v, hrinv, v)
+									fmt.Fprintf(&sb, "    _ = %s (%s (%s %s) (%s (%s %s) %s)) (%s (%s %s) (%s (%s %s) %s)) := by simp only [%s]\n",
+										op, op, inv, v, op, inv, u, v, op, inv, v, op, inv, u, v, ha)
+									fmt.Fprintf(&sb, "    _ = %s %s %s := by rw [%s]\n", op, u, u, hConjU)
+									fmt.Fprintf(&sb, "have %s : %s (%s %s %s) = %s %s %s := by\n", hInvSq, inv, op, u, u, op, u, u)
+									fmt.Fprintf(&sb, "  calc %s (%s %s %s) = %s (%s %s %s) := by rw [%s]\n", inv, op, u, u, inv, op, v, v, hSqEq)
+									fmt.Fprintf(&sb, "    _ = %s (%s %s) (%s %s) := %s %s %s\n", op, inv, v, inv, v, hinvMul, v, v)
+									fmt.Fprintf(&sb, "    _ = %s (%s %s) (%s (%s %s) %s) := by rw [%s]\n", op, inv, v, op, inv, v, e, hrid)
+									fmt.Fprintf(&sb, "    _ = %s (%s %s) (%s (%s %s) (%s (%s %s) %s)) := by rw [← %s %s]\n", op, inv, v, op, inv, v, op, inv, v, v, hlinv, v)
+									fmt.Fprintf(&sb, "    _ = %s (%s %s) (%s (%s (%s %s) (%s %s)) %s) := by simp only [%s]\n", op, inv, v, op, op, inv, v, inv, v, v, ha)
+									fmt.Fprintf(&sb, "    _ = %s (%s %s) (%s (%s (%s %s %s)) %s) := by rw [← %s %s %s]\n", op, inv, v, op, inv, op, v, v, v, hinvMul, v, v)
+									fmt.Fprintf(&sb, "    _ = %s (%s %s) (%s (%s (%s %s %s)) %s) := by rw [← %s]\n", op, inv, v, op, inv, op, u, u, v, hSqEq)
+									fmt.Fprintf(&sb, "    _ = %s %s %s := %s\n", op, u, u, hConjSq)
+									fmt.Fprintf(&sb, "have %s : %s (%s %s %s) (%s %s %s) = %s := by\n  calc %s (%s %s %s) (%s %s %s) = %s (%s %s %s) (%s (%s %s %s)) := by rw [%s]\n    _ = %s := %s (%s %s %s)\n",
+										hOrd4U, op, op, u, u, op, u, u, e, op, op, u, u, op, u, u, op, op, u, u, inv, op, u, u, hInvSq, e, hrinv, op, u, u)
+									fmt.Fprintf(&sb, "have %s : %s (%s %s %s) (%s %s %s) = %s := by rw [← %s]; exact %s\n",
+										hOrd4V, op, op, v, v, op, v, v, e, hSqEq, hOrd4U)
+								}
+							}
+						}
 					}
 				}
 			}
@@ -2941,7 +3539,9 @@ func alSynthAbstractAlgebra(tel *alTelescope) (string, bool) {
 		}
 	}
 
-	// Step 6: Abstract Ring / Near-Ring derivations (`add` group + `mul` distributivity).
+	// Step 6: Abstract Ring / Boolean-Ring / Near-Ring derivations (`add` group/cancellative monoid + `mul` distributivity).
+	var ringSimpLemmas []string
+	var ringAddSimpLemmas []string
 	for _, mul := range prob.BinOps {
 		for _, add := range prob.BinOps {
 			if mul == add {
@@ -2957,15 +3557,70 @@ func alSynthAbstractAlgebra(tel *alTelescope) (string, bool) {
 			if !hasLC {
 				continue
 			}
+			haddA, hasAddA := assocH[add]
+			haddC, hasAddC := commH[add]
+			haddLC := ""
+			if hasAddA && hasAddC {
+				haddLC = fresh("_al_add_lc")
+				fmt.Fprintf(&sb, "have %s : ∀ %s %s %s, %s %s (%s %s %s) = %s %s (%s %s %s) := by\n",
+					haddLC, vX, vY, vZ, add, vX, add, vY, vZ, add, vY, add, vX, vZ)
+				fmt.Fprintf(&sb, "  intro %s %s %s; rw [← %s, %s %s %s, %s]\n", vX, vY, vZ, haddA, haddC, vX, vY, haddA)
+			}
+
 			for _, z := range prob.Elems {
 				hlid, okL := lidH[add+"|"+z]
 				hrid, okR := ridH[add+"|"+z]
 				if !okL || !okR {
 					continue
 				}
-				hmulRZ := ""
-				hmulLZ := ""
-				if hasLD {
+				// Step 6a: Boolean ring (`x * x = x` with additive comm + assoc + zero + lcancel + ldist + rdist) ⇒ comm!
+				if hidem, hasIdem := idemH[mul]; hasIdem && hasLD && hasRD && hasAddA && hasAddC && haddLC != "" {
+					hChar2 := fresh("_al_char2")
+					fmt.Fprintf(&sb, "have %s : ∀ %s, %s %s %s = %s := by\n", hChar2, vX, add, vX, vX, z)
+					fmt.Fprintf(&sb, "  intro %s; apply %s (%s %s %s)\n", vX, hlc, add, vX, vX)
+					fmt.Fprintf(&sb, "  calc %s (%s %s %s) (%s %s %s)\n", add, add, vX, vX, add, vX, vX)
+					fmt.Fprintf(&sb, "      = %s (%s (%s %s %s) (%s %s %s)) (%s (%s %s %s) (%s %s %s)) := by rw [%s %s]\n",
+						add, add, mul, vX, vX, mul, vX, vX, add, mul, vX, vX, mul, vX, vX, hidem, vX)
+					fmt.Fprintf(&sb, "    _ = %s (%s (%s %s %s) %s) (%s (%s %s %s) %s) := by rw [← %s %s %s %s]\n",
+						add, mul, add, vX, vX, vX, mul, add, vX, vX, vX, hrd, vX, vX, vX)
+					fmt.Fprintf(&sb, "    _ = %s (%s %s %s) (%s %s %s) := by rw [← %s (%s %s %s) %s %s]\n",
+						mul, add, vX, vX, add, vX, vX, hld, add, vX, vX, vX, vX)
+					fmt.Fprintf(&sb, "    _ = %s %s %s := %s (%s %s %s)\n", add, vX, vX, hidem, add, vX, vX)
+					fmt.Fprintf(&sb, "    _ = %s (%s %s %s) %s := (%s (%s %s %s)).symm\n", add, add, vX, vX, z, hrid, add, vX, vX)
+					if _, hasMulComm := commH[mul]; !hasMulComm {
+						hMulComm := fresh("_al_bool_comm")
+						hSum := fresh("_al_bool_sum")
+						fmt.Fprintf(&sb, "have %s : ∀ %s %s, %s %s %s = %s %s %s := by\n",
+							hMulComm, vX, vY, mul, vX, vY, mul, vY, vX)
+						fmt.Fprintf(&sb, "  intro %s %s\n", vX, vY)
+						fmt.Fprintf(&sb, "  have %s : %s (%s %s %s) (%s %s %s) = %s := by\n",
+							hSum, add, mul, vX, vY, mul, vY, vX, z)
+						fmt.Fprintf(&sb, "    apply %s (%s %s %s)\n", hlc, add, vX, vY)
+						fmt.Fprintf(&sb, "    calc %s (%s %s %s) (%s (%s %s %s) (%s %s %s))\n",
+							add, add, vX, vY, add, mul, vX, vY, mul, vY, vX)
+						fmt.Fprintf(&sb, "        = %s (%s (%s %s %s) (%s %s %s)) (%s (%s %s %s) (%s %s %s)) := by rw [%s %s, %s %s]\n",
+							add, add, mul, vX, vX, mul, vY, vY, add, mul, vX, vY, mul, vY, vX, hidem, vX, hidem, vY)
+						fmt.Fprintf(&sb, "      _ = %s (%s (%s %s %s) (%s %s %s)) (%s (%s %s %s) (%s %s %s)) := by simp only [%s, %s, %s]\n",
+							add, add, mul, vX, vX, mul, vX, vY, add, mul, vY, vX, mul, vY, vY, haddA, haddLC, haddC)
+						fmt.Fprintf(&sb, "      _ = %s (%s %s (%s %s %s)) (%s %s (%s %s %s)) := by rw [← %s %s %s %s, ← %s %s %s %s]\n",
+							add, mul, vX, add, vX, vY, mul, vY, add, vX, vY, hld, vX, vX, vY, hld, vY, vX, vY)
+						fmt.Fprintf(&sb, "      _ = %s (%s %s %s) (%s %s %s) := by rw [← %s %s %s (%s %s %s)]\n",
+							mul, add, vX, vY, add, vX, vY, hrd, vX, vY, add, vX, vY)
+						fmt.Fprintf(&sb, "      _ = %s %s %s := %s (%s %s %s)\n", add, vX, vY, hidem, add, vX, vY)
+						fmt.Fprintf(&sb, "      _ = %s (%s %s %s) %s := (%s (%s %s %s)).symm\n", add, add, vX, vY, z, hrid, add, vX, vY)
+						fmt.Fprintf(&sb, "  apply %s (%s %s %s)\n", hlc, mul, vY, vX)
+						fmt.Fprintf(&sb, "  calc %s (%s %s %s) (%s %s %s) = %s (%s %s %s) (%s %s %s) := %s _ _\n",
+							add, mul, vY, vX, mul, vX, vY, add, mul, vX, vY, mul, vY, vX, haddC)
+						fmt.Fprintf(&sb, "    _ = %s := %s\n", z, hSum)
+						fmt.Fprintf(&sb, "    _ = %s (%s %s %s) (%s %s %s) := (%s (%s %s %s)).symm\n",
+							add, mul, vY, vX, mul, vY, vX, hChar2, mul, vY, vX)
+						commH[mul] = hMulComm
+					}
+				}
+
+				hmulRZ := mulRZH[mul+"|"+z]
+				hmulLZ := mulLZH[mul+"|"+z]
+				if hasLD && hmulRZ == "" {
 					hmulRZ = fresh("_al_mul_rz")
 					fmt.Fprintf(&sb, "have %s : ∀ %s, %s %s %s = %s := by\n", hmulRZ, vX, mul, vX, z, z)
 					fmt.Fprintf(&sb, "  intro %s; apply %s (%s %s %s)\n", vX, hlc, mul, vX, z)
@@ -2973,8 +3628,9 @@ func alSynthAbstractAlgebra(tel *alTelescope) (string, bool) {
 						add, mul, vX, z, mul, vX, z, mul, vX, add, z, z, hld, vX, z, z)
 					fmt.Fprintf(&sb, "    _ = %s %s %s := by rw [%s %s]\n", mul, vX, z, hlid, z)
 					fmt.Fprintf(&sb, "    _ = %s (%s %s %s) %s := (%s _).symm\n", add, mul, vX, z, z, hrid)
+					mulRZH[mul+"|"+z] = hmulRZ
 				}
-				if hasRD {
+				if hasRD && hmulLZ == "" {
 					hmulLZ = fresh("_al_mul_lz")
 					fmt.Fprintf(&sb, "have %s : ∀ %s, %s %s %s = %s := by\n", hmulLZ, vX, mul, z, vX, z)
 					fmt.Fprintf(&sb, "  intro %s; apply %s (%s %s %s)\n", vX, hlc, mul, z, vX)
@@ -2982,15 +3638,17 @@ func alSynthAbstractAlgebra(tel *alTelescope) (string, bool) {
 						add, mul, z, vX, mul, z, vX, mul, add, z, z, vX, hrd, z, z, vX)
 					fmt.Fprintf(&sb, "    _ = %s %s %s := by rw [%s %s]\n", mul, z, vX, hlid, z)
 					fmt.Fprintf(&sb, "    _ = %s (%s %s %s) %s := (%s _).symm\n", add, mul, z, vX, z, hrid)
+					mulLZH[mul+"|"+z] = hmulLZ
 				}
 				for _, neg := range prob.UnaryOps {
+					hlinv, okLI := linvH[add+"|"+neg+"|"+z]
 					hrinv, okRI := rinvH[add+"|"+neg+"|"+z]
 					if !okRI {
 						continue
 					}
-					hmulNegR := ""
-					hmulNegL := ""
-					if hasLD && hmulRZ != "" {
+					hmulNegR := mulNegRH[mul+"|"+neg]
+					hmulNegL := mulNegLH[mul+"|"+neg]
+					if hasLD && hmulRZ != "" && hmulNegR == "" {
 						hmulNegR = fresh("_al_mul_neg_r")
 						fmt.Fprintf(&sb, "have %s : ∀ %s %s, %s %s (%s %s) = %s (%s %s %s) := by\n",
 							hmulNegR, vX, vY, mul, vX, neg, vY, neg, mul, vX, vY)
@@ -3001,8 +3659,9 @@ func alSynthAbstractAlgebra(tel *alTelescope) (string, bool) {
 						fmt.Fprintf(&sb, "    _ = %s := %s %s\n", z, hmulRZ, vX)
 						fmt.Fprintf(&sb, "    _ = %s (%s %s %s) (%s (%s %s %s)) := (%s _).symm\n",
 							add, mul, vX, vY, neg, mul, vX, vY, hrinv)
+						mulNegRH[mul+"|"+neg] = hmulNegR
 					}
-					if hasRD && hmulLZ != "" {
+					if hasRD && hmulLZ != "" && hmulNegL == "" {
 						hmulNegL = fresh("_al_mul_neg_l")
 						fmt.Fprintf(&sb, "have %s : ∀ %s %s, %s (%s %s) %s = %s (%s %s %s) := by\n",
 							hmulNegL, vX, vY, mul, neg, vX, vY, neg, mul, vX, vY)
@@ -3013,6 +3672,7 @@ func alSynthAbstractAlgebra(tel *alTelescope) (string, bool) {
 						fmt.Fprintf(&sb, "    _ = %s := %s %s\n", z, hmulLZ, vY)
 						fmt.Fprintf(&sb, "    _ = %s (%s %s %s) (%s (%s %s %s)) := (%s _).symm\n",
 							add, mul, vX, vY, neg, mul, vX, vY, hrinv)
+						mulNegLH[mul+"|"+neg] = hmulNegL
 					}
 					if hmulNegL != "" && hmulNegR != "" {
 						if hnn, okNN := invInvH[neg]; okNN {
@@ -3022,12 +3682,693 @@ func alSynthAbstractAlgebra(tel *alTelescope) (string, bool) {
 							fmt.Fprintf(&sb, "  intro %s %s; rw [%s, %s, %s]\n", vX, vY, hmulNegL, hmulNegR, hnn)
 						}
 					}
+					// Step 6b: Collect full ring expansion + abelian cancellation simp lemmas.
+					if hasLD && hasRD && hasAddA && hasAddC && haddLC != "" && okLI && hmulRZ != "" && hmulLZ != "" && hmulNegL != "" && hmulNegR != "" {
+						hAddNegLC := fresh("_al_add_neg_lc")
+						hNegAddLC := fresh("_al_neg_add_lc")
+						hNegZero := fresh("_al_neg_z")
+						hNegAdd := fresh("_al_neg_add")
+						fmt.Fprintf(&sb, "have %s : ∀ %s %s, %s %s (%s (%s %s) %s) = %s := by intro %s %s; rw [← %s, %s %s, %s]\n",
+							hAddNegLC, vX, vY, add, vX, add, neg, vX, vY, vY, vX, vY, haddA, hrinv, vX, hlid)
+						fmt.Fprintf(&sb, "have %s : ∀ %s %s, %s (%s %s) (%s %s %s) = %s := by intro %s %s; rw [← %s, %s %s, %s]\n",
+							hNegAddLC, vX, vY, add, neg, vX, add, vX, vY, vY, vX, vY, haddA, hlinv, vX, hlid)
+						fmt.Fprintf(&sb, "have %s : %s %s = %s := by apply %s %s; rw [%s %s, %s %s]\n",
+							hNegZero, neg, z, z, hlc, z, hrinv, z, hlid, z)
+						fmt.Fprintf(&sb, "have %s : ∀ %s %s, %s (%s %s %s) = %s (%s %s) (%s %s) := by\n",
+							hNegAdd, vX, vY, neg, add, vX, vY, add, neg, vX, neg, vY)
+						fmt.Fprintf(&sb, "  intro %s %s; apply %s (%s %s %s)\n", vX, vY, hlc, add, vX, vY)
+						fmt.Fprintf(&sb, "  rw [%s (%s %s %s)]\n", hrinv, add, vX, vY)
+						fmt.Fprintf(&sb, "  calc %s = %s %s %s := (%s %s).symm\n", z, add, z, z, hlid, z)
+						fmt.Fprintf(&sb, "    _ = %s (%s %s (%s %s)) (%s %s (%s %s)) := by rw [%s %s, %s %s]\n",
+							add, add, vX, neg, vX, add, vY, neg, vY, hrinv, vX, hrinv, vY)
+						fmt.Fprintf(&sb, "    _ = %s (%s %s %s) (%s (%s %s) (%s %s)) := by simp only [%s, %s]\n",
+							add, add, vX, vY, add, neg, vX, neg, vY, haddA, haddLC)
+						ringSimpLemmas = append(ringSimpLemmas, hld, hrd, hmulNegR, hmulNegL, hmulLZ, hmulRZ, hNegZero, hNegAdd)
+						if hnn, okNN := invInvH[neg]; okNN {
+							ringSimpLemmas = append(ringSimpLemmas, hnn)
+						}
+						if hma, hasMA := assocH[mul]; hasMA {
+							ringSimpLemmas = append(ringSimpLemmas, hma)
+						}
+						for _, one := range prob.Elems {
+							if hl1, ok1 := lidH[mul+"|"+one]; ok1 {
+								ringSimpLemmas = append(ringSimpLemmas, hl1)
+							}
+							if hr1, ok1 := ridH[mul+"|"+one]; ok1 {
+								ringSimpLemmas = append(ringSimpLemmas, hr1)
+							}
+						}
+						for _, pr := range prob.Premises {
+							if !pr.IsQuant && !pr.IsImpl {
+								ringSimpLemmas = append(ringSimpLemmas, pr.Name)
+							}
+						}
+						// Exclude haddC from rw loop (would cycle); grind handles remaining AC reordering silently.
+						ringAddSimpLemmas = append(ringAddSimpLemmas, haddA, hlid, hrid, hlinv, hrinv, hAddNegLC, hNegAddLC)
+					}
 				}
 			}
 		}
 	}
 
+	if len(ringSimpLemmas) > 0 && len(ringAddSimpLemmas) > 0 {
+		dedup := func(xs []string) []string {
+			seen := make(map[string]bool, len(xs))
+			var out []string
+			for _, x := range xs {
+				if !seen[x] {
+					seen[x] = true
+					out = append(out, x)
+				}
+			}
+			return out
+		}
+		buildRwAlts := func(xs []string) string {
+			alts := make([]string, len(xs))
+			for i, x := range xs {
+				alts[i] = "rw [" + x + "]"
+			}
+			return strings.Join(alts, " | ")
+		}
+		expAlts := buildRwAlts(dedup(ringSimpLemmas))
+		addAlts := buildRwAlts(dedup(ringAddSimpLemmas))
+		fmt.Fprintf(&sb, "first | grind | (repeat (first | %s); repeat (first | %s); first | rfl | grind)", expAlts, addAlts)
+		return sb.String(), true
+	}
+
+	// Free-group confluent KB normalizer fallback (handles conjunctions & local involutions
+	// where grind hits its default E-matching instance threshold).
+	var grpRw []string
+	for _, op := range prob.BinOps {
+		ha, hasA := assocH[op]
+		if !hasA {
+			continue
+		}
+		for _, e := range prob.Elems {
+			hlid, hasL := lidH[op+"|"+e]
+			hrid, hasR := ridH[op+"|"+e]
+			if !hasL || !hasR {
+				continue
+			}
+			for _, inv := range prob.UnaryOps {
+				hlinv, hasLI := linvH[op+"|"+inv+"|"+e]
+				hrinv, hasRI := rinvH[op+"|"+inv+"|"+e]
+				hlc, hasLC := lcancelH[op]
+				if !hasLI || !hasRI || !hasLC {
+					continue
+				}
+				hLCI := fresh("_al_lci")
+				hRCI := fresh("_al_rci")
+				fmt.Fprintf(&sb, "have %s : ∀ %s %s, %s (%s %s) (%s %s %s) = %s := by intro %s %s; rw [← %s, %s %s, %s]\n",
+					hLCI, vX, vY, op, inv, vX, op, vX, vY, vY, vX, vY, ha, hlinv, vX, hlid)
+				fmt.Fprintf(&sb, "have %s : ∀ %s %s, %s %s (%s (%s %s) %s) = %s := by intro %s %s; rw [← %s, %s %s, %s]\n",
+					hRCI, vX, vY, op, vX, op, inv, vX, vY, vY, vX, vY, ha, hrinv, vX, hlid)
+				// For any local involution hypothesis `op g g = e`, derive `inv g = g` and `op g (op g y) = y`.
+				for _, pr := range prob.Premises {
+					if pr.IsQuant || pr.IsImpl {
+						continue
+					}
+					bop, a1, a2, okB := alIsBinCall(pr.LHS)
+					if okB && bop == op && a1.Kind == alEVar && a2.Kind == alEVar && a1.Name == a2.Name &&
+						pr.RHS.Kind == alEVar && pr.RHS.Name == e {
+						g := a1.Name
+						hInvG := fresh("_al_inv_self")
+						hGGY := fresh("_al_ggy")
+						fmt.Fprintf(&sb, "have %s : %s %s = %s := (%s %s %s (%s %s) (by rw [%s, %s])).symm\n",
+							hInvG, inv, g, g, hlc, g, g, inv, g, pr.Name, hrinv)
+						fmt.Fprintf(&sb, "have %s : ∀ %s, %s %s (%s %s %s) = %s := by intro %s; rw [← %s, %s, %s]\n",
+							hGGY, vY, op, g, op, g, vY, vY, vY, ha, pr.Name, hlid)
+						grpRw = append(grpRw, hInvG, hGGY, pr.Name)
+					}
+				}
+				grpRw = append(grpRw, ha, hLCI, hRCI, hlinv, hrinv, hlid, hrid)
+				if hnn, okNN := invInvH[inv]; okNN {
+					grpRw = append(grpRw, hnn)
+				}
+				if him, okIM := invMulH[op+"|"+inv]; okIM {
+					grpRw = append(grpRw, him)
+				}
+			}
+		}
+	}
+	if len(grpRw) > 0 {
+		alts := make([]string, len(grpRw))
+		for i, r := range grpRw {
+			alts[i] = "rw [" + r + "]"
+		}
+		rwLoop := strings.Join(alts, " | ")
+		fmt.Fprintf(&sb, "first | grind | (repeat (first | %s); first | rfl | (repeat constructor <;> rfl) | grind)", rwLoop)
+		return sb.String(), true
+	}
+
 	sb.WriteString("grind")
+	return sb.String(), true
+}
+
+func alMatchABARelation(lhs, rhs *alExpr, op string) (string, string, bool) {
+	if rhs == nil || rhs.Kind != alEVar {
+		return "", "", false
+	}
+	var w []string
+	if !alFlattenSameOp(lhs, op, &w) {
+		return "", "", false
+	}
+	if len(w) == 3 && w[0] == w[2] && w[0] != w[1] && rhs.Name == w[1] {
+		return w[0], w[1], true
+	}
+	return "", "", false
+}
+
+// alSynthGroupHom proves universal homomorphism properties between two groups
+// `(G, mulG, eG, invG)` and `(H, mulH, eH, invH)` with `φ : G → H` satisfying
+// `∀ x y : G, φ (mulG x y) = mulH (φ x) (φ y)` (e.g. `φ eG = eH`, `φ (invG x) = invH (φ x)`).
+func alSynthGroupHom(tel *alTelescope) (string, bool) {
+	var carriers []string
+	for _, b := range tel.Binders {
+		if b.Type != nil && b.Type.Kind == alTType {
+			carriers = append(carriers, b.Name)
+		}
+		if b.Type != nil && b.Type.Kind == alTList {
+			return "", false
+		}
+	}
+	if len(carriers) != 2 {
+		return "", false
+	}
+	cG, cH := carriers[0], carriers[1]
+
+	type grpSig struct {
+		carrier string
+		op      string
+		id      string
+		inv     string
+		roles   map[string]alAlgRole
+	}
+	g := grpSig{carrier: cG, roles: make(map[string]alAlgRole)}
+	h := grpSig{carrier: cH, roles: make(map[string]alAlgRole)}
+	homName := ""
+
+	for _, b := range tel.Binders {
+		if b.Type != nil && b.Type.Kind == alTType {
+			continue
+		}
+		if b.Type != nil && b.Type.Kind == alTFun && b.Type.From != nil && b.Type.To != nil &&
+			b.Type.From.Kind == alTPrim && b.Type.To.Kind == alTPrim {
+			if b.Type.From.Name == cG && b.Type.To.Name == cH {
+				if homName != "" {
+					return "", false
+				}
+				homName = b.Name
+				continue
+			}
+			if b.Type.From.Name == cH && b.Type.To.Name == cG {
+				if homName != "" {
+					return "", false
+				}
+				cG, cH = cH, cG
+				g, h = h, g
+				homName = b.Name
+				continue
+			}
+		}
+		if r, ok := alClassifyCarrierType(b.Type, cG); ok {
+			g.roles[b.Name] = r
+			switch r {
+			case alAlgBinary:
+				if g.op != "" {
+					return "", false
+				}
+				g.op = b.Name
+			case alAlgUnary:
+				if g.inv != "" {
+					return "", false
+				}
+				g.inv = b.Name
+			case alAlgElem:
+				if g.id != "" {
+					return "", false
+				}
+				g.id = b.Name
+			}
+			continue
+		}
+		if r, ok := alClassifyCarrierType(b.Type, cH); ok {
+			h.roles[b.Name] = r
+			switch r {
+			case alAlgBinary:
+				if h.op != "" {
+					return "", false
+				}
+				h.op = b.Name
+			case alAlgUnary:
+				if h.inv != "" {
+					return "", false
+				}
+				h.inv = b.Name
+			case alAlgElem:
+				if h.id != "" {
+					return "", false
+				}
+				h.id = b.Name
+			}
+			continue
+		}
+		return "", false
+	}
+	if homName == "" || g.op == "" || g.id == "" || h.op == "" || h.id == "" {
+		return "", false
+	}
+
+	used := make(map[string]bool, len(tel.UsedNames)+32)
+	for k, v := range tel.UsedNames {
+		used[k] = v
+	}
+	fresh := func(base string) string { return alFreshName(used, base) }
+
+	var introSeq []string
+	type flatHomPrem struct {
+		name      string
+		derivTerm string
+		quant     []string
+		lhs, rhs  *alExpr
+		isG, isH  bool
+		isHom     bool
+	}
+	var allPrems []flatHomPrem
+	var rawPrems []struct {
+		introName string
+		topConjs  []string
+		flat      []flatHomPrem
+	}
+
+	isHomEq := func(lhs, rhs *alExpr, qset map[string]bool) bool {
+		hf, arg, okH := alIsUnaryCall(lhs)
+		if !okH || hf != homName {
+			return false
+		}
+		opG, x1, y1, okG := alIsBinCall(arg)
+		opH, rx, ry, okR := alIsBinCall(rhs)
+		if !okG || !okR || opG != g.op || opH != h.op {
+			return false
+		}
+		if x1.Kind != alEVar || y1.Kind != alEVar || x1.Name == y1.Name || !qset[x1.Name] || !qset[y1.Name] {
+			return false
+		}
+		hf1, a1, ok1 := alIsUnaryCall(rx)
+		hf2, a2, ok2 := alIsUnaryCall(ry)
+		return ok1 && ok2 && hf1 == homName && hf2 == homName &&
+			a1.Kind == alEVar && a2.Kind == alEVar && a1.Name == x1.Name && a2.Name == y1.Name
+	}
+
+	for _, item := range tel.Items {
+		if !item.IsPremise {
+			introSeq = append(introSeq, item.Binder.Name)
+			continue
+		}
+		hName := fresh("_al_h")
+		introSeq = append(introSeq, hName)
+		conjs := alSplitConj(item.Premise)
+		var topConjs []string
+		var flat []flatHomPrem
+		for ci, c := range conjs {
+			baseName := hName
+			if len(conjs) > 1 {
+				baseName = fresh(fmt.Sprintf("%s_%d", hName, ci))
+				topConjs = append(topConjs, baseName)
+			}
+			cur := c
+			var qvars []string
+			bound := make(map[string]bool)
+			for cur != nil && cur.Kind == alEForall {
+				for _, b := range cur.Binders {
+					qvars = append(qvars, b.Name)
+					bound[b.Name] = true
+				}
+				cur = cur.Body
+			}
+			inner := alSplitConjWithProj(cur, "")
+			for ii, ic := range inner {
+				pName := baseName
+				deriv := ""
+				if len(inner) > 1 {
+					pName = fresh(fmt.Sprintf("%s_%d", baseName, ii))
+					if len(qvars) > 0 {
+						qv := strings.Join(qvars, " ")
+						deriv = fmt.Sprintf("fun %s => (%s %s)%s", qv, baseName, qv, ic.proj)
+					} else {
+						deriv = baseName + ic.proj
+					}
+				}
+				if ic.expr == nil || ic.expr.Kind != alEBin || ic.expr.Op != "=" {
+					return "", false
+				}
+				qset := make(map[string]bool, len(qvars))
+				for _, q := range qvars {
+					qset[q] = true
+				}
+				fp := flatHomPrem{name: pName, derivTerm: deriv, quant: qvars, lhs: ic.expr.Left, rhs: ic.expr.Right}
+				switch {
+				case len(qvars) == 2 && (isHomEq(ic.expr.Left, ic.expr.Right, qset) || isHomEq(ic.expr.Right, ic.expr.Left, qset)):
+					fp.isHom = true
+				case alParseAlgTerm(ic.expr.Left, g.roles, bound) && alParseAlgTerm(ic.expr.Right, g.roles, bound):
+					fp.isG = true
+				case alParseAlgTerm(ic.expr.Left, h.roles, bound) && alParseAlgTerm(ic.expr.Right, h.roles, bound):
+					fp.isH = true
+				default:
+					return "", false
+				}
+				flat = append(flat, fp)
+				allPrems = append(allPrems, fp)
+			}
+		}
+		rawPrems = append(rawPrems, struct {
+			introName string
+			topConjs  []string
+			flat      []flatHomPrem
+		}{introName: hName, topConjs: topConjs, flat: flat})
+	}
+
+	buildCat := func(sig grpSig, isG bool) *alAlgCatalog {
+		p := &alAlgProblem{Carrier: sig.carrier, Roles: sig.roles}
+		for _, fp := range allPrems {
+			if (isG && fp.isG) || (!isG && fp.isH) {
+				p.Premises = append(p.Premises, alAlgPremise{
+					Name:    fp.name,
+					Quant:   fp.quant,
+					LHS:     fp.lhs,
+					RHS:     fp.rhs,
+					IsQuant: len(fp.quant) > 0,
+				})
+			}
+		}
+		return alCatalogAxioms(p)
+	}
+	catG := buildCat(g, true)
+	catH := buildCat(h, false)
+
+	homHyp := ""
+	homFlipped := false
+	for _, fp := range allPrems {
+		if fp.isHom {
+			qset := map[string]bool{fp.quant[0]: true, fp.quant[1]: true}
+			homHyp = fp.name
+			homFlipped = !isHomEq(fp.lhs, fp.rhs, qset)
+			break
+		}
+	}
+	if homHyp == "" {
+		return "", false
+	}
+
+	// Verify that both G and H have at least assoc + identity + (inverse for inv conclusion).
+	findID := func(cat *alAlgCatalog, op, id string) (lid, rid alIdAx, hasL, hasR bool) {
+		for _, x := range cat.LeftIDs {
+			if x.Op == op && x.Elem == id {
+				lid, hasL = x, true
+			}
+		}
+		for _, x := range cat.RightIDs {
+			if x.Op == op && x.Elem == id {
+				rid, hasR = x, true
+			}
+		}
+		return
+	}
+	_, hasAssocG := catG.Assoc[g.op]
+	_, hasAssocH := catH.Assoc[h.op]
+	lidG, ridG, hasLidG, hasRidG := findID(catG, g.op, g.id)
+	lidH, ridH, hasLidH, hasRidH := findID(catH, h.op, h.id)
+	if !hasAssocG || !hasAssocH || (!hasLidG && !hasRidG) || (!hasLidH && !hasRidH) {
+		return "", false
+	}
+	findInv := func(cat *alAlgCatalog, op, inv, id string) (linv, rinv alInvAx, hasL, hasR bool) {
+		if inv == "" {
+			return
+		}
+		for _, x := range cat.LeftInvs {
+			if x.Op == op && x.Inv == inv && x.Elem == id {
+				linv, hasL = x, true
+			}
+		}
+		for _, x := range cat.RightInvs {
+			if x.Op == op && x.Inv == inv && x.Elem == id {
+				rinv, hasR = x, true
+			}
+		}
+		return
+	}
+	linvG, rinvG, hasLinvG, hasRinvG := findInv(catG, g.op, g.inv, g.id)
+	linvH, rinvH, hasLinvH, hasRinvH := findInv(catH, h.op, h.inv, h.id)
+	if (!hasLinvH && !hasRinvH) || (!hasLinvG && !hasRinvG) {
+		return "", false
+	}
+
+	// Only accept goal conjuncts that are `φ eG = eH` (or flipped) or `∀ x : G, φ (invG x) = invH (φ x)` (or flipped).
+	goals := alSplitConj(tel.Conclusion)
+	var goalKinds []string
+	for _, goal := range goals {
+		cur := goal
+		var qv string
+		if cur.Kind == alEForall && len(cur.Binders) == 1 && cur.Body != nil {
+			qv = cur.Binders[0].Name
+			cur = cur.Body
+		}
+		if cur == nil || cur.Kind != alEBin || cur.Op != "=" {
+			return "", false
+		}
+		if qv == "" {
+			hf, arg, ok := alIsUnaryCall(cur.Left)
+			if ok && hf == homName && arg.Kind == alEVar && arg.Name == g.id && cur.Right.Kind == alEVar && cur.Right.Name == h.id {
+				goalKinds = append(goalKinds, "id")
+				continue
+			}
+			hf, arg, ok = alIsUnaryCall(cur.Right)
+			if ok && hf == homName && arg.Kind == alEVar && arg.Name == g.id && cur.Left.Kind == alEVar && cur.Left.Name == h.id {
+				goalKinds = append(goalKinds, "id_symm")
+				continue
+			}
+			return "", false
+		}
+		matchInvGoal := func(l, r *alExpr) bool {
+			hf, arg, ok := alIsUnaryCall(l)
+			if !ok || hf != homName {
+				return false
+			}
+			ig, ax, okIG := alIsUnaryCall(arg)
+			if !okIG || ig != g.inv || ax.Kind != alEVar || ax.Name != qv {
+				return false
+			}
+			ih, ah, okIH := alIsUnaryCall(r)
+			if !okIH || ih != h.inv {
+				return false
+			}
+			hf2, ax2, ok2 := alIsUnaryCall(ah)
+			return ok2 && hf2 == homName && ax2.Kind == alEVar && ax2.Name == qv
+		}
+		if matchInvGoal(cur.Left, cur.Right) {
+			goalKinds = append(goalKinds, "inv")
+			continue
+		}
+		if matchInvGoal(cur.Right, cur.Left) {
+			goalKinds = append(goalKinds, "inv_symm")
+			continue
+		}
+		return "", false
+	}
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "intro %s\n", strings.Join(introSeq, " "))
+	for _, rp := range rawPrems {
+		if len(rp.topConjs) > 1 {
+			fmt.Fprintf(&sb, "rcases %s with ⟨%s⟩\n", rp.introName, strings.Join(rp.topConjs, ", "))
+		}
+		for _, fp := range rp.flat {
+			if fp.derivTerm != "" {
+				fmt.Fprintf(&sb, "have %s := %s\n", fp.name, fp.derivTerm)
+			}
+		}
+	}
+
+	vX := fresh("_al_x")
+	vU := fresh("_al_u")
+	vV := fresh("_al_v")
+	vW := fresh("_al_w")
+	vE := fresh("_al_eq")
+
+	emitNormAssoc := func(ax alAxMatch, op string) string {
+		if !ax.Flipped {
+			return ax.HypName
+		}
+		nh := fresh("_al_assoc")
+		fmt.Fprintf(&sb, "have %s : ∀ %s %s %s, %s (%s %s %s) %s = %s %s (%s %s %s) := fun %s %s %s => (%s %s %s %s).symm\n",
+			nh, vU, vV, vW, op, op, vU, vV, vW, op, vU, op, vV, vW, vU, vV, vW, ax.HypName, vU, vV, vW)
+		return nh
+	}
+	haH := emitNormAssoc(catH.Assoc[h.op], h.op)
+	hHom := homHyp
+	if homFlipped {
+		nh := fresh("_al_hom")
+		fmt.Fprintf(&sb, "have %s : ∀ %s %s, %s (%s %s %s) = %s (%s %s) (%s %s) := fun %s %s => (%s %s %s).symm\n",
+			nh, vU, vV, homName, g.op, vU, vV, h.op, homName, vU, homName, vV, vU, vV, homHyp, vU, vV)
+		hHom = nh
+	}
+
+	normID := func(ax alIdAx, op, e string, isLeft bool) string {
+		if !ax.Flipped {
+			return ax.HypName
+		}
+		nh := fresh("_al_id")
+		if isLeft {
+			fmt.Fprintf(&sb, "have %s : ∀ %s, %s %s %s = %s := fun %s => (%s %s).symm\n", nh, vX, op, e, vX, vX, vX, ax.HypName, vX)
+		} else {
+			fmt.Fprintf(&sb, "have %s : ∀ %s, %s %s %s = %s := fun %s => (%s %s).symm\n", nh, vX, op, vX, e, vX, vX, ax.HypName, vX)
+		}
+		return nh
+	}
+	normInv := func(ax alInvAx, op, inv, e string, isLeft bool) string {
+		if !ax.Flipped {
+			return ax.HypName
+		}
+		nh := fresh("_al_inv")
+		if isLeft {
+			fmt.Fprintf(&sb, "have %s : ∀ %s, %s (%s %s) %s = %s := fun %s => (%s %s).symm\n", nh, vX, op, inv, vX, vX, e, vX, ax.HypName, vX)
+		} else {
+			fmt.Fprintf(&sb, "have %s : ∀ %s, %s %s (%s %s) = %s := fun %s => (%s %s).symm\n", nh, vX, op, vX, inv, vX, e, vX, ax.HypName, vX)
+		}
+		return nh
+	}
+
+	var idGProof string
+	if hasLidG {
+		idGProof = normID(lidG, g.op, g.id, true)
+	} else {
+		idGProof = normID(ridG, g.op, g.id, false)
+	}
+	var hlidH, hridH, hlinvH, hrinvH string
+	if hasLidH {
+		hlidH = normID(lidH, h.op, h.id, true)
+	}
+	if hasRidH {
+		hridH = normID(ridH, h.op, h.id, false)
+	}
+	if hasLinvH {
+		hlinvH = normInv(linvH, h.op, h.inv, h.id, true)
+	}
+	if hasRinvH {
+		hrinvH = normInv(rinvH, h.op, h.inv, h.id, false)
+	}
+	// Derive missing one-sided group axioms on H.
+	if hlinvH != "" && hlidH != "" && hrinvH == "" {
+		hrinvH = fresh("_al_rinvH")
+		hT := fresh("_al_t")
+		fmt.Fprintf(&sb, "have %s : ∀ %s, %s %s (%s %s) = %s := by\n", hrinvH, vX, h.op, vX, h.inv, vX, h.id)
+		fmt.Fprintf(&sb, "  intro %s; have %s := %s (%s %s)\n", vX, hT, hlinvH, h.inv, vX)
+		fmt.Fprintf(&sb, "  calc %s %s (%s %s) = %s %s (%s %s (%s %s)) := (%s _).symm\n", h.op, vX, h.inv, vX, h.op, h.id, h.op, vX, h.inv, vX, hlidH)
+		fmt.Fprintf(&sb, "    _ = %s (%s (%s (%s %s)) (%s %s)) (%s %s (%s %s)) := by rw [%s]\n", h.op, h.op, h.inv, h.inv, vX, h.inv, vX, h.op, vX, h.inv, vX, hT)
+		fmt.Fprintf(&sb, "    _ = %s (%s (%s %s)) (%s (%s %s) (%s %s (%s %s))) := %s _ _ _\n", h.op, h.inv, h.inv, vX, h.op, h.inv, vX, h.op, vX, h.inv, vX, haH)
+		fmt.Fprintf(&sb, "    _ = %s (%s (%s %s)) (%s (%s (%s %s) %s) (%s %s)) := by rw [← %s (%s %s) %s (%s %s)]\n", h.op, h.inv, h.inv, vX, h.op, h.op, h.inv, vX, vX, h.inv, vX, haH, h.inv, vX, vX, h.inv, vX)
+		fmt.Fprintf(&sb, "    _ = %s (%s (%s %s)) (%s %s (%s %s)) := by rw [%s %s]\n", h.op, h.inv, h.inv, vX, h.op, h.id, h.inv, vX, hlinvH, vX)
+		fmt.Fprintf(&sb, "    _ = %s (%s (%s %s)) (%s %s) := by rw [%s (%s %s)]\n", h.op, h.inv, h.inv, vX, h.inv, vX, hlidH, h.inv, vX)
+		fmt.Fprintf(&sb, "    _ = %s := %s\n", h.id, hT)
+	}
+	if hrinvH != "" && hridH != "" && hlinvH == "" {
+		hlinvH = fresh("_al_linvH")
+		hT := fresh("_al_t")
+		fmt.Fprintf(&sb, "have %s : ∀ %s, %s (%s %s) %s = %s := by\n", hlinvH, vX, h.op, h.inv, vX, vX, h.id)
+		fmt.Fprintf(&sb, "  intro %s; have %s := %s (%s %s)\n", vX, hT, hrinvH, h.inv, vX)
+		fmt.Fprintf(&sb, "  calc %s (%s %s) %s = %s (%s (%s %s) %s) %s := (%s _).symm\n", h.op, h.inv, vX, vX, h.op, h.op, h.inv, vX, vX, h.id, hridH)
+		fmt.Fprintf(&sb, "    _ = %s (%s (%s %s) %s) (%s (%s %s) (%s (%s %s))) := by rw [%s]\n", h.op, h.op, h.inv, vX, vX, h.op, h.inv, vX, h.inv, h.inv, vX, hT)
+		fmt.Fprintf(&sb, "    _ = %s (%s (%s (%s %s) %s) (%s %s)) (%s (%s %s)) := (%s _ _ _).symm\n", h.op, h.op, h.op, h.inv, vX, vX, h.inv, vX, h.inv, h.inv, vX, haH)
+		fmt.Fprintf(&sb, "    _ = %s (%s (%s %s) (%s %s (%s %s))) (%s (%s %s)) := by rw [%s (%s %s) %s (%s %s)]\n", h.op, h.op, h.inv, vX, h.op, vX, h.inv, vX, h.inv, h.inv, vX, haH, h.inv, vX, vX, h.inv, vX)
+		fmt.Fprintf(&sb, "    _ = %s (%s (%s %s) %s) (%s (%s %s)) := by rw [%s %s]\n", h.op, h.op, h.inv, vX, h.id, h.inv, h.inv, vX, hrinvH, vX)
+		fmt.Fprintf(&sb, "    _ = %s (%s %s) (%s (%s %s)) := by rw [%s (%s %s)]\n", h.op, h.inv, vX, h.inv, h.inv, vX, hridH, h.inv, vX)
+		fmt.Fprintf(&sb, "    _ = %s := %s\n", h.id, hT)
+	}
+	if hlidH != "" && hlinvH != "" && hrinvH != "" && hridH == "" {
+		hridH = fresh("_al_ridH")
+		fmt.Fprintf(&sb, "have %s : ∀ %s, %s %s %s = %s := by\n", hridH, vX, h.op, vX, h.id, vX)
+		fmt.Fprintf(&sb, "  intro %s\n", vX)
+		fmt.Fprintf(&sb, "  calc %s %s %s = %s %s (%s (%s %s) %s) := by rw [← %s %s]\n", h.op, vX, h.id, h.op, vX, h.op, h.inv, vX, vX, hlinvH, vX)
+		fmt.Fprintf(&sb, "    _ = %s (%s %s (%s %s)) %s := (%s _ _ _).symm\n", h.op, h.op, vX, h.inv, vX, vX, haH)
+		fmt.Fprintf(&sb, "    _ = %s %s %s := by rw [%s %s]\n", h.op, h.id, vX, hrinvH, vX)
+		fmt.Fprintf(&sb, "    _ = %s := %s %s\n", vX, hlidH, vX)
+	}
+	if hridH != "" && hrinvH != "" && hlinvH != "" && hlidH == "" {
+		hlidH = fresh("_al_lidH")
+		fmt.Fprintf(&sb, "have %s : ∀ %s, %s %s %s = %s := by\n", hlidH, vX, h.op, h.id, vX, vX)
+		fmt.Fprintf(&sb, "  intro %s\n", vX)
+		fmt.Fprintf(&sb, "  calc %s %s %s = %s (%s %s (%s %s)) %s := by rw [← %s %s]\n", h.op, h.id, vX, h.op, h.op, vX, h.inv, vX, vX, hrinvH, vX)
+		fmt.Fprintf(&sb, "    _ = %s %s (%s (%s %s) %s) := %s _ _ _\n", h.op, vX, h.op, h.inv, vX, vX, haH)
+		fmt.Fprintf(&sb, "    _ = %s %s %s := by rw [%s %s]\n", h.op, vX, h.id, hlinvH, vX)
+		fmt.Fprintf(&sb, "    _ = %s := %s %s\n", vX, hridH, vX)
+	}
+	if hlidH == "" || hridH == "" || hlinvH == "" || hrinvH == "" {
+		return "", false
+	}
+
+	hlcH := fresh("_al_lcH")
+	fmt.Fprintf(&sb, "have %s : ∀ %s %s %s, %s %s %s = %s %s %s → %s = %s := by\n",
+		hlcH, vU, vV, vW, h.op, vU, vV, h.op, vU, vW, vV, vW)
+	fmt.Fprintf(&sb, "  intro %s %s %s %s\n", vU, vV, vW, vE)
+	fmt.Fprintf(&sb, "  calc %s = %s %s %s := (%s %s).symm\n", vV, h.op, h.id, vV, hlidH, vV)
+	fmt.Fprintf(&sb, "    _ = %s (%s (%s %s) %s) %s := by rw [%s %s]\n", h.op, h.op, h.inv, vU, vU, vV, hlinvH, vU)
+	fmt.Fprintf(&sb, "    _ = %s (%s %s) (%s %s %s) := %s _ _ _\n", h.op, h.inv, vU, h.op, vU, vV, haH)
+	fmt.Fprintf(&sb, "    _ = %s (%s %s) (%s %s %s) := by rw [%s]\n", h.op, h.inv, vU, h.op, vU, vW, vE)
+	fmt.Fprintf(&sb, "    _ = %s (%s (%s %s) %s) %s := (%s _ _ _).symm\n", h.op, h.op, h.inv, vU, vU, vW, haH)
+	fmt.Fprintf(&sb, "    _ = %s %s %s := by rw [%s %s]\n", h.op, h.id, vW, hlinvH, vU)
+	fmt.Fprintf(&sb, "    _ = %s := %s %s\n", vW, hlidH, vW)
+
+	hHomID := fresh("_al_hom_id")
+	fmt.Fprintf(&sb, "have %s : %s %s = %s := by\n", hHomID, homName, g.id, h.id)
+	fmt.Fprintf(&sb, "  apply %s (%s %s)\n", hlcH, homName, g.id)
+	fmt.Fprintf(&sb, "  calc %s (%s %s) (%s %s) = %s (%s %s %s) := (%s %s %s).symm\n", h.op, homName, g.id, homName, g.id, homName, g.op, g.id, g.id, hHom, g.id, g.id)
+	fmt.Fprintf(&sb, "    _ = %s %s := by rw [%s %s]\n", homName, g.id, idGProof, g.id)
+	fmt.Fprintf(&sb, "    _ = %s (%s %s) %s := (%s _).symm\n", h.op, homName, g.id, h.id, hridH)
+
+	hHomInv := fresh("_al_hom_inv")
+	var invSideG string
+	if hasRinvG {
+		invSideG = normInv(rinvG, g.op, g.inv, g.id, false)
+		fmt.Fprintf(&sb, "have %s : ∀ %s, %s (%s %s) = %s (%s %s) := by\n", hHomInv, vX, homName, g.inv, vX, h.inv, homName, vX)
+		fmt.Fprintf(&sb, "  intro %s; apply %s (%s %s)\n", vX, hlcH, homName, vX)
+		fmt.Fprintf(&sb, "  calc %s (%s %s) (%s (%s %s)) = %s (%s %s (%s %s)) := (%s %s (%s %s)).symm\n",
+			h.op, homName, vX, homName, g.inv, vX, homName, g.op, vX, g.inv, vX, hHom, vX, g.inv, vX)
+		fmt.Fprintf(&sb, "    _ = %s %s := by rw [%s %s]\n", homName, g.id, invSideG, vX)
+		fmt.Fprintf(&sb, "    _ = %s := %s\n", h.id, hHomID)
+		fmt.Fprintf(&sb, "    _ = %s (%s %s) (%s (%s %s)) := (%s _).symm\n", h.op, homName, vX, h.inv, homName, vX, hrinvH)
+	} else {
+		invSideG = normInv(linvG, g.op, g.inv, g.id, true)
+		fmt.Fprintf(&sb, "have %s : ∀ %s, %s (%s %s) = %s (%s %s) := by\n", hHomInv, vX, homName, g.inv, vX, h.inv, homName, vX)
+		fmt.Fprintf(&sb, "  intro %s; apply %s (%s %s)\n", vX, hlcH, homName, vX)
+		fmt.Fprintf(&sb, "  have _h_comm_inv : %s (%s (%s %s)) (%s %s) = %s := by rw [← %s, %s %s, %s]\n",
+			h.op, homName, g.inv, vX, homName, vX, h.id, hHom, invSideG, vX, hHomID)
+		fmt.Fprintf(&sb, "  have _h_eq : %s (%s %s) = %s (%s %s) := by\n", homName, g.inv, vX, h.inv, homName, vX)
+		fmt.Fprintf(&sb, "    calc %s (%s %s) = %s (%s (%s %s)) %s := (%s _).symm\n", homName, g.inv, vX, h.op, homName, g.inv, vX, h.id, hridH)
+		fmt.Fprintf(&sb, "      _ = %s (%s (%s %s)) (%s (%s %s) (%s (%s %s))) := by rw [%s]\n", h.op, homName, g.inv, vX, h.op, homName, vX, h.inv, homName, vX, hrinvH)
+		fmt.Fprintf(&sb, "      _ = %s (%s (%s (%s %s)) (%s %s)) (%s (%s %s)) := (%s _ _ _).symm\n", h.op, h.op, homName, g.inv, vX, homName, vX, h.inv, homName, vX, haH)
+		fmt.Fprintf(&sb, "      _ = %s %s (%s (%s %s)) := by rw [_h_comm_inv]\n", h.op, h.id, h.inv, homName, vX)
+		fmt.Fprintf(&sb, "      _ = %s (%s %s) := %s _\n", h.inv, homName, vX, hlidH)
+		fmt.Fprintf(&sb, "  rw [_h_eq]\n")
+	}
+
+	var terms []string
+	for _, gk := range goalKinds {
+		switch gk {
+		case "id":
+			terms = append(terms, hHomID)
+		case "id_symm":
+			terms = append(terms, hHomID+".symm")
+		case "inv":
+			terms = append(terms, hHomInv)
+		case "inv_symm":
+			terms = append(terms, fmt.Sprintf("fun %s => (%s %s).symm", vX, hHomInv, vX))
+		}
+	}
+	if len(terms) == 1 {
+		fmt.Fprintf(&sb, "exact %s", terms[0])
+	} else {
+		fmt.Fprintf(&sb, "exact ⟨%s⟩", strings.Join(terms, ", "))
+	}
 	return sb.String(), true
 }
 
@@ -4607,9 +5948,300 @@ func alSolveLinearPivot(eq alPolyEq, varName string, vals map[string]*big.Rat, d
 	return sol, true
 }
 
+type alPolyEnv struct {
+	vars    map[string]bool
+	domain  string
+	letVals map[string]*alExpr
+	letFuns map[string]*alExpr
+	degMemo map[string]int
+	ratMemo map[string]*big.Rat
+	nzKeys  map[string]bool
+}
+
+func alExprCanonKey(e *alExpr) string {
+	if e == nil {
+		return ""
+	}
+	switch e.Kind {
+	case alEVar:
+		return e.Name
+	case alEInt:
+		return e.IntVal.String()
+	case alEAscribe:
+		return alExprCanonKey(e.Arg)
+	case alEUnary:
+		return "(" + e.Op + alExprCanonKey(e.Arg) + ")"
+	case alEBin:
+		return "(" + alExprCanonKey(e.Left) + e.Op + alExprCanonKey(e.Right) + ")"
+	case alEApp:
+		return "(" + alExprCanonKey(e.Fn) + " " + alExprCanonKey(e.Arg) + ")"
+	default:
+		return ""
+	}
+}
+
+func alPolyCheckEnv(e *alExpr, env *alPolyEnv, allowDiv bool, depth int) (int, bool) {
+	if e == nil || depth > 16 {
+		return 0, false
+	}
+	switch e.Kind {
+	case alEInt:
+		return 0, true
+	case alEVar:
+		if env.vars[e.Name] {
+			return 1, true
+		}
+		if env.letVals != nil {
+			if lv, ok := env.letVals[e.Name]; ok {
+				if d, cached := env.degMemo[e.Name]; cached {
+					return d, true
+				}
+				d, okD := alPolyCheckEnv(lv, env, allowDiv, depth+1)
+				if !okD {
+					return 0, false
+				}
+				env.degMemo[e.Name] = d
+				return d, true
+			}
+		}
+		return 0, false
+	case alEAscribe:
+		if e.TypeAnn == nil || e.TypeAnn.Kind != alTPrim || e.TypeAnn.Name != env.domain {
+			return 0, false
+		}
+		return alPolyCheckEnv(e.Arg, env, allowDiv, depth+1)
+	case alEUnary:
+		if e.Op != "-" {
+			return 0, false
+		}
+		return alPolyCheckEnv(e.Arg, env, allowDiv, depth+1)
+	case alEApp:
+		head, args := alUnapply(e)
+		if head == nil || head.Kind != alEVar || env.letFuns == nil {
+			return 0, false
+		}
+		lam, ok := env.letFuns[head.Name]
+		if !ok || lam.Kind != alELam || len(lam.Binders) != len(args) {
+			return 0, false
+		}
+		child := &alPolyEnv{
+			vars:    make(map[string]bool, len(env.vars)+len(args)),
+			domain:  env.domain,
+			letVals: make(map[string]*alExpr, len(env.letVals)+len(args)),
+			letFuns: env.letFuns,
+			degMemo: make(map[string]int, len(args)),
+			nzKeys:  env.nzKeys,
+		}
+		for k, v := range env.vars {
+			child.vars[k] = v
+		}
+		for k, v := range env.letVals {
+			child.letVals[k] = v
+		}
+		for i, b := range lam.Binders {
+			da, okA := alPolyCheckEnv(args[i], env, allowDiv, depth+1)
+			if !okA {
+				return 0, false
+			}
+			delete(child.vars, b.Name)
+			child.letVals[b.Name] = args[i]
+			child.degMemo[b.Name] = da
+		}
+		return alPolyCheckEnv(lam.Body, child, allowDiv, depth+1)
+	case alEBin:
+		switch e.Op {
+		case "+", "-":
+			dl, okL := alPolyCheckEnv(e.Left, env, allowDiv, depth+1)
+			dr, okR := alPolyCheckEnv(e.Right, env, allowDiv, depth+1)
+			if !okL || !okR {
+				return 0, false
+			}
+			if dl > dr {
+				return dl, true
+			}
+			return dr, true
+		case "*":
+			dl, okL := alPolyCheckEnv(e.Left, env, allowDiv, depth+1)
+			dr, okR := alPolyCheckEnv(e.Right, env, allowDiv, depth+1)
+			if !okL || !okR {
+				return 0, false
+			}
+			if dl+dr > 12 {
+				return 0, false
+			}
+			return dl + dr, true
+		case "/":
+			if !allowDiv || env.domain != "Rat" {
+				return 0, false
+			}
+			dl, okL := alPolyCheckEnv(e.Left, env, allowDiv, depth+1)
+			dr, okR := alPolyCheckEnv(e.Right, env, allowDiv, depth+1)
+			if !okL || !okR {
+				return 0, false
+			}
+			if !alDenomProvenNonZero(e.Right, env.nzKeys) {
+				return 0, false
+			}
+			if dl+dr > 12 {
+				return 0, false
+			}
+			return dl, true
+		case "^":
+			dl, okL := alPolyCheckEnv(e.Left, env, allowDiv, depth+1)
+			if !okL || e.Right == nil || e.Right.Kind != alEInt || !e.Right.IntVal.IsInt64() {
+				return 0, false
+			}
+			exp := e.Right.IntVal.Int64()
+			if exp < 0 || exp > 6 {
+				return 0, false
+			}
+			if dl*int(exp) > 12 {
+				return 0, false
+			}
+			return dl * int(exp), true
+		}
+		return 0, false
+	default:
+		return 0, false
+	}
+}
+
+func alDenomProvenNonZero(d *alExpr, nzKeys map[string]bool) bool {
+	if d == nil {
+		return false
+	}
+	if d.Kind == alEInt {
+		return d.IntVal.Sign() != 0
+	}
+	if d.Kind == alEAscribe {
+		return alDenomProvenNonZero(d.Arg, nzKeys)
+	}
+	if nzKeys[alExprCanonKey(d)] {
+		return true
+	}
+	if d.Kind == alEBin && d.Op == "*" {
+		return alDenomProvenNonZero(d.Left, nzKeys) && alDenomProvenNonZero(d.Right, nzKeys)
+	}
+	if d.Kind == alEBin && d.Op == "^" {
+		return alDenomProvenNonZero(d.Left, nzKeys)
+	}
+	return false
+}
+
+func alEvalPolyRatEnv(e *alExpr, vals map[string]*big.Rat, env *alPolyEnv, depth int) (*big.Rat, bool) {
+	if e == nil || depth > 16 {
+		return nil, false
+	}
+	switch e.Kind {
+	case alEInt:
+		return new(big.Rat).SetInt(e.IntVal), true
+	case alEVar:
+		if v, ok := vals[e.Name]; ok {
+			return new(big.Rat).Set(v), true
+		}
+		if env != nil && env.letVals != nil {
+			if cached, ok := env.ratMemo[e.Name]; ok {
+				return new(big.Rat).Set(cached), true
+			}
+			if lv, ok := env.letVals[e.Name]; ok {
+				v, okV := alEvalPolyRatEnv(lv, vals, env, depth+1)
+				if !okV {
+					return nil, false
+				}
+				if env.ratMemo != nil {
+					env.ratMemo[e.Name] = new(big.Rat).Set(v)
+				}
+				return v, true
+			}
+		}
+		return nil, false
+	case alEAscribe:
+		return alEvalPolyRatEnv(e.Arg, vals, env, depth+1)
+	case alEUnary:
+		if e.Op != "-" {
+			return nil, false
+		}
+		v, ok := alEvalPolyRatEnv(e.Arg, vals, env, depth+1)
+		if !ok {
+			return nil, false
+		}
+		return v.Neg(v), true
+	case alEApp:
+		head, args := alUnapply(e)
+		if head == nil || head.Kind != alEVar || env == nil || env.letFuns == nil {
+			return nil, false
+		}
+		lam, ok := env.letFuns[head.Name]
+		if !ok || lam.Kind != alELam || len(lam.Binders) != len(args) {
+			return nil, false
+		}
+		childVals := make(map[string]*big.Rat, len(vals)+len(args))
+		for k, v := range vals {
+			childVals[k] = v
+		}
+		for i, b := range lam.Binders {
+			av, okA := alEvalPolyRatEnv(args[i], vals, env, depth+1)
+			if !okA {
+				return nil, false
+			}
+			childVals[b.Name] = av
+		}
+		childEnv := &alPolyEnv{
+			vars:    env.vars,
+			domain:  env.domain,
+			letVals: env.letVals,
+			letFuns: env.letFuns,
+			ratMemo: nil,
+			nzKeys:  env.nzKeys,
+		}
+		return alEvalPolyRatEnv(lam.Body, childVals, childEnv, depth+1)
+	case alEBin:
+		lv, okL := alEvalPolyRatEnv(e.Left, vals, env, depth+1)
+		rv, okR := alEvalPolyRatEnv(e.Right, vals, env, depth+1)
+		if !okL || !okR {
+			return nil, false
+		}
+		switch e.Op {
+		case "+":
+			return lv.Add(lv, rv), true
+		case "-":
+			return lv.Sub(lv, rv), true
+		case "*":
+			return lv.Mul(lv, rv), true
+		case "/":
+			if rv.Sign() == 0 {
+				return nil, false
+			}
+			return lv.Quo(lv, rv), true
+		case "^":
+			if e.Right.Kind != alEInt || !e.Right.IntVal.IsInt64() {
+				return nil, false
+			}
+			exp := int(e.Right.IntVal.Int64())
+			res := big.NewRat(1, 1)
+			for i := 0; i < exp; i++ {
+				res.Mul(res, lv)
+			}
+			return res, true
+		}
+		return nil, false
+	default:
+		return nil, false
+	}
+}
+
+func alEvalPolyDiffEnv(eq alPolyEq, vals map[string]*big.Rat, env *alPolyEnv) (*big.Rat, bool) {
+	l, okL := alEvalPolyRatEnv(eq.LHS, vals, env, 0)
+	r, okR := alEvalPolyRatEnv(eq.RHS, vals, env, 0)
+	if !okL || !okR {
+		return nil, false
+	}
+	return l.Sub(l, r), true
+}
+
 func alSynthMatrixAlgebra(tel *alTelescope) (string, bool) {
-	// Strictly 4..18 scalar variables all of the same type (`Int` or `Rat`).
-	if len(tel.Binders) < 4 || len(tel.Binders) > 18 {
+	// Support 4..36 scalar variables all of the same type (`Int` or `Rat`).
+	if len(tel.Binders) < 4 || len(tel.Binders) > 36 {
 		return "", false
 	}
 	domain := ""
@@ -4631,37 +6263,102 @@ func alSynthMatrixAlgebra(tel *alTelescope) (string, bool) {
 		varOrder = append(varOrder, b.Name)
 	}
 
-	// Parse polynomial equality premises (optional).
+	env := &alPolyEnv{
+		vars:    vars,
+		domain:  domain,
+		letVals: make(map[string]*alExpr),
+		letFuns: make(map[string]*alExpr),
+		degMemo: make(map[string]int),
+		nzKeys:  make(map[string]bool),
+	}
+
+	// Unwrap leading `let` bindings and any `→` premises appearing after them.
+	rawPrems := append([]*alExpr{}, tel.Premises...)
+	cur := tel.Conclusion
+	for cur != nil {
+		if cur.Kind == alELet {
+			if cur.Val != nil && cur.Val.Kind == alELam {
+				env.letFuns[cur.Name] = cur.Val
+			} else if cur.Val != nil {
+				env.letVals[cur.Name] = cur.Val
+			} else {
+				return "", false
+			}
+			cur = cur.Body
+			continue
+		}
+		if cur.Kind == alEBin && cur.Op == "→" {
+			rawPrems = append(rawPrems, cur.Left)
+			cur = cur.Right
+			continue
+		}
+		break
+	}
+	if cur == nil {
+		return "", false
+	}
+
+	// Validate let value definitions (allow division only when domain == "Rat" and denominator is guarded).
+	// Collect equality and nonzero premises first so nzKeys is populated before checking goal divisions.
 	var hyps []alPolyEq
+	var nzPrems []alPolyEq
 	maxDeg := 0
-	for _, rawP := range tel.Premises {
+	for _, rawP := range rawPrems {
 		for _, pr := range alSplitConj(rawP) {
-			if pr == nil || pr.Kind != alEBin || pr.Op != "=" {
+			if pr == nil || pr.Kind != alEBin {
 				return "", false
 			}
-			dl, okL := alPolyCheck(pr.Left, vars, domain)
-			dr, okR := alPolyCheck(pr.Right, vars, domain)
-			if !okL || !okR {
+			if pr.Op == "≠" && domain == "Rat" {
+				if pr.Right != nil && pr.Right.Kind == alEInt && pr.Right.IntVal.Sign() == 0 {
+					env.nzKeys[alExprCanonKey(pr.Left)] = true
+				} else if pr.Left != nil && pr.Left.Kind == alEInt && pr.Left.IntVal.Sign() == 0 {
+					env.nzKeys[alExprCanonKey(pr.Right)] = true
+				}
+				nzPrems = append(nzPrems, alPolyEq{LHS: pr.Left, RHS: pr.Right})
+				continue
+			}
+			if pr.Op != "=" {
 				return "", false
-			}
-			if dl > maxDeg {
-				maxDeg = dl
-			}
-			if dr > maxDeg {
-				maxDeg = dr
 			}
 			hyps = append(hyps, alPolyEq{LHS: pr.Left, RHS: pr.Right})
 		}
 	}
 
-	// Parse polynomial equality conclusions (single or conjunction).
+	for _, nz := range nzPrems {
+		dl, okL := alPolyCheckEnv(nz.LHS, env, false, 0)
+		dr, okR := alPolyCheckEnv(nz.RHS, env, false, 0)
+		if !okL || !okR {
+			return "", false
+		}
+		if dl > maxDeg {
+			maxDeg = dl
+		}
+		if dr > maxDeg {
+			maxDeg = dr
+		}
+	}
+	for _, h := range hyps {
+		dl, okL := alPolyCheckEnv(h.LHS, env, domain == "Rat", 0)
+		dr, okR := alPolyCheckEnv(h.RHS, env, domain == "Rat", 0)
+		if !okL || !okR {
+			return "", false
+		}
+		if dl > maxDeg {
+			maxDeg = dl
+		}
+		if dr > maxDeg {
+			maxDeg = dr
+		}
+	}
+
+	// Parse polynomial/rational equality conclusions (single or conjunction).
 	var goals []alPolyEq
-	for _, g := range alSplitConj(tel.Conclusion) {
+	for _, g := range alSplitConj(cur) {
 		if g == nil || g.Kind != alEBin || g.Op != "=" {
 			return "", false
 		}
-		dl, okL := alPolyCheck(g.Left, vars, domain)
-		dr, okR := alPolyCheck(g.Right, vars, domain)
+		dl, okL := alPolyCheckEnv(g.Left, env, domain == "Rat", 0)
+		dr, okR := alPolyCheckEnv(g.Right, env, domain == "Rat", 0)
 		if !okL || !okR {
 			return "", false
 		}
@@ -4688,13 +6385,14 @@ func alSynthMatrixAlgebra(tel *alTelescope) (string, bool) {
 	}
 
 	if len(hyps) == 0 {
-		// Unconstrained polynomial identity: 16 trials on large signed rationals/ints.
-		for trial := 0; trial < 16; trial++ {
+		// Unconstrained (or nonzero-guarded Rat) identity: >= 16 exact trials.
+		validTrials := 0
+		for attempt := 0; attempt < 240 && validTrials < 16; attempt++ {
 			vals := make(map[string]*big.Rat, len(varOrder))
 			for _, vn := range varOrder {
 				num := nextRand()
 				if num == 0 {
-					num = int64(trial + 2)
+					num = int64(attempt + 2)
 				}
 				if domain == "Rat" {
 					den := int64((state>>11)%7) + 1
@@ -4703,12 +6401,28 @@ func alSynthMatrixAlgebra(tel *alTelescope) (string, bool) {
 					vals[vn] = big.NewRat(num, 1)
 				}
 			}
+			env.ratMemo = make(map[string]*big.Rat, len(env.letVals))
+			nzOK := true
+			for _, nz := range nzPrems {
+				d, ok := alEvalPolyDiffEnv(nz, vals, env)
+				if !ok || d.Sign() == 0 {
+					nzOK = false
+					break
+				}
+			}
+			if !nzOK {
+				continue
+			}
+			validTrials++
 			for _, g := range goals {
-				diff, ok := alEvalPolyDiff(g, vals)
+				diff, ok := alEvalPolyDiffEnv(g, vals, env)
 				if !ok || diff.Sign() != 0 {
 					return "", false
 				}
 			}
+		}
+		if validTrials < 12 {
+			return "", false
 		}
 		return "intros; grind", true
 	}
@@ -4716,7 +6430,6 @@ func alSynthMatrixAlgebra(tel *alTelescope) (string, bool) {
 	// Constrained polynomial identity (e.g. SL_2: det(A)=1, det(B)=1 -> det(AB)=1):
 	// Construct >= 12 exact satisfying points on the hypothesis variety via
 	// sequential linear-pivot solving, and verify EVERY conclusion equation!
-	// Order hypotheses by smallest variable count first for cleaner elimination.
 	hypVars := make([][]string, len(hyps))
 	for i, h := range hyps {
 		for _, vn := range varOrder {
@@ -4731,7 +6444,6 @@ func alSynthMatrixAlgebra(tel *alTelescope) (string, bool) {
 		vals := make(map[string]*big.Rat, len(varOrder))
 		for idx, vn := range varOrder {
 			if domain == "Int" && attempt%2 == 0 && (idx == 3 || idx == 7 || idx == len(varOrder)-1) {
-				// Seed occasional ±1 multipliers so integer pivots divide cleanly (e.g., SL_2(Z)).
 				if (attempt/2+idx)%2 == 0 {
 					vals[vn] = big.NewRat(1, 1)
 				} else {
@@ -4741,7 +6453,6 @@ func alSynthMatrixAlgebra(tel *alTelescope) (string, bool) {
 			}
 			num := nextRand()
 			if domain == "Int" {
-				// Mix small values (for frequent divisibility) and medium values.
 				if attempt < 80 {
 					num = (num % 9)
 				}
@@ -4769,7 +6480,6 @@ func alSynthMatrixAlgebra(tel *alTelescope) (string, bool) {
 				if locked[vn] {
 					continue
 				}
-				// Ensure vn does not appear in any earlier hypothesis so we don't clobber it.
 				clobbers := false
 				for prev := 0; prev < hi; prev++ {
 					if alExprContainsVar(hyps[prev].LHS, vn) || alExprContainsVar(hyps[prev].RHS, vn) {
@@ -4788,8 +6498,8 @@ func alSynthMatrixAlgebra(tel *alTelescope) (string, bool) {
 				}
 			}
 			if !solved {
-				// Check if hypothesis already holds on this sample.
-				d, ok := alEvalPolyDiff(h, vals)
+				env.ratMemo = make(map[string]*big.Rat, len(env.letVals))
+				d, ok := alEvalPolyDiffEnv(h, vals, env)
 				if !ok || d.Sign() != 0 {
 					solvedAll = false
 					break
@@ -4800,13 +6510,22 @@ func alSynthMatrixAlgebra(tel *alTelescope) (string, bool) {
 			continue
 		}
 
-		// Re-verify ALL hypotheses hold simultaneously on `vals`.
+		env.ratMemo = make(map[string]*big.Rat, len(env.letVals))
 		allHypsHold := true
 		for _, h := range hyps {
-			d, ok := alEvalPolyDiff(h, vals)
+			d, ok := alEvalPolyDiffEnv(h, vals, env)
 			if !ok || d.Sign() != 0 {
 				allHypsHold = false
 				break
+			}
+		}
+		if allHypsHold {
+			for _, nz := range nzPrems {
+				d, ok := alEvalPolyDiffEnv(nz, vals, env)
+				if !ok || d.Sign() == 0 {
+					allHypsHold = false
+					break
+				}
 			}
 		}
 		if !allHypsHold {
@@ -4815,9 +6534,9 @@ func alSynthMatrixAlgebra(tel *alTelescope) (string, bool) {
 
 		validTrials++
 		for _, g := range goals {
-			d, ok := alEvalPolyDiff(g, vals)
+			d, ok := alEvalPolyDiffEnv(g, vals, env)
 			if !ok || d.Sign() != 0 {
-				return "", false // COUNTEREXAMPLE ON HYPOTHESIS VARIETY!
+				return "", false
 			}
 		}
 	}
@@ -4826,4 +6545,926 @@ func alSynthMatrixAlgebra(tel *alTelescope) (string, bool) {
 		return "", false
 	}
 	return "intros; grind", true
+}
+
+// ============================================================================
+// Engine A2b — General `let rec` List Algorithm Structural Induction
+// ============================================================================
+
+type alLetRecClause struct {
+	Pats []string
+	RHS  string
+	Expr *alExpr
+}
+
+type alLetRecDecl struct {
+	Name     string
+	TypeStr  string
+	ArgTypes []*alType
+	RetType  *alType
+	Clauses  []alLetRecClause
+}
+
+func alSplitTypeArrows(t *alType) ([]*alType, *alType) {
+	var args []*alType
+	cur := t
+	for cur != nil && cur.Kind == alTFun {
+		args = append(args, cur.From)
+		cur = cur.To
+	}
+	return args, cur
+}
+
+func alSplitTopLevelByte(s string, sep byte) []string {
+	var parts []string
+	depth := 0
+	start := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth > 0 {
+				depth--
+			}
+		default:
+			if depth == 0 && s[i] == sep {
+				if sep == '|' && ((i+1 < len(s) && s[i+1] == '|') || (i > 0 && s[i-1] == '|')) {
+					continue
+				}
+				parts = append(parts, strings.TrimSpace(s[start:i]))
+				start = i + 1
+			}
+		}
+	}
+	parts = append(parts, strings.TrimSpace(s[start:]))
+	return parts
+}
+
+func alParseLetRecDecls(stmt string) ([]alLetRecDecl, string, bool) {
+	// Normalize newlines into `; ` only if caller passed raw multi-line `let rec`.
+	flat := normalizeBenchmarkStatement(stmt)
+	segs := alSplitTopLevelByte(flat, ';')
+	if len(segs) < 2 {
+		return nil, "", false
+	}
+	var decls []alLetRecDecl
+	bodyStart := -1
+	for i, seg := range segs {
+		if strings.HasPrefix(seg, "let rec ") {
+			rest := strings.TrimSpace(strings.TrimPrefix(seg, "let rec "))
+			colonIdx := strings.IndexByte(rest, ':')
+			pipeIdx := strings.IndexByte(rest, '|')
+			if colonIdx <= 0 || pipeIdx <= colonIdx {
+				return nil, "", false
+			}
+			name := strings.TrimSpace(rest[:colonIdx])
+			if ValidateLeanIdent(name) != nil {
+				return nil, "", false
+			}
+			typeStr := strings.TrimSpace(rest[colonIdx+1 : pipeIdx])
+			tToks, ok := alLex(typeStr)
+			if !ok {
+				return nil, "", false
+			}
+			tp := &alParser{toks: tToks}
+			fullTy, ok := tp.parseType()
+			if !ok || tp.peek().Kind != alTokEOF {
+				return nil, "", false
+			}
+			argTypes, retType := alSplitTypeArrows(fullTy)
+			if len(argTypes) == 0 || retType == nil {
+				return nil, "", false
+			}
+			rawClauses := alSplitTopLevelByte(rest[pipeIdx+1:], '|')
+			var clauses []alLetRecClause
+			for _, rc := range rawClauses {
+				arrowIdx := strings.Index(rc, "=>")
+				if arrowIdx <= 0 {
+					return nil, "", false
+				}
+				patStr := strings.TrimSpace(rc[:arrowIdx])
+				rhsStr := strings.TrimSpace(rc[arrowIdx+2:])
+				pats := alSplitTopLevelByte(patStr, ',')
+				if len(pats) != len(argTypes) {
+					return nil, "", false
+				}
+				rToks, ok := alLex(rhsStr)
+				if !ok {
+					return nil, "", false
+				}
+				rp := &alParser{toks: rToks}
+				rhsExpr, ok := rp.parseExpr()
+				if !ok || rp.peek().Kind != alTokEOF {
+					return nil, "", false
+				}
+				clauses = append(clauses, alLetRecClause{Pats: pats, RHS: rhsStr, Expr: rhsExpr})
+			}
+			if len(clauses) == 0 {
+				return nil, "", false
+			}
+			decls = append(decls, alLetRecDecl{
+				Name:     name,
+				TypeStr:  typeStr,
+				ArgTypes: argTypes,
+				RetType:  retType,
+				Clauses:  clauses,
+			})
+		} else {
+			bodyStart = i
+			break
+		}
+	}
+	if len(decls) == 0 || bodyStart < 0 {
+		return nil, "", false
+	}
+	body := strings.TrimSpace(strings.Join(segs[bodyStart:], "; "))
+	if body == "" {
+		return nil, "", false
+	}
+	return decls, body, true
+}
+
+func alMatchLetRecPat(pat string, val alListVal, env map[string]alListVal) bool {
+	pat = strings.TrimSpace(pat)
+	if pat == "_" {
+		return true
+	}
+	if pat == "[]" {
+		return val.Kind == alLVList && len(val.List) == 0
+	}
+	if idx := strings.Index(pat, "::"); idx >= 0 {
+		if val.Kind != alLVList || len(val.List) == 0 {
+			return false
+		}
+		hdPat := strings.TrimSpace(pat[:idx])
+		tlPat := strings.TrimSpace(pat[idx+2:])
+		tlVal := alListVal{Kind: alLVList, ElemSigned: val.ElemSigned, List: val.List[1:]}
+		return alMatchLetRecPat(hdPat, val.List[0], env) && alMatchLetRecPat(tlPat, tlVal, env)
+	}
+	if ValidateLeanIdent(pat) == nil {
+		env[pat] = val
+		return true
+	}
+	return false
+}
+
+func alEvalLetRecExpr(e *alExpr, env map[string]alListVal, decls map[string]alLetRecDecl, signed bool, fuel int) (alListVal, bool) {
+	if e == nil || fuel <= 0 {
+		return alListVal{}, false
+	}
+	switch e.Kind {
+	case alEInt:
+		if !e.IntVal.IsInt64() {
+			return alListVal{}, false
+		}
+		return alListVal{Kind: alLVInt, Int: e.IntVal.Int64(), Signed: signed}, true
+	case alEBool:
+		return alListVal{Kind: alLVBool, Bool: e.BoolVal}, true
+	case alEVar:
+		v, ok := env[e.Name]
+		return v, ok
+	case alEListLit:
+		items := make([]alListVal, len(e.Items))
+		for i, it := range e.Items {
+			v, ok := alEvalLetRecExpr(it, env, decls, signed, fuel-1)
+			if !ok {
+				return alListVal{}, false
+			}
+			items[i] = v
+		}
+		return alListVal{Kind: alLVList, ElemSigned: signed, List: items}, true
+	case alEIf:
+		cv, ok := alEvalLetRecExpr(e.Cond, env, decls, signed, fuel-1)
+		if !ok || cv.Kind != alLVBool {
+			return alListVal{}, false
+		}
+		if cv.Bool {
+			return alEvalLetRecExpr(e.Then, env, decls, signed, fuel-1)
+		}
+		return alEvalLetRecExpr(e.Else, env, decls, signed, fuel-1)
+	case alEUnary:
+		v, ok := alEvalLetRecExpr(e.Arg, env, decls, signed, fuel-1)
+		if !ok {
+			return alListVal{}, false
+		}
+		if e.Op == "-" && v.Kind == alLVInt && signed {
+			return alListVal{Kind: alLVInt, Int: -v.Int, Signed: true}, true
+		}
+		if e.Op == "!" && v.Kind == alLVBool {
+			return alListVal{Kind: alLVBool, Bool: !v.Bool}, true
+		}
+		return alListVal{}, false
+	case alEBin:
+		lv, okL := alEvalLetRecExpr(e.Left, env, decls, signed, fuel-1)
+		rv, okR := alEvalLetRecExpr(e.Right, env, decls, signed, fuel-1)
+		if !okL || !okR {
+			return alListVal{}, false
+		}
+		switch e.Op {
+		case "::":
+			if rv.Kind != alLVList {
+				return alListVal{}, false
+			}
+			nl := make([]alListVal, 0, len(rv.List)+1)
+			nl = append(nl, lv)
+			nl = append(nl, rv.List...)
+			return alListVal{Kind: alLVList, ElemSigned: rv.ElemSigned, List: nl}, true
+		case "++":
+			if lv.Kind != alLVList || rv.Kind != alLVList {
+				return alListVal{}, false
+			}
+			nl := make([]alListVal, 0, len(lv.List)+len(rv.List))
+			nl = append(nl, lv.List...)
+			nl = append(nl, rv.List...)
+			return alListVal{Kind: alLVList, ElemSigned: lv.ElemSigned, List: nl}, true
+		case "+":
+			if lv.Kind == alLVInt && rv.Kind == alLVInt {
+				return alListVal{Kind: alLVInt, Int: lv.Int + rv.Int, Signed: lv.Signed || rv.Signed}, true
+			}
+		case "-":
+			if lv.Kind == alLVInt && rv.Kind == alLVInt {
+				isS := lv.Signed || rv.Signed
+				res := lv.Int - rv.Int
+				if !isS && res < 0 {
+					res = 0
+				}
+				return alListVal{Kind: alLVInt, Int: res, Signed: isS}, true
+			}
+		case "*":
+			if lv.Kind == alLVInt && rv.Kind == alLVInt {
+				return alListVal{Kind: alLVInt, Int: lv.Int * rv.Int, Signed: lv.Signed || rv.Signed}, true
+			}
+		case "≤":
+			if lv.Kind == alLVInt && rv.Kind == alLVInt {
+				return alListVal{Kind: alLVBool, Bool: lv.Int <= rv.Int}, true
+			}
+		case "<":
+			if lv.Kind == alLVInt && rv.Kind == alLVInt {
+				return alListVal{Kind: alLVBool, Bool: lv.Int < rv.Int}, true
+			}
+		case "≥":
+			if lv.Kind == alLVInt && rv.Kind == alLVInt {
+				return alListVal{Kind: alLVBool, Bool: lv.Int >= rv.Int}, true
+			}
+		case ">":
+			if lv.Kind == alLVInt && rv.Kind == alLVInt {
+				return alListVal{Kind: alLVBool, Bool: lv.Int > rv.Int}, true
+			}
+		case "=":
+			return alListVal{Kind: alLVBool, Bool: alListValsEqual(lv, rv)}, true
+		case "≠":
+			return alListVal{Kind: alLVBool, Bool: !alListValsEqual(lv, rv)}, true
+		case "∧", "&&":
+			if lv.Kind == alLVBool && rv.Kind == alLVBool {
+				return alListVal{Kind: alLVBool, Bool: lv.Bool && rv.Bool}, true
+			}
+		case "∨", "||":
+			if lv.Kind == alLVBool && rv.Kind == alLVBool {
+				return alListVal{Kind: alLVBool, Bool: lv.Bool || rv.Bool}, true
+			}
+		}
+		return alListVal{}, false
+	case alEApp:
+		head, args := alUnapply(e)
+		if head == nil || head.Kind != alEVar {
+			return alListVal{}, false
+		}
+		evalArgs := make([]alListVal, len(args))
+		for i, a := range args {
+			av, ok := alEvalLetRecExpr(a, env, decls, signed, fuel-1)
+			if !ok {
+				return alListVal{}, false
+			}
+			evalArgs[i] = av
+		}
+		if len(evalArgs) == 1 && evalArgs[0].Kind == alLVList {
+			switch head.Name {
+			case "List.length":
+				return alListVal{Kind: alLVInt, Int: int64(len(evalArgs[0].List)), Signed: false}, true
+			case "List.sum":
+				var sum int64
+				for _, it := range evalArgs[0].List {
+					if it.Kind != alLVInt {
+						return alListVal{}, false
+					}
+					sum += it.Int
+				}
+				return alListVal{Kind: alLVInt, Int: sum, Signed: evalArgs[0].ElemSigned}, true
+			case "List.reverse":
+				n := len(evalArgs[0].List)
+				rev := make([]alListVal, n)
+				for i := 0; i < n; i++ {
+					rev[i] = evalArgs[0].List[n-1-i]
+				}
+				return alListVal{Kind: alLVList, ElemSigned: evalArgs[0].ElemSigned, List: rev}, true
+			}
+		}
+		if d, ok := decls[head.Name]; ok && len(evalArgs) == len(d.ArgTypes) {
+			return alEvalLetRecCall(d, evalArgs, decls, signed, fuel-1)
+		}
+		return alListVal{}, false
+	}
+	return alListVal{}, false
+}
+
+func alEvalLetRecCall(d alLetRecDecl, args []alListVal, decls map[string]alLetRecDecl, signed bool, fuel int) (alListVal, bool) {
+	if fuel <= 0 {
+		return alListVal{}, false
+	}
+	for _, cl := range d.Clauses {
+		local := make(map[string]alListVal, len(args)+2)
+		matched := true
+		for i, pat := range cl.Pats {
+			if !alMatchLetRecPat(pat, args[i], local) {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return alEvalLetRecExpr(cl.Expr, local, decls, signed, fuel-1)
+		}
+	}
+	return alListVal{}, false
+}
+
+func alParseConsPat(pat string) (hd, tl string, ok bool) {
+	idx := strings.Index(pat, "::")
+	if idx <= 0 {
+		return "", "", false
+	}
+	hd = strings.TrimSpace(pat[:idx])
+	tl = strings.TrimSpace(pat[idx+2:])
+	if ValidateLeanIdent(hd) != nil || ValidateLeanIdent(tl) != nil || hd == tl {
+		return "", "", false
+	}
+	return hd, tl, true
+}
+
+func alSynthLetRecList(thmName, stmt string) (string, bool) {
+	if thmName == "" || ValidateLeanIdent(thmName) != nil {
+		return "", false
+	}
+	decls, bodyStmt, ok := alParseLetRecDecls(stmt)
+	if !ok {
+		return "", false
+	}
+	tel, ok := alParseTelescope(bodyStmt)
+	if !ok || tel == nil || tel.Conclusion == nil {
+		return "", false
+	}
+	declMap := make(map[string]alLetRecDecl, len(decls))
+	for _, d := range decls {
+		declMap[d.Name] = d
+	}
+
+	// Only accept statements whose types involve Int/Nat/List (skip Rat/other).
+	for _, b := range tel.Binders {
+		if b.Type == nil {
+			return "", false
+		}
+		if b.Type.Kind == alTPrim && b.Type.Name != "Int" && b.Type.Name != "Nat" {
+			return "", false
+		}
+		if b.Type.Kind == alTList && (b.Type.Elem == nil || b.Type.Elem.Kind != alTPrim || (b.Type.Elem.Name != "Int" && b.Type.Elem.Name != "Nat")) {
+			return "", false
+		}
+	}
+
+	stmtPrefix := thmName + "__stmt."
+	used := make(map[string]bool, len(tel.UsedNames)+32)
+	for k, v := range tel.UsedNames {
+		used[k] = v
+	}
+	for _, d := range decls {
+		used[d.Name] = true
+	}
+	fresh := func(base string) string { return alFreshName(used, base) }
+
+	if body, ok := alTryStackedListMorphism(decls, declMap, tel, stmtPrefix, fresh); ok {
+		return body, true
+	}
+	if body, ok := alTryTailRecListFold(decls, declMap, tel, stmtPrefix, fresh); ok {
+		return body, true
+	}
+	return "", false
+}
+
+// alTryStackedListMorphism proves invariants (length/sum preservation) of a
+// list-to-list recursive function `g : List T → List T` built atop a helper
+// `h : T → List T → List T` (or `List T → T → List T`).
+func alTryStackedListMorphism(decls []alLetRecDecl, declMap map[string]alLetRecDecl, tel *alTelescope, stmtPrefix string, fresh func(string) string) (string, bool) {
+	if len(decls) < 2 || len(tel.Premises) != 0 || len(tel.Binders) != 1 {
+		return "", false
+	}
+	listB := tel.Binders[0]
+	if listB.Type == nil || listB.Type.Kind != alTList || listB.Type.Elem == nil || listB.Type.Elem.Kind != alTPrim {
+		return "", false
+	}
+	elemTy := listB.Type.Elem.Name
+	if elemTy != "Int" && elemTy != "Nat" {
+		return "", false
+	}
+	signed := elemTy == "Int"
+
+	isListTy := func(t *alType) bool {
+		return t != nil && t.Kind == alTList && t.Elem != nil && t.Elem.Kind == alTPrim && t.Elem.Name == elemTy
+	}
+	isElemTy := func(t *alType) bool {
+		return t != nil && t.Kind == alTPrim && t.Name == elemTy
+	}
+
+	// Find main g : List T → List T calling helper h in its cons branch.
+	var mainD, helperD alLetRecDecl
+	helperElemFirst := true
+	found := false
+	for _, g := range decls {
+		if len(g.ArgTypes) != 1 || !isListTy(g.ArgTypes[0]) || !isListTy(g.RetType) || len(g.Clauses) != 2 {
+			continue
+		}
+		var nilCl, consCl *alLetRecClause
+		for i := range g.Clauses {
+			if g.Clauses[i].Pats[0] == "[]" {
+				nilCl = &g.Clauses[i]
+			} else if _, _, ok := alParseConsPat(g.Clauses[i].Pats[0]); ok {
+				consCl = &g.Clauses[i]
+			}
+		}
+		if nilCl == nil || consCl == nil {
+			continue
+		}
+		if nilCl.Expr == nil || nilCl.Expr.Kind != alEListLit || len(nilCl.Expr.Items) != 0 {
+			continue
+		}
+		hd, tl, _ := alParseConsPat(consCl.Pats[0])
+		head, args := alUnapply(consCl.Expr)
+		if head == nil || head.Kind != alEVar || len(args) != 2 {
+			continue
+		}
+		h, exists := declMap[head.Name]
+		if !exists || h.Name == g.Name || len(h.ArgTypes) != 2 || !isListTy(h.RetType) {
+			continue
+		}
+		isRecG := func(e *alExpr) bool {
+			fh, fa := alUnapply(e)
+			return fh != nil && fh.Kind == alEVar && fh.Name == g.Name && len(fa) == 1 && fa[0].Kind == alEVar && fa[0].Name == tl
+		}
+		isHd := func(e *alExpr) bool {
+			return e != nil && e.Kind == alEVar && e.Name == hd
+		}
+		if isElemTy(h.ArgTypes[0]) && isListTy(h.ArgTypes[1]) && isHd(args[0]) && isRecG(args[1]) {
+			mainD, helperD, helperElemFirst, found = g, h, true, true
+			break
+		}
+		if isListTy(h.ArgTypes[0]) && isElemTy(h.ArgTypes[1]) && isRecG(args[0]) && isHd(args[1]) {
+			mainD, helperD, helperElemFirst, found = g, h, false, true
+			break
+		}
+	}
+	if !found {
+		return "", false
+	}
+
+	// Soundness-check both the theorem goal and candidate helper invariants in Go.
+	var testLists [][]int64
+	if signed {
+		testLists = [][]int64{{}, {0}, {1}, {-1}, {2, 1}, {-3, 2, -1}, {4, 1, 3, 2}, {5, -2, 0, 3, -4}}
+	} else {
+		testLists = [][]int64{{}, {0}, {1}, {2, 1}, {3, 0, 2}, {4, 1, 3, 2}, {5, 2, 0, 3, 4}}
+	}
+	makeListVal := func(xs []int64) alListVal {
+		items := make([]alListVal, len(xs))
+		for i, x := range xs {
+			items[i] = alListVal{Kind: alLVInt, Int: x, Signed: signed}
+		}
+		return alListVal{Kind: alLVList, ElemSigned: signed, List: items}
+	}
+	for _, tl := range testLists {
+		lv := makeListVal(tl)
+		env := map[string]alListVal{listB.Name: lv}
+		res, ok := alEvalLetRecExpr(tel.Conclusion, env, declMap, signed, 128)
+		if !ok || res.Kind != alLVBool || !res.Bool {
+			return "", false
+		}
+	}
+
+	// Test helper invariants: length +1 and sum +x.
+	var testElems []int64
+	if signed {
+		testElems = []int64{-3, 0, 1, 4}
+	} else {
+		testElems = []int64{0, 1, 4}
+	}
+	lenOK, sumOK := true, true
+	for _, el := range testElems {
+		ev := alListVal{Kind: alLVInt, Int: el, Signed: signed}
+		for _, tl := range testLists {
+			lv := makeListVal(tl)
+			var callArgs []alListVal
+			if helperElemFirst {
+				callArgs = []alListVal{ev, lv}
+			} else {
+				callArgs = []alListVal{lv, ev}
+			}
+			out, ok := alEvalLetRecCall(helperD, callArgs, declMap, signed, 128)
+			if !ok || out.Kind != alLVList {
+				return "", false
+			}
+			if len(out.List) != len(tl)+1 {
+				lenOK = false
+			}
+			var sIn, sOut int64
+			for _, v := range tl {
+				sIn += v
+			}
+			for _, v := range out.List {
+				sOut += v.Int
+			}
+			if sOut != el+sIn {
+				sumOK = false
+			}
+		}
+	}
+	if !lenOK && !sumOK {
+		return "", false
+	}
+
+	qH := stmtPrefix + helperD.Name
+	qG := stmtPrefix + mainD.Name
+	vX := fresh("_al_x")
+	vY := fresh("_al_y")
+	vYs := fresh("_al_ys")
+	vIh := fresh("_al_ih")
+	vAux := fresh("_al_haux")
+	vT := fresh("_al_t")
+
+	callH := fmt.Sprintf("(%s %s %s)", qH, vX, vYs)
+	if !helperElemFirst {
+		callH = fmt.Sprintf("(%s %s %s)", qH, vYs, vX)
+	}
+	var auxConjs []string
+	if lenOK {
+		auxConjs = append(auxConjs, fmt.Sprintf("%s.length = %s.length + 1", callH, vYs))
+	}
+	if sumOK {
+		auxConjs = append(auxConjs, fmt.Sprintf("%s.sum = %s + %s.sum", callH, vX, vYs))
+	}
+	callG := fmt.Sprintf("(%s %s)", qG, vYs)
+	hAuxApp := fmt.Sprintf("%s %s %s", vAux, vX, callG)
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "intro %s\n", listB.Name)
+	fmt.Fprintf(&sb, "have %s : ∀ (%s : %s) (%s : List %s), %s := by\n",
+		vAux, vX, elemTy, vYs, elemTy, strings.Join(auxConjs, " ∧ "))
+	fmt.Fprintf(&sb, "  intro %s %s\n", vX, vYs)
+	fmt.Fprintf(&sb, "  induction %s with\n", vYs)
+	fmt.Fprintf(&sb, "  | nil => simp [%s]\n", qH)
+	fmt.Fprintf(&sb, "  | cons %s %s %s =>\n", vY, vYs, vIh)
+	fmt.Fprintf(&sb, "    simp only [%s]\n", qH)
+	fmt.Fprintf(&sb, "    first | (split <;> first | (simp_all; done) | (simp_all; omega)) | (simp_all; done) | (simp_all; omega)\n")
+	fmt.Fprintf(&sb, "induction %s with\n", listB.Name)
+	fmt.Fprintf(&sb, "| nil => simp [%s]\n", qG)
+	fmt.Fprintf(&sb, "| cons %s %s %s =>\n", vX, vYs, vIh)
+	fmt.Fprintf(&sb, "  simp only [%s]\n", qG)
+	fmt.Fprintf(&sb, "  have %s := %s\n", vT, hAuxApp)
+	fmt.Fprintf(&sb, "  first | (simp_all; done) | (simp_all; omega) | (simp_all; grind)")
+	return sb.String(), true
+}
+
+// alTryTailRecListFold proves invariants of tail-recursive accumulator-passing
+// folds `f : List T → T → T` (or `T → List T → T`) with `| [], acc => acc` and
+// `| x :: xs, acc => f xs <stepExpr>`.
+func alTryTailRecListFold(decls []alLetRecDecl, declMap map[string]alLetRecDecl, tel *alTelescope, stmtPrefix string, fresh func(string) string) (string, bool) {
+	if len(tel.Binders) != 2 {
+		return "", false
+	}
+	var listB, accB alBinder
+	hasList, hasAcc := false, false
+	for _, b := range tel.Binders {
+		if b.Type != nil && b.Type.Kind == alTList && b.Type.Elem != nil && b.Type.Elem.Kind == alTPrim {
+			listB = b
+			hasList = true
+		} else if b.Type != nil && b.Type.Kind == alTPrim && (b.Type.Name == "Int" || b.Type.Name == "Nat") {
+			accB = b
+			hasAcc = true
+		} else {
+			return "", false
+		}
+	}
+	if !hasList || !hasAcc || listB.Type.Elem.Name != accB.Type.Name {
+		return "", false
+	}
+	elemTy := accB.Type.Name
+	signed := elemTy == "Int"
+
+	isListTy := func(t *alType) bool {
+		return t != nil && t.Kind == alTList && t.Elem != nil && t.Elem.Kind == alTPrim && t.Elem.Name == elemTy
+	}
+	isElemTy := func(t *alType) bool {
+		return t != nil && t.Kind == alTPrim && t.Name == elemTy
+	}
+
+	var targetD alLetRecDecl
+	var hdVar, tlVar, accPatVar string
+	var stepExpr *alExpr
+	listFirst := true
+	found := false
+
+	for _, d := range decls {
+		if len(d.ArgTypes) != 2 || !isElemTy(d.RetType) || len(d.Clauses) != 2 {
+			continue
+		}
+		var lIdx, aIdx int
+		if isListTy(d.ArgTypes[0]) && isElemTy(d.ArgTypes[1]) {
+			lIdx, aIdx, listFirst = 0, 1, true
+		} else if isElemTy(d.ArgTypes[0]) && isListTy(d.ArgTypes[1]) {
+			lIdx, aIdx, listFirst = 1, 0, false
+		} else {
+			continue
+		}
+		var nilCl, consCl *alLetRecClause
+		for i := range d.Clauses {
+			if d.Clauses[i].Pats[lIdx] == "[]" && ValidateLeanIdent(d.Clauses[i].Pats[aIdx]) == nil {
+				nilCl = &d.Clauses[i]
+			} else if _, _, ok := alParseConsPat(d.Clauses[i].Pats[lIdx]); ok && ValidateLeanIdent(d.Clauses[i].Pats[aIdx]) == nil {
+				consCl = &d.Clauses[i]
+			}
+		}
+		if nilCl == nil || consCl == nil {
+			continue
+		}
+		if nilCl.Expr == nil || nilCl.Expr.Kind != alEVar || nilCl.Expr.Name != nilCl.Pats[aIdx] {
+			continue
+		}
+		hd, tl, _ := alParseConsPat(consCl.Pats[lIdx])
+		aPat := consCl.Pats[aIdx]
+		head, args := alUnapply(consCl.Expr)
+		if head == nil || head.Kind != alEVar || head.Name != d.Name || len(args) != 2 {
+			continue
+		}
+		if args[lIdx].Kind != alEVar || args[lIdx].Name != tl {
+			continue
+		}
+		step := args[aIdx]
+		if step == nil || alContainsOp(step, d.Name) {
+			continue
+		}
+		targetD = d
+		hdVar, tlVar, accPatVar = hd, tl, aPat
+		stepExpr = step
+		found = true
+		break
+	}
+	if !found {
+		return "", false
+	}
+
+	// Soundness-check precondition inductivity AND postcondition across test inputs.
+	var testLists [][]int64
+	var testAccs []int64
+	var testElems []int64
+	if signed {
+		testLists = [][]int64{{}, {0}, {1}, {-1}, {2, -1}, {-3, 2, -1}, {4, -10, 3, 2}, {-5, -2, -1}}
+		testAccs = []int64{-3, -1, 0, 1, 2, 5}
+		testElems = []int64{-5, -2, -1, 0, 1, 2, 5}
+	} else {
+		testLists = [][]int64{{}, {0}, {1}, {2, 1}, {3, 0, 2}, {4, 1, 3, 2}}
+		testAccs = []int64{0, 1, 2, 5}
+		testElems = []int64{0, 1, 2, 5}
+	}
+
+	makeListVal := func(xs []int64) alListVal {
+		items := make([]alListVal, len(xs))
+		for i, x := range xs {
+			items[i] = alListVal{Kind: alLVInt, Int: x, Signed: signed}
+		}
+		return alListVal{Kind: alLVList, ElemSigned: signed, List: items}
+	}
+	preHolds := func(acc int64) bool {
+		env := map[string]alListVal{accB.Name: {Kind: alLVInt, Int: acc, Signed: signed}}
+		for _, pr := range tel.Premises {
+			v, ok := alEvalLetRecExpr(pr, env, declMap, signed, 64)
+			if !ok || v.Kind != alLVBool || !v.Bool {
+				return false
+			}
+		}
+		return true
+	}
+
+	// Reject preconditions that mention listB (must be pure accumulator invariant)
+	// and verify pre(acc) -> pre(step(acc, x)).
+	for _, pr := range tel.Premises {
+		if alExprContainsVar(pr, listB.Name) {
+			return "", false
+		}
+	}
+	satCount := 0
+	for _, acc := range testAccs {
+		if !preHolds(acc) {
+			continue
+		}
+		satCount++
+		for _, el := range testElems {
+			stepEnv := map[string]alListVal{
+				accPatVar: {Kind: alLVInt, Int: acc, Signed: signed},
+				hdVar:     {Kind: alLVInt, Int: el, Signed: signed},
+			}
+			nxt, ok := alEvalLetRecExpr(stepExpr, stepEnv, declMap, signed, 64)
+			if !ok || nxt.Kind != alLVInt || !preHolds(nxt.Int) {
+				return "", false
+			}
+		}
+		for _, tl := range testLists {
+			env := map[string]alListVal{
+				listB.Name: makeListVal(tl),
+				accB.Name:  {Kind: alLVInt, Int: acc, Signed: signed},
+			}
+			res, ok := alEvalLetRecExpr(tel.Conclusion, env, declMap, signed, 128)
+			if !ok || res.Kind != alLVBool || !res.Bool {
+				return "", false
+			}
+		}
+	}
+	if satCount == 0 {
+		return "", false
+	}
+
+	stepStr, ok := alRenderExprLetRec(stepExpr)
+	if !ok {
+		return "", false
+	}
+
+	// Build generalized lemma `∀ xs acc, pre(acc) → concl` (qualifying targetD with stmtPrefix).
+	qF := stmtPrefix + targetD.Name
+	ren := map[string]string{targetD.Name: qF}
+	var preStrs []string
+	for _, pr := range tel.Premises {
+		ps, ok := alRenderExprRenamed(pr, ren)
+		if !ok {
+			return "", false
+		}
+		preStrs = append(preStrs, ps)
+	}
+	conclStr, ok := alRenderExprRenamed(tel.Conclusion, ren)
+	if !ok {
+		return "", false
+	}
+
+	var introNames []string
+	var preHypNames []string
+	for _, item := range tel.Items {
+		if !item.IsPremise {
+			introNames = append(introNames, item.Binder.Name)
+		} else {
+			hn := fresh("_al_hp")
+			introNames = append(introNames, hn)
+			preHypNames = append(preHypNames, hn)
+		}
+	}
+
+	vGen := fresh("_al_hgen")
+	vStep := fresh("_al_hstep")
+	vIh := fresh("_al_ih")
+	vX := hdVar
+	vXs := tlVar
+	vAcc := accPatVar
+	if vX == vGen || vX == vStep || vX == vIh || vX == targetD.Name {
+		return "", false
+	}
+	if vXs == vGen || vXs == vStep || vXs == vIh || vXs == targetD.Name {
+		return "", false
+	}
+	if vAcc == vGen || vAcc == vStep || vAcc == vIh || vAcc == targetD.Name {
+		return "", false
+	}
+
+	var genPreHypNames []string
+	var genTypeParts []string
+	for _, ps := range preStrs {
+		genTypeParts = append(genTypeParts, ps)
+		genPreHypNames = append(genPreHypNames, fresh("_al_gpre"))
+	}
+	genTypeParts = append(genTypeParts, conclStr)
+
+	var nilSimps, consSimps []string
+	nilSimps = append(nilSimps, qF)
+	if strings.Contains(conclStr, "List.sum") {
+		nilSimps = append(nilSimps, "List.sum_nil")
+		consSimps = append(consSimps, "List.sum_cons")
+	}
+	if strings.Contains(conclStr, "List.length") {
+		nilSimps = append(nilSimps, "List.length_nil")
+		consSimps = append(consSimps, "List.length_cons")
+	}
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "intro %s\n", strings.Join(introNames, " "))
+	fmt.Fprintf(&sb, "have %s : ∀ (%s : List %s) (%s : %s), %s := by\n",
+		vGen, listB.Name, elemTy, accB.Name, elemTy, strings.Join(genTypeParts, " → "))
+	fmt.Fprintf(&sb, "  intro %s\n", listB.Name)
+	fmt.Fprintf(&sb, "  induction %s with\n", listB.Name)
+	if len(genPreHypNames) > 0 {
+		fmt.Fprintf(&sb, "  | nil => intro %s %s; simp only [%s]; first | (simp_all; done) | omega | grind\n",
+			accB.Name, strings.Join(genPreHypNames, " "), strings.Join(nilSimps, ", "))
+	} else {
+		fmt.Fprintf(&sb, "  | nil => intro %s; simp only [%s]; first | (simp_all; done) | omega | grind\n",
+			accB.Name, strings.Join(nilSimps, ", "))
+	}
+	preArg := ""
+	if len(genPreHypNames) > 0 {
+		preArg = " (by first | omega | ((repeat split) <;> omega))"
+		if len(genPreHypNames) > 1 {
+			parts := make([]string, len(genPreHypNames))
+			for i := range parts {
+				parts[i] = "(by first | omega | ((repeat split) <;> omega))"
+			}
+			preArg = " " + strings.Join(parts, " ")
+		}
+	}
+	stepCall := fmt.Sprintf("(%s)", stepStr)
+	_ = listFirst
+	fmt.Fprintf(&sb, "  | cons %s %s %s =>\n", vX, vXs, vIh)
+	if len(genPreHypNames) > 0 {
+		fmt.Fprintf(&sb, "    intro %s %s\n", vAcc, strings.Join(genPreHypNames, " "))
+	} else {
+		fmt.Fprintf(&sb, "    intro %s\n", vAcc)
+	}
+	fmt.Fprintf(&sb, "    simp only [%s]\n", qF)
+	fmt.Fprintf(&sb, "    have %s := %s %s%s\n", vStep, vIh, stepCall, preArg)
+	if len(consSimps) > 0 {
+		fmt.Fprintf(&sb, "    simp only [%s]\n", strings.Join(consSimps, ", "))
+	}
+	if stepExpr.Kind == alEIf {
+		fmt.Fprintf(&sb, "    split at %s <;> first | (simp_all; done) | (simp_all; omega) | (simp_all; grind)\n", vStep)
+	} else {
+		fmt.Fprintf(&sb, "    first | (simp_all; done) | (simp_all; omega) | (simp_all; grind)\n")
+	}
+	if len(preHypNames) > 0 {
+		fmt.Fprintf(&sb, "exact %s %s %s %s", vGen, listB.Name, accB.Name, strings.Join(preHypNames, " "))
+	} else {
+		fmt.Fprintf(&sb, "exact %s %s %s", vGen, listB.Name, accB.Name)
+	}
+	return sb.String(), true
+}
+
+func alRenderExprLetRec(e *alExpr) (string, bool) {
+	return alRenderExprRenamed(e, nil)
+}
+
+func alRenderExprRenamed(e *alExpr, ren map[string]string) (string, bool) {
+	if e == nil {
+		return "", false
+	}
+	switch e.Kind {
+	case alEVar:
+		if ren != nil {
+			if r, ok := ren[e.Name]; ok {
+				return r, true
+			}
+		}
+		return e.Name, true
+	case alEInt:
+		return e.IntVal.String(), true
+	case alEBool:
+		if e.BoolVal {
+			return "true", true
+		}
+		return "false", true
+	case alEUnary:
+		a, ok := alRenderExprRenamed(e.Arg, ren)
+		if !ok {
+			return "", false
+		}
+		return fmt.Sprintf("(%s %s)", e.Op, a), true
+	case alEApp:
+		f, okF := alRenderExprRenamed(e.Fn, ren)
+		a, okA := alRenderExprRenamed(e.Arg, ren)
+		if !okF || !okA {
+			return "", false
+		}
+		return fmt.Sprintf("(%s %s)", f, a), true
+	case alEBin:
+		l, okL := alRenderExprRenamed(e.Left, ren)
+		r, okR := alRenderExprRenamed(e.Right, ren)
+		if !okL || !okR {
+			return "", false
+		}
+		return fmt.Sprintf("(%s %s %s)", l, e.Op, r), true
+	case alEIf:
+		c, okC := alRenderExprRenamed(e.Cond, ren)
+		t, okT := alRenderExprRenamed(e.Then, ren)
+		el, okE := alRenderExprRenamed(e.Else, ren)
+		if !okC || !okT || !okE {
+			return "", false
+		}
+		return fmt.Sprintf("(if %s then %s else %s)", c, t, el), true
+	case alEAscribe:
+		a, ok := alRenderExprRenamed(e.Arg, ren)
+		if !ok || e.TypeAnn == nil {
+			return "", false
+		}
+		return fmt.Sprintf("(%s : %s)", a, e.TypeAnn.String()), true
+	default:
+		return "", false
+	}
 }

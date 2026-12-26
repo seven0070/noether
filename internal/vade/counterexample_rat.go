@@ -1283,15 +1283,21 @@ const (
 	rcxVkBool
 	rcxVkFunc
 	rcxVkPred
+	rcxVkBinFunc
+	rcxVkPairList
+	rcxVkProj
 )
 
 type rcxListVal struct {
-	kind   rcxListValKind
-	list   []int64
-	scalar int64
-	b      bool
-	fn     func(int64) int64
-	pred   func(int64) bool
+	kind    rcxListValKind
+	list    []int64
+	pairs   [][2]int64
+	scalar  int64
+	b       bool
+	fn      func(int64) int64
+	binFn   func(int64, int64) int64
+	pred    func(int64) bool
+	projIdx int // 0 = Prod.fst, 1 = Prod.snd
 }
 
 type rcxListEnv struct {
@@ -1624,11 +1630,21 @@ func (m rcxListMapExpr) kind() rcxListValKind { return rcxVkList }
 func (m rcxListMapExpr) isSigned() bool       { return m.fn.isSigned() }
 func (m rcxListMapExpr) eval(env *rcxListEnv) (rcxListVal, error) {
 	fv, err := m.fn.eval(env)
-	if err != nil || fv.kind != rcxVkFunc {
-		return rcxListVal{}, errCexUnsupported
+	if err != nil {
+		return rcxListVal{}, err
 	}
 	xv, err := m.xs.eval(env)
-	if err != nil || xv.kind != rcxVkList {
+	if err != nil {
+		return rcxListVal{}, err
+	}
+	if fv.kind == rcxVkProj && xv.kind == rcxVkPairList {
+		out := make([]int64, len(xv.pairs))
+		for i, p := range xv.pairs {
+			out[i] = p[fv.projIdx]
+		}
+		return rcxListVal{kind: rcxVkList, list: out}, nil
+	}
+	if fv.kind != rcxVkFunc || xv.kind != rcxVkList {
 		return rcxListVal{}, errCexUnsupported
 	}
 	out := make([]int64, len(xv.list))
@@ -1726,10 +1742,123 @@ func (l rcxListLengthExpr) kind() rcxListValKind { return rcxVkScalar }
 func (l rcxListLengthExpr) isSigned() bool       { return false }
 func (l rcxListLengthExpr) eval(env *rcxListEnv) (rcxListVal, error) {
 	sv, err := l.sub.eval(env)
-	if err != nil || sv.kind != rcxVkList {
+	if err != nil {
+		return rcxListVal{}, err
+	}
+	switch sv.kind {
+	case rcxVkList:
+		return rcxListVal{kind: rcxVkScalar, scalar: int64(len(sv.list))}, nil
+	case rcxVkPairList:
+		return rcxListVal{kind: rcxVkScalar, scalar: int64(len(sv.pairs))}, nil
+	default:
 		return rcxListVal{}, errCexUnsupported
 	}
-	return rcxListVal{kind: rcxVkScalar, scalar: int64(len(sv.list))}, nil
+}
+
+type rcxListZipExpr struct{ left, right rcxListExpr }
+
+func (z rcxListZipExpr) kind() rcxListValKind { return rcxVkPairList }
+func (z rcxListZipExpr) isSigned() bool       { return z.left.isSigned() || z.right.isSigned() }
+func (z rcxListZipExpr) eval(env *rcxListEnv) (rcxListVal, error) {
+	lv, err := z.left.eval(env)
+	if err != nil || lv.kind != rcxVkList {
+		return rcxListVal{}, errCexUnsupported
+	}
+	rv, err := z.right.eval(env)
+	if err != nil || rv.kind != rcxVkList {
+		return rcxListVal{}, errCexUnsupported
+	}
+	n := len(lv.list)
+	if len(rv.list) < n {
+		n = len(rv.list)
+	}
+	pairs := make([][2]int64, n)
+	for i := 0; i < n; i++ {
+		pairs[i] = [2]int64{lv.list[i], rv.list[i]}
+	}
+	return rcxListVal{kind: rcxVkPairList, pairs: pairs}, nil
+}
+
+type rcxListProjExpr struct{ projIdx int }
+
+func (p rcxListProjExpr) kind() rcxListValKind { return rcxVkProj }
+func (p rcxListProjExpr) isSigned() bool       { return false }
+func (p rcxListProjExpr) eval(_ *rcxListEnv) (rcxListVal, error) {
+	return rcxListVal{kind: rcxVkProj, projIdx: p.projIdx}, nil
+}
+
+type rcxListFoldExpr struct {
+	rightFold bool
+	fn        rcxListExpr
+	init      rcxListExpr
+	xs        rcxListExpr
+}
+
+func (f rcxListFoldExpr) kind() rcxListValKind { return rcxVkScalar }
+func (f rcxListFoldExpr) isSigned() bool {
+	return f.xs.isSigned() || f.init.isSigned() || f.fn.isSigned()
+}
+func (f rcxListFoldExpr) eval(env *rcxListEnv) (rcxListVal, error) {
+	fv, err := f.fn.eval(env)
+	if err != nil || fv.kind != rcxVkBinFunc {
+		return rcxListVal{}, errCexUnsupported
+	}
+	iv, err := f.init.eval(env)
+	if err != nil || iv.kind != rcxVkScalar {
+		return rcxListVal{}, errCexUnsupported
+	}
+	xv, err := f.xs.eval(env)
+	if err != nil || xv.kind != rcxVkList {
+		return rcxListVal{}, errCexUnsupported
+	}
+	acc := iv.scalar
+	if f.rightFold {
+		for i := len(xv.list) - 1; i >= 0; i-- {
+			acc = fv.binFn(xv.list[i], acc)
+		}
+	} else {
+		for _, el := range xv.list {
+			acc = fv.binFn(acc, el)
+		}
+	}
+	return rcxListVal{kind: rcxVkScalar, scalar: acc}, nil
+}
+
+type rcxListBinLambdaExpr struct {
+	p1, p2 string
+	body   rcxListExpr
+}
+
+func (l rcxListBinLambdaExpr) kind() rcxListValKind { return rcxVkBinFunc }
+func (l rcxListBinLambdaExpr) isSigned() bool       { return l.body.isSigned() }
+func (l rcxListBinLambdaExpr) eval(env *rcxListEnv) (rcxListVal, error) {
+	return rcxListVal{
+		kind: rcxVkBinFunc,
+		binFn: func(a, b int64) int64 {
+			sc := make(map[string]int64, len(env.scalars)+2)
+			for k, v := range env.scalars {
+				sc[k] = v
+			}
+			if l.p1 != "" && l.p1 != "_" {
+				sc[l.p1] = a
+			}
+			if l.p2 != "" && l.p2 != "_" {
+				sc[l.p2] = b
+			}
+			subEnv := &rcxListEnv{
+				lists:   env.lists,
+				scalars: sc,
+				bools:   env.bools,
+				funcs:   env.funcs,
+				preds:   env.preds,
+			}
+			v, err := l.body.eval(subEnv)
+			if err != nil || v.kind != rcxVkScalar {
+				return 0
+			}
+			return v.scalar
+		},
+	}, nil
 }
 
 type rcxListSumExpr struct{ sub rcxListExpr }
@@ -2368,96 +2497,130 @@ func (p *rcxListParser) parseExpr() (rcxListExpr, error) {
 
 func (p *rcxListParser) parseLambda() (rcxListExpr, error) {
 	p.next() // fun
-	var param string
-	paramAnnotated := false
-	paramIsInt := false
-	if p.peek().kind == rcxStLParen {
-		p.next()
-		pt := p.next()
-		if pt.kind != rcxStIdent {
-			return nil, errCexUnsupported
-		}
-		param = pt.text
-		if p.peek().kind == rcxStColon {
+	type lamParam struct {
+		name      string
+		annotated bool
+		isInt     bool
+	}
+	var params []lamParam
+	for p.peek().kind != rcxStFatArrow {
+		var lp lamParam
+		if p.peek().kind == rcxStLParen {
 			p.next()
-			typTok := p.next()
-			if typTok.kind != rcxStIdent {
+			pt := p.next()
+			if pt.kind != rcxStIdent {
 				return nil, errCexUnsupported
 			}
-			okScal, isInt := p.isScalarTypeName(typTok.text)
-			if !okScal {
+			lp.name = pt.text
+			if p.peek().kind == rcxStColon {
+				p.next()
+				typTok := p.next()
+				if typTok.kind != rcxStIdent {
+					return nil, errCexUnsupported
+				}
+				okScal, isInt := p.isScalarTypeName(typTok.text)
+				if !okScal {
+					return nil, errCexUnsupported
+				}
+				lp.annotated = true
+				lp.isInt = isInt
+			}
+			if p.peek().kind != rcxStRParen {
 				return nil, errCexUnsupported
 			}
-			paramAnnotated = true
-			paramIsInt = isInt
-		}
-		if p.peek().kind != rcxStRParen {
-			return nil, errCexUnsupported
-		}
-		p.next()
-	} else {
-		pt := p.next()
-		if pt.kind != rcxStIdent {
-			return nil, errCexUnsupported
-		}
-		param = pt.text
-		if p.peek().kind == rcxStColon {
 			p.next()
-			typTok := p.next()
-			if typTok.kind != rcxStIdent {
+		} else if p.peek().kind == rcxStIdent {
+			lp.name = p.next().text
+			if p.peek().kind == rcxStColon {
+				p.next()
+				typTok := p.next()
+				if typTok.kind != rcxStIdent {
+					return nil, errCexUnsupported
+				}
+				okScal, isInt := p.isScalarTypeName(typTok.text)
+				if !okScal {
+					return nil, errCexUnsupported
+				}
+				lp.annotated = true
+				lp.isInt = isInt
+			}
+		} else {
+			return nil, errCexUnsupported
+		}
+		if !lp.annotated && p.hasIntList {
+			if p.hasNatList {
 				return nil, errCexUnsupported
 			}
-			okScal, isInt := p.isScalarTypeName(typTok.text)
-			if !okScal {
-				return nil, errCexUnsupported
-			}
-			paramAnnotated = true
-			paramIsInt = isInt
+			lp.isInt = true
+		}
+		params = append(params, lp)
+		if len(params) > 2 {
+			return nil, errCexUnsupported
 		}
 	}
-	if p.peek().kind != rcxStFatArrow {
+	if len(params) == 0 || p.peek().kind != rcxStFatArrow {
 		return nil, errCexUnsupported
 	}
 	p.next() // =>
 
-	if !paramAnnotated && p.hasIntList {
-		if p.hasNatList {
-			return nil, errCexUnsupported
-		}
-		paramIsInt = true
-	}
-
-	// Register parameter as scalar in local scope.
-	prevKind, hadPrev := p.varKinds[param]
-	prevInt, hadPrevInt := p.varInt[param]
+	// Register parameters as scalars in local scope.
+	prevKind := make(map[string]rcxListValKind, len(params))
+	hadPrev := make(map[string]bool, len(params))
+	prevInt := make(map[string]bool, len(params))
+	hadPrevInt := make(map[string]bool, len(params))
 	prevInLambda := p.inLambda
 	p.inLambda = true
-	if param != "_" {
-		p.varKinds[param] = rcxVkScalar
-		p.varInt[param] = paramIsInt
+	for _, lp := range params {
+		if lp.name == "_" {
+			continue
+		}
+		if _, exists := hadPrev[lp.name]; !exists {
+			if pk, ok := p.varKinds[lp.name]; ok {
+				prevKind[lp.name] = pk
+				hadPrev[lp.name] = true
+			} else {
+				hadPrev[lp.name] = false
+			}
+			if pi, ok := p.varInt[lp.name]; ok {
+				prevInt[lp.name] = pi
+				hadPrevInt[lp.name] = true
+			} else {
+				hadPrevInt[lp.name] = false
+			}
+		}
+		p.varKinds[lp.name] = rcxVkScalar
+		p.varInt[lp.name] = lp.isInt
 	}
 	body, err := p.parseExpr()
 	p.inLambda = prevInLambda
-	if param != "_" {
-		if hadPrev {
-			p.varKinds[param] = prevKind
+	for name, had := range hadPrev {
+		if had {
+			p.varKinds[name] = prevKind[name]
 		} else {
-			delete(p.varKinds, param)
+			delete(p.varKinds, name)
 		}
-		if hadPrevInt {
-			p.varInt[param] = prevInt
+	}
+	for name, had := range hadPrevInt {
+		if had {
+			p.varInt[name] = prevInt[name]
 		} else {
-			delete(p.varInt, param)
+			delete(p.varInt, name)
 		}
 	}
 	if err != nil {
 		return nil, err
 	}
+	if len(params) == 2 {
+		if body.kind() != rcxVkScalar {
+			return nil, errCexUnsupported
+		}
+		return rcxListBinLambdaExpr{p1: params[0].name, p2: params[1].name, body: body}, nil
+	}
 	switch body.kind() {
 	case rcxVkScalar:
-		return rcxListLambdaExpr{param: param, body: body, vk: rcxVkFunc}, nil
+		return rcxListLambdaExpr{param: params[0].name, body: body, vk: rcxVkFunc}, nil
 	case rcxVkBool:
-		return rcxListLambdaExpr{param: param, body: body, vk: rcxVkPred}, nil
+		return rcxListLambdaExpr{param: params[0].name, body: body, vk: rcxVkPred}, nil
 	default:
 		return nil, errCexUnsupported
 	}
@@ -2616,6 +2779,19 @@ func (p *rcxListParser) parseUnary() (rcxListExpr, error) {
 }
 
 func (p *rcxListParser) parseApp() (rcxListExpr, error) {
+	// Prefix `Prod.fst` / `Prod.snd`
+	if p.peek().kind == rcxStIdent && p.peek().text == "Prod" &&
+		p.pos+2 < len(p.toks) && p.toks[p.pos+1].kind == rcxStDot && p.toks[p.pos+2].kind == rcxStIdent {
+		proj := p.toks[p.pos+2].text
+		if proj == "fst" {
+			p.pos += 3
+			return rcxListProjExpr{projIdx: 0}, nil
+		}
+		if proj == "snd" {
+			p.pos += 3
+			return rcxListProjExpr{projIdx: 1}, nil
+		}
+	}
 	// Prefix `List.<op> arg1 [arg2]`
 	if p.peek().kind == rcxStIdent && p.peek().text == "List" &&
 		p.pos+2 < len(p.toks) && p.toks[p.pos+1].kind == rcxStDot && p.toks[p.pos+2].kind == rcxStIdent {
@@ -2665,6 +2841,30 @@ func (p *rcxListParser) parseApp() (rcxListExpr, error) {
 				return nil, err
 			}
 			res = rcxListAppendExpr{a1, a2}
+		case "zip":
+			a1, err := p.parsePostfix()
+			if err != nil {
+				return nil, err
+			}
+			a2, err := p.parsePostfix()
+			if err != nil {
+				return nil, err
+			}
+			res = rcxListZipExpr{a1, a2}
+		case "foldl", "foldr":
+			fn, err := p.parsePostfix()
+			if err != nil {
+				return nil, err
+			}
+			init, err := p.parsePostfix()
+			if err != nil {
+				return nil, err
+			}
+			xs, err := p.parsePostfix()
+			if err != nil {
+				return nil, err
+			}
+			res = rcxListFoldExpr{rightFold: opName == "foldr", fn: fn, init: init, xs: xs}
 		case "cons":
 			a1, err := p.parsePostfix()
 			if err != nil {
@@ -2758,7 +2958,7 @@ func (p *rcxListParser) canStartListAtom() bool {
 	case rcxStInt, rcxStLParen, rcxStLBracket:
 		return true
 	case rcxStIdent:
-		if t.text == "true" || t.text == "false" || t.text == "List" {
+		if t.text == "true" || t.text == "false" || t.text == "List" || t.text == "Prod" {
 			return true
 		}
 		_, ok := p.varKinds[t.text]
@@ -2795,7 +2995,7 @@ func (p *rcxListParser) parsePostfixChain(e rcxListExpr) (rcxListExpr, error) {
 		case "isEmpty":
 			e = rcxListIsEmptyExpr{e}
 		case "map":
-			fn, err := p.parseAtom()
+			fn, err := p.parseApp()
 			if err != nil {
 				return nil, err
 			}
@@ -2806,6 +3006,22 @@ func (p *rcxListParser) parsePostfixChain(e rcxListExpr) (rcxListExpr, error) {
 				return nil, err
 			}
 			e = rcxListFilterExpr{pr, e}
+		case "zip":
+			ys, err := p.parseAtom()
+			if err != nil {
+				return nil, err
+			}
+			e = rcxListZipExpr{e, ys}
+		case "foldl", "foldr":
+			fn, err := p.parseAtom()
+			if err != nil {
+				return nil, err
+			}
+			init, err := p.parseAtom()
+			if err != nil {
+				return nil, err
+			}
+			e = rcxListFoldExpr{rightFold: meth.text == "foldr", fn: fn, init: init, xs: e}
 		case "take":
 			n, err := p.parseAtom()
 			if err != nil {
@@ -3806,14 +4022,16 @@ type rcxAlgUnarySpec struct {
 }
 
 type rcxAlgModelSpec struct {
-	label        string
-	size         int
-	carrierLean  string
-	elemLean     func(int) string
-	binOps       []func(int, int) int
-	binLeans     []string
-	unaryCands   []rcxAlgUnarySpec
-	constChoices [][]int // preferred constant tuples (indices in 0..size-1)
+	label          string
+	size           int
+	carrierLean    string
+	elemLean       func(int) string
+	binOps         []func(int, int) int
+	binLeans       []string
+	unaryCands     []rcxAlgUnarySpec
+	constChoices   [][]int // preferred constant tuples (indices in 0..size-1)
+	skipEnumConsts bool
+	customTactics  func(binders []rcxAlgBinder, body rcxAlgProp, interp *rcxAlgInterp, carrierLean string, binMap, unaryMap, constMap map[string]string) ([]string, bool)
 }
 
 func rcxFinElemLean(n int) func(int) string {
@@ -3827,6 +4045,152 @@ func rcxBoolElemLean(i int) string {
 		return "false"
 	}
 	return "true"
+}
+
+func rcxH3Mul(i, j int) int {
+	x1, y1, z1 := i/9, (i/3)%3, i%3
+	x2, y2, z2 := j/9, (j/3)%3, j%3
+	return 9*((x1+x2)%3) + 3*((y1+y2)%3) + (z1+z2+x1*y2)%3
+}
+
+func rcxH3Inv(i int) int {
+	x, y, z := i/9, (i/3)%3, i%3
+	return 9*((3-x)%3) + 3*((3-y)%3) + (x*y+3-z)%3
+}
+
+func rcxH3ElemLean(i int) string {
+	return fmt.Sprintf("((%d : Fin 3), (%d : Fin 3), (%d : Fin 3))", i/9, (i/3)%3, i%3)
+}
+
+func rcxH3CustomTactics(binders []rcxAlgBinder, body rcxAlgProp, interp *rcxAlgInterp, carrierLean string, binMap, unaryMap, constMap map[string]string) ([]string, bool) {
+	// Count top-level implication hypotheses and collect concrete falsifying args for the conclusion.
+	var hyps []rcxAlgProp
+	cur := body
+	for {
+		bp, ok := cur.(rcxAlgBinProp)
+		if !ok || bp.op != rcxStArrow {
+			break
+		}
+		hyps = append(hyps, bp.left)
+		cur = bp.right
+	}
+	if len(hyps) == 0 {
+		return nil, false
+	}
+	// Extract falsifying witness tuple from concluding quantifier block (e.g., `∀ a b : G, ...`).
+	var witnessArgs []string
+	var findWitness func(p rcxAlgProp, env map[string]int) (rcxAlgProp, bool)
+	findWitness = func(p rcxAlgProp, env map[string]int) (rcxAlgProp, bool) {
+		q, isQ := p.(rcxAlgQuantProp)
+		if !isQ || q.isExists {
+			if ok, err := p.eval(interp, env); err == nil && !ok {
+				return p, true
+			}
+			return nil, false
+		}
+		chosen := make([]int, len(q.vars))
+		found := false
+		var rem rcxAlgProp
+		var dfs func(idx int)
+		dfs = func(idx int) {
+			if found {
+				return
+			}
+			if idx == len(q.vars) {
+				if r, ok := findWitness(q.body, env); ok {
+					found = true
+					rem = r
+					for _, v := range chosen {
+						witnessArgs = append([]string{rcxH3ElemLean(v)}, witnessArgs...)
+					}
+				}
+				return
+			}
+			// Prefer sparse generators (0, 9=E12, 3=E23, 1=E13) first.
+			order := []int{0, 9, 3, 1}
+			seen := map[int]bool{0: true, 9: true, 3: true, 1: true}
+			for v := 0; v < interp.size; v++ {
+				if !seen[v] {
+					order = append(order, v)
+				}
+			}
+			for _, v := range order {
+				env[q.vars[idx]] = v
+				chosen[idx] = v
+				dfs(idx + 1)
+				if found {
+					return
+				}
+			}
+			delete(env, q.vars[idx])
+		}
+		dfs(0)
+		return rem, found
+	}
+	// Reverse witnessArgs order since inner calls prepended after outer.
+	if _, ok := findWitness(cur, make(map[string]int)); !ok {
+		return nil, false
+	}
+	for i, j := 0, len(witnessArgs)-1; i < j; i, j = i+1, j-1 {
+		witnessArgs[i], witnessArgs[j] = witnessArgs[j], witnessArgs[i]
+	}
+	args := make([]string, len(binders))
+	hasImplicit := false
+	for i, b := range binders {
+		if b.implicit {
+			hasImplicit = true
+		}
+		switch b.kind {
+		case rcxAbCarrier:
+			args[i] = carrierLean
+		case rcxAbBin:
+			args[i] = "_h3mul"
+		case rcxAbUnary:
+			args[i] = "_h3inv"
+		case rcxAbConst:
+			args[i] = "((0 : Fin 3), (0 : Fin 3), (0 : Fin 3))"
+		}
+	}
+	head := "h"
+	if hasImplicit {
+		head = "@h"
+	}
+	placeholders := make([]string, len(hyps))
+	for i := range hyps {
+		placeholders[i] = "?_"
+	}
+	appParts := append([]string{head}, args...)
+	appParts = append(appParts, placeholders...)
+	appParts = append(appParts, witnessArgs...)
+	_ = binMap
+	_ = unaryMap
+	_ = constMap
+
+	var sb strings.Builder
+	sb.WriteString("intro h\n")
+	sb.WriteString("let _h3mul : (Fin 3 × Fin 3 × Fin 3) → (Fin 3 × Fin 3 × Fin 3) → (Fin 3 × Fin 3 × Fin 3) := fun p q => (Fin.ofNat 3 (p.1.val + q.1.val), Fin.ofNat 3 (p.2.1.val + q.2.1.val), Fin.ofNat 3 (p.2.2.val + q.2.2.val + p.1.val * q.2.1.val))\n")
+	sb.WriteString("let _h3inv : (Fin 3 × Fin 3 × Fin 3) → (Fin 3 × Fin 3 × Fin 3) := fun p => (Fin.ofNat 3 (3 - p.1.val), Fin.ofNat 3 (3 - p.2.1.val), Fin.ofNat 3 (p.1.val * p.2.1.val + 3 - p.2.2.val))\n")
+	sb.WriteString("have _h3_assoc : ∀ a b c : (Fin 3 × Fin 3 × Fin 3), _h3mul (_h3mul a b) c = _h3mul a (_h3mul b c) := by\n")
+	sb.WriteString("  have _hc : ∀ a1 b1 b2 c2 : Fin 3, (a1.val * b2.val + ((a1.val + b1.val) % 3) * c2.val) % 3 = (b1.val * c2.val + a1.val * ((b2.val + c2.val) % 3)) % 3 := by decide\n")
+	sb.WriteString("  rintro ⟨a1, a2, a3⟩ ⟨b1, b2, b3⟩ ⟨c1, c2, c3⟩\n")
+	sb.WriteString("  have _ha := _hc a1 b1 b2 c2\n")
+	sb.WriteString("  have _h1 := a1.isLt; have _h2 := a2.isLt; have _h3 := a3.isLt\n")
+	sb.WriteString("  have _h4 := b1.isLt; have _h5 := b2.isLt; have _h6 := b3.isLt\n")
+	sb.WriteString("  have _h7 := c1.isLt; have _h8 := c2.isLt; have _h9 := c3.isLt\n")
+	sb.WriteString("  simp only [_h3mul, Prod.mk.injEq, Fin.ext_iff, Fin.val_ofNat]\n")
+	sb.WriteString("  exact ⟨by omega, by omega, by omega⟩\n")
+	sb.WriteString("have _h3_id : ∀ a : (Fin 3 × Fin 3 × Fin 3), _h3mul ((0 : Fin 3), (0 : Fin 3), (0 : Fin 3)) a = a ∧ _h3mul a ((0 : Fin 3), (0 : Fin 3), (0 : Fin 3)) = a := by\n")
+	sb.WriteString("  have _hd : ∀ a1 a2 a3 : Fin 3, (Fin.ofNat 3 ((0 : Fin 3).val + a1.val), Fin.ofNat 3 ((0 : Fin 3).val + a2.val), Fin.ofNat 3 ((0 : Fin 3).val + a3.val + (0 : Fin 3).val * a2.val)) = (a1, a2, a3) ∧ (Fin.ofNat 3 (a1.val + (0 : Fin 3).val), Fin.ofNat 3 (a2.val + (0 : Fin 3).val), Fin.ofNat 3 (a3.val + (0 : Fin 3).val + a1.val * (0 : Fin 3).val)) = (a1, a2, a3) := by decide\n")
+	sb.WriteString("  rintro ⟨a1, a2, a3⟩; exact _hd a1 a2 a3\n")
+	sb.WriteString("have _h3_inv : ∀ a : (Fin 3 × Fin 3 × Fin 3), _h3mul (_h3inv a) a = ((0 : Fin 3), (0 : Fin 3), (0 : Fin 3)) ∧ _h3mul a (_h3inv a) = ((0 : Fin 3), (0 : Fin 3), (0 : Fin 3)) := by\n")
+	sb.WriteString("  have _hv : ∀ a1 a2 a3 : Fin 3, (Fin.ofNat 3 ((3 - a1.val) % 3 + a1.val), Fin.ofNat 3 ((3 - a2.val) % 3 + a2.val), Fin.ofNat 3 ((a1.val * a2.val + 3 - a3.val) % 3 + a3.val + ((3 - a1.val) % 3) * a2.val)) = ((0 : Fin 3), (0 : Fin 3), (0 : Fin 3)) ∧ (Fin.ofNat 3 (a1.val + (3 - a1.val) % 3), Fin.ofNat 3 (a2.val + (3 - a2.val) % 3), Fin.ofNat 3 (a3.val + (a1.val * a2.val + 3 - a3.val) % 3 + a1.val * ((3 - a2.val) % 3))) = ((0 : Fin 3), (0 : Fin 3), (0 : Fin 3)) := by decide\n")
+	sb.WriteString("  rintro ⟨a1, a2, a3⟩; exact _hv a1 a2 a3\n")
+	sb.WriteString("have _h3_exp3 : ∀ g : (Fin 3 × Fin 3 × Fin 3), _h3mul g (_h3mul g g) = ((0 : Fin 3), (0 : Fin 3), (0 : Fin 3)) := by\n")
+	sb.WriteString("  have _he : ∀ x y z : Fin 3, (Fin.ofNat 3 (x.val + (x.val + x.val) % 3), Fin.ofNat 3 (y.val + (y.val + y.val) % 3), Fin.ofNat 3 (z.val + (z.val + z.val + x.val * y.val) % 3 + x.val * ((y.val + y.val) % 3))) = ((0 : Fin 3), (0 : Fin 3), (0 : Fin 3)) := by decide\n")
+	sb.WriteString("  rintro ⟨x, y, z⟩; exact _he x y z\n")
+	fmt.Fprintf(&sb, "refine absurd (%s) (by decide)\n", strings.Join(appParts, " "))
+	sb.WriteString("all_goals first | exact _h3_assoc | exact _h3_id | exact _h3_inv | exact _h3_exp3 | (intro _x; exact (_h3_id _x).symm) | (intro _x; exact (_h3_inv _x).symm) | (intro _x; exact (_h3_id _x).1) | (intro _x; exact (_h3_id _x).2) | (intro _x; exact (_h3_inv _x).1) | (intro _x; exact (_h3_inv _x).2) | (intro _g; rw [← _h3_assoc]; exact _h3_exp3 _g) | (intro _a _b _c; exact (_h3_assoc _a _b _c).symm)\n")
+	return []string{sb.String()}, true
 }
 
 func rcxS3Mul(i, j int) int {
@@ -3968,6 +4332,18 @@ func rcxAlgModelsForArity(numBins int) []rcxAlgModelSpec {
 					{lean: "(fun i => i)", fn: func(i int) int { return i }},
 				},
 				constChoices: [][]int{{0}, {0, 1}, {0, 3, 1}},
+			},
+			{
+				label:          "UT3_F3(Fin 3 x Fin 3 x Fin 3)",
+				size:           27,
+				carrierLean:    "(Fin 3 × Fin 3 × Fin 3)",
+				elemLean:       rcxH3ElemLean,
+				binOps:         []func(int, int) int{rcxH3Mul},
+				binLeans:       []string{"_h3mul"},
+				unaryCands:     []rcxAlgUnarySpec{{lean: "_h3inv", fn: rcxH3Inv}},
+				constChoices:   [][]int{{0}},
+				skipEnumConsts: true,
+				customTactics:  rcxH3CustomTactics,
 			},
 		}
 	}
@@ -4162,6 +4538,17 @@ func rcxHuntAlgebraCounterexample(stmt string) CounterexampleResult {
 			binOrders = [][]int{{0, 1}, {1, 0}}
 		}
 		constTuples := rcxGenerateAlgConstTuples(len(constNames), mod.size, mod.constChoices)
+		if mod.skipEnumConsts {
+			constTuples = nil
+			for _, pref := range mod.constChoices {
+				if len(pref) == len(constNames) {
+					constTuples = append(constTuples, pref)
+				}
+			}
+			if len(constNames) == 0 {
+				constTuples = [][]int{{}}
+			}
+		}
 
 		// Build unary combinations (len(unaryNames) <= 2).
 		var unaryTuples [][]rcxAlgUnarySpec
@@ -4244,14 +4631,22 @@ func rcxHuntAlgebraCounterexample(stmt string) CounterexampleResult {
 							}
 							summary += " (" + strings.Join(cparts, ", ") + ")"
 						}
+						customTacs := []string{
+							fmt.Sprintf("intro h\nhave hcex := %s\nexact absurd hcex (by decide)\n", app),
+							fmt.Sprintf("intro h\nhave hcex := %s\nsimp_all\n", app),
+						}
+						if mod.customTactics != nil {
+							if ts, okT := mod.customTactics(p.binders, body, interp, mod.carrierLean, binLeanMap, unaryLeanMap, constLeanMap); okT && len(ts) > 0 {
+								customTacs = ts
+							} else {
+								continue
+							}
+						}
 						return CounterexampleResult{
-							Supported: true,
-							Found:     true,
-							Summary:   summary,
-							CustomTactics: []string{
-								fmt.Sprintf("intro h\nhave hcex := %s\nexact absurd hcex (by decide)\n", app),
-								fmt.Sprintf("intro h\nhave hcex := %s\nsimp_all\n", app),
-							},
+							Supported:     true,
+							Found:         true,
+							Summary:       summary,
+							CustomTactics: customTacs,
 						}
 					}
 				}

@@ -24,6 +24,7 @@ type CounterexampleResult struct {
 	Order             []string
 	Summary           string
 	CustomTactics     []string
+	HelperPreamble    string
 }
 
 var (
@@ -66,6 +67,7 @@ const (
 	tokDot
 	tokPipe
 	tokSemi
+	tokAssign
 )
 
 type cexTok struct {
@@ -170,6 +172,10 @@ func lexCex(src string) ([]cexTok, error) {
 			continue
 		case strings.HasPrefix(rest, ">="):
 			toks = append(toks, cexTok{tokGe, ">="})
+			i += 2
+			continue
+		case strings.HasPrefix(rest, ":="):
+			toks = append(toks, cexTok{tokAssign, ":="})
 			i += 2
 			continue
 		}
@@ -493,31 +499,12 @@ var (
 )
 
 func (b binArith) eval(env map[string]*big.Int) (*big.Int, error) {
-	// Fast-path modular exponentiation `(base ^ exp) % mod` without materializing huge powers.
+	// Fast-path modular exponentiation `(base ^ exp) % mod` and nested `((b ^ e1) ^ e2) % mod`.
 	if b.op == tokPercent {
-		if pow, ok := b.left.(binArith); ok && pow.op == tokCaret {
-			mv, errM := b.right.eval(env)
-			if errM != nil {
-				return nil, errM
+		if mv, errM := b.right.eval(env); errM == nil && mv.Sign() != 0 {
+			if rem, ok := evalArithModFast(b.left, env, new(big.Int).Abs(mv)); ok {
+				return rem, nil
 			}
-			bv, errB := pow.left.eval(env)
-			if errB != nil {
-				return nil, errB
-			}
-			ev, errE := pow.right.eval(env)
-			if errE != nil {
-				return nil, errE
-			}
-			if ev.Sign() < 0 {
-				return nil, errCexUnsupported
-			}
-			if mv.Sign() != 0 {
-				if ev.BitLen() > 64 {
-					return nil, errCexOverflow
-				}
-				return modExpEuclidean(bv, ev, new(big.Int).Abs(mv)), nil
-			}
-			// mod == 0 falls through to exact power evaluation (`a % 0 = a`).
 		}
 	}
 
@@ -608,6 +595,100 @@ type cexParser struct {
 	recDefs    map[string]*recFuncDef
 	signed     bool
 	allowCasts bool
+}
+
+type cexLetBinding struct {
+	name string
+	expr arithNode
+}
+
+type letProp struct {
+	lets []cexLetBinding
+	body propNode
+}
+
+func (l letProp) eval(env map[string]*big.Int) (bool, error) {
+	saved := make(map[string]*big.Int, len(l.lets))
+	had := make(map[string]bool, len(l.lets))
+	for _, b := range l.lets {
+		if prev, ok := env[b.name]; ok {
+			saved[b.name] = prev
+			had[b.name] = true
+		}
+		v, err := b.expr.eval(env)
+		if err != nil {
+			for k := range had {
+				if had[k] {
+					env[k] = saved[k]
+				}
+			}
+			for _, b2 := range l.lets {
+				if !had[b2.name] {
+					delete(env, b2.name)
+				}
+			}
+			return false, err
+		}
+		env[b.name] = v
+	}
+	res, err := l.body.eval(env)
+	for _, b := range l.lets {
+		if had[b.name] {
+			env[b.name] = saved[b.name]
+		} else {
+			delete(env, b.name)
+		}
+	}
+	return res, err
+}
+
+// parseLocalLets parses zero or more scalar `let x [: Nat|Int] := expr [;]` bindings
+// appearing after leading quantifiers. Function-valued `let f := fun ...` bindings
+// cleanly return errCexUnsupported so callers decline without misparsing.
+func (p *cexParser) parseLocalLets() ([]cexLetBinding, error) {
+	var out []cexLetBinding
+	for p.peek().kind == tokIdent && p.peek().text == "let" {
+		if p.pos+1 < len(p.toks) && p.toks[p.pos+1].kind == tokIdent && p.toks[p.pos+1].text == "rec" {
+			return nil, errCexUnsupported
+		}
+		p.next() // let
+		nameTok := p.next()
+		if nameTok.kind != tokIdent {
+			return nil, errCexUnsupported
+		}
+		bindSigned := p.signed
+		if p.peek().kind == tokColon {
+			p.next()
+			typTok := p.next()
+			if typTok.kind != tokIdent || (typTok.text != "Int" && typTok.text != "Nat") {
+				return nil, errCexUnsupported
+			}
+			bindSigned = typTok.text == "Int"
+		}
+		if p.peek().kind != tokAssign {
+			return nil, errCexUnsupported
+		}
+		p.next() // :=
+		if p.peek().kind == tokIdent && p.peek().text == "fun" {
+			return nil, errCexUnsupported
+		}
+		savedSigned := p.signed
+		p.signed = bindSigned
+		expr, err := p.parseAdd()
+		p.signed = savedSigned
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, cexLetBinding{name: nameTok.text, expr: expr})
+		p.vars[nameTok.text] = true
+		if p.varTypes != nil {
+			p.varTypes[nameTok.text] = bindSigned
+		}
+		if p.peek().kind == tokSemi {
+			p.next()
+		}
+	}
+	return out, nil
 }
 
 func (p *cexParser) peek() cexTok {
@@ -1663,7 +1744,7 @@ func HuntNatCounterexample(stmt string) CounterexampleResult {
 	if err != nil {
 		return CounterexampleResult{Supported: false}
 	}
-	if len(order) > 12 {
+	if len(order) > 64 {
 		return CounterexampleResult{Supported: false}
 	}
 	for _, v := range order {
@@ -1672,6 +1753,14 @@ func HuntNatCounterexample(stmt string) CounterexampleResult {
 	}
 	body, err := p.parseIff()
 	if err != nil || p.peek().kind != tokEOF {
+		return CounterexampleResult{Supported: false}
+	}
+	if len(order) >= 7 {
+		if binRes := huntBinaryLinearCapCounterexample(body, order); binRes.Found {
+			return binRes
+		}
+	}
+	if len(order) > 12 {
 		return CounterexampleResult{Supported: false}
 	}
 
@@ -1826,11 +1915,15 @@ func VerifyCounterexampleInLean(leanBin, outDir, name, stmt string, cex Countere
 	refPath := filepath.Join(outDir, refName+".lean")
 
 	var candidates []string
+	preamblePrefix := ""
+	if strings.TrimSpace(cex.HelperPreamble) != "" {
+		preamblePrefix = strings.TrimRight(cex.HelperPreamble, "\n") + "\n\n"
+	}
 	for _, tac := range cex.CustomTactics {
 		if strings.TrimSpace(tac) == "" {
 			continue
 		}
-		candidates = append(candidates, renderLeanNegatedTheorem(refName, stmt, tac))
+		candidates = append(candidates, preamblePrefix+renderLeanNegatedTheorem(refName, stmt, tac))
 	}
 
 	if len(cex.CustomTactics) == 0 || len(cex.Order) > 0 {

@@ -630,3 +630,61 @@ func TestComposeStair35RejectsFalseTraps(t *testing.T) {
 		}
 	}
 }
+
+func TestComposeStair37GeneralZeroAI(t *testing.T) {
+	leanBin := findLeanBinary(t)
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		stmt string
+	}{
+		{"s37_graph_regular_mod4_deficit", "∀ (n k e : Nat), n % 4 = 3 → 2 * e = n * k → 4 * e ≤ n * n → 4 * e ≤ n * (n - 3)"},
+		{"s37_unseen_graph_regular_mod6_deficit", "∀ (n k e : Nat), n % 6 = 5 → 2 * e = n * k → 6 * e ≤ n * n → 6 * e ≤ n * (n - 5)"},
+		{"s37_pythagorean_div12_min25", "∀ (a b c : Int), a * a + b * b = c * c → a ≠ 0 → b ≠ 0 → (12 ∣ (a * b) ∧ c * c ≥ 25)"},
+		{"s37_unseen_pythagorean_div60_min25", "∀ (a b c : Int), a * a + b * b = c * c → a ≠ 0 → b ≠ 0 → (60 ∣ (a * b * c) ∧ c * c ≥ 25)"},
+		{"s37_coprime_opp_parity_quartic", "∀ (u v : Nat), Nat.gcd u v = 1 → u % 2 ≠ v % 2 → (Nat.gcd (u * u + v * v) (u * v) = 1 ∧ u ^ 4 + v ^ 4 ≥ 2 * u ^ 2 * v ^ 2 + 1)"},
+		{"s37_unseen_distinct_mod3_quad_gap", "∀ (u v : Nat), u % 3 ≠ v % 3 → u ^ 2 + v ^ 2 ≥ 2 * u * v + 1"},
+		{"s37_euclid_divrem_cubic_gap", "∀ (n d : Nat), d ≥ 2 → n % d = d - 1 → (n + 1) ^ 3 ≥ d ^ 3 * (n / d + 1) ^ 3"},
+		{"s37_unseen_euclid_divrem_quartic_gap", "∀ (n d : Nat), d ≥ 3 → n % d = d - 2 → (n + 2) ^ 4 ≥ d ^ 4 * (n / d + 1) ^ 4"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, ok := SynthesizeComposedProof(tc.stmt)
+			if !ok {
+				t.Fatalf("SynthesizeComposedProof declined %q: %s", tc.name, tc.stmt)
+			}
+			if err := VerifyCandidateProofBody(res.Tactic); err != nil {
+				t.Fatalf("anti-cheat failed for %s: %v\n%s", tc.name, err, res.Tactic)
+			}
+			out, err := ProveConjectureLoop(ctx, LeanConjecture{
+				Name:               tc.name,
+				Statement:          tc.stmt,
+				Domain:             "cross_domain_compose",
+				MaxAttempts:        1,
+				SkipCounterexample: true,
+			}, NewLemmaLibrary(), composeSynthTestProposer{t: t}, leanBin, t.TempDir())
+			if err != nil {
+				t.Fatalf("ProveConjectureLoop errored: %v", err)
+			}
+			if out.EpistemicStatus != "PROVED" || !out.VerifiedByLean || out.Attempts != 1 {
+				t.Fatalf("Lean failed %s: out=%+v\ntactic:\n%s", tc.name, out, res.Tactic)
+			}
+			if strings.Contains(out.Axioms, "sorryAx") || strings.Contains(out.Axioms, "ofReduceBool") || strings.Contains(out.Axioms, "trustCompiler") {
+				t.Fatalf("forbidden axioms: %s", out.Axioms)
+			}
+		})
+	}
+
+	traps := []string{
+		"∀ (n k e : Nat), n ≥ 3 → n % 2 = 1 → 2 * e = n * k → 4 * e ≤ n * n → 4 * e ≤ n * (n - 3)",
+		"∀ (a b c : Int), a * a + b * b = c * c → a ≠ 0 → b ≠ 0 → (12 ∣ (a * b) ∧ c * c ≥ 26)",
+		"∀ (n d : Nat), d ≥ 2 → n % d = d - 2 → (n + 1) ^ 3 ≥ d ^ 3 * (n / d + 1) ^ 3",
+	}
+	for _, stmt := range traps {
+		if res, ok := SynthesizeComposedProof(stmt); ok {
+			t.Errorf("must reject false claim %q, got:\n%s", stmt, res.Tactic)
+		}
+	}
+}

@@ -2,12 +2,12 @@ package vade
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -39,6 +39,12 @@ func (c *LeanPreambleCache) Stats() (hits, misses int) {
 // LEAN_PATH directory for preamble. Callers should fall back to inline preamble
 // if an error is returned.
 func (c *LeanPreambleCache) CompilePreamble(leanBin, preamble string) (modName, oleanDir string, err error) {
+	return c.CompilePreambleContext(context.Background(), leanBin, preamble)
+}
+
+// CompilePreambleContext is like CompilePreamble, additionally honoring ctx and
+// enforcing a hard per-compile timeout with process-group cleanup.
+func (c *LeanPreambleCache) CompilePreambleContext(ctx context.Context, leanBin, preamble string) (modName, oleanDir string, err error) {
 	if strings.TrimSpace(preamble) == "" {
 		return "", "", nil
 	}
@@ -72,9 +78,9 @@ func (c *LeanPreambleCache) CompilePreamble(leanBin, preamble string) (modName, 
 	}
 
 	tmpOlean := oleanPath + ".tmp"
-	cmd := exec.Command(leanBin, "-R", c.cacheDir, "-o", tmpOlean, srcPath)
-	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+	if out, cerr := runSubprocessWithTimeout(ctx, defaultLeanCompileTimeout, leanBin, []string{"-R", c.cacheDir, "-o", tmpOlean, srcPath}, nil, nil); cerr != nil {
 		_ = os.Remove(tmpOlean)
+		_ = os.Remove(srcPath)
 		return "", "", fmt.Errorf("lean cache compile failed: %w (%s)", cerr, strings.TrimSpace(string(out)))
 	}
 	if rerr := os.Rename(tmpOlean, oleanPath); rerr != nil {
@@ -88,8 +94,14 @@ func (c *LeanPreambleCache) CompilePreamble(leanBin, preamble string) (modName, 
 // `#print axioms` audit as RunLeanCheck, additionally prepending leanPathDir to
 // LEAN_PATH so cached `.olean` preambles can be imported.
 func RunLeanCheckWithLeanPath(leanBin, leanPath, axiomSymbol, leanPathDir string) (string, error) {
+	return RunLeanCheckWithLeanPathContext(context.Background(), leanBin, leanPath, axiomSymbol, leanPathDir)
+}
+
+// RunLeanCheckWithLeanPathContext is like RunLeanCheckWithLeanPath, additionally
+// honoring ctx and enforcing a hard per-call Lean timeout with process-group cleanup.
+func RunLeanCheckWithLeanPathContext(ctx context.Context, leanBin, leanPath, axiomSymbol, leanPathDir string) (string, error) {
 	if leanPathDir == "" {
-		return RunLeanCheck(leanBin, leanPath, axiomSymbol)
+		return RunLeanCheckContext(ctx, leanBin, leanPath, axiomSymbol)
 	}
 	if err := VerifyLeanPurity(leanPath); err != nil {
 		return "", err
@@ -108,16 +120,13 @@ func RunLeanCheckWithLeanPath(leanBin, leanPath, axiomSymbol, leanPathDir string
 	if axiomSymbol != "" {
 		fmt.Fprintf(&input, "\n#print axioms %s\n", axiomSymbol)
 	}
-	cmd := exec.Command(leanBin, "--stdin")
-	cmd.Stdin = &input
 	env := append([]string{}, os.Environ()...)
 	if prev := os.Getenv("LEAN_PATH"); prev != "" {
 		env = append(env, "LEAN_PATH="+leanPathDir+string(os.PathListSeparator)+prev)
 	} else {
 		env = append(env, "LEAN_PATH="+leanPathDir)
 	}
-	cmd.Env = env
-	outBytes, runErr := cmd.CombinedOutput()
+	outBytes, runErr := runSubprocessWithTimeout(ctx, defaultLeanCheckTimeout, leanBin, []string{"--stdin"}, &input, env)
 	out := strings.TrimSpace(string(outBytes))
 	if runErr != nil {
 		return out, fmt.Errorf("lean failed: %w\n%s", runErr, out)
