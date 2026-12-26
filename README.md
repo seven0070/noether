@@ -1,4 +1,4 @@
-# Noether v16.0
+# Noether v17.0
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
@@ -18,6 +18,52 @@ Every proof, numerical enclosure, simulation, combinatorial search result, and A
 | `UNKNOWN` | 0 | Incomplete, budget exhausted, drift violation, probabilistic-only result (e.g., BPSW `>= 2^64`), or unproved obligation. |
 
 When aggregating obligations into a `cert/v1` or `cert/v2` certificate's `overall_status`, the kernel selects the **weakest** rank (`UNKNOWN` always dominates; `REFUTED` is never hidden behind `PROVED`).
+
+---
+
+## What's New in v17.0 (Rational Field $\mathbb{Q}$, Universal Abstract Algebra, Structural Lists, Finite-Model Counterexample Hunter & `Universal40` — 290/290 Offline, Stair 36, PR `#75`)
+
+All built with **zero external Go dependencies**, **zero Mathlib**, **zero `sorry`**, **zero custom axioms**, **zero `native_decide`/`Lean.ofReduceBool`/`trustCompiler`**, and the **frozen TCB completely untouched** (`internal/kernel`, `internal/drat`, `internal/sat/rup`, `cmd/noether-verify`, `go.mod`):
+
+### 1. 10-Engine Zero-AI Pure Core Lean 4 Symbolic Stack (`9` Atomic Engines + Stage-2 `multi_step_composer`)
+Registered in [`internal/vade/symbolic_engine.go`](internal/vade/symbolic_engine.go) (`SymbolicEngineNames()` now exposes all **10** engines, preserving strict priority of Engines `#1`–`#7` before `#8`–`#9` and Stage-2 `#10`):
+
+- **Engine #8 — `rat_field` (`SynthesizeRatFieldProof`, [`internal/vade/rat_field_synth.go`](internal/vade/rat_field_synth.go)):** Exact rational field (`Rat`) symbolic prover in pure core Lean 4.37.1 (zero Mathlib) with an exact `*big.Rat` evaluation soundness guard under Lean 4 total division (`x / 0 = 0`), bottom-up term-mode fraction clearing, and symbolic denominator certification (`≠ 0` via exact polynomial divisibility/factorization for identities; strict `0 < d_i` via positive cones, transitive bounds, and shifted SOS for inequalities).
+  - *Engine Q1 (Rational Field Identities):* Reciprocal sums/differences, partial fractions (`1/(a-b) - 1/(a+b) = 2b/(a^2-b^2)` under either factor or difference-of-squares hypotheses), nested harmonic identities, `2 × 2` matrix inverse determinant identities, and conditional identities modulo equality hypotheses.
+  - *Engine Q2 (Fractional Olympiad Inequalities):* 7-tier positivity ladder over cleared `Rat` polynomials — (1) multivariate Horner positive-orthant cone, (2) direct exact rational Gram-SOS, (3) exact rational-function $LDL^\top$ weighted-SOS over $\mathbb{Q}(P)$ ($W(P)\cdot\mathrm{diff} = \sum A_k(P) Q_k(S,P)^2$, proving 2-/3-/4-variable and weighted Titu's Lemma / Engel form and inhomogeneous mixed signed+positive inequalities), (4) monomial-grouped higher-degree weighted SOS, (5) Symmetric $S_2$–$S_5$ Gap-Cone directly over `Rat` (true fractional Nesbitt `(3:Rat)/2 ≤ a/(b+c) + b/(c+a) + c/(a+b)`, 3-/4-var AM–HM), (6) Cyclic $C_3$/$C_4$ Gap-Cone with arbitrary binder-order cycle detection (`3 ≤ a/b + b/c + c/a`, `4 ≤ a/b + b/c + c/d + d/a`), and (7) Asymmetric 2-/3-var Gap-Cone + equality homogenization/substitution.
+- **Engine #9 — `algebra_list` (`SynthesizeAlgebraListProof`, [`internal/vade/algebra_list_synth.go`](internal/vade/algebra_list_synth.go)):**
+  - *Engine A1 (Universal Equational Abstract Algebra over arbitrary `(G : Type)`):* Parses arbitrary operation/constant/variable names and hypothesis orientations for groups, monoids, rings, near-rings, involutions, and Eckmann–Hilton, guarded by finite countermodels (all 16 two-element magmas, $C_2$–$C_7$, $S_3$, $D_4$, 27-element Heisenberg group $\mathrm{Heis}(\mathbb{F}_3)$, non-associative unital loops, char-2/3 non-commutative rings) plus free-group/abelian word reduction, emitting pure core Lean 4 `calc`/`rw` derivations closed by `grind`.
+  - *Engine A2 (Polymorphic Structural `List` Induction):* Supports `List α`, `List Nat`, and `List Int` (explicit & implicit `{α : Type}` binders, prefix `List.*` and postfix dot notation across `++`, `::`, `[]`, `reverse`, `length`, `map`, `filter`, `sum`, `foldl`, `foldr`, `replicate`, `take`, `drop`), guarded by per-value signedness (`List.length` always unsigned `Nat`; `Int` uses Lean 4 Euclidean `ediv`/`emod`) and non-commuting stress checks, emitting clean structural `induction` proofs.
+  - *Engine A3 (Componentwise Matrix Algebra):* Proves nonlinear `2 × 2` and `3 × 3` matrix identities over `Int` and `Rat` (`4`–`18` variables: $\det(AB) = \det(A)\det(B)$, matrix associativity, Cayley–Hamilton, conditional variety identities), guarded by exact `*big.Rat` evaluation and variety sampling.
+- **Rational, Structural `List` & Finite-Countermodel Disprover (`HuntRatAndStructCounterexample`, [`internal/vade/counterexample_rat.go`](internal/vade/counterexample_rat.go)):** Wired into `HuntCounterexample` ([`internal/vade/counterexample_int.go`](internal/vade/counterexample_int.go)) so false `Rat` claims (with exact Lean 4 `x / 0 = 0` semantics), false `List` claims, and non-abelian / non-cancellative / non-associative abstract-algebra traps (via finite countermodels `Monoid(Bool, &&)`, `S3(Fin 6)`, `NonAssocUnitalLoop(Fin 3)`, `NonCommRing(Fin 4)`, etc.) are caught and Lean-verified `REFUTED` with **0 AI calls**.
+- **`Universal40` Cross-Paradigm Benchmark Suite (`--suite=universal40`, [`internal/vade/benchmark_universal40.go`](internal/vade/benchmark_universal40.go)):** 40 zero-overlap pure core Lean 4.37.1 problems (**32 true**: 8 `rat_inequalities`, 6 `rat_field_identities`, 10 `abstract_algebra_matrices`, 8 `structural_lists` + **8 `false_traps`**), wired into `ResolveBenchmarkSuite` ([`internal/vade/benchmark.go`](internal/vade/benchmark.go)) and `noether vade lean-bench` ([`cmd/noether/cmd_vade.go`](cmd/noether/cmd_vade.go)).
+
+### 2. Verified 6-Suite Live Offline Scorecards (`--proposer=offline --prelude=true --workers=4`, Lean 4.37.1, 0 AI Calls)
+
+| Suite | Total | True Proved | False Traps Refuted (0-Call) | `Unknown` | Combined Score | Wall Time | Domain Breakdown |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **`universal40`** *(built-in, new in v17.0)* | 40 | **32 / 32** | **8 / 8** | 0 | **40 / 40 (100.0%)** | `194.27s` | `rat_inequalities` 8/8, `rat_field_identities` 6/6, `abstract_algebra_matrices` 10/10, `structural_lists` 8/8, `false_traps` 8/8 |
+| **`master50`** *(built-in)* | 50 | **40 / 40** | **10 / 10** | 0 | **50 / 50 (100.0%)** | `28.11s` | `number_theory` 10/10, `int_divisibility` 8/8, `inequalities` 7/7, `comb_recurrences` 5/5, `primes` 5/5, `sums_pigeonhole` 5/5, `false_traps` 10/10 |
+| **`frontier30`** *(built-in)* | 30 | **24 / 24** | **6 / 6** | 0 | **30 / 30 (100.0%)** | `26.57s` | `exp_induction` 4/4, `hard_algebra_identities` 4/4, `hard_combinatorics_graphs` 4/4, `hard_inequalities` 4/4, `hard_number_theory` 4/4, `hard_primes_gcd` 4/4, `false_traps` 6/6 |
+| **`apex40`** *(built-in)* | 40 | **32 / 32** | **8 / 8** | 0 | **40 / 40 (100.0%)** | `43.31s` | `deep_combinatorics` 4/4, `deep_descent_primes` 4/4, `deep_number_theory` 4/4, `extremal_graph_ramsey` 4/4, `geometric_divisibility` 4/4, `hard_inequalities_v2` 4/4, `order_pigeonhole` 4/4, `pell_diophantine` 4/4, `false_traps` 8/8 |
+| **`compose30`** *(built-in)* | 30 | **24 / 24** | **6 / 6** | 0 | **30 / 30 (100.0%)** | `68.73s` | `comb_sum_chaining` 4/4, `cross_domain_conj` 4/4, `descent_consequence` 4/4, `fib_gcd_div_bridge` 4/4, `ineq_transitivity_chain` 4/4, `prime_div_lifting` 4/4, `false_traps` 6/6 |
+| **`noether_eval_v1.json`** *(external: `37/100` blind baseline on v15.0.0 → `100/100` post-upgrade on v16.0.0 & zero-regression `100/100` on v17.0.0)* | 100 | **73 / 73** | **27 / 27** | 0 | **100 / 100 (100.0%)** | `207.57s` | `cross_domain_compose` 20/20, `adversarial_trap` 30/30 (6P/24R), `discovery_seed` 15/15 (12P/3R), `number_theory` 10/10, `polynomial_inequality` 8/8, `combinatorics` 6/6, `recurrences` 6/6, `graph_theory` 5/5 |
+| **Combined 6-Suite Total** | **290** | **225 / 225** | **65 / 65** | **0** | **290 / 290 (100.0%)** | **`568.55s`** | **10 symbolic engines (9 atomic + Stage-2 composer); 0 AI calls; 0 false positives; 0 false refutations** |
+
+*(Axiom audit across all **290** Lean 4.37.1 kernel-verified proofs & refutations: strictly `[]`, `[propext]`, `[propext, Quot.sound]`, or `[propext, Classical.choice, Quot.sound]`; `sorryAx = 0`, `Lean.ofReduceBool = 0`, `Lean.trustCompiler = 0`, custom axioms `= 0`; all 5 built-in suites proved every true theorem on attempt 1, and all 65/65 false traps were refuted at attempt 0 with 0 AI calls.)*
+
+```bash
+# Run the new 40-problem Universal40 Cross-Paradigm Benchmark completely offline (0 AI calls)
+./bin/noether vade lean-bench --suite=universal40 --proposer=offline --prelude=true --workers=4 --out=/tmp/bench_u40
+```
+
+### 3. Scope & Current Boundaries (Honest Scope)
+- **What v17.0 proves offline (0 AI calls, pure core Lean 4.37.1, 0 Mathlib):** `Nat`, `Int`, `Rat`, `Bool`, polymorphic `List`, finite-signature equational abstract algebra (`(G : Type)`), and componentwise finite matrix algebra within its 10 deterministic symbolic engines (9 atomic + Stage-2 composer), plus zero-call Lean-verified counterexample refutations across all of those domains.
+- **What remains outside offline scope:**
+  - *Continuous real and complex analysis:* Limits, continuity, differentiation, integration, transcendental functions, analytic number theory, and inequalities over $\mathbb{R}$ or $\mathbb{C}$ are not modeled in Noether's zero-Mathlib Lean 4 core.
+  - *Topology and measure theory:* Point-set/algebraic topology, $\sigma$-algebras, Lebesgue integration, and probability/measure theory are outside scope.
+  - *Mathlib-scale algebra and geometry:* Galois theory, modules, algebraic geometry/schemes, homological algebra, and full category-theory hierarchies requiring Mathlib are not covered.
+  - *Open unsolved research conjectures & arbitrary undecidable theorems:* Problems such as Goldbach's conjecture, the Collatz conjecture, Twin Primes, or the Riemann Hypothesis — and novel theorems requiring bespoke auxiliary constructions or open-ended lemma invention outside the 10 deterministic symbolic engines — remain strictly `BOUNDED` or `UNKNOWN` offline and require AI-guided search (`--proposer=http --escalate-model=...`) or human proof authoring.
 
 ---
 

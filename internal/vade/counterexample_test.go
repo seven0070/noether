@@ -71,6 +71,9 @@ func TestProveConjectureLoopRefutesBeforeProposer(t *testing.T) {
 		{Name: "odd_sq_mod4_false", Statement: "∀ n : Nat, (2 * n + 1) * (2 * n + 1) % 4 = 0"},
 		{Name: "add_eq_mul_false", Statement: "∀ a b : Nat, a + b = a * b"},
 		{Name: "bounded_sq_false", Statement: "∀ n : Nat, n < 10 → n * n < 50"},
+		{Name: "rat_amgm_missing_pos_false", Statement: "∀ (a b : Rat), 2 ≤ a / b + b / a"},
+		{Name: "list_append_comm_false", Statement: "∀ (α : Type) (xs ys : List α), xs ++ ys = ys ++ xs"},
+		{Name: "group_abelian_false", Statement: "∀ (G : Type) (op : G → G → G) (e : G) (inv : G → G), (∀ x y z, op (op x y) z = op x (op y z)) → (∀ x, op e x = x) → (∀ x, op (inv x) x = e) → ∀ x y, op x y = op y x"},
 	}
 
 	for _, conj := range falseConjs {
