@@ -69,7 +69,7 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  evolve             --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  lift               --name=<id> --a=1 --b=1 --colors=3 [--distinct=true|false] --slope=M --intercept=B --min-shift=C0 --out=<dir> [--backend=auto] [--use-lrat] [--lean-check] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-prove         (--conjectures=<file.json> | --name=<id> --statement=<prop>) [--domain=<d>] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--max-attempts=4] [--timeout=45] [--counterexample-first=true] [--decompose=true] [--max-sublemmas=3] [--max-context-lemmas=16] [--prelude=false] [--tree-search=false] [--workers=1] [--lean-bin=<path>] [--json]")
-	fmt.Fprintln(os.Stderr, "  lean-bench         [--suite=frontier|olympiad30|master50|int|all] [--baseline=<prev.json>] [--fail-on-regression=false] [--passes=1] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--workers=2] [--max-attempts=4] [--decompose=true] [--max-sublemmas=3] [--max-context-lemmas=16] [--prelude=false] [--tree-search=false] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--lean-bin=<path>] [--json]")
+	fmt.Fprintln(os.Stderr, "  lean-bench         [--suite=frontier|frontier30|olympiad30|master50|int|all] [--baseline=<prev.json>] [--fail-on-regression=false] [--passes=1] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--workers=2] [--max-attempts=4] [--decompose=true] [--max-sublemmas=3] [--max-context-lemmas=16] [--prelude=false] [--tree-search=false] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--lean-bin=<path>] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-discover      [--domain=mixed|number_theory|algebra|int|divisibility|primes|sums|combinatorics|recurrences|graph_theory] [--rounds=3] [--per-round=4] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--workers=2] [--max-attempts=4] [--decompose=true] [--tree-search=false] [--prelude=true] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--lean-bin=<path>] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-export        [--library=<lemmas.jsonl>] [--prelude=true] [--bundle=false] --out=<Theory.lean> [--lean-bin=<path>] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-verify-bundle --manifest=<Theory.lean.bundle.json> [--lean-bin=<path>] [--json]")
@@ -799,7 +799,7 @@ func cmdVADELeanBench(args []string) int {
 
 	fs := flag.NewFlagSet("vade lean-bench", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	suiteName := fs.String("suite", "frontier", "benchmark suite: frontier|olympiad30|int|all")
+	suiteName := fs.String("suite", "frontier", "benchmark suite: frontier|frontier30|olympiad30|master50|int|all")
 	baselinePath := fs.String("baseline", "", "optional previous benchmark JSON report for regression diffing")
 	failOnRegression := fs.Bool("fail-on-regression", false, "exit non-zero if any previously verified theorem regressed")
 	proposerKind := fs.String("proposer", "offline", "proposer backend: offline|http")
@@ -916,7 +916,7 @@ func cmdVADELeanBench(args []string) int {
 		vade.LoadPreludeInto(lib)
 	}
 
-	suite, err := vade.SelectBenchmarkSuite(*suiteName)
+	suite, err := vade.ResolveBenchmarkSuite(*suiteName)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 2
@@ -1466,8 +1466,3 @@ func cmdVADELeanReport(args []string) int {
 	}
 	return 0
 }
-
-
-
-
-
