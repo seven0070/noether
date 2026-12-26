@@ -53,11 +53,15 @@ type LeanProofOutcome struct {
 	SubLemmas         []string `json:"sub_lemmas,omitempty"`
 	RefutedSubLemmas  []string `json:"refuted_sub_lemmas,omitempty"`
 	TreeBranchesTried int      `json:"tree_branches_tried,omitempty"`
+	AbsorbedLemmas    []string `json:"absorbed_lemmas,omitempty"`
+	BlockedRepeats    int      `json:"blocked_repeats,omitempty"`
+	StoppedEarly      bool     `json:"stopped_early,omitempty"`
+	StopReason        string   `json:"stop_reason,omitempty"`
 	Attempts          int      `json:"attempts"`
-	UsedLemmas       []string `json:"used_lemmas,omitempty"`
-	LeanPath         string   `json:"lean_path,omitempty"`
-	LastError        string   `json:"last_error,omitempty"`
-	ElapsedMs        int64    `json:"elapsed_ms"`
+	UsedLemmas        []string `json:"used_lemmas,omitempty"`
+	LeanPath          string   `json:"lean_path,omitempty"`
+	LastError         string   `json:"last_error,omitempty"`
+	ElapsedMs         int64    `json:"elapsed_ms"`
 }
 
 // LemmaLibrary stores verified Lean 4 lemmas in insertion order with unique,
@@ -882,6 +886,10 @@ func ProveConjectureLoop(ctx context.Context, conj LeanConjecture, lib *LemmaLib
 
 	leanPath := filepath.Join(outDir, conj.Name+".lean")
 	obs, hasObs := proposer.(LeanAttemptObserver)
+	membrane := ProofMembraneFromContext(ctx)
+	if membrane == nil {
+		membrane = NewProofMembrane()
+	}
 	var cachedMod, cachedDir string
 	if len(prior) >= 2 && preamble != "" {
 		if mod, dir, cerr := defaultLeanPreambleCache.CompilePreamble(leanBin, preamble); cerr == nil {
@@ -892,6 +900,9 @@ func ProveConjectureLoop(ctx context.Context, conj LeanConjecture, lib *LemmaLib
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
+			mStats := membrane.Stats()
+			outcome.BlockedRepeats = mStats.BlockedRepeats
+			outcome.AbsorbedLemmas = mStats.AbsorbedLemmas
 			outcome.LastError = err.Error()
 			outcome.ElapsedMs = time.Since(start).Milliseconds()
 			return outcome, err
@@ -905,11 +916,42 @@ func ProveConjectureLoop(ctx context.Context, conj LeanConjecture, lib *LemmaLib
 		}
 
 		if err := VerifyCandidateProofBody(body); err != nil {
-			prevErr = fmt.Sprintf("anti-cheat guard rejected proof body: %v", err)
+			rawErr := fmt.Sprintf("anti-cheat guard rejected proof body: %v", err)
+			if hasObs {
+				obs.OnAttemptResult(conj, body, false, rawErr)
+			}
+			stagnant, pivot := membrane.RecordOutcome(body, false, rawErr)
+			if pivot != "" {
+				prevErr = rawErr + "\n" + pivot
+			} else {
+				prevErr = rawErr
+			}
+			if stagnant {
+				outcome.StoppedEarly = true
+				outcome.StopReason = "stagnant_repeat_error"
+				break
+			}
+			continue
+		}
+
+		// Semi-permeable anti-repetition gate: block already-rejected proof bodies in 0ms
+		// without spawning Lean, and break early if the proposer refuses to pivot.
+		dec := membrane.ScreenCandidate(body)
+		if dec.Action == MembraneBlockRepeatBody {
+			prevErr = dec.PivotGuidance
 			if hasObs {
 				obs.OnAttemptResult(conj, body, false, prevErr)
 			}
 			continue
+		}
+		if dec.Action == MembraneBreakStagnant {
+			prevErr = dec.PivotGuidance
+			if hasObs {
+				obs.OnAttemptResult(conj, body, false, prevErr)
+			}
+			outcome.StoppedEarly = true
+			outcome.StopReason = dec.Reason
+			break
 		}
 
 		thmSrc := renderLeanTheorem(conj.Name, conj.Statement, body)
@@ -928,18 +970,65 @@ func ProveConjectureLoop(ctx context.Context, conj LeanConjecture, lib *LemmaLib
 			out, err = RunLeanCheck(leanBin, leanPath, conj.Name)
 		}
 		if err != nil {
-			prevErr = err.Error()
+			rawErr := err.Error()
 			if hasObs {
-				obs.OnAttemptResult(conj, body, false, prevErr)
+				obs.OnAttemptResult(conj, body, false, rawErr)
+			}
+			// Semi-permeable absorption: salvage any valid closed `have` sub-claims from
+			// the failed attempt into lib and refresh the preamble for the next attempt.
+			var absorbed []string
+			if lib != nil {
+				absorbed = membrane.AbsorbFailedAttemptNutrients(conj, body, lib, obs, leanBin, outDir, preamble, cachedMod, cachedDir)
+			}
+			if len(absorbed) > 0 {
+				prior = SelectRelevantLemmas(conj, lib.All(), conj.MaxContextLemmas)
+				preamble = EnsureCoreDefsFor(PreambleFor(prior), conj.Statement)
+				cachedMod, cachedDir = "", ""
+				if len(prior) >= 2 && preamble != "" {
+					if mod, dir, cerr := defaultLeanPreambleCache.CompilePreamble(leanBin, preamble); cerr == nil {
+						cachedMod, cachedDir = mod, dir
+					}
+				}
+			}
+			stagnant, pivot := membrane.RecordOutcome(body, false, rawErr)
+			if len(absorbed) > 0 {
+				membrane.NoteProgress()
+				stagnant = false
+			}
+			var fb strings.Builder
+			if len(absorbed) > 0 {
+				fmt.Fprintf(&fb, "[MEMBRANE ABSORBED] Salvaged verified helper lemma(s) into library: %s. Call them directly instead of reproving.\n", strings.Join(absorbed, ", "))
+			}
+			if pivot != "" {
+				fb.WriteString(pivot)
+				fb.WriteString("\nRaw error:\n")
+			}
+			fb.WriteString(rawErr)
+			prevErr = fb.String()
+			if stagnant {
+				outcome.StoppedEarly = true
+				outcome.StopReason = "stagnant_repeat_error"
+				break
 			}
 			continue
 		}
 
 		axiomLine, err := VerifyLeanAxiomOutput(out, conj.Name)
 		if err != nil {
-			prevErr = fmt.Sprintf("axiom audit failed: %v", err)
+			rawErr := fmt.Sprintf("axiom audit failed: %v", err)
 			if hasObs {
-				obs.OnAttemptResult(conj, body, false, prevErr)
+				obs.OnAttemptResult(conj, body, false, rawErr)
+			}
+			stagnant, pivot := membrane.RecordOutcome(body, false, rawErr)
+			if pivot != "" {
+				prevErr = rawErr + "\n" + pivot
+			} else {
+				prevErr = rawErr
+			}
+			if stagnant {
+				outcome.StoppedEarly = true
+				outcome.StopReason = "stagnant_repeat_error"
+				break
 			}
 			continue
 		}
@@ -949,6 +1038,7 @@ func ProveConjectureLoop(ctx context.Context, conj LeanConjecture, lib *LemmaLib
 			_ = os.WriteFile(leanPath, []byte(preamble+thmSrc), 0o644)
 		}
 
+		membrane.RecordOutcome(body, true, "")
 		if hasObs {
 			obs.OnAttemptResult(conj, body, true, "")
 		}
@@ -970,18 +1060,24 @@ func ProveConjectureLoop(ctx context.Context, conj LeanConjecture, lib *LemmaLib
 			}
 		}
 
+		mStats := membrane.Stats()
 		outcome.EpistemicStatus = "PROVED"
 		outcome.VerifiedByLean = true
 		outcome.Axioms = axiomLine
 		outcome.UsedLemmas = used
+		outcome.AbsorbedLemmas = mStats.AbsorbedLemmas
+		outcome.BlockedRepeats = mStats.BlockedRepeats
 		outcome.LeanPath = leanPath
 		outcome.LastError = ""
 		outcome.ElapsedMs = elapsed
 		return outcome, nil
 	}
 
+	mStats := membrane.Stats()
 	outcome.EpistemicStatus = "UNKNOWN"
 	outcome.VerifiedByLean = false
+	outcome.AbsorbedLemmas = mStats.AbsorbedLemmas
+	outcome.BlockedRepeats = mStats.BlockedRepeats
 	outcome.LastError = prevErr
 	outcome.ElapsedMs = time.Since(start).Milliseconds()
 	return outcome, nil

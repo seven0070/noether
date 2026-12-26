@@ -404,6 +404,8 @@ func ProveWithDecomposition(ctx context.Context, conj LeanConjecture, lib *Lemma
 	finalOut.Decomposed = true
 	finalOut.SubLemmas = provedSubs
 	finalOut.RefutedSubLemmas = refutedSubs
+	finalOut.AbsorbedLemmas = append(directOut.AbsorbedLemmas, finalOut.AbsorbedLemmas...)
+	finalOut.BlockedRepeats += directOut.BlockedRepeats
 	finalOut.Attempts += directOut.Attempts
 	finalOut.ElapsedMs = time.Since(start).Milliseconds()
 	return finalOut, nil
