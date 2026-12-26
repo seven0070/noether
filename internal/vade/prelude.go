@@ -89,9 +89,9 @@ func EnsureCoreDefsFor(preamble, extraStmt string) string {
 }
 
 // NoetherPrelude returns Noether's custom zero-Mathlib, pure-Lean-4 foundational
-// lemma library (67 lemmas covering Nat modular arithmetic, algebra, induction,
-// signed Int, divisibility/GCD, Prime numbers/Euclid's theorem & Euclid's Lemma,
-// finite sums, combinatorics, recurrences, finite pigeonhole, and finite graph theory).
+// lemma library (74 lemmas covering Nat modular arithmetic, algebra, induction,
+// signed Int, divisibility/GCD, Prime numbers/Euclid's theorem/Euclid's Lemma/Irrationality,
+// finite sums/Nicomachus, combinatorics, recurrences, finite pigeonhole, and finite graph theory).
 // Every entry is verified against Lean 4 with standard axioms only by
 // TestNoetherPreludeAllVerifiedByLean.
 func NoetherPrelude() []VerifiedLemma {
@@ -505,6 +505,49 @@ func NoetherPrelude() []VerifiedLemma {
 			Statement: "∀ a b c : Nat, Nat.gcd a b = 1 → a ∣ c → b ∣ c → a * b ∣ c",
 			Domain:    "divisibility",
 			ProofBody: "intro a b c hcop ha hb\nexact Nat.Coprime.mul_dvd_of_dvd_of_dvd hcop ha hb",
+		},
+		// Irrationality of sqrt(p), Sum of Squares/Cubes & Graph Handshaking Corollary (Stair 27, zero Mathlib)
+		{
+			Name:      "noether_sqrt_prime_irrational",
+			Statement: "∀ p a b : Nat, NoetherPrime p → a * a = p * (b * b) → a = 0 ∧ b = 0",
+			Domain:    "primes",
+			ProofBody: "intro p a b hp\nhave hstrong : ∀ m : Nat, ∀ x y : Nat, x ≤ m → x * x = p * (y * y) → x = 0 ∧ y = 0 := by\n  intro m\n  induction m with\n  | zero =>\n    intro x y hxm heq\n    have hx : x = 0 := by omega\n    subst hx\n    have hp0 : 0 < p := by have := hp.1; omega\n    have hyy : y * y = 0 := by\n      cases h : y * y with\n      | zero => rfl\n      | succ k =>\n        have hpos : 0 < p * (k + 1) := Nat.mul_pos hp0 (Nat.succ_pos k)\n        rw [h] at heq\n        omega\n    have hy : y = 0 := by\n      cases y with\n      | zero => rfl\n      | succ r => simp [Nat.mul_succ] at hyy\n    exact ⟨rfl, hy⟩\n  | succ k ih =>\n    intro x y hxk heq\n    by_cases hx0 : x = 0\n    · subst hx0\n      exact ih 0 y (by omega) heq\n    · have hdvd_sq : p ∣ x * x := ⟨y * y, heq⟩\n      have hdvd_x : p ∣ x := by\n        rcases noether_euclid_lemma p x x hp hdvd_sq with h | h <;> exact h\n      rcases hdvd_x with ⟨q, hq⟩\n      have heq2 : p * (q * (p * q)) = p * (y * y) := by\n        have h1 : x * x = p * (q * (p * q)) := by\n          rw [hq, Nat.mul_assoc]\n        omega\n      have hp0 : 0 < p := by have := hp.1; omega\n      have hy_eq : y * y = p * (q * q) := by\n        have hcancel := Nat.eq_of_mul_eq_mul_left hp0 heq2\n        have hcomm : q * (p * q) = p * (q * q) := by\n          rw [Nat.mul_left_comm]\n        rw [hcomm] at hcancel\n        exact hcancel.symm\n      have hylt : y < x := by\n        by_cases hge : x ≤ y\n        · have hsq : x * x ≤ y * y := Nat.mul_le_mul hge hge\n          have hp2 : 2 ≤ p := hp.1\n          have hmul : 2 * (x * x) ≤ p * (y * y) := by\n            have h1 : 2 * (x * x) ≤ p * (x * x) := Nat.mul_le_mul_right (x * x) hp2\n            have h2 : p * (x * x) ≤ p * (y * y) := Nat.mul_le_mul_left p hsq\n            omega\n          have hxpos : 0 < x * x := Nat.mul_pos (by omega) (by omega)\n          omega\n        · omega\n      have ⟨hy0, hq0⟩ := ih y q (by omega) hy_eq\n      exact ⟨by rw [hq, hq0]; simp, hy0⟩\nexact hstrong a a b (Nat.le_refl a)",
+		},
+		{
+			Name:      "noether_sqrt2_irrational",
+			Statement: "∀ a b : Nat, a * a = 2 * (b * b) → a = 0 ∧ b = 0",
+			Domain:    "primes",
+			ProofBody: "intro a b h\nexact noether_sqrt_prime_irrational 2 a b noether_prime_two h",
+		},
+		{
+			Name:      "noether_sum_pow2",
+			Statement: "∀ n : Nat, noetherSum (fun k => 2 ^ k) n + 1 = 2 ^ n",
+			Domain:    "sums",
+			ProofBody: "intro n\ninduction n with\n| zero => rfl\n| succ k ih =>\n  simp only [noetherSum, Nat.pow_succ]\n  omega",
+		},
+		{
+			Name:      "noether_sum_squares",
+			Statement: "∀ n : Nat, 6 * noetherSum (fun k => k * k) (n + 1) = n * (n + 1) * (2 * n + 1)",
+			Domain:    "sums",
+			ProofBody: "intro n\ninduction n with\n| zero => rfl\n| succ m ih =>\n  have hstep : noetherSum (fun k => k * k) (m + 2) = noetherSum (fun k => k * k) (m + 1) + (m + 1) * (m + 1) := rfl\n  rw [hstep, Nat.mul_add, ih]\n  have hL : m * (m + 1) * (2 * m + 1) + 6 * ((m + 1) * (m + 1)) =\n      (m + 1) * (m * (2 * m + 1) + 6 * (m + 1)) := by\n    rw [Nat.mul_comm m (m + 1), Nat.mul_assoc (m + 1) m (2 * m + 1),\n        Nat.mul_comm 6 ((m + 1) * (m + 1)), Nat.mul_assoc (m + 1) (m + 1) 6,\n        Nat.mul_comm (m + 1) 6, ← Nat.mul_add]\n  have hR : (m + 1) * (m + 1 + 1) * (2 * (m + 1) + 1) =\n      (m + 1) * ((m + 2) * (2 * m + 3)) := by\n    have h1 : m + 1 + 1 = m + 2 := by omega\n    have h2 : 2 * (m + 1) + 1 = 2 * m + 3 := by omega\n    rw [h1, h2, Nat.mul_assoc]\n  rw [hL, hR]\n  congr 1\n  have hq1 : m * (2 * m + 1) = 2 * (m * m) + m := by\n    rw [Nat.mul_add, Nat.mul_left_comm, Nat.mul_one]\n  have hq2 : (m + 2) * (2 * m + 3) = 2 * (m * m) + 7 * m + 6 := by\n    rw [Nat.add_mul, Nat.mul_add, Nat.mul_add, Nat.mul_left_comm]\n    have h3 : m * 3 = 3 * m := Nat.mul_comm m 3\n    omega\n  omega",
+		},
+		{
+			Name:      "noether_sum_cubes",
+			Statement: "∀ n : Nat, 4 * noetherSum (fun k => k * k * k) (n + 1) = n * n * (n + 1) * (n + 1)",
+			Domain:    "sums",
+			ProofBody: "intro n\ninduction n with\n| zero => rfl\n| succ m ih =>\n  have hstep : noetherSum (fun k => k * k * k) (m + 2) = noetherSum (fun k => k * k * k) (m + 1) + (m + 1) * (m + 1) * (m + 1) := rfl\n  rw [hstep, Nat.mul_add, ih]\n  have hL : m * m * (m + 1) * (m + 1) + 4 * ((m + 1) * (m + 1) * (m + 1)) =\n      ((m + 1) * (m + 1)) * (m * m + 4 * (m + 1)) := by\n    have ha : m * m * (m + 1) * (m + 1) = ((m + 1) * (m + 1)) * (m * m) := by\n      rw [Nat.mul_assoc (m * m), Nat.mul_comm]\n    have hb : 4 * ((m + 1) * (m + 1) * (m + 1)) = ((m + 1) * (m + 1)) * (4 * (m + 1)) := by\n      rw [Nat.mul_comm 4, Nat.mul_assoc ((m + 1) * (m + 1)), Nat.mul_comm (m + 1) 4]\n    rw [ha, hb, ← Nat.mul_add]\n  have hR : (m + 1) * (m + 1) * (m + 1 + 1) * (m + 1 + 1) =\n      ((m + 1) * (m + 1)) * ((m + 2) * (m + 2)) := by\n    have h1 : m + 1 + 1 = m + 2 := by omega\n    rw [h1, Nat.mul_assoc]\n  rw [hL, hR]\n  congr 1\n  have hsq : (m + 2) * (m + 2) = m * m + 4 * m + 4 := by\n    rw [Nat.add_mul, Nat.mul_add, Nat.mul_add, Nat.mul_comm m 2]\n    omega\n  omega",
+		},
+		{
+			Name:      "noether_simple_deg_sum_le",
+			Statement: "∀ (adj : Nat → Nat → Bool) (n : Nat), (∀ u : Nat, adj u u = false) → noetherDegSum adj n ≤ n * (n - 1)",
+			Domain:    "graph_theory",
+			ProofBody: "intro adj n hirr\nunfold noetherDegSum\nhave h := noether_sum_le_sum (fun u => noetherDeg adj n u) (fun _ => n - 1) n (fun u hu => by\n  have h1 := noether_deg_irrefl_le adj n u hu (hirr u)\n  omega)\nrw [noether_sum_const] at h\nexact h",
+		},
+		{
+			Name:      "noether_even_odd_deg_count",
+			Statement: "∀ (adj : Nat → Nat → Bool) (n : Nat), (∀ u v : Nat, adj u v = adj v u) → (∀ u : Nat, adj u u = false) → noetherSum (fun u => noetherDeg adj n u % 2) n % 2 = 0",
+			Domain:    "graph_theory",
+			ProofBody: "intro adj n hsym hirr\nhave hmod : ∀ (f : Nat → Nat) (m : Nat), noetherSum (fun k => f k % 2) m % 2 = noetherSum f m % 2 := by\n  intro f m\n  induction m with\n  | zero => rfl\n  | succ k ih =>\n    simp only [noetherSum]\n    omega\nrw [hmod]\nexact noether_handshaking_even adj n hsym hirr",
 		},
 	}
 }

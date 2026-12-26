@@ -1,4 +1,4 @@
-# Noether v11.0
+# Noether v12.0
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
@@ -18,6 +18,25 @@ Every proof, numerical enclosure, simulation, combinatorial search result, and A
 | `UNKNOWN` | 0 | Incomplete, budget exhausted, drift violation, probabilistic-only result (e.g., BPSW `>= 2^64`), or unproved obligation. |
 
 When aggregating obligations into a `cert/v1` or `cert/v2` certificate's `overall_status`, the kernel selects the **weakest** rank (`UNKNOWN` always dominates; `REFUTED` is never hidden behind `PROVED`).
+
+---
+
+## What's New in v12.0 (Semi-Permeable Absorbing Membrane, Graph Theory, Prime CEX & Irrationality Core, Stairs 24–27, PRs `#63–#66`)
+
+All built with **zero external Go dependencies**, **zero Mathlib**, and the **frozen TCB completely untouched**:
+
+1. **74-Lemma Zero-Mathlib `NoetherPrelude` Across 11 Domains & 7 Core Definitions (`PRs #63, #65, #66`)**
+   - Added pure Lean 4 graph definitions (`noetherDeg`, `noetherDegSum`) with transitive fixed-point dependency resolution in [`EnsureCoreDefsFor`](internal/vade/prelude.go) (`NoetherPrime`, `noetherFact`, `noetherSum`, `noetherFib`, `noetherChoose`, `noetherDeg`, `noetherDegSum`).
+   - **Finite Graph Theory & Double Summation:** Double-summation swap (`noether_sum_swap`), vertex degree bounds, **Handshaking Lemma** (`noether_handshaking_even`), **Handshaking Corollary** (even number of odd-degree vertices, `noether_even_odd_deg_count`), complete graph $K_n$ degree sum (`n*(n-1)`), and simple-graph total degree cap (`noether_simple_deg_sum_le`).
+   - **Number Theory, Prime Structure & Iconic Identities:** **Euclid's Lemma** (`noether_euclid_lemma`), **Prime Divides Power**, **Irrationality of $\sqrt{p}$ for every prime $p$** (`noether_sqrt_prime_irrational`) & **Pythagoras's $\sqrt{2}$** (`noether_sqrt2_irrational`), $p^2 \equiv 1 \pmod{24}$ for primes $p \ge 5$, **Fermat's Little Theorem mod 5**, **Coprime Product Divisibility**, **Geometric Sum of Powers of 2**, **Sum of Squares**, and **Nicomachus's Sum of Cubes** (`noether_sum_cubes`).
+2. **Semi-Permeable Absorbing Membrane & Anti-Repetition Stagnation Breaker (`internal/vade/membrane.go`, `PR #64`)**
+   - **0ms Duplicate Blocker & Stagnation Circuit Breaker:** SHA-256 canonicalizes proof bodies (stripping comments/whitespace) to block repeated dead tactics before spawning Lean, normalizes `<stdin>:line:col:` Lean error fingerprints, injects `[MEMBRANE PIVOT]` guidance, immediately triggers strong-model escalation in [`EscalatingProposer`](internal/vade/escalate_proposer.go), shares negative knowledge across [`ProveWithTreeSearch`](internal/vade/tree_search.go) branches, and breaks stagnant duplicate discovery rounds early.
+   - **Active Nutrient Absorption:** Salvages closed, universally quantified `have` sub-claims from *failed* attempts, independently verifies them with Lean 4 + `#print axioms`, blocks invalid/cheating claims, and absorbs verified ones directly into `LemmaLibrary` & `StrategyMemory` so partial work compounds immediately.
+   - Surfaced in `BenchmarkReport` (`absorbed_lemmas_count`, `blocked_repeats_count`, `stopped_early_count`) and `DiscoveryReport`.
+3. **Zero-Call Prime / Divisibility / GCD Counterexample-First Engine & Minimal Witness Shrinking (`internal/vade/counterexample_nt.go`, `PR #65`)**
+   - Evaluates `NoetherPrime`, divisibility (`∣`), and `Nat.gcd` with safe 256-bit exponentiation, binary-search minimal witness shrinking (`shrinkNatCounterexample`), and standalone pure-Lean-4 refutation certificates (explicit proper divisor witnesses + bounded `Fin p` primality).
+   - Refutes famous number theory traps in **under 1 second** with **0 AI calls** and **0 Mathlib**: Euler's prime polynomial (`n=40`, $1681 = 41 \times 41$), Mersenne $M_{11}$ (`p=11`, $2047 = 23 \times 89$), and Fermat's $F_5$ conjecture (`n=5`, $4294967297 = 641 \times 6700417$).
+   - **Offline `Master50` Lift (`0` AI calls):** Jumped from `19/40` (`47.5%`) to **`21/40` (`52.5%`)** true theorems + **`10/10` (`100%`)** zero-call false traps = **`31/50` (`62.0%`)** completely offline.
 
 ---
 
