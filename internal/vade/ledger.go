@@ -24,6 +24,7 @@ import (
 
 const (
 	defaultLeanCheckTimeout   = 60 * time.Second
+	defaultLeanAuditTimeout   = 5 * time.Minute
 	defaultLeanCompileTimeout = 120 * time.Second
 	defaultDratTrimTimeout    = 60 * time.Second
 )
@@ -325,7 +326,7 @@ func AuditLedger(path string, opts AuditOptions) (*AuditReport, error) {
 			if err := VerifyLeanPurity(leanPath); err != nil {
 				rep.Errors = append(rep.Errors, fmt.Sprintf("seq %d lean purity failed: %v", e.Seq, err))
 			} else if leanBin != "" {
-				if _, err := RunLeanCheck(leanBin, leanPath, ""); err != nil {
+				if _, err := runLeanCheckWithTimeout(context.Background(), defaultLeanAuditTimeout, leanBin, leanPath, ""); err != nil {
 					rep.Errors = append(rep.Errors, fmt.Sprintf("seq %d lean kernel check failed: %v", e.Seq, err))
 				} else {
 					rep.LeanChecked++
@@ -415,6 +416,10 @@ func RunLeanCheck(leanBin, leanPath, axiomSymbol string) (string, error) {
 // RunLeanCheckContext is like RunLeanCheck, additionally honoring ctx and
 // enforcing a hard per-call Lean timeout with process-group cleanup.
 func RunLeanCheckContext(ctx context.Context, leanBin, leanPath, axiomSymbol string) (string, error) {
+	return runLeanCheckWithTimeout(ctx, defaultLeanCheckTimeout, leanBin, leanPath, axiomSymbol)
+}
+
+func runLeanCheckWithTimeout(ctx context.Context, timeout time.Duration, leanBin, leanPath, axiomSymbol string) (string, error) {
 	if err := VerifyLeanPurity(leanPath); err != nil {
 		return "", err
 	}
@@ -432,7 +437,7 @@ func RunLeanCheckContext(ctx context.Context, leanBin, leanPath, axiomSymbol str
 	if axiomSymbol != "" {
 		fmt.Fprintf(&input, "\n#print axioms %s\n", axiomSymbol)
 	}
-	outBytes, runErr := runSubprocessWithTimeout(ctx, defaultLeanCheckTimeout, leanBin, []string{"--stdin"}, &input, nil)
+	outBytes, runErr := runSubprocessWithTimeout(ctx, timeout, leanBin, []string{"--stdin"}, &input, nil)
 	out := strings.TrimSpace(string(outBytes))
 	if runErr != nil {
 		return out, fmt.Errorf("lean failed: %w\n%s", runErr, out)
