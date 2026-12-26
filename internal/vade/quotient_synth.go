@@ -3,26 +3,40 @@ package vade
 import (
 	"fmt"
 	"math/big"
+	"sort"
 	"strings"
 )
 
 // SynthesizeQuotientProof synthesizes a zero-Mathlib, pure core Lean 4 proof
-// body for finite-quotient ring (Z/mZ) theorems, Diophantine mod-m obstructions,
-// signed-Int CRT divisibility theorems, and prime-power (p -> p^2) lifts with
-// zero AI calls.
+// body for:
+//   - Prime-coprime CRT residue & divisibility theorems (`NoetherPrime p → K ≤ p → ...`)
+//   - Finite-quotient ring (Z/mZ) modular theorems over Nat
+//   - Multi-variable separable & joint Diophantine mod-m obstructions (Nat & Int)
+//   - Multi-variable prime-power lifts (`p ∣ P → p^r ∣ Q`, r ≥ 2, Nat & Int)
+//   - High-modulus, high-degree signed Int & Nat CRT divisibility theorems
 //
-// Every candidate is exhaustively verified over the finite quotient ring in Go
+// Every candidate is verified over the exact finite quotient ring (or exact
+// multivariate polynomial algebra) in Go using overflow-free big.Int arithmetic
 // before emitting Lean code, and Lean 4 + `#print axioms` still independently
 // kernel-checks the resulting proof.
 func SynthesizeQuotientProof(stmt string) (string, bool) {
+	if strings.Contains(stmt, "NoetherPrime") {
+		if body, ok := synthPrimeCoprimeCRT(stmt); ok {
+			return body, true
+		}
+	}
 	if body, ok := synthNatQuotient(stmt); ok {
 		return body, true
 	}
-	if body, ok := synthIntCRTDivisibility(stmt); ok {
+	if body, ok := synthIntQuotient(stmt); ok {
 		return body, true
 	}
 	return "", false
 }
+
+// ---------------------------------------------------------------------------
+// Exact arithmetic, prime-power, modular & AST helpers
+// ---------------------------------------------------------------------------
 
 func powIntBound(base, exp, limit int) (int, bool) {
 	res := 1
@@ -52,6 +66,17 @@ func lcmInt(a, b int) int {
 	return (a / gcdInt(a, b)) * b
 }
 
+func egcdInt64(a, b int64) (g, u, v int64) {
+	if b == 0 {
+		if a < 0 {
+			return -a, -1, 0
+		}
+		return a, 1, 0
+	}
+	g, u1, v1 := egcdInt64(b, a%b)
+	return g, v1, u1 - (a/b)*v1
+}
+
 type primePowFactor struct {
 	prime int
 	power int
@@ -76,6 +101,38 @@ func factorPrimePowers(m int) []primePowFactor {
 	return out
 }
 
+// exactPowerOf returns (r, true) iff base >= 2, r >= 2, and target == base^r.
+func exactPowerOf(target, base int) (int, bool) {
+	if base < 2 || target < base*base {
+		return 0, false
+	}
+	r := 0
+	cur := target
+	for cur%base == 0 {
+		cur /= base
+		r++
+	}
+	if cur != 1 || r < 2 {
+		return 0, false
+	}
+	return r, true
+}
+
+func intEmod(x, m *big.Int) *big.Int {
+	r := new(big.Int).Rem(x, m)
+	if r.Sign() < 0 {
+		r.Add(r, m)
+	}
+	return r
+}
+
+func formatSignedIntLit(v int64) string {
+	if v < 0 {
+		return fmt.Sprintf("(%d)", v)
+	}
+	return fmt.Sprintf("%d", v)
+}
+
 func isPureNatPolyArith(node arithNode, allowMod bool) bool {
 	switch n := node.(type) {
 	case intLit, varRef:
@@ -86,7 +143,7 @@ func isPureNatPolyArith(node arithNode, allowMod bool) bool {
 			return isPureNatPolyArith(n.left, allowMod) && isPureNatPolyArith(n.right, allowMod)
 		case tokCaret:
 			expLit, ok := n.right.(intLit)
-			if !ok || expLit.val.Sign() < 0 || expLit.val.Cmp(big.NewInt(12)) > 0 {
+			if !ok || expLit.val.Sign() < 0 || expLit.val.Cmp(big.NewInt(20)) > 0 {
 				return false
 			}
 			return isPureNatPolyArith(n.left, allowMod)
@@ -111,6 +168,30 @@ func isPureNatPolyArith(node arithNode, allowMod bool) bool {
 	}
 }
 
+func isPureIntPolyArith(node arithNode) bool {
+	switch n := node.(type) {
+	case intLit, varRef:
+		return true
+	case negArith:
+		return isPureIntPolyArith(n.sub)
+	case binArith:
+		switch n.op {
+		case tokPlus, tokMinus, tokStar:
+			return isPureIntPolyArith(n.left) && isPureIntPolyArith(n.right)
+		case tokCaret:
+			expLit, ok := n.right.(intLit)
+			if !ok || expLit.val.Sign() < 0 || expLit.val.Cmp(big.NewInt(20)) > 0 {
+				return false
+			}
+			return isPureIntPolyArith(n.left)
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+}
+
 func isPureNatPolyProp(node propNode, allowMod bool) bool {
 	switch n := node.(type) {
 	case constProp:
@@ -121,6 +202,152 @@ func isPureNatPolyProp(node propNode, allowMod bool) bool {
 		return isPureNatPolyProp(n.left, allowMod) && isPureNatPolyProp(n.right, allowMod)
 	case cmpProp:
 		return isPureNatPolyArith(n.left, allowMod) && isPureNatPolyArith(n.right, allowMod)
+	case dvdProp:
+		return isPureNatPolyArith(n.left, allowMod) && isPureNatPolyArith(n.right, allowMod)
+	default:
+		return false
+	}
+}
+
+// evalPolyMod evaluates a pure Nat or Int polynomial modulo mod using exact
+// overflow-free big.Int modular arithmetic (including modular exponentiation).
+func evalPolyMod(node arithNode, env map[string]*big.Int, mod *big.Int, signed bool) (*big.Int, bool) {
+	switch n := node.(type) {
+	case intLit:
+		return intEmod(n.val, mod), true
+	case varRef:
+		v, ok := env[n.name]
+		if !ok {
+			return nil, false
+		}
+		return intEmod(v, mod), true
+	case negArith:
+		if !signed {
+			return nil, false
+		}
+		sv, ok := evalPolyMod(n.sub, env, mod, signed)
+		if !ok {
+			return nil, false
+		}
+		return intEmod(new(big.Int).Neg(sv), mod), true
+	case binArith:
+		if n.op == tokCaret {
+			expLit, ok := n.right.(intLit)
+			if !ok || expLit.val.Sign() < 0 {
+				return nil, false
+			}
+			baseMod, ok := evalPolyMod(n.left, env, mod, signed)
+			if !ok {
+				return nil, false
+			}
+			return new(big.Int).Exp(baseMod, expLit.val, mod), true
+		}
+		lv, ok1 := evalPolyMod(n.left, env, mod, signed)
+		rv, ok2 := evalPolyMod(n.right, env, mod, signed)
+		if !ok1 || !ok2 {
+			return nil, false
+		}
+		out := new(big.Int)
+		switch n.op {
+		case tokPlus:
+			return intEmod(out.Add(lv, rv), mod), true
+		case tokMinus:
+			if !signed {
+				return nil, false
+			}
+			return intEmod(out.Sub(lv, rv), mod), true
+		case tokStar:
+			return intEmod(out.Mul(lv, rv), mod), true
+		default:
+			return nil, false
+		}
+	default:
+		return nil, false
+	}
+}
+
+func evalConstArith(node arithNode, signed bool) (*big.Int, bool) {
+	switch n := node.(type) {
+	case intLit:
+		return new(big.Int).Set(n.val), true
+	case negArith:
+		if !signed {
+			return nil, false
+		}
+		v, ok := evalConstArith(n.sub, signed)
+		if !ok {
+			return nil, false
+		}
+		return new(big.Int).Neg(v), true
+	case binArith:
+		if n.op == tokCaret {
+			expLit, ok := n.right.(intLit)
+			if !ok || expLit.val.Sign() < 0 || expLit.val.Cmp(big.NewInt(20)) > 0 {
+				return nil, false
+			}
+			bv, ok := evalConstArith(n.left, signed)
+			if !ok {
+				return nil, false
+			}
+			if int64(new(big.Int).Abs(bv).BitLen())*expLit.val.Int64() > 256 {
+				return nil, false
+			}
+			return new(big.Int).Exp(bv, expLit.val, nil), true
+		}
+		lv, ok1 := evalConstArith(n.left, signed)
+		rv, ok2 := evalConstArith(n.right, signed)
+		if !ok1 || !ok2 {
+			return nil, false
+		}
+		out := new(big.Int)
+		switch n.op {
+		case tokPlus:
+			return out.Add(lv, rv), true
+		case tokMinus:
+			if !signed {
+				if lv.Cmp(rv) < 0 {
+					return big.NewInt(0), true
+				}
+				return out.Sub(lv, rv), true
+			}
+			return out.Sub(lv, rv), true
+		case tokStar:
+			return out.Mul(lv, rv), true
+		default:
+			return nil, false
+		}
+	default:
+		return nil, false
+	}
+}
+
+func collectArithVars(node arithNode, out map[string]bool) {
+	switch n := node.(type) {
+	case varRef:
+		out[n.name] = true
+	case negArith:
+		collectArithVars(n.sub, out)
+	case binArith:
+		collectArithVars(n.left, out)
+		collectArithVars(n.right, out)
+	}
+}
+
+func arithHasVars(node arithNode) bool {
+	m := make(map[string]bool)
+	collectArithVars(node, m)
+	return len(m) > 0
+}
+
+func arithHasPow(node arithNode) bool {
+	switch n := node.(type) {
+	case negArith:
+		return arithHasPow(n.sub)
+	case binArith:
+		if n.op == tokCaret {
+			return true
+		}
+		return arithHasPow(n.left) || arithHasPow(n.right)
 	default:
 		return false
 	}
@@ -223,6 +450,14 @@ func renderQuotArith(node arithNode, varMap map[string]string, isInt bool) strin
 	}
 }
 
+func renderQuotArithTyped(node arithNode, varMap map[string]string, isInt bool) string {
+	s := renderQuotArith(node, varMap, isInt)
+	if isInt && !arithHasVars(node) {
+		return fmt.Sprintf("(%s : Int)", s)
+	}
+	return s
+}
+
 func renderQuotProp(node propNode, varMap map[string]string) string {
 	switch n := node.(type) {
 	case constProp:
@@ -292,14 +527,2270 @@ func checkAllResidues(order []string, mod int, fn func(env map[string]*big.Int) 
 	return dfs(0)
 }
 
+// ---------------------------------------------------------------------------
+// Direct AST Modular Congruence Term Builder (O(|AST|), zero simp blowup)
+// ---------------------------------------------------------------------------
+
+type congNeeds struct {
+	add bool
+	sub bool
+	mul bool
+	neg bool
+	pow bool
+}
+
+func scanCongNeeds(node arithNode, needs *congNeeds) {
+	if !arithHasVars(node) {
+		return
+	}
+	switch n := node.(type) {
+	case negArith:
+		needs.neg = true
+		scanCongNeeds(n.sub, needs)
+	case binArith:
+		switch n.op {
+		case tokPlus:
+			needs.add = true
+			scanCongNeeds(n.left, needs)
+			scanCongNeeds(n.right, needs)
+		case tokMinus:
+			needs.sub = true
+			scanCongNeeds(n.left, needs)
+			scanCongNeeds(n.right, needs)
+		case tokStar:
+			needs.mul = true
+			scanCongNeeds(n.left, needs)
+			scanCongNeeds(n.right, needs)
+		case tokCaret:
+			needs.pow = true
+			scanCongNeeds(n.left, needs)
+		}
+	}
+}
+
+func emitIntCongHelpers(sb *strings.Builder, needs congNeeds) {
+	if needs.add {
+		sb.WriteString("have _hadd : ∀ {_a _b _a' _b' _m : Int}, _a % _m = _a' % _m → _b % _m = _b' % _m → (_a + _b) % _m = (_a' + _b') % _m := by\n")
+		sb.WriteString("  intro _a _b _a' _b' _m _ha _hb; rw [Int.add_emod, _ha, _hb, ← Int.add_emod]\n")
+	}
+	if needs.sub {
+		sb.WriteString("have _hsub : ∀ {_a _b _a' _b' _m : Int}, _a % _m = _a' % _m → _b % _m = _b' % _m → (_a - _b) % _m = (_a' - _b') % _m := by\n")
+		sb.WriteString("  intro _a _b _a' _b' _m _ha _hb; rw [Int.sub_emod, _ha, _hb, ← Int.sub_emod]\n")
+	}
+	if needs.mul {
+		sb.WriteString("have _hmul : ∀ {_a _b _a' _b' _m : Int}, _a % _m = _a' % _m → _b % _m = _b' % _m → (_a * _b) % _m = (_a' * _b') % _m := by\n")
+		sb.WriteString("  intro _a _b _a' _b' _m _ha _hb; rw [Int.mul_emod, _ha, _hb, ← Int.mul_emod]\n")
+	}
+	if needs.neg {
+		sb.WriteString("have _hneg : ∀ {_a _a' _m : Int}, _a % _m = _a' % _m → (-_a) % _m = (-_a') % _m := by\n")
+		sb.WriteString("  intro _a _a' _m _ha\n")
+		sb.WriteString("  have _h1 : -_a = 0 - _a := by omega\n")
+		sb.WriteString("  have _h2 : -_a' = 0 - _a' := by omega\n")
+		sb.WriteString("  rw [_h1, _h2, Int.sub_emod, _ha, ← Int.sub_emod]\n")
+	}
+	if needs.pow {
+		sb.WriteString("have _hpow : ∀ {_a _a' _m : Int} (_k : Nat), _a % _m = _a' % _m → (_a ^ _k) % _m = (_a' ^ _k) % _m := by\n")
+		sb.WriteString("  intro _a _a' _m _k _ha\n")
+		sb.WriteString("  induction _k with\n")
+		sb.WriteString("  | zero => simp\n")
+		sb.WriteString("  | succ _k _ih => rw [Int.pow_succ, Int.pow_succ, Int.mul_emod, _ih, _ha, ← Int.mul_emod]\n")
+	}
+}
+
+func emitNatCongHelpers(sb *strings.Builder, needs congNeeds) {
+	if needs.add {
+		sb.WriteString("have _hnadd : ∀ {_a _b _a' _b' _m : Nat}, _a % _m = _a' % _m → _b % _m = _b' % _m → (_a + _b) % _m = (_a' + _b') % _m := by\n")
+		sb.WriteString("  intro _a _b _a' _b' _m _ha _hb; rw [Nat.add_mod, _ha, _hb, ← Nat.add_mod]\n")
+	}
+	if needs.mul {
+		sb.WriteString("have _hnmul : ∀ {_a _b _a' _b' _m : Nat}, _a % _m = _a' % _m → _b % _m = _b' % _m → (_a * _b) % _m = (_a' * _b') % _m := by\n")
+		sb.WriteString("  intro _a _b _a' _b' _m _ha _hb; rw [Nat.mul_mod, _ha, _hb, ← Nat.mul_mod]\n")
+	}
+	if needs.pow {
+		sb.WriteString("have _hnpow : ∀ {_a _a' _m : Nat} (_k : Nat), _a % _m = _a' % _m → (_a ^ _k) % _m = (_a' ^ _k) % _m := by\n")
+		sb.WriteString("  intro _a _a' _m _k _ha\n")
+		sb.WriteString("  induction _k with\n")
+		sb.WriteString("  | zero => simp\n")
+		sb.WriteString("  | succ _k _ih => rw [Nat.pow_succ, Nat.pow_succ, Nat.mul_mod, _ih, _ha, ← Nat.mul_mod]\n")
+	}
+}
+
+func buildCongTerm(node arithNode, varProofs map[string]string, isInt bool) (string, bool) {
+	if !arithHasVars(node) {
+		return "rfl", true
+	}
+	prefix := "_hn"
+	if isInt {
+		prefix = "_h"
+	}
+	switch n := node.(type) {
+	case varRef:
+		p, ok := varProofs[n.name]
+		if !ok {
+			return "", false
+		}
+		return p, true
+	case negArith:
+		if !isInt {
+			return "", false
+		}
+		st, ok := buildCongTerm(n.sub, varProofs, isInt)
+		if !ok {
+			return "", false
+		}
+		return fmt.Sprintf("(_hneg %s)", st), true
+	case binArith:
+		switch n.op {
+		case tokPlus:
+			lt, ok1 := buildCongTerm(n.left, varProofs, isInt)
+			rt, ok2 := buildCongTerm(n.right, varProofs, isInt)
+			if !ok1 || !ok2 {
+				return "", false
+			}
+			return fmt.Sprintf("(%sadd %s %s)", prefix, lt, rt), true
+		case tokMinus:
+			if !isInt {
+				return "", false
+			}
+			lt, ok1 := buildCongTerm(n.left, varProofs, isInt)
+			rt, ok2 := buildCongTerm(n.right, varProofs, isInt)
+			if !ok1 || !ok2 {
+				return "", false
+			}
+			return fmt.Sprintf("(_hsub %s %s)", lt, rt), true
+		case tokStar:
+			lt, ok1 := buildCongTerm(n.left, varProofs, isInt)
+			rt, ok2 := buildCongTerm(n.right, varProofs, isInt)
+			if !ok1 || !ok2 {
+				return "", false
+			}
+			return fmt.Sprintf("(%smul %s %s)", prefix, lt, rt), true
+		case tokCaret:
+			expLit, ok := n.right.(intLit)
+			if !ok || expLit.val.Sign() < 0 {
+				return "", false
+			}
+			lt, ok := buildCongTerm(n.left, varProofs, isInt)
+			if !ok {
+				return "", false
+			}
+			return fmt.Sprintf("(%spow %s %s)", prefix, expLit.val.String(), lt), true
+		default:
+			return "", false
+		}
+	default:
+		return "", false
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Multivariate Polynomial Algebra (Exact big.Int, for Prime-Power Lifts)
+// ---------------------------------------------------------------------------
+
+type mvPoly struct {
+	vars  []string
+	terms map[string]*big.Int
+}
+
+func newMVPoly(vars []string) *mvPoly {
+	return &mvPoly{vars: vars, terms: make(map[string]*big.Int)}
+}
+
+func encodeExps(exps []int) string {
+	parts := make([]string, len(exps))
+	for i, e := range exps {
+		parts[i] = fmt.Sprintf("%d", e)
+	}
+	return strings.Join(parts, ",")
+}
+
+func decodeExps(key string, n int) []int {
+	out := make([]int, n)
+	if key == "" {
+		return out
+	}
+	parts := strings.Split(key, ",")
+	for i := 0; i < len(parts) && i < n; i++ {
+		var v int
+		fmt.Sscanf(parts[i], "%d", &v)
+		out[i] = v
+	}
+	return out
+}
+
+func (p *mvPoly) addTerm(exps []int, coeff *big.Int) {
+	if coeff.Sign() == 0 {
+		return
+	}
+	k := encodeExps(exps)
+	if cur, ok := p.terms[k]; ok {
+		cur.Add(cur, coeff)
+		if cur.Sign() == 0 {
+			delete(p.terms, k)
+		}
+	} else {
+		p.terms[k] = new(big.Int).Set(coeff)
+	}
+}
+
+func mvPolyAdd(a, b *mvPoly) (*mvPoly, bool) {
+	res := newMVPoly(a.vars)
+	for k, c := range a.terms {
+		res.terms[k] = new(big.Int).Set(c)
+	}
+	for k, c := range b.terms {
+		exps := decodeExps(k, len(a.vars))
+		res.addTerm(exps, c)
+	}
+	if len(res.terms) > 128 {
+		return nil, false
+	}
+	return res, true
+}
+
+func mvPolyNeg(a *mvPoly) *mvPoly {
+	res := newMVPoly(a.vars)
+	for k, c := range a.terms {
+		res.terms[k] = new(big.Int).Neg(c)
+	}
+	return res
+}
+
+func mvPolyMul(a, b *mvPoly) (*mvPoly, bool) {
+	res := newMVPoly(a.vars)
+	n := len(a.vars)
+	for ka, ca := range a.terms {
+		ea := decodeExps(ka, n)
+		for kb, cb := range b.terms {
+			eb := decodeExps(kb, n)
+			ec := make([]int, n)
+			tot := 0
+			for i := 0; i < n; i++ {
+				ec[i] = ea[i] + eb[i]
+				tot += ec[i]
+			}
+			if tot > 16 {
+				return nil, false
+			}
+			res.addTerm(ec, new(big.Int).Mul(ca, cb))
+			if len(res.terms) > 128 {
+				return nil, false
+			}
+		}
+	}
+	return res, true
+}
+
+func mvPolyPow(a *mvPoly, exp int) (*mvPoly, bool) {
+	if exp < 0 || exp > 16 {
+		return nil, false
+	}
+	res := newMVPoly(a.vars)
+	res.addTerm(make([]int, len(a.vars)), big.NewInt(1))
+	base := a
+	e := exp
+	for e > 0 {
+		if e&1 == 1 {
+			var ok bool
+			res, ok = mvPolyMul(res, base)
+			if !ok {
+				return nil, false
+			}
+		}
+		e >>= 1
+		if e > 0 {
+			var ok bool
+			base, ok = mvPolyMul(base, base)
+			if !ok {
+				return nil, false
+			}
+		}
+	}
+	return res, true
+}
+
+func arithToMVPoly(node arithNode, vars []string, varIdx map[string]int, signed bool) (*mvPoly, bool) {
+	switch n := node.(type) {
+	case intLit:
+		p := newMVPoly(vars)
+		p.addTerm(make([]int, len(vars)), n.val)
+		return p, true
+	case varRef:
+		idx, ok := varIdx[n.name]
+		if !ok {
+			return nil, false
+		}
+		p := newMVPoly(vars)
+		exps := make([]int, len(vars))
+		exps[idx] = 1
+		p.addTerm(exps, big.NewInt(1))
+		return p, true
+	case negArith:
+		if !signed {
+			return nil, false
+		}
+		sub, ok := arithToMVPoly(n.sub, vars, varIdx, signed)
+		if !ok {
+			return nil, false
+		}
+		return mvPolyNeg(sub), true
+	case binArith:
+		switch n.op {
+		case tokPlus:
+			l, ok1 := arithToMVPoly(n.left, vars, varIdx, signed)
+			r, ok2 := arithToMVPoly(n.right, vars, varIdx, signed)
+			if !ok1 || !ok2 {
+				return nil, false
+			}
+			return mvPolyAdd(l, r)
+		case tokMinus:
+			if !signed {
+				return nil, false
+			}
+			l, ok1 := arithToMVPoly(n.left, vars, varIdx, signed)
+			r, ok2 := arithToMVPoly(n.right, vars, varIdx, signed)
+			if !ok1 || !ok2 {
+				return nil, false
+			}
+			return mvPolyAdd(l, mvPolyNeg(r))
+		case tokStar:
+			l, ok1 := arithToMVPoly(n.left, vars, varIdx, signed)
+			r, ok2 := arithToMVPoly(n.right, vars, varIdx, signed)
+			if !ok1 || !ok2 {
+				return nil, false
+			}
+			return mvPolyMul(l, r)
+		case tokCaret:
+			expLit, ok := n.right.(intLit)
+			if !ok || !expLit.val.IsInt64() {
+				return nil, false
+			}
+			e := int(expLit.val.Int64())
+			l, ok := arithToMVPoly(n.left, vars, varIdx, signed)
+			if !ok {
+				return nil, false
+			}
+			return mvPolyPow(l, e)
+		default:
+			return nil, false
+		}
+	default:
+		return nil, false
+	}
+}
+
+// mvPolyLiftQuotient checks that substituting vars[i] = p * qVars[i] (for
+// forced[i] == true) makes every monomial in poly divisible by M = p^r, and
+// renders the exact quotient polynomial Q(qVars) for Lean 4.
+func mvPolyLiftQuotient(poly *mvPoly, forced []bool, qVars []string, p, M int, signed bool) (string, bool) {
+	bigP := big.NewInt(int64(p))
+	bigM := big.NewInt(int64(M))
+
+	keys := make([]string, 0, len(poly.terms))
+	for k := range poly.terms {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	type qTerm struct {
+		exps  []int
+		coeff *big.Int
+	}
+	var qTerms []qTerm
+	for _, k := range keys {
+		c := poly.terms[k]
+		if c.Sign() == 0 {
+			continue
+		}
+		exps := decodeExps(k, len(poly.vars))
+		forcedDeg := 0
+		for i, e := range exps {
+			if forced[i] {
+				forcedDeg += e
+			}
+		}
+		scale := new(big.Int).Exp(bigP, big.NewInt(int64(forcedDeg)), nil)
+		scaled := new(big.Int).Mul(c, scale)
+		quo, rem := new(big.Int).QuoRem(scaled, bigM, new(big.Int))
+		if rem.Sign() != 0 {
+			return "", false
+		}
+		if !signed && quo.Sign() < 0 {
+			return "", false
+		}
+		if quo.Sign() != 0 {
+			qTerms = append(qTerms, qTerm{exps: exps, coeff: quo})
+		}
+	}
+
+	if len(qTerms) == 0 {
+		return "0", true
+	}
+
+	var sb strings.Builder
+	for idx, qt := range qTerms {
+		neg := qt.coeff.Sign() < 0
+		absC := new(big.Int).Abs(qt.coeff)
+
+		var factors []string
+		for i, e := range qt.exps {
+			if e == 0 {
+				continue
+			}
+			vName := poly.vars[i]
+			if forced[i] {
+				vName = qVars[i]
+			}
+			if e == 1 {
+				factors = append(factors, vName)
+			} else {
+				factors = append(factors, fmt.Sprintf("%s ^ %d", vName, e))
+			}
+		}
+
+		var mono string
+		if len(factors) == 0 {
+			mono = absC.String()
+		} else if absC.Cmp(big.NewInt(1)) == 0 {
+			mono = strings.Join(factors, " * ")
+		} else {
+			mono = absC.String() + " * " + strings.Join(factors, " * ")
+		}
+
+		if idx == 0 {
+			if neg {
+				sb.WriteString("(-(" + mono + "))")
+			} else {
+				sb.WriteString(mono)
+			}
+		} else {
+			if neg {
+				sb.WriteString(" - " + mono)
+			} else {
+				sb.WriteString(" + " + mono)
+			}
+		}
+	}
+	return sb.String(), true
+}
+
+// ---------------------------------------------------------------------------
+// Separable Additive Decomposition & DP Sum-Set Engine (Nat & Int)
+// ---------------------------------------------------------------------------
+
+type additiveTerm struct {
+	sign int // +1 or -1
+	side int // +1 for LHS, -1 for RHS
+	expr arithNode
+	vars []string
+}
+
+func flattenAdditive(node arithNode, sign, side int, signed bool, out *[]additiveTerm) {
+	switch n := node.(type) {
+	case negArith:
+		if signed {
+			flattenAdditive(n.sub, -sign, side, signed, out)
+			return
+		}
+	case binArith:
+		if n.op == tokPlus {
+			flattenAdditive(n.left, sign, side, signed, out)
+			flattenAdditive(n.right, sign, side, signed, out)
+			return
+		}
+		if n.op == tokMinus && signed {
+			flattenAdditive(n.left, sign, side, signed, out)
+			flattenAdditive(n.right, -sign, side, signed, out)
+			return
+		}
+	}
+	vm := make(map[string]bool)
+	collectArithVars(node, vm)
+	vars := make([]string, 0, len(vm))
+	for v := range vm {
+		vars = append(vars, v)
+	}
+	sort.Strings(vars)
+	*out = append(*out, additiveTerm{sign: sign, side: side, expr: node, vars: vars})
+}
+
+type sepVarGroup struct {
+	varName string
+	effSign int // +1 or -1 in LHS - RHS = 0
+	expr    arithNode
+}
+
+// decomposeSeparableEq splits LHS and RHS into grouped single-variable terms
+// plus exact constant difference `constDiff = LHS_const - RHS_const`.
+func decomposeSeparableEq(lhs, rhs arithNode, order []string, signed bool) (groups []sepVarGroup, constDiff *big.Int, constNodes []arithNode, ok bool) {
+	var terms []additiveTerm
+	flattenAdditive(lhs, +1, +1, signed, &terms)
+	if rhs != nil {
+		flattenAdditive(rhs, +1, -1, signed, &terms)
+	}
+
+	constDiff = big.NewInt(0)
+	byVar := make(map[string][]additiveTerm)
+	for _, t := range terms {
+		if len(t.vars) == 0 {
+			cv, cok := evalConstArith(t.expr, signed)
+			if !cok {
+				return nil, nil, nil, false
+			}
+			eff := t.sign * t.side
+			if eff < 0 {
+				constDiff.Sub(constDiff, cv)
+			} else {
+				constDiff.Add(constDiff, cv)
+			}
+			constNodes = append(constNodes, t.expr)
+			continue
+		}
+		if len(t.vars) > 1 {
+			return nil, nil, nil, false
+		}
+		v := t.vars[0]
+		byVar[v] = append(byVar[v], t)
+	}
+
+	buildCombined := func(v string, ts []additiveTerm, effSign int) sepVarGroup {
+		if len(ts) == 1 {
+			return sepVarGroup{varName: v, effSign: ts[0].sign * ts[0].side, expr: ts[0].expr}
+		}
+		var cur arithNode
+		for _, t := range ts {
+			relSign := (t.sign * t.side) * effSign
+			if cur == nil {
+				if relSign < 0 {
+					cur = negArith{sub: t.expr}
+				} else {
+					cur = t.expr
+				}
+			} else {
+				if relSign < 0 {
+					cur = binArith{op: tokMinus, left: cur, right: t.expr, signed: signed}
+				} else {
+					cur = binArith{op: tokPlus, left: cur, right: t.expr, signed: signed}
+				}
+			}
+		}
+		return sepVarGroup{varName: v, effSign: effSign, expr: cur}
+	}
+
+	for _, v := range order {
+		ts := byVar[v]
+		if len(ts) == 0 {
+			continue
+		}
+		if !signed {
+			var lhsTs, rhsTs []additiveTerm
+			for _, t := range ts {
+				if t.side > 0 {
+					lhsTs = append(lhsTs, t)
+				} else {
+					rhsTs = append(rhsTs, t)
+				}
+			}
+			if len(lhsTs) > 0 {
+				groups = append(groups, buildCombined(v, lhsTs, +1))
+			}
+			if len(rhsTs) > 0 {
+				groups = append(groups, buildCombined(v, rhsTs, -1))
+			}
+		} else {
+			firstEff := ts[0].sign * ts[0].side
+			groups = append(groups, buildCombined(v, ts, firstEff))
+		}
+	}
+	return groups, constDiff, constNodes, true
+}
+
+// isOmegaKnownZeroMod reports whether expr is a simple linear multiple `c * v`
+// or `v * c` with m ∣ c, which Lean's `omega` reduces to 0 mod m automatically.
+func isOmegaKnownZeroMod(expr arithNode, m int) bool {
+	ba, ok := expr.(binArith)
+	if !ok || ba.op != tokStar {
+		return false
+	}
+	checkPair := func(a, b arithNode) bool {
+		lit, okL := a.(intLit)
+		_, okV := b.(varRef)
+		if !okL || !okV || !lit.val.IsInt64() {
+			return false
+		}
+		return lit.val.Int64()%int64(m) == 0
+	}
+	return checkPair(ba.left, ba.right) || checkPair(ba.right, ba.left)
+}
+
+func collectCandidateModuli(groups []sepVarGroup, constNodes []arithNode, signed bool) []int {
+	seen := make(map[int]bool)
+	var out []int
+	addMod := func(m int) {
+		if m >= 2 && m <= 32 && !seen[m] {
+			seen[m] = true
+			out = append(out, m)
+		}
+	}
+	addModWithDivs := func(v int) {
+		if v < 0 {
+			v = -v
+		}
+		if v < 2 {
+			return
+		}
+		addMod(v)
+		for d := 2; d <= 32 && d*d <= v; d++ {
+			if v%d == 0 {
+				addMod(d)
+				addMod(v / d)
+			}
+		}
+	}
+	var scan func(a arithNode)
+	scan = func(a arithNode) {
+		switch x := a.(type) {
+		case intLit:
+			if x.val.IsInt64() {
+				addModWithDivs(int(x.val.Int64()))
+			}
+		case negArith:
+			scan(x.sub)
+		case binArith:
+			if x.op == tokStar {
+				if l, ok := x.left.(intLit); ok && l.val.IsInt64() {
+					addModWithDivs(int(l.val.Int64()))
+				}
+				if r, ok := x.right.(intLit); ok && r.val.IsInt64() {
+					addModWithDivs(int(r.val.Int64()))
+				}
+			}
+			scan(x.left)
+			scan(x.right)
+		}
+	}
+	for _, m := range []int{2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 19, 25, 27} {
+		addMod(m)
+	}
+	for _, g := range groups {
+		scan(g.expr)
+	}
+	for _, cn := range constNodes {
+		scan(cn)
+	}
+	sort.Ints(out)
+	return out
+}
+
+func residueImage(expr arithNode, varName string, m int, signed bool) (allRes []int, zeroVal int, nzRes []int, ok bool) {
+	bigM := big.NewInt(int64(m))
+	env := map[string]*big.Int{varName: new(big.Int)}
+	seenAll := make([]bool, m)
+	seenNZ := make([]bool, m)
+	for r := 0; r < m; r++ {
+		env[varName].SetInt64(int64(r))
+		v, vok := evalPolyMod(expr, env, bigM, signed)
+		if !vok || !v.IsInt64() {
+			return nil, 0, nil, false
+		}
+		rv := int(v.Int64())
+		seenAll[rv] = true
+		if r == 0 {
+			zeroVal = rv
+		} else {
+			seenNZ[rv] = true
+		}
+	}
+	for r := 0; r < m; r++ {
+		if seenAll[r] {
+			allRes = append(allRes, r)
+		}
+		if seenNZ[r] {
+			nzRes = append(nzRes, r)
+		}
+	}
+	return allRes, zeroVal, nzRes, true
+}
+
+func dpAddSet(cur []bool, vals []int, sign, m int) []bool {
+	next := make([]bool, m)
+	for a, has := range cur {
+		if !has {
+			continue
+		}
+		for _, v := range vals {
+			s := (a + sign*v) % m
+			if s < 0 {
+				s += m
+			}
+			next[s] = true
+		}
+	}
+	return next
+}
+
+func renderResidueDisj(lhsExpr string, residues []int, m int) string {
+	parts := make([]string, len(residues))
+	for i, r := range residues {
+		parts[i] = fmt.Sprintf("%s %% %d = %d", lhsExpr, m, r)
+	}
+	return strings.Join(parts, " ∨ ")
+}
+
+func renderResidueDisjVal(valExpr string, residues []int) string {
+	parts := make([]string, len(residues))
+	for i, r := range residues {
+		parts[i] = fmt.Sprintf("%s = %d", valExpr, r)
+	}
+	return strings.Join(parts, " ∨ ")
+}
+
+func rcasesPattern(n int, name string) string {
+	if n <= 1 {
+		return name
+	}
+	parts := make([]string, n)
+	for i := 0; i < n; i++ {
+		parts[i] = name
+	}
+	return strings.Join(parts, " | ")
+}
+
+// emitUnivariateResidueLemma emits a reusable single-variable residue-image
+// lemma `_himg<idx> : ∀ _x : T, (f(_x)) % m = r_0 ∨ ...` (or with zero guard
+// when withZeroGuard is true).
+func emitUnivariateResidueLemma(sb *strings.Builder, lemmaName string, expr arithNode, origVar string, m int, residues []int, withZeroGuard bool, zeroVal int, nzResidues []int, signed bool) bool {
+	xMap := map[string]string{origVar: "_x"}
+	rMap := map[string]string{origVar: "_r.val"}
+	typName := "Nat"
+	if signed {
+		typName = "Int"
+		rMap[origVar] = "(_r.val : Int)"
+	}
+
+	exprX := renderQuotArithTyped(expr, xMap, signed)
+	exprR := renderQuotArithTyped(expr, rMap, signed)
+
+	var claimX, claimR string
+	if withZeroGuard {
+		var partsX, partsR []string
+		partsX = append(partsX, fmt.Sprintf("(_x %% %d = 0 ∧ %s %% %d = %d)", m, exprX, m, zeroVal))
+		if signed {
+			partsR = append(partsR, fmt.Sprintf("((_r.val : Int) %% %d = 0 ∧ %s %% %d = %d)", m, exprR, m, zeroVal))
+		} else {
+			partsR = append(partsR, fmt.Sprintf("(_r.val = 0 ∧ %s %% %d = %d)", exprR, m, zeroVal))
+		}
+		for _, r := range nzResidues {
+			partsX = append(partsX, fmt.Sprintf("%s %% %d = %d", exprX, m, r))
+			partsR = append(partsR, fmt.Sprintf("%s %% %d = %d", exprR, m, r))
+		}
+		claimX = strings.Join(partsX, " ∨ ")
+		claimR = strings.Join(partsR, " ∨ ")
+	} else {
+		claimX = renderResidueDisj(exprX, residues, m)
+		claimR = renderResidueDisj(exprR, residues, m)
+	}
+
+	fmt.Fprintf(sb, "  have %s : ∀ _x : %s, %s := by\n", lemmaName, typName, claimX)
+	sb.WriteString("    intro _x\n")
+	if signed {
+		fmt.Fprintf(sb, "    have _hn : (_x %% %d).toNat < %d := by omega\n", m, m)
+		fmt.Fprintf(sb, "    have _hfin : ∀ _r : Fin %d, %s := by decide\n", m, claimR)
+		fmt.Fprintf(sb, "    have _hv : _x %% %d = ((_x %% %d).toNat : Int) %% %d := by omega\n", m, m, m)
+		ct, ok := buildCongTerm(expr, map[string]string{origVar: "_hv"}, true)
+		if !ok {
+			return false
+		}
+		redMap := map[string]string{origVar: fmt.Sprintf("((_x %% %d).toNat : Int)", m)}
+		exprRed := renderQuotArithTyped(expr, redMap, true)
+		fmt.Fprintf(sb, "    have _hc : %s %% %d = %s %% %d := %s\n", exprX, m, exprRed, m, ct)
+		if withZeroGuard {
+			sb.WriteString("    rw [_hv, _hc]\n")
+		} else {
+			sb.WriteString("    rw [_hc]\n")
+		}
+		fmt.Fprintf(sb, "    exact _hfin ⟨(_x %% %d).toNat, _hn⟩\n", m)
+	} else {
+		fmt.Fprintf(sb, "    have _hm : _x %% %d < %d := Nat.mod_lt _x (by decide)\n", m, m)
+		fmt.Fprintf(sb, "    have _hfin : ∀ _r : Fin %d, %s := by decide\n", m, claimR)
+		fmt.Fprintf(sb, "    have _hv : _x %% %d = (_x %% %d) %% %d := (Nat.mod_mod _x %d).symm\n", m, m, m, m)
+		ct, ok := buildCongTerm(expr, map[string]string{origVar: "_hv"}, false)
+		if !ok {
+			return false
+		}
+		redMap := map[string]string{origVar: fmt.Sprintf("(_x %% %d)", m)}
+		exprRed := renderQuotArithTyped(expr, redMap, false)
+		fmt.Fprintf(sb, "    have _hc : %s %% %d = %s %% %d := %s\n", exprX, m, exprRed, m, ct)
+		sb.WriteString("    have _h := _hfin ⟨_x % " + fmt.Sprintf("%d", m) + ", _hm⟩\n")
+		sb.WriteString("    dsimp only at _h\n")
+		sb.WriteString("    rw [_hc]\n")
+		sb.WriteString("    exact _h\n")
+	}
+	return true
+}
+
+// ---------------------------------------------------------------------------
+// Engine 2: General Multi-Variable Diophantine Obstruction (Nat & Int)
+// ---------------------------------------------------------------------------
+
+func extractNeqCmp(node propNode) (lhs, rhs arithNode, ok bool) {
+	if cmp, isCmp := node.(cmpProp); isCmp && cmp.op == tokNeq {
+		return cmp.left, cmp.right, true
+	}
+	if np, isNot := node.(notProp); isNot {
+		if cmp, isCmp := np.sub.(cmpProp); isCmp && cmp.op == tokEq {
+			return cmp.left, cmp.right, true
+		}
+	}
+	return nil, nil, false
+}
+
+type dpActiveTerm struct {
+	expr     arithNode
+	varName  string
+	effSign  int
+	residues []int
+}
+
+func emitSeparableDPFold(sb *strings.Builder, terms []dpActiveTerm, m int, badSignedRes int, signed bool) (string, bool) {
+	if len(terms) == 0 {
+		sb.WriteString("omega")
+		return sb.String(), true
+	}
+
+	// Build a clean sum expression for a list of terms of the same sign-combining rule.
+	// When excludeRes >= 0 (used for signed Int final block), the last step proves
+	// the single negation `accExpr % m ≠ excludeRes` directly, avoiding any final rcases!
+	emitSumBlock := func(blockName string, list []dpActiveTerm, useSigns bool, excludeRes int) ([]int, string, bool) {
+		curSet := make([]bool, m)
+		var accExpr string
+		var curRes []int
+		if useSigns && list[0].effSign < 0 {
+			accExpr = fmt.Sprintf("(-%s)", renderQuotArith(list[0].expr, nil, signed))
+			for _, r := range list[0].residues {
+				s := (-r) % m
+				if s < 0 {
+					s += m
+				}
+				curSet[s] = true
+			}
+		} else {
+			accExpr = renderQuotArith(list[0].expr, nil, signed)
+			for _, r := range list[0].residues {
+				curSet[r] = true
+			}
+		}
+		for r := 0; r < m; r++ {
+			if curSet[r] {
+				curRes = append(curRes, r)
+			}
+		}
+		initRes := curRes
+
+		type dpStep struct {
+			prevAcc  string
+			nextAcc  string
+			termExpr string
+			op       string // "+" or "-"
+			prevRes  []int
+			termRes  []int
+			nextRes  []int
+		}
+		var steps []dpStep
+		for i := 1; i < len(list); i++ {
+			op := "+"
+			sign := +1
+			if useSigns && list[i].effSign < 0 {
+				op = "-"
+				sign = -1
+			}
+			tExpr := renderQuotArith(list[i].expr, nil, signed)
+			nextAcc := fmt.Sprintf("(%s %s %s)", accExpr, op, tExpr)
+			nextSet := dpAddSet(curSet, list[i].residues, sign, m)
+			var nextRes []int
+			for r := 0; r < m; r++ {
+				if nextSet[r] {
+					nextRes = append(nextRes, r)
+				}
+			}
+			steps = append(steps, dpStep{
+				prevAcc:  accExpr,
+				nextAcc:  nextAcc,
+				termExpr: tExpr,
+				op:       op,
+				prevRes:  curRes,
+				termRes:  list[i].residues,
+				nextRes:  nextRes,
+			})
+			accExpr = nextAcc
+			curSet = nextSet
+			curRes = nextRes
+		}
+
+		useSingleExclude := signed && excludeRes >= 0 && len(steps) > 0
+		if useSingleExclude {
+			fmt.Fprintf(sb, "have %s : %s %% %d ≠ %d := by\n", blockName, accExpr, m, excludeRes)
+		} else {
+			fmt.Fprintf(sb, "have %s : %s := by\n", blockName, renderResidueDisj(accExpr, curRes, m))
+		}
+
+		if signed {
+			fmt.Fprintf(sb, "  have _htn_lt : ∀ _x : Int, (_x %% %d).toNat < %d := by intro _x; omega\n", m, m)
+			fmt.Fprintf(sb, "  have _htn_mod : ∀ _x : Int, _x %% %d = ((_x %% %d).toNat : Int) %% %d := by intro _x; omega\n", m, m, m)
+		}
+
+		var sub congNeeds
+		for _, t := range list {
+			scanCongNeeds(t.expr, &sub)
+		}
+		sub.add = true
+		if signed {
+			sub.sub = true
+			sub.neg = true
+		}
+		var helperBuf strings.Builder
+		if signed {
+			emitIntCongHelpers(&helperBuf, sub)
+		} else {
+			emitNatCongHelpers(&helperBuf, sub)
+		}
+		for _, line := range strings.Split(strings.TrimSuffix(helperBuf.String(), "\n"), "\n") {
+			if line != "" {
+				sb.WriteString("  " + line + "\n")
+			}
+		}
+
+		// Emit deduplicated univariate residue lemmas.
+		tmplLemma := make(map[string]string)
+		lemmaCount := 0
+		for i, t := range list {
+			key := renderQuotArith(t.expr, map[string]string{t.varName: "_x"}, signed)
+			ln, exists := tmplLemma[key]
+			if !exists {
+				ln = fmt.Sprintf("_himg%d", lemmaCount)
+				lemmaCount++
+				tmplLemma[key] = ln
+				if !emitUnivariateResidueLemma(sb, ln, t.expr, t.varName, m, t.residues, false, 0, nil, signed) {
+					return nil, "", false
+				}
+			}
+			fmt.Fprintf(sb, "  have _ht%d := %s %s\n", i, ln, t.varName)
+		}
+
+		// Initialize _hacc0.
+		if useSigns && list[0].effSign < 0 {
+			fmt.Fprintf(sb, "  have _hacc0 : %s := by\n", renderResidueDisj(fmt.Sprintf("(-%s)", renderQuotArith(list[0].expr, nil, signed)), initRes, m))
+			if len(list[0].residues) == 1 {
+				sb.WriteString("    omega\n")
+			} else {
+				fmt.Fprintf(sb, "    rcases _ht0 with %s <;> omega\n", rcasesPattern(len(list[0].residues), "_ht0"))
+			}
+		} else {
+			sb.WriteString("  have _hacc0 := _ht0\n")
+		}
+
+		// Fold steps using zero-omega Fin m × Fin m `decide`!
+		for idx, st := range steps {
+			prevH := fmt.Sprintf("_hacc%d", idx)
+			nextH := fmt.Sprintf("_hacc%d", idx+1)
+			termH := fmt.Sprintf("_ht%d", idx+1)
+			isLastExclude := useSingleExclude && idx == len(steps)-1
+			if signed {
+				var targetGoal, dpConclusion string
+				if isLastExclude {
+					targetGoal = fmt.Sprintf("%s %% %d ≠ %d", st.nextAcc, m, excludeRes)
+					dpConclusion = fmt.Sprintf("((_u.val : Int) %s (_v.val : Int)) %% %d ≠ %d", st.op, m, excludeRes)
+				} else {
+					targetGoal = renderResidueDisj(st.nextAcc, st.nextRes, m)
+					dpConclusion = renderResidueDisj(fmt.Sprintf("((_u.val : Int) %s (_v.val : Int))", st.op), st.nextRes, m)
+				}
+				fmt.Fprintf(sb, "  have %s : %s := by\n", nextH, targetGoal)
+				fmt.Fprintf(sb, "    have _hdp : ∀ _u _v : Fin %d, (%s) → (%s) → (%s) := by decide\n",
+					m,
+					renderResidueDisjVal("_u.val", st.prevRes),
+					renderResidueDisjVal("_v.val", st.termRes),
+					dpConclusion)
+				congFn := "_hadd"
+				if st.op == "-" {
+					congFn = "_hsub"
+				}
+				fmt.Fprintf(sb, "    have _hc : %s %% %d = (((%s %% %d).toNat : Int) %s ((%s %% %d).toNat : Int)) %% %d := %s (_htn_mod %s) (_htn_mod %s)\n",
+					st.nextAcc, m, st.prevAcc, m, st.op, st.termExpr, m, m, congFn, st.prevAcc, st.termExpr)
+				fmt.Fprintf(sb, "    have _hpu : %s := by\n", renderResidueDisjVal(fmt.Sprintf("(%s %% %d).toNat", st.prevAcc, m), st.prevRes))
+				if len(st.prevRes) == 1 {
+					fmt.Fprintf(sb, "      rw [%s]; decide\n", prevH)
+				} else {
+					fmt.Fprintf(sb, "      rcases %s with %s <;> (rw [_hr]; decide)\n", prevH, rcasesPattern(len(st.prevRes), "_hr"))
+				}
+				fmt.Fprintf(sb, "    have _hpv : %s := by\n", renderResidueDisjVal(fmt.Sprintf("(%s %% %d).toNat", st.termExpr, m), st.termRes))
+				if len(st.termRes) == 1 {
+					fmt.Fprintf(sb, "      rw [%s]; decide\n", termH)
+				} else {
+					fmt.Fprintf(sb, "      rcases %s with %s <;> (rw [_hr]; decide)\n", termH, rcasesPattern(len(st.termRes), "_hr"))
+				}
+				fmt.Fprintf(sb, "    have _hres := _hdp ⟨(%s %% %d).toNat, _htn_lt %s⟩ ⟨(%s %% %d).toNat, _htn_lt %s⟩ _hpu _hpv\n",
+					st.prevAcc, m, st.prevAcc, st.termExpr, m, st.termExpr)
+				sb.WriteString("    dsimp only at _hres\n")
+				sb.WriteString("    rw [_hc]\n")
+				sb.WriteString("    exact _hres\n")
+			} else {
+				fmt.Fprintf(sb, "  have %s : %s := by\n", nextH, renderResidueDisj(st.nextAcc, st.nextRes, m))
+				fmt.Fprintf(sb, "    have _hdp : ∀ _u _v : Fin %d, (%s) → (%s) → (%s) := by decide\n",
+					m,
+					renderResidueDisjVal("_u.val", st.prevRes),
+					renderResidueDisjVal("_v.val", st.termRes),
+					renderResidueDisj("(_u.val + _v.val)", st.nextRes, m))
+				fmt.Fprintf(sb, "    have _hu : %s %% %d < %d := Nat.mod_lt _ (by decide)\n", st.prevAcc, m, m)
+				fmt.Fprintf(sb, "    have _hv : %s %% %d < %d := Nat.mod_lt _ (by decide)\n", st.termExpr, m, m)
+				fmt.Fprintf(sb, "    have _hc : %s %% %d = (%s %% %d + %s %% %d) %% %d := Nat.add_mod _ _ %d\n",
+					st.nextAcc, m, st.prevAcc, m, st.termExpr, m, m, m)
+				fmt.Fprintf(sb, "    have _hres := _hdp ⟨%s %% %d, _hu⟩ ⟨%s %% %d, _hv⟩ %s %s\n",
+					st.prevAcc, m, st.termExpr, m, prevH, termH)
+				sb.WriteString("    dsimp only at _hres\n")
+				sb.WriteString("    rw [_hc]\n")
+				sb.WriteString("    exact _hres\n")
+			}
+		}
+		fmt.Fprintf(sb, "  exact _hacc%d\n", len(steps))
+		return curRes, accExpr, true
+	}
+
+	if signed {
+		res, _, ok := emitSumBlock("_hsum", terms, true, badSignedRes)
+		if !ok {
+			return "", false
+		}
+		if len(terms) > 1 || len(res) == 1 {
+			sb.WriteString("omega")
+		} else {
+			fmt.Fprintf(sb, "rcases _hsum with %s <;> omega", rcasesPattern(len(res), "_hsum"))
+		}
+		return sb.String(), true
+	}
+
+	// Nat: fold LHS terms and RHS terms separately (no Nat subtraction!).
+	var lhsTerms, rhsTerms []dpActiveTerm
+	for _, t := range terms {
+		if t.effSign > 0 {
+			lhsTerms = append(lhsTerms, t)
+		} else {
+			rhsTerms = append(rhsTerms, t)
+		}
+	}
+	var finalRcases []string
+	if len(lhsTerms) > 0 {
+		resL, _, ok := emitSumBlock("_hsumL", lhsTerms, false, -1)
+		if !ok {
+			return "", false
+		}
+		if len(resL) > 1 {
+			finalRcases = append(finalRcases, fmt.Sprintf("rcases _hsumL with %s", rcasesPattern(len(resL), "_hsumL")))
+		}
+	}
+	if len(rhsTerms) > 0 {
+		resR, _, ok := emitSumBlock("_hsumR", rhsTerms, false, -1)
+		if !ok {
+			return "", false
+		}
+		if len(resR) > 1 {
+			finalRcases = append(finalRcases, fmt.Sprintf("rcases _hsumR with %s", rcasesPattern(len(resR), "_hsumR")))
+		}
+	}
+	if len(finalRcases) == 0 {
+		sb.WriteString("omega")
+	} else {
+		fmt.Fprintf(sb, "%s <;> omega", strings.Join(finalRcases, " <;> "))
+	}
+	return sb.String(), true
+}
+
+func synthDiophantineObstruction(order []string, lhs, rhs arithNode, signed bool) (string, bool) {
+	// Path 1: Separable additive DP obstruction (handles 1..8 vars, fast < 1.5s).
+	if groups, constDiff, constNodes, ok := decomposeSeparableEq(lhs, rhs, order, signed); ok && len(groups) > 0 {
+		candMods := collectCandidateModuli(groups, constNodes, signed)
+		type bestMod struct {
+			found  bool
+			m      int
+			prod   int
+			active []dpActiveTerm
+			badRes int
+		}
+		var best bestMod
+		for _, m := range candMods {
+			bigM := big.NewInt(int64(m))
+			constRes := int(intEmod(constDiff, bigM).Int64())
+
+			var active []dpActiveTerm
+			reachable := make([]bool, m)
+			reachable[constRes] = true
+			validMod := true
+
+			for _, g := range groups {
+				res, _, _, rok := residueImage(g.expr, g.varName, m, signed)
+				if !rok {
+					validMod = false
+					break
+				}
+				reachable = dpAddSet(reachable, res, g.effSign, m)
+				if isOmegaKnownZeroMod(g.expr, m) {
+					continue
+				}
+				active = append(active, dpActiveTerm{
+					expr:     g.expr,
+					varName:  g.varName,
+					effSign:  g.effSign,
+					residues: res,
+				})
+			}
+			if !validMod || reachable[0] {
+				continue
+			}
+
+			prod := 1
+			for _, t := range active {
+				if len(t.residues) > 1 {
+					if prod > 1000/len(t.residues) {
+						prod = 1001
+					} else {
+						prod *= len(t.residues)
+					}
+				}
+			}
+			badRes := (m - constRes) % m
+			if !best.found || prod < best.prod || (prod == best.prod && m < best.m) {
+				best = bestMod{found: true, m: m, prod: prod, active: active, badRes: badRes}
+			}
+		}
+
+		if best.found {
+			m := best.m
+			active := best.active
+			prod := best.prod
+
+			var sb strings.Builder
+			fmt.Fprintf(&sb, "intro %s _heq\n", strings.Join(order, " "))
+
+			// Normalize any constant powers like `3 ^ 3` so omega sees a literal.
+			constIdx := 0
+			for _, cn := range constNodes {
+				if arithHasPow(cn) {
+					cv, cok := evalConstArith(cn, signed)
+					if !cok {
+						continue
+					}
+					cExpr := renderQuotArithTyped(cn, nil, signed)
+					if signed {
+						fmt.Fprintf(&sb, "have _hc%d : %s = (%s : Int) := by decide\n", constIdx, cExpr, cv.String())
+					} else {
+						fmt.Fprintf(&sb, "have _hc%d : %s = %s := by decide\n", constIdx, cExpr, cv.String())
+					}
+					fmt.Fprintf(&sb, "rw [_hc%d] at _heq\n", constIdx)
+					constIdx++
+				}
+			}
+
+			if len(active) == 0 {
+				sb.WriteString("omega")
+				return sb.String(), true
+			}
+
+			var needs congNeeds
+			for _, t := range active {
+				scanCongNeeds(t.expr, &needs)
+			}
+
+			if prod <= 36 {
+				if signed {
+					emitIntCongHelpers(&sb, needs)
+				} else {
+					emitNatCongHelpers(&sb, needs)
+				}
+				tmplLemma := make(map[string]string)
+				lemmaCount := 0
+				var rcasesChain []string
+				for i, t := range active {
+					key := renderQuotArith(t.expr, map[string]string{t.varName: "_x"}, signed)
+					ln, exists := tmplLemma[key]
+					if !exists {
+						ln = fmt.Sprintf("_himg%d", lemmaCount)
+						lemmaCount++
+						tmplLemma[key] = ln
+						var tmp strings.Builder
+						if !emitUnivariateResidueLemma(&tmp, ln, t.expr, t.varName, m, t.residues, false, 0, nil, signed) {
+							return "", false
+						}
+						for _, line := range strings.Split(strings.TrimSuffix(tmp.String(), "\n"), "\n") {
+							sb.WriteString(strings.TrimPrefix(line, "  "))
+							sb.WriteByte('\n')
+						}
+					}
+					fmt.Fprintf(&sb, "have _ht%d := %s %s\n", i, ln, t.varName)
+					if len(t.residues) > 1 {
+						rcasesChain = append(rcasesChain, fmt.Sprintf("rcases _ht%d with %s", i, rcasesPattern(len(t.residues), fmt.Sprintf("_ht%d", i))))
+					}
+				}
+				if len(rcasesChain) == 0 {
+					sb.WriteString("omega")
+				} else {
+					fmt.Fprintf(&sb, "%s <;> omega", strings.Join(rcasesChain, " <;> "))
+				}
+				return sb.String(), true
+			}
+
+			if proof, ok := emitSeparableDPFold(&sb, active, m, best.badRes, signed); ok {
+				return proof, true
+			}
+		}
+	}
+
+	// Path 2: Joint finite-quotient fallback for non-separable polynomials (m^d ≤ 512).
+	if len(order) > 3 {
+		return "", false
+	}
+	for _, m := range []int{2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12} {
+		if _, ok := powIntBound(m, len(order), 512); !ok {
+			continue
+		}
+		bigM := big.NewInt(int64(m))
+		blocked := checkAllResidues(order, m, func(env map[string]*big.Int) bool {
+			lv, ok1 := evalPolyMod(lhs, env, bigM, signed)
+			rv, ok2 := evalPolyMod(rhs, env, bigM, signed)
+			if !ok1 || !ok2 {
+				return false
+			}
+			return lv.Cmp(rv) != 0
+		})
+		if blocked {
+			if signed {
+				return emitIntJointObstructionProof(order, lhs, rhs, m)
+			}
+			return emitNatDiophantineObstructionProof(order, lhs, rhs, m), true
+		}
+	}
+	return "", false
+}
+
+func emitIntJointObstructionProof(order []string, lhs, rhs arithNode, m int) (string, bool) {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "intro %s _heq\n", strings.Join(order, " "))
+	var needs congNeeds
+	scanCongNeeds(lhs, &needs)
+	scanCongNeeds(rhs, &needs)
+	emitIntCongHelpers(&sb, needs)
+
+	idMap := make(map[string]string, len(order))
+	varMap := make(map[string]string, len(order))
+	redMap := make(map[string]string, len(order))
+	varProofs := make(map[string]string, len(order))
+	binders := make([]string, len(order))
+	args := make([]string, len(order))
+	for i, v := range order {
+		idMap[v] = v
+		rn := fmt.Sprintf("_r%d", i)
+		varMap[v] = fmt.Sprintf("(%s.val : Int)", rn)
+		redMap[v] = fmt.Sprintf("((%s %% %d).toNat : Int)", v, m)
+		varProofs[v] = fmt.Sprintf("_hv%d", i)
+		binders[i] = rn
+		args[i] = fmt.Sprintf("⟨(%s %% %d).toNat, _hn%d⟩", v, m, i)
+	}
+
+	lOrig := renderQuotArithTyped(lhs, idMap, true)
+	rOrig := renderQuotArithTyped(rhs, idMap, true)
+	lFin := renderQuotArithTyped(lhs, varMap, true)
+	rFin := renderQuotArithTyped(rhs, varMap, true)
+	lRed := renderQuotArithTyped(lhs, redMap, true)
+	rRed := renderQuotArithTyped(rhs, redMap, true)
+
+	lt, ok1 := buildCongTerm(lhs, varProofs, true)
+	rt, ok2 := buildCongTerm(rhs, varProofs, true)
+	if !ok1 || !ok2 {
+		return "", false
+	}
+
+	fmt.Fprintf(&sb, "have _hmod : %s %% %d = %s %% %d := congrArg (· %% %d) _heq\n", lOrig, m, rOrig, m, m)
+	for i, v := range order {
+		fmt.Fprintf(&sb, "have _hn%d : (%s %% %d).toNat < %d := by omega\n", i, v, m, m)
+		fmt.Fprintf(&sb, "have _hv%d : %s %% %d = ((%s %% %d).toNat : Int) %% %d := by omega\n", i, v, m, v, m, m)
+	}
+	fmt.Fprintf(&sb, "have _hfin : ∀ %s : Fin %d, %s %% %d ≠ %s %% %d := by decide\n", strings.Join(binders, " "), m, lFin, m, rFin, m)
+	fmt.Fprintf(&sb, "have _h := _hfin %s\n", strings.Join(args, " "))
+	sb.WriteString("dsimp only at _h\n")
+	fmt.Fprintf(&sb, "have _hl : %s %% %d = %s %% %d := %s\n", lOrig, m, lRed, m, lt)
+	fmt.Fprintf(&sb, "have _hr : %s %% %d = %s %% %d := %s\n", rOrig, m, rRed, m, rt)
+	sb.WriteString("exact _h (_hl.symm.trans (_hmod.trans _hr))")
+	return sb.String(), true
+}
+
+// ---------------------------------------------------------------------------
+// Engine 3: General Multi-Variable Prime-Power Lift (p ∣ P → p^r ∣ Q, r ≥ 2)
+// ---------------------------------------------------------------------------
+
+type modZeroAtom struct {
+	expr    arithNode
+	mod     int
+	isDvd   bool // true for `M ∣ expr`, false for `expr % M = 0` or `0 = expr % M`
+	flipped bool // true for `0 = expr % M`
+}
+
+func extractModZeroAtom(node propNode, signed bool) (modZeroAtom, bool) {
+	isPoly := func(a arithNode) bool {
+		if signed {
+			return isPureIntPolyArith(a)
+		}
+		return isPureNatPolyArith(a, false)
+	}
+	switch n := node.(type) {
+	case dvdProp:
+		ml, okM := n.left.(intLit)
+		if !okM || !ml.val.IsInt64() {
+			return modZeroAtom{}, false
+		}
+		mv := int(ml.val.Int64())
+		if mv < 2 || !isPoly(n.right) {
+			return modZeroAtom{}, false
+		}
+		return modZeroAtom{expr: n.right, mod: mv, isDvd: true}, true
+	case cmpProp:
+		if n.op != tokEq {
+			return modZeroAtom{}, false
+		}
+		trySide := func(modExpr, zeroExpr arithNode, flipped bool) (modZeroAtom, bool) {
+			zl, okZ := zeroExpr.(intLit)
+			if !okZ || zl.val.Sign() != 0 {
+				return modZeroAtom{}, false
+			}
+			ba, okB := modExpr.(binArith)
+			if !okB || ba.op != tokPercent {
+				return modZeroAtom{}, false
+			}
+			ml, okM := ba.right.(intLit)
+			if !okM || !ml.val.IsInt64() {
+				return modZeroAtom{}, false
+			}
+			mv := int(ml.val.Int64())
+			if mv < 2 || !isPoly(ba.left) {
+				return modZeroAtom{}, false
+			}
+			return modZeroAtom{expr: ba.left, mod: mv, isDvd: false, flipped: flipped}, true
+		}
+		if a, ok := trySide(n.left, n.right, false); ok {
+			return a, true
+		}
+		if a, ok := trySide(n.right, n.left, true); ok {
+			return a, true
+		}
+	}
+	return modZeroAtom{}, false
+}
+
+func synthPrimePowerLift(order []string, body propNode, signed bool) (string, bool) {
+	if len(order) == 0 || len(order) > 6 {
+		return "", false
+	}
+	imp, ok := body.(binProp)
+	if !ok || imp.op != tokArrow {
+		return "", false
+	}
+	hypAtom, ok1 := extractModZeroAtom(imp.left, signed)
+	concAtom, ok2 := extractModZeroAtom(imp.right, signed)
+	if !ok1 || !ok2 {
+		return "", false
+	}
+	p := hypAtom.mod
+	M := concAtom.mod
+	if p < 2 || p > 29 {
+		return "", false
+	}
+	if _, okPow := exactPowerOf(M, p); !okPow {
+		return "", false
+	}
+
+	bigP := big.NewInt(int64(p))
+	varIdx := make(map[string]int, len(order))
+	for i, v := range order {
+		varIdx[v] = i
+	}
+
+	// Verify P(0,...,0) ≡ 0 (mod p) so the zero root genuinely exists.
+	zeroEnv := make(map[string]*big.Int, len(order))
+	for _, v := range order {
+		zeroEnv[v] = big.NewInt(0)
+	}
+	zVal, zOk := evalPolyMod(hypAtom.expr, zeroEnv, bigP, signed)
+	if !zOk || zVal.Sign() != 0 {
+		return "", false
+	}
+
+	// Determine which variables are forced to 0 mod p by P(x) ≡ 0 (mod p).
+	forced := make([]bool, len(order))
+	usedSeparable := false
+
+	type sepLiftInfo struct {
+		groups    []sepVarGroup
+		constDiff *big.Int
+		constRes  int
+		allRes    [][]int
+		zeroVals  []int
+		nzRes     [][]int
+	}
+	var sepInfo sepLiftInfo
+
+	if groups, constDiff, _, sok := decomposeSeparableEq(hypAtom.expr, nil, order, signed); sok && len(groups) > 0 {
+		// Each variable must appear in at most one group for clean forcing.
+		seenVar := make(map[string]bool)
+		uniqueVars := true
+		for _, g := range groups {
+			if seenVar[g.varName] {
+				uniqueVars = false
+				break
+			}
+			seenVar[g.varName] = true
+		}
+		if uniqueVars {
+			cRes := int(intEmod(constDiff, bigP).Int64())
+			allRes := make([][]int, len(groups))
+			zeroVals := make([]int, len(groups))
+			nzRes := make([][]int, len(groups))
+			allOk := true
+			for i, g := range groups {
+				ar, zv, nz, rok := residueImage(g.expr, g.varName, p, signed)
+				if !rok {
+					allOk = false
+					break
+				}
+				allRes[i] = ar
+				zeroVals[i] = zv
+				nzRes[i] = nz
+			}
+			if allOk {
+				usedSeparable = true
+				sepInfo = sepLiftInfo{
+					groups:    groups,
+					constDiff: constDiff,
+					constRes:  cRes,
+					allRes:    allRes,
+					zeroVals:  zeroVals,
+					nzRes:     nzRes,
+				}
+				for i, g := range groups {
+					reach := make([]bool, p)
+					reach[cRes] = true
+					reach = dpAddSet(reach, nzRes[i], g.effSign, p)
+					for j, gj := range groups {
+						if j == i {
+							continue
+						}
+						reach = dpAddSet(reach, allRes[j], gj.effSign, p)
+					}
+					if !reach[0] {
+						forced[varIdx[g.varName]] = true
+					}
+				}
+			}
+		}
+	}
+
+	if !usedSeparable {
+		if _, okB := powIntBound(p, len(order), 512); !okB {
+			return "", false
+		}
+		for i := range forced {
+			forced[i] = true
+		}
+		okEval := checkAllResidues(order, p, func(env map[string]*big.Int) bool {
+			lv, lok := evalPolyMod(hypAtom.expr, env, bigP, signed)
+			if !lok {
+				return false
+			}
+			if lv.Sign() == 0 {
+				for i, v := range order {
+					if env[v].Sign() != 0 {
+						forced[i] = false
+					}
+				}
+			}
+			return true
+		})
+		if !okEval {
+			return "", false
+		}
+	}
+
+	// Restrict to forced variables that actually occur in Q, and verify Q lifts!
+	qVarsUsed := make(map[string]bool)
+	collectArithVars(concAtom.expr, qVarsUsed)
+	var forcedIndices []int
+	usedForced := make([]bool, len(order))
+	for i, v := range order {
+		if forced[i] && qVarsUsed[v] {
+			usedForced[i] = true
+			forcedIndices = append(forcedIndices, i)
+		}
+	}
+	if len(forcedIndices) == 0 {
+		return "", false
+	}
+
+	// Build exact multivariate polynomial for Q and compute lifted quotient Q'.
+	qPoly, okPoly := arithToMVPoly(concAtom.expr, order, varIdx, signed)
+	if !okPoly {
+		return "", false
+	}
+	qVarNames := make([]string, len(order))
+	for i := range order {
+		qVarNames[i] = fmt.Sprintf("_q%d", i)
+	}
+	quotExpr, okLift := mvPolyLiftQuotient(qPoly, usedForced, qVarNames, p, M, signed)
+	if !okLift {
+		return "", false
+	}
+
+	// Emit the Lean 4 proof!
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "intro %s _himp\n", strings.Join(order, " "))
+
+	// Deduce `v_i % p = 0` for all needed forced variables inside an isolated `have _hz`.
+	zeroGoals := make([]string, len(forcedIndices))
+	for k, idx := range forcedIndices {
+		zeroGoals[k] = fmt.Sprintf("%s %% %d = 0", order[idx], p)
+	}
+	fmt.Fprintf(&sb, "have _hz : %s := by\n", strings.Join(zeroGoals, " ∧ "))
+
+	hypExprStr := renderQuotArithTyped(hypAtom.expr, nil, signed)
+	if hypAtom.isDvd {
+		if signed {
+			fmt.Fprintf(&sb, "  have _hmod : %s %% %d = 0 := Int.dvd_iff_emod_eq_zero.mp _himp\n", hypExprStr, p)
+		} else {
+			fmt.Fprintf(&sb, "  have _hmod : %s %% %d = 0 := Nat.mod_eq_zero_of_dvd _himp\n", hypExprStr, p)
+		}
+	} else if hypAtom.flipped {
+		fmt.Fprintf(&sb, "  have _hmod : %s %% %d = 0 := _himp.symm\n", hypExprStr, p)
+	} else {
+		fmt.Fprintf(&sb, "  have _hmod : %s %% %d = 0 := _himp\n", hypExprStr, p)
+	}
+
+	if usedSeparable {
+		// Check branch product for direct rcases vs per-variable DP folding.
+		prod := 1
+		for i := range sepInfo.groups {
+			branches := 1 + len(sepInfo.nzRes[i])
+			if prod > 1000/branches {
+				prod = 1001
+			} else {
+				prod *= branches
+			}
+		}
+
+		var needs congNeeds
+		for _, g := range sepInfo.groups {
+			scanCongNeeds(g.expr, &needs)
+		}
+		var helperBuf strings.Builder
+		if signed {
+			emitIntCongHelpers(&helperBuf, needs)
+		} else {
+			emitNatCongHelpers(&helperBuf, needs)
+		}
+		for _, line := range strings.Split(strings.TrimSuffix(helperBuf.String(), "\n"), "\n") {
+			if line != "" {
+				sb.WriteString("  " + line + "\n")
+			}
+		}
+
+		// Emit deduplicated univariate residue-and-zero lemmas.
+		tmplLemma := make(map[string]string)
+		lemmaCount := 0
+		for i, g := range sepInfo.groups {
+			key := renderQuotArith(g.expr, map[string]string{g.varName: "_x"}, signed)
+			ln, exists := tmplLemma[key]
+			if !exists {
+				ln = fmt.Sprintf("_himg%d", lemmaCount)
+				lemmaCount++
+				tmplLemma[key] = ln
+				if !emitUnivariateResidueLemma(&sb, ln, g.expr, g.varName, p, sepInfo.allRes[i], true, sepInfo.zeroVals[i], sepInfo.nzRes[i], signed) {
+					return "", false
+				}
+			}
+			fmt.Fprintf(&sb, "  have _ht%d := %s %s\n", i, ln, g.varName)
+		}
+
+		if prod <= 64 {
+			var rcasesChain []string
+			for i := range sepInfo.groups {
+				parts := []string{"⟨_, _⟩"}
+				for range sepInfo.nzRes[i] {
+					parts = append(parts, "_")
+				}
+				rcasesChain = append(rcasesChain, fmt.Sprintf("rcases _ht%d with %s", i, strings.Join(parts, " | ")))
+			}
+			fmt.Fprintf(&sb, "  %s <;> omega\n", strings.Join(rcasesChain, " <;> "))
+		} else {
+			// Fall back to joint Fin p if small enough; otherwise decline cleanly.
+			if _, okB := powIntBound(p, len(order), 512); !okB {
+				return "", false
+			}
+			return synthPrimePowerLiftJointFallback(order, hypAtom, concAtom, forcedIndices, qVarNames, usedForced, quotExpr, signed)
+		}
+	} else {
+		return synthPrimePowerLiftJointFallback(order, hypAtom, concAtom, forcedIndices, qVarNames, usedForced, quotExpr, signed)
+	}
+
+	// Extract `v_i = p * _q_i` via `obtain ⟨_q_i, rfl⟩` and close with `refine ⟨Q', ?_⟩; grind`.
+	for k, idx := range forcedIndices {
+		proj := extractTupleProj("_hz", k, len(forcedIndices))
+		if signed {
+			fmt.Fprintf(&sb, "obtain ⟨%s, rfl⟩ : (%d : Int) ∣ %s := Int.dvd_iff_emod_eq_zero.mpr %s\n", qVarNames[idx], p, order[idx], proj)
+		} else {
+			fmt.Fprintf(&sb, "obtain ⟨%s, rfl⟩ : %d ∣ %s := Nat.dvd_of_mod_eq_zero %s\n", qVarNames[idx], p, order[idx], proj)
+		}
+	}
+
+	if !concAtom.isDvd {
+		if concAtom.flipped {
+			sb.WriteString("symm\n")
+		}
+		if signed {
+			sb.WriteString("rw [← Int.dvd_iff_emod_eq_zero]\n")
+		} else {
+			sb.WriteString("apply Nat.mod_eq_zero_of_dvd\n")
+		}
+	}
+	fmt.Fprintf(&sb, "refine ⟨%s, ?_⟩\n", quotExpr)
+	sb.WriteString("grind")
+	return sb.String(), true
+}
+
+func extractTupleProj(name string, idx, total int) string {
+	if total == 1 {
+		return name
+	}
+	var sb strings.Builder
+	sb.WriteString(name)
+	for i := 0; i < idx; i++ {
+		sb.WriteString(".2")
+	}
+	if idx < total-1 {
+		sb.WriteString(".1")
+	}
+	return sb.String()
+}
+
+func synthPrimePowerLiftJointFallback(order []string, hypAtom, concAtom modZeroAtom, forcedIndices []int, qVarNames []string, usedForced []bool, quotExpr string, signed bool) (string, bool) {
+	p := hypAtom.mod
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "intro %s _himp\n", strings.Join(order, " "))
+
+	zeroGoals := make([]string, len(forcedIndices))
+	for k, idx := range forcedIndices {
+		zeroGoals[k] = fmt.Sprintf("%s %% %d = 0", order[idx], p)
+	}
+	fmt.Fprintf(&sb, "have _hz : %s := by\n", strings.Join(zeroGoals, " ∧ "))
+
+	hypExprStr := renderQuotArithTyped(hypAtom.expr, nil, signed)
+	if hypAtom.isDvd {
+		if signed {
+			fmt.Fprintf(&sb, "  have _hmod : %s %% %d = 0 := Int.dvd_iff_emod_eq_zero.mp _himp\n", hypExprStr, p)
+		} else {
+			fmt.Fprintf(&sb, "  have _hmod : %s %% %d = 0 := Nat.mod_eq_zero_of_dvd _himp\n", hypExprStr, p)
+		}
+	} else if hypAtom.flipped {
+		fmt.Fprintf(&sb, "  have _hmod : %s %% %d = 0 := _himp.symm\n", hypExprStr, p)
+	} else {
+		fmt.Fprintf(&sb, "  have _hmod : %s %% %d = 0 := _himp\n", hypExprStr, p)
+	}
+
+	var needs congNeeds
+	scanCongNeeds(hypAtom.expr, &needs)
+	var helperBuf strings.Builder
+	if signed {
+		emitIntCongHelpers(&helperBuf, needs)
+	} else {
+		emitNatCongHelpers(&helperBuf, needs)
+	}
+	for _, line := range strings.Split(strings.TrimSuffix(helperBuf.String(), "\n"), "\n") {
+		if line != "" {
+			sb.WriteString("  " + line + "\n")
+		}
+	}
+
+	varMap := make(map[string]string, len(order))
+	redMap := make(map[string]string, len(order))
+	varProofs := make(map[string]string, len(order))
+	binders := make([]string, len(order))
+	args := make([]string, len(order))
+	for i, v := range order {
+		rn := fmt.Sprintf("_r%d", i)
+		binders[i] = rn
+		varProofs[v] = fmt.Sprintf("_hv%d", i)
+		if signed {
+			varMap[v] = fmt.Sprintf("(%s.val : Int)", rn)
+			redMap[v] = fmt.Sprintf("((%s %% %d).toNat : Int)", v, p)
+			args[i] = fmt.Sprintf("⟨(%s %% %d).toNat, _hn%d⟩", v, p, i)
+			fmt.Fprintf(&sb, "  have _hn%d : (%s %% %d).toNat < %d := by omega\n", i, v, p, p)
+			fmt.Fprintf(&sb, "  have _hv%d : %s %% %d = ((%s %% %d).toNat : Int) %% %d := by omega\n", i, v, p, v, p, p)
+		} else {
+			varMap[v] = rn + ".val"
+			redMap[v] = fmt.Sprintf("(%s %% %d)", v, p)
+			args[i] = fmt.Sprintf("⟨%s %% %d, _hm%d⟩", v, p, i)
+			fmt.Fprintf(&sb, "  have _hm%d : %s %% %d < %d := Nat.mod_lt %s (by decide)\n", i, v, p, p, v)
+			fmt.Fprintf(&sb, "  have _hv%d : %s %% %d = (%s %% %d) %% %d := (Nat.mod_mod %s %d).symm\n", i, v, p, v, p, p, v, p)
+		}
+	}
+
+	finConjs := make([]string, len(forcedIndices))
+	for k, idx := range forcedIndices {
+		if signed {
+			finConjs[k] = fmt.Sprintf("(_r%d.val : Int) %% %d = 0", idx, p)
+		} else {
+			finConjs[k] = fmt.Sprintf("_r%d.val = 0", idx)
+		}
+	}
+	lFin := renderQuotArithTyped(hypAtom.expr, varMap, signed)
+	lRed := renderQuotArithTyped(hypAtom.expr, redMap, signed)
+	ct, ok := buildCongTerm(hypAtom.expr, varProofs, signed)
+	if !ok {
+		return "", false
+	}
+	fmt.Fprintf(&sb, "  have _hfin : ∀ %s : Fin %d, %s %% %d = 0 → %s := by decide\n",
+		strings.Join(binders, " "), p, lFin, p, strings.Join(finConjs, " ∧ "))
+	fmt.Fprintf(&sb, "  have _hc : %s %% %d = %s %% %d := %s\n", hypExprStr, p, lRed, p, ct)
+	fmt.Fprintf(&sb, "  have _h := _hfin %s (_hc.symm.trans _hmod)\n", strings.Join(args, " "))
+	sb.WriteString("  dsimp only at _h\n")
+	if signed {
+		var rws []string
+		for _, idx := range forcedIndices {
+			rws = append(rws, fmt.Sprintf("_hv%d", idx))
+		}
+		fmt.Fprintf(&sb, "  rw [%s]\n", strings.Join(rws, ", "))
+	}
+	sb.WriteString("  exact _h\n")
+
+	for k, idx := range forcedIndices {
+		proj := extractTupleProj("_hz", k, len(forcedIndices))
+		if signed {
+			fmt.Fprintf(&sb, "obtain ⟨%s, rfl⟩ : (%d : Int) ∣ %s := Int.dvd_iff_emod_eq_zero.mpr %s\n", qVarNames[idx], p, order[idx], proj)
+		} else {
+			fmt.Fprintf(&sb, "obtain ⟨%s, rfl⟩ : %d ∣ %s := Nat.dvd_of_mod_eq_zero %s\n", qVarNames[idx], p, order[idx], proj)
+		}
+	}
+
+	if !concAtom.isDvd {
+		if concAtom.flipped {
+			sb.WriteString("symm\n")
+		}
+		if signed {
+			sb.WriteString("rw [← Int.dvd_iff_emod_eq_zero]\n")
+		} else {
+			sb.WriteString("apply Nat.mod_eq_zero_of_dvd\n")
+		}
+	}
+	fmt.Fprintf(&sb, "refine ⟨%s, ?_⟩\n", quotExpr)
+	sb.WriteString("grind")
+	return sb.String(), true
+}
+
+// ---------------------------------------------------------------------------
+// Engine 4: General Prime-Coprime CRT Residue Engine (`NoetherPrime p`)
+// ---------------------------------------------------------------------------
+
+type primeHypItem struct {
+	name string
+	prop propNode
+}
+
+// emitNatMonoProof builds a Lean proof term for `eval(node, minP) ≤ node(p)`
+// using `hmin : minP ≤ p` for any pure Nat polynomial node.
+func buildNatMonoProof(node arithNode, varName, hmin string) (string, bool) {
+	switch n := node.(type) {
+	case intLit:
+		return fmt.Sprintf("(Nat.le_refl %s)", n.val.String()), true
+	case varRef:
+		if n.name != varName {
+			return "", false
+		}
+		return hmin, true
+	case binArith:
+		switch n.op {
+		case tokPlus:
+			l, ok1 := buildNatMonoProof(n.left, varName, hmin)
+			r, ok2 := buildNatMonoProof(n.right, varName, hmin)
+			if !ok1 || !ok2 {
+				return "", false
+			}
+			return fmt.Sprintf("(Nat.add_le_add %s %s)", l, r), true
+		case tokStar:
+			l, ok1 := buildNatMonoProof(n.left, varName, hmin)
+			r, ok2 := buildNatMonoProof(n.right, varName, hmin)
+			if !ok1 || !ok2 {
+				return "", false
+			}
+			return fmt.Sprintf("(Nat.mul_le_mul %s %s)", l, r), true
+		case tokCaret:
+			expLit, ok := n.right.(intLit)
+			if !ok || expLit.val.Sign() < 0 {
+				return "", false
+			}
+			b, ok := buildNatMonoProof(n.left, varName, hmin)
+			if !ok {
+				return "", false
+			}
+			return fmt.Sprintf("(Nat.pow_le_pow_left %s %s)", b, expLit.val.String()), true
+		default:
+			return "", false
+		}
+	default:
+		return "", false
+	}
+}
+
+func synthPrimeCoprimeCRT(stmt string) (string, bool) {
+	toks, err := lexCex(stmt)
+	if err != nil {
+		return "", false
+	}
+	p := &cexParser{toks: toks, vars: make(map[string]bool), allowCasts: true}
+	order, err := p.parseQuantifiersOfType("Nat")
+	if err != nil || len(order) != 1 {
+		return "", false
+	}
+	pVar := order[0]
+	p.vars[pVar] = true
+
+	body, err := p.parseIff()
+	if err != nil || p.peek().kind != tokEOF {
+		return "", false
+	}
+
+	// Flatten top-level arrow chain `H_0 → H_1 → ... → goal`.
+	var arrowHyps []propNode
+	cur := body
+	for {
+		imp, isImp := cur.(binProp)
+		if !isImp || imp.op != tokArrow {
+			break
+		}
+		arrowHyps = append(arrowHyps, imp.left)
+		cur = imp.right
+	}
+	if len(arrowHyps) == 0 {
+		return "", false
+	}
+	goal := cur
+
+	// Collect intro names and recursively flatten `∧` hypotheses.
+	introNames := make([]string, len(arrowHyps))
+	var rcasesLines []string
+	var atomicHyps []primeHypItem
+	var flattenConj func(name string, node propNode)
+	flattenConj = func(name string, node propNode) {
+		if bp, ok := node.(binProp); ok && bp.op == tokAnd {
+			ln := name + "_l"
+			rn := name + "_r"
+			rcasesLines = append(rcasesLines, fmt.Sprintf("rcases %s with ⟨%s, %s⟩", name, ln, rn))
+			flattenConj(ln, bp.left)
+			flattenConj(rn, bp.right)
+			return
+		}
+		atomicHyps = append(atomicHyps, primeHypItem{name: name, prop: node})
+	}
+	for i, h := range arrowHyps {
+		introNames[i] = fmt.Sprintf("_h%d", i)
+		flattenConj(introNames[i], h)
+	}
+
+	// Find `NoetherPrime p`, lower bound `minP`, and explicit excluded primes `p ≠ q`.
+	primeHyp := ""
+	minP := 2
+	excluded := make(map[int]string) // q -> Lean proof term of `q ≠ p`
+
+	for _, ah := range atomicHyps {
+		switch h := ah.prop.(type) {
+		case primeProp:
+			if vr, ok := h.arg.(varRef); ok && vr.name == pVar {
+				primeHyp = ah.name
+			}
+		case cmpProp:
+			switch h.op {
+			case tokLe: // K ≤ p
+				if kl, ok := h.left.(intLit); ok && kl.val.IsInt64() {
+					if vr, okV := h.right.(varRef); okV && vr.name == pVar {
+						kv := int(kl.val.Int64())
+						if kv > minP {
+							minP = kv
+						}
+					}
+				}
+			case tokGe: // p ≥ K
+				if vr, okV := h.left.(varRef); okV && vr.name == pVar {
+					if kl, ok := h.right.(intLit); ok && kl.val.IsInt64() {
+						kv := int(kl.val.Int64())
+						if kv > minP {
+							minP = kv
+						}
+					}
+				}
+			case tokLt: // K < p  <=> K+1 ≤ p
+				if kl, ok := h.left.(intLit); ok && kl.val.IsInt64() {
+					if vr, okV := h.right.(varRef); okV && vr.name == pVar {
+						kv := int(kl.val.Int64()) + 1
+						if kv > minP {
+							minP = kv
+						}
+					}
+				}
+			case tokGt: // p > K  <=> K+1 ≤ p
+				if vr, okV := h.left.(varRef); okV && vr.name == pVar {
+					if kl, ok := h.right.(intLit); ok && kl.val.IsInt64() {
+						kv := int(kl.val.Int64()) + 1
+						if kv > minP {
+							minP = kv
+						}
+					}
+				}
+			case tokNeq: // p ≠ Q or Q ≠ p
+				if vr, okV := h.left.(varRef); okV && vr.name == pVar {
+					if ql, ok := h.right.(intLit); ok && ql.val.IsInt64() {
+						excluded[int(ql.val.Int64())] = fmt.Sprintf("(%s.symm)", ah.name)
+					}
+				} else if ql, ok := h.left.(intLit); ok && ql.val.IsInt64() {
+					if vr, okV := h.right.(varRef); okV && vr.name == pVar {
+						excluded[int(ql.val.Int64())] = ah.name
+					}
+				}
+			}
+		case notProp:
+			if cmp, ok := h.sub.(cmpProp); ok && cmp.op == tokEq {
+				if vr, okV := cmp.left.(varRef); okV && vr.name == pVar {
+					if ql, ok := cmp.right.(intLit); ok && ql.val.IsInt64() {
+						excluded[int(ql.val.Int64())] = fmt.Sprintf("(fun _heq => %s _heq.symm)", ah.name)
+					}
+				} else if ql, ok := cmp.left.(intLit); ok && ql.val.IsInt64() {
+					if vr, okV := cmp.right.(varRef); okV && vr.name == pVar {
+						excluded[int(ql.val.Int64())] = ah.name
+					}
+				}
+			}
+		}
+	}
+	if primeHyp == "" {
+		return "", false
+	}
+
+	// Parse goal into one of:
+	//  - `P(p) % M = C` (with pure Nat poly P, 0 ≤ C < M)
+	//  - `M ∣ P(p)` (equivalent to P(p) % M = 0)
+	//  - `M ∣ (A(p) - C)` or `(A(p) - C) % M = 0` (with constant C ≤ A(minP))
+	var (
+		polyExpr arithNode
+		M        int
+		targetC  int // canonical residue in [0, M)
+		goalKind string
+		subConst int64 // > 0 for `A(p) - subConst`
+		flipped  bool
+	)
+
+	parseSubPoly := func(e arithNode) (arithNode, int64, bool) {
+		ba, ok := e.(binArith)
+		if !ok || ba.op != tokMinus {
+			return nil, 0, false
+		}
+		if !isPureNatPolyArith(ba.left, false) {
+			return nil, 0, false
+		}
+		cv, okC := evalConstArith(ba.right, false)
+		if !okC || !cv.IsInt64() || cv.Sign() <= 0 {
+			return nil, 0, false
+		}
+		// Soundness check: verify A(minP) >= C!
+		minEnv := map[string]*big.Int{pVar: big.NewInt(int64(minP))}
+		valAtMin, evalErr := ba.left.eval(minEnv)
+		if evalErr != nil || valAtMin.Cmp(cv) < 0 {
+			return nil, 0, false
+		}
+		return ba.left, cv.Int64(), true
+	}
+
+	switch g := goal.(type) {
+	case dvdProp:
+		ml, okM := g.left.(intLit)
+		if !okM || !ml.val.IsInt64() {
+			return "", false
+		}
+		M = int(ml.val.Int64())
+		if M < 2 || M > 100000 {
+			return "", false
+		}
+		if isPureNatPolyArith(g.right, false) {
+			polyExpr = g.right
+			targetC = 0
+			goalKind = "dvd"
+		} else if basePoly, cVal, okSub := parseSubPoly(g.right); okSub {
+			polyExpr = basePoly
+			subConst = cVal
+			targetC = int(cVal % int64(M))
+			goalKind = "dvd_sub"
+		} else {
+			return "", false
+		}
+	case cmpProp:
+		if g.op != tokEq {
+			return "", false
+		}
+		tryModEq := func(modSide, constSide arithNode, isFlipped bool) bool {
+			ba, okB := modSide.(binArith)
+			if !okB || ba.op != tokPercent {
+				return false
+			}
+			ml, okM := ba.right.(intLit)
+			if !okM || !ml.val.IsInt64() {
+				return false
+			}
+			mv := int(ml.val.Int64())
+			if mv < 2 || mv > 100000 {
+				return false
+			}
+			cv, okC := evalConstArith(constSide, false)
+			if !okC || !cv.IsInt64() {
+				return false
+			}
+			cVal := int(cv.Int64())
+			if cVal < 0 || cVal >= mv {
+				return false
+			}
+			if isPureNatPolyArith(ba.left, false) {
+				polyExpr = ba.left
+				M = mv
+				targetC = cVal
+				goalKind = "mod_eq"
+				flipped = isFlipped
+				return true
+			}
+			if cVal == 0 {
+				if basePoly, sc, okSub := parseSubPoly(ba.left); okSub {
+					polyExpr = basePoly
+					M = mv
+					subConst = sc
+					targetC = int(sc % int64(mv))
+					goalKind = "mod_sub_eq0"
+					flipped = isFlipped
+					return true
+				}
+			}
+			return false
+		}
+		if !tryModEq(g.left, g.right, false) && !tryModEq(g.right, g.left, true) {
+			return "", false
+		}
+	default:
+		return "", false
+	}
+
+	factors := factorPrimePowers(M)
+	if len(factors) == 0 {
+		return "", false
+	}
+
+	// Verify residue condition for every prime power q^e || M!
+	type primeCRTPlan struct {
+		prime   int
+		power   int
+		rem     int
+		coprime bool
+		neTerm  string // Lean proof of `q ≠ p` (empty if !coprime)
+	}
+	plans := make([]primeCRTPlan, 0, len(factors))
+
+	for _, f := range factors {
+		if f.power > 128 {
+			return "", false
+		}
+		coprime := false
+		neTerm := ""
+		if f.prime < minP {
+			coprime = true
+			neTerm = fmt.Sprintf("(Nat.ne_of_lt (Nat.lt_of_lt_of_le (by decide : %d < %d) _hmin))", f.prime, minP)
+		} else if exTerm, ok := excluded[f.prime]; ok {
+			coprime = true
+			neTerm = exTerm
+		}
+
+		wantRem := targetC % f.power
+		bigPow := big.NewInt(int64(f.power))
+		env := map[string]*big.Int{pVar: new(big.Int)}
+		for r := 0; r < f.power; r++ {
+			if coprime && r%f.prime == 0 {
+				continue
+			}
+			env[pVar].SetInt64(int64(r))
+			v, okV := evalPolyMod(polyExpr, env, bigPow, false)
+			if !okV || !v.IsInt64() || int(v.Int64()) != wantRem {
+				return "", false
+			}
+		}
+		plans = append(plans, primeCRTPlan{
+			prime:   f.prime,
+			power:   f.power,
+			rem:     wantRem,
+			coprime: coprime,
+			neTerm:  neTerm,
+		})
+	}
+
+	// Emit ultra-fast zero-omega-pollution Lean 4 proof!
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "intro %s %s\n", pVar, strings.Join(introNames, " "))
+	for _, rl := range rcasesLines {
+		sb.WriteString(rl + "\n")
+	}
+	fmt.Fprintf(&sb, "have _hp2 : 2 ≤ %s := %s.1\n", pVar, primeHyp)
+	fmt.Fprintf(&sb, "have _hmin : %d ≤ %s := by omega\n", minP, pVar)
+
+	// Emit isolated helper lemmas BEFORE any `%` hypotheses enter scope.
+	anyCoprime := false
+	for _, pl := range plans {
+		if pl.coprime {
+			anyCoprime = true
+			break
+		}
+	}
+	if anyCoprime {
+		fmt.Fprintf(&sb, "have _hcop : ∀ _q : Nat, 2 ≤ _q → _q ≠ %s → %s %% _q ≠ 0 := by\n", pVar, pVar)
+		sb.WriteString("  intro _q _hq _hne _hmod\n")
+		fmt.Fprintf(&sb, "  rcases %s.2 _q (Nat.dvd_of_mod_eq_zero _hmod) with _h | _h <;> omega\n", primeHyp)
+	}
+	if len(plans) > 1 && targetC > 0 {
+		sb.WriteString("have _hdvd_of_mod : ∀ _x _q _r _s : Nat, _x % _q = _r → (_r + _s) % _q = 0 → _q ∣ (_x + _s) := by\n")
+		sb.WriteString("  intro _x _q _r _s _hxr _hrs\n")
+		sb.WriteString("  apply Nat.dvd_of_mod_eq_zero\n")
+		sb.WriteString("  rw [Nat.add_mod] at _hrs\n")
+		sb.WriteString("  have _hr : _r % _q = _r := by rw [← _hxr, Nat.mod_mod]\n")
+		sb.WriteString("  rw [Nat.add_mod, _hxr, ← _hr]\n")
+		sb.WriteString("  exact _hrs\n")
+		fmt.Fprintf(&sb, "have _hunshift : ∀ _x : Nat, (_x + %d) %% %d = 0 → _x %% %d = %d := by intro _x _h; omega\n", M-targetC, M, M, targetC)
+	}
+	if goalKind == "dvd_sub" || goalKind == "mod_sub_eq0" {
+		fmt.Fprintf(&sb, "have _hsub_mod : ∀ _x : Nat, %d ≤ _x → _x %% %d = %d → (_x - %d) %% %d = 0 := by intro _x _hle _h; omega\n",
+			subConst, M, targetC, subConst, M)
+	}
+
+	var needs congNeeds
+	scanCongNeeds(polyExpr, &needs)
+	emitNatCongHelpers(&sb, needs)
+
+	// Emit per-prime-power modular lemmas `_hq0, _hq1, ...` with ZERO omega!
+	polyOrig := renderQuotArith(polyExpr, nil, false)
+	polyFin := renderQuotArith(polyExpr, map[string]string{pVar: "_r.val"}, false)
+	congTerm, okCong := buildCongTerm(polyExpr, map[string]string{pVar: "_hv"}, false)
+	if !okCong {
+		return "", false
+	}
+
+	for idx, pl := range plans {
+		fmt.Fprintf(&sb, "have _hq%d : %s %% %d = %d := by\n", idx, polyOrig, pl.power, pl.rem)
+		fmt.Fprintf(&sb, "  have _hm : %s %% %d < %d := Nat.mod_lt %s (by decide)\n", pVar, pl.power, pl.power, pVar)
+		fmt.Fprintf(&sb, "  have _hv : %s %% %d = (%s %% %d) %% %d := (Nat.mod_mod %s %d).symm\n", pVar, pl.power, pVar, pl.power, pl.power, pVar, pl.power)
+		if pl.coprime {
+			fmt.Fprintf(&sb, "  have _hnd : %s %% %d ≠ 0 := _hcop %d (by decide) %s\n", pVar, pl.prime, pl.prime, pl.neTerm)
+			fmt.Fprintf(&sb, "  have _hfin : ∀ _r : Fin %d, _r.val %% %d ≠ 0 → %s %% %d = %d := by decide\n",
+				pl.power, pl.prime, polyFin, pl.power, pl.rem)
+			fmt.Fprintf(&sb, "  have _h := _hfin ⟨%s %% %d, _hm⟩ (by dsimp only; rw [Nat.mod_mod_of_dvd %s (by decide)]; exact _hnd)\n",
+				pVar, pl.power, pVar)
+		} else {
+			fmt.Fprintf(&sb, "  have _hfin : ∀ _r : Fin %d, %s %% %d = %d := by decide\n",
+				pl.power, polyFin, pl.power, pl.rem)
+			fmt.Fprintf(&sb, "  have _h := _hfin ⟨%s %% %d, _hm⟩\n", pVar, pl.power)
+		}
+		fmt.Fprintf(&sb, "  exact (%s).trans _h\n", congTerm)
+	}
+
+	// Combine prime powers via algebraic CRT (`Nat.Coprime.mul_dvd_of_dvd_of_dvd`).
+	var modAllHyp string
+	if len(plans) == 1 {
+		modAllHyp = "_hq0"
+	} else if targetC == 0 {
+		for idx, pl := range plans {
+			fmt.Fprintf(&sb, "have _hd%d : %d ∣ %s := Nat.dvd_of_mod_eq_zero _hq%d\n", idx, pl.power, polyOrig, idx)
+		}
+		curMod := plans[0].power
+		prevName := "_hd0"
+		for idx := 1; idx < len(plans); idx++ {
+			nextMod := curMod * plans[idx].power
+			accName := fmt.Sprintf("_hc%d", idx)
+			fmt.Fprintf(&sb, "have %s : %d ∣ %s := Nat.Coprime.mul_dvd_of_dvd_of_dvd (by decide) %s _hd%d\n",
+				accName, nextMod, polyOrig, prevName, idx)
+			curMod = nextMod
+			prevName = accName
+		}
+		if goalKind == "dvd" {
+			fmt.Fprintf(&sb, "exact %s", prevName)
+			return sb.String(), true
+		}
+		fmt.Fprintf(&sb, "have _hmall : %s %% %d = 0 := Nat.mod_eq_zero_of_dvd %s\n", polyOrig, M, prevName)
+		modAllHyp = "_hmall"
+	} else {
+		shift := M - targetC
+		for idx, pl := range plans {
+			fmt.Fprintf(&sb, "have _hd%d : %d ∣ (%s + %d) := _hdvd_of_mod _ %d %d %d _hq%d (by decide)\n",
+				idx, pl.power, polyOrig, shift, pl.power, pl.rem, shift, idx)
+		}
+		curMod := plans[0].power
+		prevName := "_hd0"
+		for idx := 1; idx < len(plans); idx++ {
+			nextMod := curMod * plans[idx].power
+			accName := fmt.Sprintf("_hc%d", idx)
+			fmt.Fprintf(&sb, "have %s : %d ∣ (%s + %d) := Nat.Coprime.mul_dvd_of_dvd_of_dvd (by decide) %s _hd%d\n",
+				accName, nextMod, polyOrig, shift, prevName, idx)
+			curMod = nextMod
+			prevName = accName
+		}
+		fmt.Fprintf(&sb, "have _hmall : %s %% %d = %d := _hunshift %s (Nat.mod_eq_zero_of_dvd %s)\n",
+			polyOrig, M, targetC, polyOrig, prevName)
+		modAllHyp = "_hmall"
+	}
+
+	switch goalKind {
+	case "mod_eq":
+		if flipped {
+			fmt.Fprintf(&sb, "exact %s.symm", modAllHyp)
+		} else {
+			fmt.Fprintf(&sb, "exact %s", modAllHyp)
+		}
+	case "dvd":
+		fmt.Fprintf(&sb, "exact Nat.dvd_of_mod_eq_zero %s", modAllHyp)
+	case "dvd_sub":
+		monoProof, okMono := buildNatMonoProof(polyExpr, pVar, "_hmin")
+		if !okMono {
+			return "", false
+		}
+		fmt.Fprintf(&sb, "have _hge : %d ≤ %s := Nat.le_trans (by decide) %s\n", subConst, polyOrig, monoProof)
+		fmt.Fprintf(&sb, "exact Nat.dvd_of_mod_eq_zero (_hsub_mod %s _hge %s)", polyOrig, modAllHyp)
+	case "mod_sub_eq0":
+		monoProof, okMono := buildNatMonoProof(polyExpr, pVar, "_hmin")
+		if !okMono {
+			return "", false
+		}
+		fmt.Fprintf(&sb, "have _hge : %d ≤ %s := Nat.le_trans (by decide) %s\n", subConst, polyOrig, monoProof)
+		if flipped {
+			fmt.Fprintf(&sb, "exact (_hsub_mod %s _hge %s).symm", polyOrig, modAllHyp)
+		} else {
+			fmt.Fprintf(&sb, "exact _hsub_mod %s _hge %s", polyOrig, modAllHyp)
+		}
+	}
+	return sb.String(), true
+}
+
+// ---------------------------------------------------------------------------
+// Nat Quotient Engines (Prime-Power Lift, CRT Divisibility, Direct Mod, Obstruction)
+// ---------------------------------------------------------------------------
+
 func synthNatQuotient(stmt string) (string, bool) {
 	toks, err := lexCex(stmt)
 	if err != nil {
 		return "", false
 	}
-	p := &cexParser{toks: toks, vars: make(map[string]bool)}
+	p := &cexParser{toks: toks, vars: make(map[string]bool), allowCasts: true}
 	order, err := p.parseQuantifiersOfType("Nat")
-	if err != nil || len(order) == 0 || len(order) > 3 {
+	if err != nil || len(order) == 0 || len(order) > 8 {
 		return "", false
 	}
 	for _, v := range order {
@@ -313,64 +2804,137 @@ func synthNatQuotient(stmt string) (string, bool) {
 		return "", false
 	}
 
-	// Sub-engine 1A: Prime-Power Lift (P % p = 0 -> Q % p^2 = 0).
-	if proof, ok := synthNatPrimePowerLift(order, body); ok {
+	// Sub-engine 1A: General Multi-Variable Prime-Power Lift (`p ∣ P → p^r ∣ Q`, `r ≥ 2`, `∣` & `% = 0`).
+	if proof, ok := synthPrimePowerLift(order, body, false); ok {
 		return proof, true
 	}
 
-	// Sub-engine 1B: Direct Z/MZ quotient reduction when all variables sit under `% m`.
-	var moduli []int
-	collectNatModuli(body, &moduli)
-	if len(moduli) > 0 && allVarsUnderMod(body) {
-		M := 1
-		seenMod := make(map[int]bool)
-		uniqueMods := make([]int, 0, len(moduli))
-		for _, m := range moduli {
-			M = lcmInt(M, m)
-			if M > 64 {
-				M = 0
-				break
-			}
-			if !seenMod[m] {
-				seenMod[m] = true
-				uniqueMods = append(uniqueMods, m)
-			}
+	// Sub-engine 1B: Unconditional Nat CRT Divisibility (`M ∣ P(x)`).
+	if dvd, ok := body.(dvdProp); ok && len(order) <= 3 {
+		if proof, ok := synthNatCRTDivisibility(order, dvd); ok {
+			return proof, true
 		}
-		if M >= 2 {
-			if _, ok := powIntBound(M, len(order), 1024); ok {
-				holds := checkAllResidues(order, M, func(env map[string]*big.Int) bool {
-					v, eerr := body.eval(env)
-					return eerr == nil && v
-				})
-				if holds {
-					return emitNatDirectModProof(order, body, M, uniqueMods), true
+	}
+
+	// Sub-engine 1C: Direct Z/MZ quotient reduction when all variables sit under `% m`.
+	if len(order) <= 3 {
+		var moduli []int
+		collectNatModuli(body, &moduli)
+		if len(moduli) > 0 && allVarsUnderMod(body) {
+			M := 1
+			seenMod := make(map[int]bool)
+			uniqueMods := make([]int, 0, len(moduli))
+			for _, m := range moduli {
+				M = lcmInt(M, m)
+				if M > 64 {
+					M = 0
+					break
+				}
+				if !seenMod[m] {
+					seenMod[m] = true
+					uniqueMods = append(uniqueMods, m)
+				}
+			}
+			if M >= 2 {
+				if _, ok := powIntBound(M, len(order), 1024); ok {
+					holds := checkAllResidues(order, M, func(env map[string]*big.Int) bool {
+						v, eerr := body.eval(env)
+						return eerr == nil && v
+					})
+					if holds {
+						return emitNatDirectModProof(order, body, M, uniqueMods), true
+					}
 				}
 			}
 		}
 	}
 
-	// Sub-engine 1C: Diophantine mod-m obstruction for `LHS ≠ RHS`.
-	if cmp, ok := body.(cmpProp); ok && cmp.op == tokNeq && isPureNatPolyArith(cmp.left, false) && isPureNatPolyArith(cmp.right, false) {
-		for _, m := range []int{2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12} {
-			if _, ok := powIntBound(m, len(order), 512); !ok {
-				continue
-			}
-			bigM := big.NewInt(int64(m))
-			blocked := checkAllResidues(order, m, func(env map[string]*big.Int) bool {
-				lv, err1 := cmp.left.eval(env)
-				rv, err2 := cmp.right.eval(env)
-				if err1 != nil || err2 != nil {
-					return false
-				}
-				return new(big.Int).Rem(lv, bigM).Cmp(new(big.Int).Rem(rv, bigM)) != 0
-			})
-			if blocked {
-				return emitNatDiophantineObstructionProof(order, cmp.left, cmp.right, m), true
-			}
+	// Sub-engine 1D: Multi-variable Diophantine mod-m obstruction for `LHS ≠ RHS`.
+	if lhs, rhs, ok := extractNeqCmp(body); ok && isPureNatPolyArith(lhs, false) && isPureNatPolyArith(rhs, false) {
+		if proof, ok := synthDiophantineObstruction(order, lhs, rhs, false); ok {
+			return proof, true
 		}
 	}
 
 	return "", false
+}
+
+func synthNatCRTDivisibility(order []string, dvd dvdProp) (string, bool) {
+	ml, okM := dvd.left.(intLit)
+	if !okM || !ml.val.IsInt64() {
+		return "", false
+	}
+	M := int(ml.val.Int64())
+	if M < 2 || M > 100000 || !isPureNatPolyArith(dvd.right, false) {
+		return "", false
+	}
+	factors := factorPrimePowers(M)
+	if len(factors) == 0 {
+		return "", false
+	}
+	for _, f := range factors {
+		if _, ok := powIntBound(f.power, len(order), 512); !ok {
+			return "", false
+		}
+		bigQ := big.NewInt(int64(f.power))
+		holds := checkAllResidues(order, f.power, func(env map[string]*big.Int) bool {
+			v, okV := evalPolyMod(dvd.right, env, bigQ, false)
+			return okV && v.Sign() == 0
+		})
+		if !holds {
+			return "", false
+		}
+	}
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "intro %s\n", strings.Join(order, " "))
+	var needs congNeeds
+	scanCongNeeds(dvd.right, &needs)
+	emitNatCongHelpers(&sb, needs)
+
+	targetOrig := renderQuotArith(dvd.right, nil, false)
+	for idx, f := range factors {
+		q := f.power
+		fmt.Fprintf(&sb, "have _hd%d : %d ∣ %s := by\n", idx, q, targetOrig)
+		sb.WriteString("  apply Nat.dvd_of_mod_eq_zero\n")
+		varMap := make(map[string]string, len(order))
+		varProofs := make(map[string]string, len(order))
+		binders := make([]string, len(order))
+		args := make([]string, len(order))
+		for i, v := range order {
+			rn := fmt.Sprintf("_r%d", i)
+			varMap[v] = rn + ".val"
+			varProofs[v] = fmt.Sprintf("_hv%d", i)
+			binders[i] = rn
+			args[i] = fmt.Sprintf("⟨%s %% %d, _hm%d⟩", v, q, i)
+			fmt.Fprintf(&sb, "  have _hm%d : %s %% %d < %d := Nat.mod_lt %s (by decide)\n", i, v, q, q, v)
+			fmt.Fprintf(&sb, "  have _hv%d : %s %% %d = (%s %% %d) %% %d := (Nat.mod_mod %s %d).symm\n", i, v, q, v, q, q, v, q)
+		}
+		targetFin := renderQuotArith(dvd.right, varMap, false)
+		ct, ok := buildCongTerm(dvd.right, varProofs, false)
+		if !ok {
+			return "", false
+		}
+		fmt.Fprintf(&sb, "  have _hfin : ∀ %s : Fin %d, %s %% %d = 0 := by decide\n", strings.Join(binders, " "), q, targetFin, q)
+		fmt.Fprintf(&sb, "  exact (%s).trans (_hfin %s)\n", ct, strings.Join(args, " "))
+	}
+
+	if len(factors) == 1 {
+		sb.WriteString("exact _hd0")
+		return sb.String(), true
+	}
+	curMod := factors[0].power
+	prevName := "_hd0"
+	for idx := 1; idx < len(factors); idx++ {
+		nextMod := curMod * factors[idx].power
+		accName := fmt.Sprintf("_hc%d", idx)
+		fmt.Fprintf(&sb, "have %s : %d ∣ %s := Nat.Coprime.mul_dvd_of_dvd_of_dvd (by decide) %s _hd%d\n",
+			accName, nextMod, targetOrig, prevName, idx)
+		curMod = nextMod
+		prevName = accName
+	}
+	fmt.Fprintf(&sb, "exact %s", prevName)
+	return sb.String(), true
 }
 
 func emitNatDirectModProof(order []string, body propNode, M int, uniqueMods []int) string {
@@ -438,171 +3002,12 @@ func emitNatDiophantineObstructionProof(order []string, lhs, rhs arithNode, m in
 	return sb.String()
 }
 
-func extractZeroModCmp(node propNode) (expr arithNode, mod int, ok bool) {
-	cmp, isCmp := node.(cmpProp)
-	if !isCmp || cmp.op != tokEq {
-		return nil, 0, false
-	}
-	rl, okR := cmp.right.(intLit)
-	if !okR || rl.val.Sign() != 0 {
-		return nil, 0, false
-	}
-	ba, okB := cmp.left.(binArith)
-	if !okB || ba.op != tokPercent {
-		return nil, 0, false
-	}
-	ml, okM := ba.right.(intLit)
-	if !okM || !ml.val.IsInt64() {
-		return nil, 0, false
-	}
-	mv := int(ml.val.Int64())
-	if mv < 2 {
-		return nil, 0, false
-	}
-	if !isPureNatPolyArith(ba.left, false) {
-		return nil, 0, false
-	}
-	return ba.left, mv, true
-}
+// ---------------------------------------------------------------------------
+// Int Quotient Engines (Prime-Power Lift, Obstructions, High-Mod/Deg CRT Divisibility)
+// ---------------------------------------------------------------------------
 
-func synthNatPrimePowerLift(order []string, body propNode) (string, bool) {
-	if len(order) == 0 || len(order) > 2 {
-		return "", false
-	}
-	imp, ok := body.(binProp)
-	if !ok || imp.op != tokArrow {
-		return "", false
-	}
-	lhsExpr, p, ok1 := extractZeroModCmp(imp.left)
-	rhsExpr, p2, ok2 := extractZeroModCmp(imp.right)
-	if !ok1 || !ok2 || p < 2 || p > 13 || p2 != p*p {
-		return "", false
-	}
-	bigP := big.NewInt(int64(p))
-	bigP2 := big.NewInt(int64(p2))
-
-	// Check 1: lhsExpr(x) % p == 0 implies all coordinates x_i == 0 mod p.
-	forcesZero := checkAllResidues(order, p, func(env map[string]*big.Int) bool {
-		lv, err := lhsExpr.eval(env)
-		if err != nil {
-			return false
-		}
-		if new(big.Int).Rem(lv, bigP).Sign() != 0 {
-			return true
-		}
-		for _, v := range order {
-			if env[v].Sign() != 0 {
-				return false
-			}
-		}
-		return true
-	})
-	if !forcesZero {
-		return "", false
-	}
-
-	// Check 2: rhsExpr(p * x) % p^2 == 0 for all x in (Z/pZ)^k.
-	liftsClean := checkAllResidues(order, p, func(env map[string]*big.Int) bool {
-		scaled := make(map[string]*big.Int, len(order))
-		for _, v := range order {
-			scaled[v] = new(big.Int).Mul(bigP, env[v])
-		}
-		rv, err := rhsExpr.eval(scaled)
-		if err != nil {
-			return false
-		}
-		return new(big.Int).Rem(rv, bigP2).Sign() == 0
-	})
-	if !liftsClean {
-		return "", false
-	}
-
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "intro %s _himp\n", strings.Join(order, " "))
-	varMap := make(map[string]string, len(order))
-	scaledMap := make(map[string]string, len(order))
-	binders := make([]string, len(order))
-	args := make([]string, len(order))
-	zeroConjs := make([]string, len(order))
-	varResNames := make([]string, len(order))
-	divArgs := make([]string, len(order))
-	rwNames := make([]string, len(order))
-	mulModNames := make([]string, len(order))
-
-	for i, v := range order {
-		rn := fmt.Sprintf("_r%d", i)
-		varMap[v] = rn + ".val"
-		scaledMap[v] = fmt.Sprintf("(%d * %s.val)", p, rn)
-		binders[i] = rn
-		args[i] = fmt.Sprintf("⟨%s %% %d, _hm%d⟩", v, p, i)
-		zeroConjs[i] = fmt.Sprintf("%s.val = 0", rn)
-		varResNames[i] = fmt.Sprintf("_hz%d", i)
-		divArgs[i] = fmt.Sprintf("⟨(%s / %d) %% %d, _hu%d⟩", v, p, p, i)
-		rwNames[i] = fmt.Sprintf("_hdiv%d", i)
-		mulModNames[i] = fmt.Sprintf("_hpm%d", i)
-		fmt.Fprintf(&sb, "have _hm%d : %s %% %d < %d := Nat.mod_lt %s (by decide)\n", i, v, p, p, v)
-	}
-
-	lFin := renderQuotArith(lhsExpr, varMap, false)
-	fmt.Fprintf(&sb, "have _hfin : ∀ %s : Fin %d, %s %% %d = 0 → %s := by decide\n",
-		strings.Join(binders, " "), p, lFin, p, strings.Join(zeroConjs, " ∧ "))
-
-	if len(order) == 1 {
-		fmt.Fprintf(&sb, "have %s := _hfin %s (by simpa only [Nat.pow_mod, Nat.mul_mod, Nat.add_mod, Nat.mod_mod] using _himp)\n",
-			varResNames[0], args[0])
-	} else {
-		fmt.Fprintf(&sb, "have ⟨%s⟩ := _hfin %s (by simpa only [Nat.pow_mod, Nat.mul_mod, Nat.add_mod, Nat.mod_mod] using _himp)\n",
-			strings.Join(varResNames, ", "), strings.Join(args, " "))
-	}
-	fmt.Fprintf(&sb, "dsimp only at %s\n", strings.Join(varResNames, " "))
-	for i, v := range order {
-		fmt.Fprintf(&sb, "have %s : %s = %d * (%s / %d) := by omega\n", rwNames[i], v, p, v, p)
-	}
-	fmt.Fprintf(&sb, "rw [%s]\n", strings.Join(rwNames, ", "))
-	for i, v := range order {
-		fmt.Fprintf(&sb, "have _hu%d : (%s / %d) %% %d < %d := Nat.mod_lt (%s / %d) (by decide)\n", i, v, p, p, p, v, p)
-	}
-	rScaled := renderQuotArith(rhsExpr, scaledMap, false)
-	fmt.Fprintf(&sb, "have _hfin2 : ∀ %s : Fin %d, %s %% %d = 0 := by decide\n",
-		strings.Join(binders, " "), p, rScaled, p2)
-	fmt.Fprintf(&sb, "have _h2 := _hfin2 %s\n", strings.Join(divArgs, " "))
-	for i, v := range order {
-		fmt.Fprintf(&sb, "have %s : (%d * ((%s / %d) %% %d)) %% %d = (%d * (%s / %d)) %% %d := by omega\n",
-			mulModNames[i], p, v, p, p, p2, p, v, p, p2)
-	}
-	simpList := append([]string{"Nat.pow_mod", "Nat.mul_mod", "Nat.add_mod", "Nat.mod_mod"}, mulModNames...)
-	fmt.Fprintf(&sb, "simpa only [%s] using _h2", strings.Join(simpList, ", "))
-	return sb.String(), true
-}
-
-func isPureIntPolyArith(node arithNode) bool {
-	switch n := node.(type) {
-	case intLit, varRef:
-		return true
-	case negArith:
-		return isPureIntPolyArith(n.sub)
-	case binArith:
-		switch n.op {
-		case tokPlus, tokMinus, tokStar:
-			return isPureIntPolyArith(n.left) && isPureIntPolyArith(n.right)
-		default:
-			return false
-		}
-	default:
-		return false
-	}
-}
-
-func intEmod(x, m *big.Int) *big.Int {
-	r := new(big.Int).Rem(x, m)
-	if r.Sign() < 0 {
-		r.Add(r, m)
-	}
-	return r
-}
-
-func synthIntCRTDivisibility(stmt string) (string, bool) {
-	if !strings.Contains(stmt, "Int") || !strings.Contains(stmt, "∣") {
+func synthIntQuotient(stmt string) (string, bool) {
+	if !strings.Contains(stmt, "Int") {
 		return "", false
 	}
 	toks, err := lexCex(stmt)
@@ -611,7 +3016,7 @@ func synthIntCRTDivisibility(stmt string) (string, bool) {
 	}
 	p := &cexParser{toks: toks, vars: make(map[string]bool), signed: true, allowCasts: true}
 	order, err := p.parseQuantifiersOfType("Int")
-	if err != nil || len(order) == 0 || len(order) > 3 {
+	if err != nil || len(order) == 0 || len(order) > 8 {
 		return "", false
 	}
 	for _, v := range order {
@@ -622,6 +3027,29 @@ func synthIntCRTDivisibility(stmt string) (string, bool) {
 		return "", false
 	}
 
+	// Sub-engine 2A: General Multi-Variable Prime-Power Lift over Int (`(p : Int) ∣ P → (p^r : Int) ∣ Q`).
+	if proof, ok := synthPrimePowerLift(order, body, true); ok {
+		return proof, true
+	}
+
+	// Sub-engine 2B: Multi-Variable Diophantine Mod-m Obstructions over Int (`LHS ≠ RHS`).
+	if lhs, rhs, ok := extractNeqCmp(body); ok && isPureIntPolyArith(lhs) && isPureIntPolyArith(rhs) {
+		if proof, ok := synthDiophantineObstruction(order, lhs, rhs, true); ok {
+			return proof, true
+		}
+	}
+
+	// Sub-engine 2C: High-Modulus, High-Degree Signed Int CRT Divisibility.
+	if len(order) <= 3 {
+		if proof, ok := synthIntCRTDivisibilityBody(order, body); ok {
+			return proof, true
+		}
+	}
+
+	return "", false
+}
+
+func synthIntCRTDivisibilityBody(order []string, body propNode) (string, bool) {
 	var hyp propNode
 	var goalNode propNode = body
 	if imp, ok := body.(binProp); ok && imp.op == tokArrow {
@@ -629,47 +3057,36 @@ func synthIntCRTDivisibility(stmt string) (string, bool) {
 		goalNode = imp.right
 	}
 
-	goalDvd, ok := goalNode.(dvdProp)
-	if !ok {
+	goalAtom, okGoal := extractModZeroAtom(goalNode, true)
+	if !okGoal {
 		return "", false
 	}
-	modLit, okM := goalDvd.left.(intLit)
-	if !okM || !modLit.val.IsInt64() {
-		return "", false
-	}
-	M := int(modLit.val.Int64())
-	if M < 2 || M > 1000 || !isPureIntPolyArith(goalDvd.right) {
+	M := goalAtom.mod
+	if M < 2 || M > 100000 {
 		return "", false
 	}
 
-	// Validate hypothesis shape (none, equation `hL = hR`, or divisibility `D ∣ hExpr`).
+	// Validate hypothesis shape (none, equation `hL = hR`, or divisibility `D ∣ hExpr` / `hExpr % D = 0`).
 	var (
 		hypKind string // "", "eq", "dvd"
 		hypL    arithNode
 		hypR    arithNode
 		hypD    int
+		hypAtom modZeroAtom
 	)
 	if hyp != nil {
-		switch h := hyp.(type) {
-		case cmpProp:
-			if h.op != tokEq || !isPureIntPolyArith(h.left) || !isPureIntPolyArith(h.right) {
-				return "", false
-			}
-			hypKind = "eq"
-			hypL, hypR = h.left, h.right
-		case dvdProp:
-			dl, okD := h.left.(intLit)
-			if !okD || !dl.val.IsInt64() || !isPureIntPolyArith(h.right) {
-				return "", false
-			}
-			dVal := int(dl.val.Int64())
-			if dVal < 2 || dVal > 64 {
+		if ha, okH := extractModZeroAtom(hyp, true); okH {
+			if ha.mod < 2 || ha.mod > 64 {
 				return "", false
 			}
 			hypKind = "dvd"
-			hypD = dVal
-			hypL = h.right
-		default:
+			hypD = ha.mod
+			hypL = ha.expr
+			hypAtom = ha
+		} else if h, okCmp := hyp.(cmpProp); okCmp && h.op == tokEq && isPureIntPolyArith(h.left) && isPureIntPolyArith(h.right) {
+			hypKind = "eq"
+			hypL, hypR = h.left, h.right
+		} else {
 			return "", false
 		}
 	}
@@ -681,7 +3098,7 @@ func synthIntCRTDivisibility(stmt string) (string, bool) {
 
 	type crtPlan struct {
 		targetMod int // q = p^e
-		checkMod  int // Q (either q or q*p lift, or hypD)
+		checkMod  int // Q (either q, q*p lift, or lcm(q, hypD))
 	}
 	plans := make([]crtPlan, 0, len(factors))
 
@@ -692,7 +3109,6 @@ func synthIntCRTDivisibility(stmt string) (string, bool) {
 			if hypD%q != 0 && q%hypD != 0 {
 				return "", false
 			}
-			// Check at Q = lcm(q, hypD) so both hypothesis and target reduce cleanly.
 			candQs = []int{lcmInt(q, hypD)}
 		} else {
 			candQs = []int{q}
@@ -704,35 +3120,36 @@ func synthIntCRTDivisibility(stmt string) (string, bool) {
 		chosenQ := 0
 		bigQTarget := big.NewInt(int64(q))
 		for _, Q := range candQs {
-			if _, ok := powIntBound(Q, len(order), 512); !ok {
+			limit := 512
+			if len(order) == 1 && Q <= 64 {
+				limit = 64
+			}
+			if _, ok := powIntBound(Q, len(order), limit); !ok {
 				continue
 			}
 			bigQ := big.NewInt(int64(Q))
 			holds := checkAllResidues(order, Q, func(env map[string]*big.Int) bool {
 				switch hypKind {
 				case "eq":
-					lv, e1 := hypL.eval(env)
-					rv, e2 := hypR.eval(env)
-					if e1 != nil || e2 != nil {
+					lv, ok1 := evalPolyMod(hypL, env, bigQ, true)
+					rv, ok2 := evalPolyMod(hypR, env, bigQ, true)
+					if !ok1 || !ok2 {
 						return false
 					}
-					if intEmod(lv, bigQ).Cmp(intEmod(rv, bigQ)) != 0 {
+					if lv.Cmp(rv) != 0 {
 						return true
 					}
 				case "dvd":
-					lv, e1 := hypL.eval(env)
-					if e1 != nil {
+					lv, ok1 := evalPolyMod(hypL, env, big.NewInt(int64(hypD)), true)
+					if !ok1 {
 						return false
 					}
-					if intEmod(lv, big.NewInt(int64(hypD))).Sign() != 0 {
+					if lv.Sign() != 0 {
 						return true
 					}
 				}
-				tv, et := goalDvd.right.eval(env)
-				if et != nil {
-					return false
-				}
-				return intEmod(tv, bigQTarget).Sign() == 0
+				tv, okt := evalPolyMod(goalAtom.expr, env, bigQTarget, true)
+				return okt && tv.Sign() == 0
 			})
 			if holds {
 				chosenQ = Q
@@ -751,105 +3168,155 @@ func synthIntCRTDivisibility(stmt string) (string, bool) {
 	} else {
 		fmt.Fprintf(&sb, "intro %s _hhyp\n", strings.Join(order, " "))
 	}
-	sb.WriteString("rw [Int.dvd_iff_emod_eq_zero]\n")
-	if hypKind == "dvd" {
-		sb.WriteString("rw [Int.dvd_iff_emod_eq_zero] at _hhyp\n")
+
+	// Emit O(|AST|) modular congruence helpers and Bézout CRT combiner.
+	var needs congNeeds
+	scanCongNeeds(goalAtom.expr, &needs)
+	if hypKind == "eq" {
+		scanCongNeeds(hypL, &needs)
+		scanCongNeeds(hypR, &needs)
+	} else if hypKind == "dvd" {
+		scanCongNeeds(hypL, &needs)
+	}
+	emitIntCongHelpers(&sb, needs)
+
+	if len(plans) > 1 {
+		sb.WriteString("have _hcrt : ∀ (_a _b _u _v _x : Int), _u * _a + _v * _b = 1 → _a ∣ _x → _b ∣ _x → (_a * _b) ∣ _x := by\n")
+		sb.WriteString("  intro _a _b _u _v _x _huv ⟨_ca, _hca⟩ ⟨_cb, _hcb⟩\n")
+		sb.WriteString("  refine ⟨_u * _cb + _v * _ca, ?_⟩\n")
+		sb.WriteString("  grind\n")
 	}
 
 	idMap := make(map[string]string, len(order))
 	for _, v := range order {
 		idMap[v] = v
 	}
-	targetOrig := renderQuotArith(goalDvd.right, idMap, true)
+	targetOrig := renderQuotArithTyped(goalAtom.expr, idMap, true)
 
 	for idx, pl := range plans {
 		q := pl.targetMod
 		Q := pl.checkMod
-		fmt.Fprintf(&sb, "have _hq%d : %s %% %d = 0 := by\n", idx, targetOrig, q)
+		fmt.Fprintf(&sb, "have _hd%d : (%d : Int) ∣ %s := by\n", idx, q, targetOrig)
+		sb.WriteString("  rw [Int.dvd_iff_emod_eq_zero]\n")
 
 		varMap := make(map[string]string, len(order))
 		binders := make([]string, len(order))
 		args := make([]string, len(order))
-		coeNames := make([]string, len(order))
-		redNames := make([]string, len(order))
+		varProofsQ := make(map[string]string, len(order))
+		varProofsTarget := make(map[string]string, len(order))
+		varProofsHypD := make(map[string]string, len(order))
+
 		for i, v := range order {
 			rn := fmt.Sprintf("_r%d", i)
 			varMap[v] = fmt.Sprintf("(%s.val : Int)", rn)
 			binders[i] = rn
 			args[i] = fmt.Sprintf("⟨(%s %% %d).toNat, _hn%d⟩", v, Q, i)
-			coeNames[i] = fmt.Sprintf("_he%d", i)
-			redNames[i] = fmt.Sprintf("_hr%d", i)
+			varProofsQ[v] = fmt.Sprintf("_hvQ%d", i)
+			if Q == q {
+				varProofsTarget[v] = varProofsQ[v]
+			} else {
+				varProofsTarget[v] = fmt.Sprintf("_hvq%d", i)
+			}
+			if hypKind == "dvd" {
+				if hypD == Q {
+					varProofsHypD[v] = varProofsQ[v]
+				} else {
+					varProofsHypD[v] = fmt.Sprintf("_hvh%d", i)
+				}
+			}
 		}
 
-		if hypKind == "eq" {
-			lOrig := renderQuotArith(hypL, idMap, true)
-			rOrig := renderQuotArith(hypR, idMap, true)
-			fmt.Fprintf(&sb, "  have _hm : %s %% %d = %s %% %d := congrArg (· %% %d) _hhyp\n", lOrig, Q, rOrig, Q, Q)
-		}
 		for i, v := range order {
 			fmt.Fprintf(&sb, "  have _hn%d : (%s %% %d).toNat < %d := by omega\n", i, v, Q, Q)
-		}
-
-		targetFin := renderQuotArith(goalDvd.right, varMap, true)
-		var finClaim string
-		switch hypKind {
-		case "":
-			finClaim = fmt.Sprintf("%s %% %d = 0", targetFin, q)
-		case "eq":
-			lFin := renderQuotArith(hypL, varMap, true)
-			rFin := renderQuotArith(hypR, varMap, true)
-			finClaim = fmt.Sprintf("%s %% %d = %s %% %d → %s %% %d = 0", lFin, Q, rFin, Q, targetFin, q)
-		case "dvd":
-			hFin := renderQuotArith(hypL, varMap, true)
-			finClaim = fmt.Sprintf("%s %% %d = 0 → %s %% %d = 0", hFin, hypD, targetFin, q)
-		}
-		fmt.Fprintf(&sb, "  have _hfin : ∀ %s : Fin %d, %s := by decide\n", strings.Join(binders, " "), Q, finClaim)
-		fmt.Fprintf(&sb, "  have _h := _hfin %s\n", strings.Join(args, " "))
-		for i, v := range order {
-			fmt.Fprintf(&sb, "  have %s : ((%s %% %d).toNat : Int) = %s %% %d := Int.toNat_of_nonneg (Int.emod_nonneg %s (by decide))\n",
-				coeNames[i], v, Q, v, Q, v)
-		}
-		fmt.Fprintf(&sb, "  simp only [%s] at _h\n", strings.Join(coeNames, ", "))
-
-		var hypRedNames []string
-		if hypKind == "dvd" && hypD != Q {
-			for i, v := range order {
-				rn := fmt.Sprintf("_hhr%d", i)
-				fmt.Fprintf(&sb, "  have %s : (%s %% %d) %% %d = %s %% %d := by omega\n", rn, v, Q, hypD, v, hypD)
-				hypRedNames = append(hypRedNames, rn)
+			fmt.Fprintf(&sb, "  have _hvQ%d : %s %% %d = ((%s %% %d).toNat : Int) %% %d := by omega\n", i, v, Q, v, Q, Q)
+			if Q != q {
+				fmt.Fprintf(&sb, "  have _hvq%d : %s %% %d = ((%s %% %d).toNat : Int) %% %d := by omega\n", i, v, q, v, Q, q)
+			}
+			if hypKind == "dvd" && hypD != Q {
+				fmt.Fprintf(&sb, "  have _hvh%d : %s %% %d = ((%s %% %d).toNat : Int) %% %d := by omega\n", i, v, hypD, v, Q, hypD)
 			}
 		}
 
-		if Q != q {
-			for i, v := range order {
-				fmt.Fprintf(&sb, "  have %s : (%s %% %d) %% %d = %s %% %d := by omega\n", redNames[i], v, Q, q, v, q)
-			}
-		}
-
-		baseSimp := []string{"Int.add_emod", "Int.mul_emod", "Int.sub_emod", "Int.neg_emod", "Int.emod_emod"}
-		targetSimp := append([]string{}, baseSimp...)
-		if Q != q {
-			targetSimp = append(targetSimp, redNames...)
+		targetFin := renderQuotArithTyped(goalAtom.expr, varMap, true)
+		targetCong, okTC := buildCongTerm(goalAtom.expr, varProofsTarget, true)
+		if !okTC {
+			return "", false
 		}
 
 		switch hypKind {
 		case "":
-			fmt.Fprintf(&sb, "  simpa only [%s] using _h\n", strings.Join(targetSimp, ", "))
+			fmt.Fprintf(&sb, "  have _hfin : ∀ %s : Fin %d, %s %% %d = 0 := by decide\n",
+				strings.Join(binders, " "), Q, targetFin, q)
+			fmt.Fprintf(&sb, "  have _h := _hfin %s\n", strings.Join(args, " "))
+			sb.WriteString("  dsimp only at _h\n")
+			fmt.Fprintf(&sb, "  exact (%s).trans _h\n", targetCong)
 		case "eq":
-			fmt.Fprintf(&sb, "  have _hres := _h (by simpa only [%s] using _hm)\n", strings.Join(baseSimp, ", "))
-			fmt.Fprintf(&sb, "  simpa only [%s] using _hres\n", strings.Join(targetSimp, ", "))
+			lOrig := renderQuotArithTyped(hypL, idMap, true)
+			rOrig := renderQuotArithTyped(hypR, idMap, true)
+			lFin := renderQuotArithTyped(hypL, varMap, true)
+			rFin := renderQuotArithTyped(hypR, varMap, true)
+			lCong, okL := buildCongTerm(hypL, varProofsQ, true)
+			rCong, okR := buildCongTerm(hypR, varProofsQ, true)
+			if !okL || !okR {
+				return "", false
+			}
+			fmt.Fprintf(&sb, "  have _hm : %s %% %d = %s %% %d := congrArg (· %% %d) _hhyp\n", lOrig, Q, rOrig, Q, Q)
+			fmt.Fprintf(&sb, "  have _hfin : ∀ %s : Fin %d, %s %% %d = %s %% %d → %s %% %d = 0 := by decide\n",
+				strings.Join(binders, " "), Q, lFin, Q, rFin, Q, targetFin, q)
+			fmt.Fprintf(&sb, "  have _h := _hfin %s ((%s).symm.trans (_hm.trans (%s)))\n",
+				strings.Join(args, " "), lCong, rCong)
+			sb.WriteString("  dsimp only at _h\n")
+			fmt.Fprintf(&sb, "  exact (%s).trans _h\n", targetCong)
 		case "dvd":
-			hSimp := append([]string{}, baseSimp...)
-			hSimp = append(hSimp, hypRedNames...)
-			fmt.Fprintf(&sb, "  have _hres := _h (by simpa only [%s] using _hhyp)\n", strings.Join(hSimp, ", "))
-			fmt.Fprintf(&sb, "  simpa only [%s] using _hres\n", strings.Join(targetSimp, ", "))
+			hOrig := renderQuotArithTyped(hypL, idMap, true)
+			hFin := renderQuotArithTyped(hypL, varMap, true)
+			hCong, okH := buildCongTerm(hypL, varProofsHypD, true)
+			if !okH {
+				return "", false
+			}
+			if hypAtom.isDvd {
+				fmt.Fprintf(&sb, "  have _hmod : %s %% %d = 0 := Int.dvd_iff_emod_eq_zero.mp _hhyp\n", hOrig, hypD)
+			} else if hypAtom.flipped {
+				fmt.Fprintf(&sb, "  have _hmod : %s %% %d = 0 := _hhyp.symm\n", hOrig, hypD)
+			} else {
+				fmt.Fprintf(&sb, "  have _hmod : %s %% %d = 0 := _hhyp\n", hOrig, hypD)
+			}
+			fmt.Fprintf(&sb, "  have _hfin : ∀ %s : Fin %d, %s %% %d = 0 → %s %% %d = 0 := by decide\n",
+				strings.Join(binders, " "), Q, hFin, hypD, targetFin, q)
+			fmt.Fprintf(&sb, "  have _h := _hfin %s ((%s).symm.trans _hmod)\n",
+				strings.Join(args, " "), hCong)
+			sb.WriteString("  dsimp only at _h\n")
+			fmt.Fprintf(&sb, "  exact (%s).trans _h\n", targetCong)
 		}
 	}
 
-	if len(plans) == 1 && plans[0].targetMod == M {
-		sb.WriteString("exact _hq0")
+	// Combine prime powers via Bézout CRT linear combinations.
+	finalHyp := "_hd0"
+	if len(plans) > 1 {
+		curMod := int64(plans[0].targetMod)
+		prevName := "_hd0"
+		for idx := 1; idx < len(plans); idx++ {
+			q := int64(plans[idx].targetMod)
+			g, u, v := egcdInt64(curMod, q)
+			if g != 1 || u*curMod+v*q != 1 {
+				return "", false
+			}
+			nextMod := curMod * q
+			accName := fmt.Sprintf("_hc%d", idx)
+			fmt.Fprintf(&sb, "have %s : (%d : Int) ∣ %s := _hcrt %d %d %s %s _ (by decide) %s _hd%d\n",
+				accName, nextMod, targetOrig, curMod, q, formatSignedIntLit(u), formatSignedIntLit(v), prevName, idx)
+			curMod = nextMod
+			prevName = accName
+		}
+		finalHyp = prevName
+	}
+
+	if goalAtom.isDvd {
+		fmt.Fprintf(&sb, "exact %s", finalHyp)
+	} else if goalAtom.flipped {
+		fmt.Fprintf(&sb, "exact (Int.dvd_iff_emod_eq_zero.mp %s).symm", finalHyp)
 	} else {
-		sb.WriteString("omega")
+		fmt.Fprintf(&sb, "exact Int.dvd_iff_emod_eq_zero.mp %s", finalHyp)
 	}
 	return sb.String(), true
 }

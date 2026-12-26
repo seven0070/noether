@@ -9,8 +9,10 @@ type SymbolicEngineHit struct {
 
 const (
 	SymbolicEngineQuotientRing       = "quotient_ring"
+	SymbolicEngineGCDDescent         = "gcd_descent"
 	SymbolicEngineAlgebraicGapCone   = "algebraic_gap_cone_sos"
 	SymbolicEngineThresholdInduction = "threshold_induction"
+	SymbolicEngineCombGraph          = "comb_graph"
 )
 
 // SymbolicEngineNames returns the ordered registry of Noether's zero-AI
@@ -18,16 +20,20 @@ const (
 func SymbolicEngineNames() []string {
 	return []string{
 		SymbolicEngineQuotientRing,
+		SymbolicEngineGCDDescent,
 		SymbolicEngineAlgebraicGapCone,
 		SymbolicEngineThresholdInduction,
+		SymbolicEngineCombGraph,
 	}
 }
 
 // SynthesizeSymbolicProof dispatches stmt in priority order across Noether's
 // zero-AI, zero-Mathlib pure core Lean 4 symbolic synthesizers:
 //  1. quotient_ring (`SynthesizeQuotientProof`)
-//  2. algebraic_gap_cone_sos (`SynthesizeAlgebraicProof`)
-//  3. threshold_induction (`SynthesizeInductionProof`)
+//  2. gcd_descent (`SynthesizeGCDDescentProof`)
+//  3. algebraic_gap_cone_sos (`SynthesizeAlgebraicProof`)
+//  4. threshold_induction (`SynthesizeInductionProof`)
+//  5. comb_graph (`SynthesizeCombGraphProof`)
 //
 // Every emitted tactic body is still independently anti-cheat checked,
 // kernel-verified by Lean 4, and axiom-audited via `#print axioms`.
@@ -35,11 +41,17 @@ func SynthesizeSymbolicProof(stmt string) (SymbolicEngineHit, bool) {
 	if tac, ok := SynthesizeQuotientProof(stmt); ok {
 		return SymbolicEngineHit{Engine: SymbolicEngineQuotientRing, Tactic: tac}, true
 	}
+	if tac, ok := SynthesizeGCDDescentProof(stmt); ok {
+		return SymbolicEngineHit{Engine: SymbolicEngineGCDDescent, Tactic: tac}, true
+	}
 	if tac, ok := SynthesizeAlgebraicProof(stmt); ok {
 		return SymbolicEngineHit{Engine: SymbolicEngineAlgebraicGapCone, Tactic: tac}, true
 	}
 	if tac, ok := SynthesizeInductionProof(stmt); ok {
 		return SymbolicEngineHit{Engine: SymbolicEngineThresholdInduction, Tactic: tac}, true
+	}
+	if tac, ok := SynthesizeCombGraphProof(stmt); ok {
+		return SymbolicEngineHit{Engine: SymbolicEngineCombGraph, Tactic: tac}, true
 	}
 	return SymbolicEngineHit{}, false
 }

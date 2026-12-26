@@ -61,13 +61,115 @@ func TestQuotientSynthesizerProvesUnseenAndOlympiadTheoremsZeroAI(t *testing.T) 
 	}
 }
 
+func TestQuotientSynthesizerStair31EnginesZeroAI(t *testing.T) {
+	leanBin := findLeanBinary(t)
+	ctx := context.Background()
+
+	cases := []struct {
+		name   string
+		stmt   string
+		domain string
+	}{
+		// Engine 1: High-modulus & high-degree signed Int & Nat CRT divisibility
+		{"f30_nt_poly_dvd240_int", "∀ n : Int, (240 : Int) ∣ n * (n ^ 4 - 1) * (n ^ 2 - 4)", "hard_number_theory"},
+		{"f30_nt_fermat_dvd42_int", "∀ n : Int, (42 : Int) ∣ n ^ 7 - n", "hard_number_theory"},
+		{"s31_int_dvd30_pow5", "∀ n : Int, (30 : Int) ∣ n ^ 5 - n", "number_theory"},
+		{"s31_int_dvd120_poly5", "∀ n : Int, (120 : Int) ∣ n ^ 5 - 5 * n ^ 3 + 4 * n", "number_theory"},
+		{"s31_int_dvd6_nested_pow", "∀ n : Int, (6 : Int) ∣ (n + 1) ^ 3 - (n + 1)", "number_theory"},
+		{"s31_int_mod42_eq0", "∀ n : Int, (n ^ 7 - n) % 42 = 0", "number_theory"},
+		{"s31_nat_dvd6_consec3", "∀ n : Nat, 6 ∣ n * (n + 1) * (n + 2)", "number_theory"},
+
+		// Engine 2: Multi-variable separable & DP-folded Diophantine mod-m obstructions (Int & Nat)
+		{"f30_nt_three_cubes_mod9_int", "∀ a b c k : Int, a ^ 3 + b ^ 3 + c ^ 3 ≠ 9 * k + 4", "hard_number_theory"},
+		{"s31_int_three_sq_mod8", "∀ a b c k : Int, a ^ 2 + b ^ 2 + c ^ 2 ≠ 8 * k + 7", "number_theory"},
+		{"s31_int_three_cubes_const95", "∀ a b c : Int, a ^ 3 + b ^ 3 + c ^ 3 ≠ 9 * 10 + 5", "number_theory"},
+		{"s31_int_four_pow4_mod16", "∀ a b c d k : Int, a ^ 4 + b ^ 4 + c ^ 4 + d ^ 4 ≠ 16 * k + 5", "number_theory"},
+		{"s31_int_grouped_quad_mod4", "∀ a b k : Int, a ^ 2 + 2 * a + b ^ 2 ≠ 4 * k + 2", "number_theory"},
+		{"s31_int_dp_fold_3sq_mod16", "∀ a b c k : Int, a ^ 2 + b ^ 2 + c ^ 2 ≠ 16 * k + 7", "number_theory"},
+		{"s31_int_dp_fold_6pow4_mod16", "∀ a b c d e f k : Int, a ^ 4 + b ^ 4 + c ^ 4 + d ^ 4 + e ^ 4 + f ^ 4 ≠ 16 * k + 9", "number_theory"},
+		{"s31_nat_three_cubes_mod9", "∀ a b c k : Nat, a ^ 3 + b ^ 3 + c ^ 3 ≠ 9 * k + 4", "number_theory"},
+
+		// Engine 3: General multi-variable prime-power lifts (p -> p^r, r >= 2, Nat & Int)
+		{"f30_nt_three_fourth_lift625_nat", "∀ a b c : Nat, 5 ∣ a ^ 4 + b ^ 4 + c ^ 4 → 625 ∣ a ^ 4 + b ^ 4 + c ^ 4", "hard_number_theory"},
+		{"s31_nat_lift_7_49_dvd", "∀ a b : Nat, 7 ∣ a ^ 2 + b ^ 2 → 49 ∣ a ^ 2 + b ^ 2", "number_theory"},
+		{"s31_nat_lift_7_343_cubes", "∀ a b : Nat, 7 ∣ a ^ 3 + 2 * b ^ 3 → 343 ∣ a ^ 3 + 2 * b ^ 3", "number_theory"},
+		{"s31_int_lift_5_625", "∀ a b c : Int, (5 : Int) ∣ a ^ 4 + b ^ 4 + c ^ 4 → (625 : Int) ∣ a ^ 4 + b ^ 4 + c ^ 4", "number_theory"},
+		{"s31_int_lift_7_49", "∀ a b : Int, (7 : Int) ∣ a ^ 2 + b ^ 2 → (49 : Int) ∣ a ^ 2 + b ^ 2", "number_theory"},
+		{"s31_nat_lift_nonsep_2_4", "∀ a b : Nat, 2 ∣ a ^ 2 + a * b + b ^ 2 → 4 ∣ a ^ 2 + a * b + b ^ 2", "number_theory"},
+
+		// Engine 4: General prime-coprime CRT residue & divisibility engine (`NoetherPrime p`)
+		{"f30_prime_pow4_mod240", "∀ p : Nat, NoetherPrime p → 7 ≤ p → (p ^ 4) % 240 = 1", "hard_primes_gcd"},
+		{"s31_prime_sq_mod24", "∀ p : Nat, NoetherPrime p → 5 ≤ p → (p ^ 2) % 24 = 1", "primes"},
+		{"s31_prime_sq_mod12", "∀ p : Nat, NoetherPrime p → 5 ≤ p → (p ^ 2) % 12 = 1", "primes"},
+		{"s31_prime_pow6_mod504", "∀ p : Nat, NoetherPrime p → 11 ≤ p → (p ^ 6) % 504 = 1", "primes"},
+		{"s31_prime_dvd240_sub1", "∀ p : Nat, NoetherPrime p → 7 ≤ p → 240 ∣ p ^ 4 - 1", "primes"},
+		{"s31_prime_strict_lt_reordered", "∀ p : Nat, 5 < p → NoetherPrime p → (p ^ 4) % 240 = 1", "primes"},
+		{"s31_prime_excluded_neq", "∀ p : Nat, NoetherPrime p → p ≠ 2 → p ≠ 3 → (p * p) % 24 = 1", "primes"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synth, ok := SynthesizeQuotientProof(tc.stmt)
+			if !ok {
+				t.Fatalf("expected SynthesizeQuotientProof to synthesize proof for %q", tc.stmt)
+			}
+			if err := VerifyCandidateProofBody(synth); err != nil {
+				t.Fatalf("synthesized proof failed anti-cheat guard: %v\n%s", err, synth)
+			}
+
+			out, err := ProveConjectureLoop(ctx, LeanConjecture{
+				Name:               tc.name,
+				Statement:          tc.stmt,
+				Domain:             tc.domain,
+				MaxAttempts:        1,
+				SkipCounterexample: true,
+			}, NewLemmaLibrary(), OfflineTacticProposer{}, leanBin, t.TempDir())
+			if err != nil {
+				t.Fatalf("ProveConjectureLoop errored: %v", err)
+			}
+			if out.EpistemicStatus != "PROVED" || !out.VerifiedByLean || out.Attempts != 1 {
+				t.Fatalf("expected PROVED on attempt 1 with 0 AI calls, got %+v\nsynth:\n%s", out, synth)
+			}
+			if strings.Contains(out.Axioms, "sorryAx") {
+				t.Fatalf("proof used sorryAx: %s", out.Axioms)
+			}
+		})
+	}
+}
+
 func TestQuotientSynthesizerRejectsFalseClaimsCleanly(t *testing.T) {
 	falseStmts := []string{
+		// Baseline false claims
 		"∀ n : Nat, (n ^ 4) % 4 = n % 4",
 		"∀ a b : Nat, (a * a + b * b) % 4 ≠ 2",
 		"∀ x y : Nat, x * x ≠ 2 * y * y + 1",
 		"∀ a b c : Int, a * a + b * b = c * c → (7 : Int) ∣ a * b * c",
 		"∀ a b : Nat, (a * a + b * b) % 5 = 0 → (a * a + b * b) % 25 = 0",
+
+		// Stair 31 Engine 1 false divisibility
+		"∀ n : Int, (8 : Int) ∣ n ^ 3 - n",
+		"∀ n : Int, (n ^ 3 - n) % 8 = 0",
+		"∀ n : Int, (240 : Int) ∣ n * (n ^ 4 - 1)",
+		"∀ n : Int, (42 : Int) ∣ n ^ 5 - n",
+
+		// Stair 31 Engine 2 false Diophantine obstructions
+		"∀ a b c k : Int, a ^ 3 + b ^ 3 + c ^ 3 ≠ 9 * k + 3",
+		"∀ a b c k : Int, a ^ 2 + b ^ 2 + c ^ 2 ≠ 8 * k + 6",
+		"∀ a b c d k : Int, a ^ 2 + b ^ 2 + c ^ 2 + d ^ 2 ≠ 8 * k + 7",
+
+		// Stair 31 Engine 3 false prime-power lifts
+		"∀ a b c : Nat, 3 ∣ a ^ 2 + b ^ 2 + c ^ 2 → 9 ∣ a ^ 2 + b ^ 2 + c ^ 2",
+		"∀ a b : Nat, 3 ∣ a ^ 3 + b ^ 3 → 27 ∣ a ^ 3 + b ^ 3",
+		"∀ a b : Nat, 7 ∣ a ^ 2 + b ^ 2 → 343 ∣ a ^ 2 + b ^ 2",
+		"∀ a b c : Nat, 5 ∣ a ^ 4 + b ^ 4 + c ^ 4 → 3125 ∣ a ^ 4 + b ^ 4 + c ^ 4",
+		"∀ a b c : Int, (5 : Int) ∣ a ^ 4 + b ^ 4 + c ^ 4 → (3125 : Int) ∣ a ^ 4 + b ^ 4 + c ^ 4",
+
+		// Stair 31 Engine 4 false prime thresholds & subtraction traps
+		"∀ p : Nat, NoetherPrime p → 5 ≤ p → (p ^ 4) % 240 = 1",
+		"∀ p : Nat, NoetherPrime p → 3 ≤ p → (p ^ 2) % 24 = 1",
+		"∀ p : Nat, NoetherPrime p → 7 ≤ p → (p ^ 4) % 480 = 1",
+		"∀ p : Nat, NoetherPrime p → 7 ≤ p → (p ^ 6) % 504 = 1",
+		"∀ p : Nat, NoetherPrime p → 5 ≤ p → 24 ∣ p ^ 2 - 26",
 	}
 	for _, stmt := range falseStmts {
 		if body, ok := SynthesizeQuotientProof(stmt); ok {
