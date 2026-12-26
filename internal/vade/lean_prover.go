@@ -589,12 +589,16 @@ func (OfflineTacticProposer) Propose(ctx context.Context, conj LeanConjecture, p
 	if synth, ok := SynthesizeQuotientProof(conj.Statement); ok {
 		ladder = append([]string{synth}, ladder...)
 	}
+	if synth, ok := SynthesizeAlgebraicProof(conj.Statement); ok {
+		ladder = append([]string{synth}, ladder...)
+	}
 
+	var exactHit string
 	if len(prior) > 0 {
-		targetStmt := strings.TrimSpace(conj.Statement)
+		targetNorm := normalizeStatementKey(conj.Statement)
 		for _, l := range prior {
-			if strings.TrimSpace(l.Statement) == targetStmt {
-				ladder = append([]string{fmt.Sprintf("exact %s", l.Name)}, ladder...)
+			if normalizeStatementKey(l.Statement) == targetNorm {
+				exactHit = fmt.Sprintf("exact %s", l.Name)
 				break
 			}
 		}
@@ -631,7 +635,9 @@ func (OfflineTacticProposer) Propose(ctx context.Context, conj LeanConjecture, p
 				fmt.Sprintf("exact ⟨%s, %s⟩", l1, l2),
 			)
 		}
-		if strings.Contains(conj.Statement, "∧") || strings.Contains(conj.Statement, `/\`) {
+		_, stmtBody := splitLeadingForallPrefix(conj.Statement)
+		_, _, isTopConj := splitTopLevelConjunction(stmtBody)
+		if isTopConj {
 			ladder = append(conjTactics, ladder...)
 		} else {
 			ladder = append(ladder,
@@ -640,6 +646,9 @@ func (OfflineTacticProposer) Propose(ctx context.Context, conj LeanConjecture, p
 			)
 			ladder = append(ladder, conjTactics...)
 		}
+	}
+	if exactHit != "" {
+		ladder = append([]string{exactHit}, ladder...)
 	}
 
 	ladder = append(ladder,

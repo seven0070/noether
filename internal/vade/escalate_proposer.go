@@ -71,9 +71,15 @@ func (e *EscalatingProposer) Propose(ctx context.Context, conj LeanConjecture, p
 		}
 	}
 
-	// Tier 1.5 (0 AI calls): universal finite-quotient ring / CRT / Diophantine synthesizer.
+	// Tier 1.5 (0 AI calls): universal quotient-ring & algebraic/SOS/Gap-Cone synthesizers.
 	if attempt == 1 {
 		if synth, ok := SynthesizeQuotientProof(conj.Statement); ok {
+			e.mu.Lock()
+			e.stats.OfflineHits++
+			e.mu.Unlock()
+			return synth, nil
+		}
+		if synth, ok := SynthesizeAlgebraicProof(conj.Statement); ok {
 			e.mu.Lock()
 			e.stats.OfflineHits++
 			e.mu.Unlock()
