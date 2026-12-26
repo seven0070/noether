@@ -71,6 +71,16 @@ func (e *EscalatingProposer) Propose(ctx context.Context, conj LeanConjecture, p
 		}
 	}
 
+	// Tier 1.5 (0 AI calls): universal finite-quotient ring / CRT / Diophantine synthesizer.
+	if attempt == 1 {
+		if synth, ok := SynthesizeQuotientProof(conj.Statement); ok {
+			e.mu.Lock()
+			e.stats.OfflineHits++
+			e.mu.Unlock()
+			return synth, nil
+		}
+	}
+
 	// Tier 2 (0 AI calls): arity-matched short tactic from StrategyMemory on attempt 1.
 	if attempt == 1 && e.Memory != nil {
 		sig := ExtractStatementSignature(conj.Statement)

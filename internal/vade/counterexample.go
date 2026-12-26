@@ -462,10 +462,11 @@ func (b binArith) eval(env map[string]*big.Int) (*big.Int, error) {
 }
 
 type cexParser struct {
-	toks   []cexTok
-	pos    int
-	vars   map[string]bool
-	signed bool
+	toks       []cexTok
+	pos        int
+	vars       map[string]bool
+	signed     bool
+	allowCasts bool
 }
 
 func (p *cexParser) peek() cexTok {
@@ -681,7 +682,7 @@ func (p *cexParser) parsePrimaryProp() (propNode, error) {
 		}
 		return cmpProp{op, left, right}, nil
 	case tokDvd:
-		if p.signed {
+		if p.signed && !p.allowCasts {
 			return nil, errCexUnsupported
 		}
 		p.next()
@@ -789,6 +790,13 @@ func (p *cexParser) parseAtom() (arithNode, error) {
 		sub, err := p.parseAdd()
 		if err != nil {
 			return nil, err
+		}
+		if p.allowCasts && p.peek().kind == tokColon {
+			p.next()
+			typ := p.next()
+			if typ.kind != tokIdent || (typ.text != "Int" && typ.text != "Nat") {
+				return nil, errCexUnsupported
+			}
 		}
 		if p.peek().kind != tokRParen {
 			return nil, errCexUnsupported

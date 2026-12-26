@@ -586,6 +586,10 @@ func (OfflineTacticProposer) Propose(ctx context.Context, conj LeanConjecture, p
 		"intro a b; omega",
 	}
 
+	if synth, ok := SynthesizeQuotientProof(conj.Statement); ok {
+		ladder = append([]string{synth}, ladder...)
+	}
+
 	if len(prior) > 0 {
 		targetStmt := strings.TrimSpace(conj.Statement)
 		for _, l := range prior {
