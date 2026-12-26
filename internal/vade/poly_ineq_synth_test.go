@@ -52,6 +52,21 @@ func TestAlgebraicSynthesizerProvesOlympiadAndUnseenTheoremsZeroAI(t *testing.T)
 		// 6-var polynomial identity & 4-var signed Int SOS
 		{"alg_lagrange_3d_int", "∀ a b c x y z : Int, (a * a + b * b + c * c) * (x * x + y * y + z * z) = (a * x + b * y + c * z) ^ 2 + (a * y - b * x) ^ 2 + (b * z - c * y) ^ 2 + (c * x - a * z) ^ 2"},
 		{"alg_4var_sym_quad_int_sos", "∀ a b c d : Int, 2 * (a * b + a * c + a * d + b * c + b * d + c * d) ≤ 3 * (a * a + b * b + c * c + d * d)"},
+		// Stair 33 Upgrade 1: Asymmetric 2-Variable Gap-Cone (weighted AM-GM / discrete Young)
+		{"alg_weighted_am_gm_cubic_nat", "∀ a b : Nat, 3 * a * a * b ≤ 2 * a ^ 3 + b ^ 3"},
+		{"alg_weighted_am_gm_quartic_nat", "∀ a b : Nat, 4 * a ^ 3 * b ≤ 3 * a ^ 4 + b ^ 4"},
+		{"alg_weighted_am_gm_quintic_nat", "∀ a b : Nat, 5 * a ^ 2 * b ^ 3 ≤ 2 * a ^ 5 + 3 * b ^ 5"},
+		// Stair 33 Upgrade 2: 5-Variable Symmetric Gap-Cone (S_5 sorting-network dispatch) & deg-2 Schur
+		{"alg_5var_am_gm_nat", "∀ a b c d e : Nat, 5 * a * b * c * d * e ≤ a ^ 5 + b ^ 5 + c ^ 5 + d ^ 5 + e ^ 5"},
+		{"alg_5var_sym_quad_nat", "∀ a b c d e : Nat, (a + b + c + d + e) ^ 2 ≤ 5 * (a ^ 2 + b ^ 2 + c ^ 2 + d ^ 2 + e ^ 2)"},
+		{"alg_5var_sym_cubic_nat", "∀ a b c d e : Nat, a * b * c + a * b * d + a * b * e + a * c * d + a * c * e + a * d * e + b * c * d + b * c * e + b * d * e + c * d * e ≤ 2 * (a ^ 3 + b ^ 3 + c ^ 3 + d ^ 3 + e ^ 3)"},
+		{"alg_schur_deg2_nat", "∀ a b c : Nat, a ^ 3 * (b + c) + b ^ 3 * (c + a) + c ^ 3 * (a + b) ≤ a ^ 4 + b ^ 4 + c ^ 4 + a * b * c * (a + b + c)"},
+		// Stair 33 Upgrade 3: High-Dimension Sparse Block-Decomposed Gram-SOS (n <= 8)
+		{"alg_int_cauchy_schwarz_3d", "∀ a b c d e f : Int, (a * d + b * e + c * f) ^ 2 ≤ (a * a + b * b + c * c) * (d * d + e * e + f * f)"},
+		{"alg_nat_cauchy_schwarz_3d", "∀ a b c d e f : Nat, (a * d + b * e + c * f) ^ 2 ≤ (a * a + b * b + c * c) * (d * d + e * e + f * f)"},
+		{"alg_int_cauchy_schwarz_4d", "∀ a b c d e f g h : Int, (a * e + b * f + c * g + d * h) ^ 2 ≤ (a * a + b * b + c * c + d * d) * (e * e + f * f + g * g + h * h)"},
+		{"alg_int_6var_sparse_posdef_quad", "∀ a b c d e f : Int, 2 * (a * b + c * d + e * f) ≤ 2 * a * a + b * b + 2 * c * c + d * d + 2 * e * e + f * f"},
+		{"alg_int_6var_coupled_posdef_quad", "∀ a b c d e f : Int, 2 * (a * b + b * c + c * d + d * e + e * f) ≤ 2 * (a * a + b * b + c * c + d * d + e * e + f * f)"},
 	}
 
 	for _, tc := range cases {
@@ -86,19 +101,30 @@ func TestAlgebraicSynthesizerProvesOlympiadAndUnseenTheoremsZeroAI(t *testing.T)
 
 func TestAlgebraicSynthesizerRejectsFalseOrLinearClaims(t *testing.T) {
 	rejects := []string{
-		"∀ a b : Nat, a + b = b + a",                                                                     // deg 1 left to omega/escalation
-		"∀ a b : Nat, a * a + b * b ≤ 2 * a * b",                                                         // false inequality
-		"∀ a b c : Int, 3 * a * b * c ≤ a * a * a + b * b * b + c * c * c",                               // false for negative Int
-		"∀ a b k : Nat, Nat.gcd a b ∣ (k * a + 1)",                                                       // false GCD divisibility
-		"∀ a b c : Nat, a ^ 3 + b ^ 3 + c ^ 3 ≤ a * a * b + b * b * c + c * c * a",                       // false cyclic cubic
-		"∀ a b c : Nat, a * a * b + b * b * c + c * c * a ≤ a * b * b + b * c * c + c * a * a",           // false asymmetric cyclic swap (2,1,0)
-		"∀ a b c : Nat, 4 * a * b * c ≤ a * a * b + b * b * c + c * c * a",                               // false cyclic bound (a=b=c=1: 4 <= 3)
-		"∀ a b c d : Nat, 5 * a * b * c * d ≤ a ^ 4 + b ^ 4 + c ^ 4 + d ^ 4",                             // false 4-var AM-GM (a=b=c=d=1: 5 <= 4)
-		"∀ a b c d : Nat, 4 * a * b * c * d + 1 ≤ a ^ 4 + b ^ 4 + c ^ 4 + d ^ 4",                         // false off-by-one 4-var AM-GM (1,1,1,1)
-		"∀ a b c d : Nat, a * a + b * b + c * c + d * d ≤ a * b + a * c + a * d + b * c + b * d + c * d", // false 4-var quad (1,0,0,0)
-		"∀ a b : Nat, b ≤ a → a * a ≤ b * b",                                                             // false ordering-guarded inequality
-		"∀ a b : Nat, 1 ≤ a → 1 ≤ b → a * b ≤ a + b",                                                     // false positivity-guarded inequality
-		"∀ a b : Nat, b ≤ a → b ≤ a + 1",                                                                 // deg 1 guarded inequality left to omega
+		"∀ a b : Nat, a + b = b + a",                                                                                                           // deg 1 left to omega/escalation
+		"∀ a b : Nat, a * a + b * b ≤ 2 * a * b",                                                                                               // false inequality
+		"∀ a b c : Int, 3 * a * b * c ≤ a * a * a + b * b * b + c * c * c",                                                                     // false for negative Int
+		"∀ a b k : Nat, Nat.gcd a b ∣ (k * a + 1)",                                                                                             // false GCD divisibility
+		"∀ a b c : Nat, a ^ 3 + b ^ 3 + c ^ 3 ≤ a * a * b + b * b * c + c * c * a",                                                             // false cyclic cubic
+		"∀ a b c : Nat, a * a * b + b * b * c + c * c * a ≤ a * b * b + b * c * c + c * a * a",                                                 // false asymmetric cyclic swap (2,1,0)
+		"∀ a b c : Nat, 4 * a * b * c ≤ a * a * b + b * b * c + c * c * a",                                                                     // false cyclic bound (a=b=c=1: 4 <= 3)
+		"∀ a b c d : Nat, 5 * a * b * c * d ≤ a ^ 4 + b ^ 4 + c ^ 4 + d ^ 4",                                                                   // false 4-var AM-GM (a=b=c=d=1: 5 <= 4)
+		"∀ a b c d : Nat, 4 * a * b * c * d + 1 ≤ a ^ 4 + b ^ 4 + c ^ 4 + d ^ 4",                                                               // false off-by-one 4-var AM-GM (1,1,1,1)
+		"∀ a b c d : Nat, a * a + b * b + c * c + d * d ≤ a * b + a * c + a * d + b * c + b * d + c * d",                                       // false 4-var quad (1,0,0,0)
+		"∀ a b : Nat, b ≤ a → a * a ≤ b * b",                                                                                                   // false ordering-guarded inequality
+		"∀ a b : Nat, 1 ≤ a → 1 ≤ b → a * b ≤ a + b",                                                                                           // false positivity-guarded inequality
+		"∀ a b : Nat, b ≤ a → b ≤ a + 1",                                                                                                       // deg 1 guarded inequality left to omega
+		"∀ a b : Nat, 3 * a * a * b + 1 ≤ 2 * a ^ 3 + b ^ 3",                                                                                   // false off-by-one weighted AM-GM (a=b=1)
+		"∀ a b : Nat, 4 * a * a * b ≤ 2 * a ^ 3 + b ^ 3",                                                                                       // false asymmetric cubic (a=b=1: 4 <= 3)
+		"∀ a b : Nat, a ^ 3 ≤ b ^ 3",                                                                                                           // false asymmetric (one branch nonneg, other neg)
+		"∀ a b c d e : Nat, 6 * a * b * c * d * e ≤ a ^ 5 + b ^ 5 + c ^ 5 + d ^ 5 + e ^ 5",                                                     // false 5-var AM-GM (1,1,1,1,1)
+		"∀ a b c d e : Nat, 5 * a * b * c * d * e + 1 ≤ a ^ 5 + b ^ 5 + c ^ 5 + d ^ 5 + e ^ 5",                                                 // false off-by-one 5-var AM-GM
+		"∀ a b c d e f : Int, (a * d + b * e + c * f) ^ 2 + 1 ≤ (a * a + b * b + c * c) * (d * d + e * e + f * f)",                             // false off-by-one 3D Cauchy-Schwarz
+		"∀ a b c d e f : Int, 2 * (a * d + b * e + c * f) ^ 2 ≤ (a * a + b * b + c * c) * (d * d + e * e + f * f)",                             // false scaled 3D Cauchy-Schwarz
+		"∀ a b c d e f : Int, 3 * (a * b + c * d + e * f) ≤ a * a + b * b + c * c + d * d + e * e + f * f",                                     // false positive-diagonal 6-var quadratic (LDLT rejects)
+		"∀ a b c d e f g h : Int, (a * e + b * f + c * g + d * h) ^ 2 + 1 ≤ (a * a + b * b + c * c + d * d) * (e * e + f * f + g * g + h * h)", // false 4D Cauchy-Schwarz
+		"∀ a b c : Int, a * a * (b + c) + b * b * (c + a) + c * c * (a + b) ≤ a ^ 3 + b ^ 3 + c ^ 3 + 3 * a * b * c",                           // false signed Int deg-1 Schur (0,0,-1)
+		"∀ a b c : Nat, a ^ 3 * (b + c) + b ^ 3 * (c + a) + c ^ 3 * (a + b) ≤ a ^ 4 + b ^ 4 + c ^ 4 + 3 * a * b * c",                           // false deg-2 Schur missing sum (1,2,2)
 	}
 	for _, stmt := range rejects {
 		if body, ok := SynthesizeAlgebraicProof(stmt); ok {

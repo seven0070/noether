@@ -275,6 +275,124 @@ func TestCombGraphSynthesizerProvesFrontier30AndUnseenTheoremsZeroAI(t *testing.
 			domain: "graph_theory",
 			stmt:   "∀ (adj : Nat → Nat → Bool) (n : Nat), (∀ u : Nat, u < n → adj u u = false) → noetherDegSum adj n ≤ n * n - n",
 		},
+
+		// Stair 33 Engine 4 Upgrade: General Turán's K_{r+1}-Free Extremal Graph Theorem (r ≥ 2)
+		{
+			name:   "a40_graph_turan_k4_free",
+			domain: "extremal_graph_ramsey",
+			stmt:   "∀ (adj : Nat → Nat → Bool) (n : Nat), (∀ u v : Nat, adj u v = adj v u) → (∀ u : Nat, adj u u = false) → (∀ a b c d : Nat, a < n → b < n → c < n → d < n → adj a b = true → adj a c = true → adj a d = true → adj b c = true → adj b d = true → adj c d = false) → 3 * noetherDegSum adj n ≤ 2 * n * n",
+		},
+		{
+			name:   "cg_e4_turan_k5_free",
+			domain: "extremal_graph_ramsey",
+			stmt:   "∀ (G : Nat → Nat → Bool) (V : Nat), (∀ u v : Nat, G u v = G v u) → (∀ u : Nat, G u u = false) → (∀ a b c d e : Nat, a < V → b < V → c < V → d < V → e < V → G a b = true → G c a = true → G a d = true → G a e = true → G b c = true → G d b = true → G b e = true → G c d = true → G c e = true → G e d = false) → 4 * noetherDegSum G V ≤ 3 * V * V",
+		},
+		{
+			name:   "cg_e4_turan_k4_scaled_6_4_flipped_pow2",
+			domain: "extremal_graph_ramsey",
+			stmt:   "∀ (adj : Nat → Nat → Bool) (n : Nat), (∀ u v : Nat, adj u v = adj v u) → (∀ u : Nat, adj u u = false) → (∀ a b c d : Nat, a < n → b < n → c < n → d < n → adj a b = true → adj a c = true → adj a d = true → adj b c = true → adj b d = true → adj c d = false) → 4 * n ^ 2 ≥ 6 * noetherDegSum adj n",
+		},
+		{
+			name:   "cg_e4_turan_k4_div3",
+			domain: "extremal_graph_ramsey",
+			stmt:   "∀ (adj : Nat → Nat → Bool) (n : Nat), (∀ u v : Nat, adj u v = adj v u) → (∀ u : Nat, adj u u = false) → (∀ a b c d : Nat, a < n → b < n → c < n → d < n → adj a b = true → adj a c = true → adj a d = true → adj b c = true → adj b d = true → adj c d = false) → noetherDegSum adj n ≤ 2 * n * n / 3",
+		},
+		{
+			name:   "cg_e4_turan_k4_neq_both_orientations",
+			domain: "extremal_graph_ramsey",
+			stmt:   "∀ (adj : Nat → Nat → Bool) (n : Nat), (∀ u v : Nat, adj u v = adj v u) → (∀ u : Nat, adj u u = false) → (∀ a b c d : Nat, a < n → b < n → c < n → d < n → a ≠ b → b ≠ a → c ≠ d → d ≠ c → adj a b = true → adj a c = true → adj a d = true → adj b c = true → adj b d = true → adj c d = false) → 3 * noetherDegSum adj n ≤ 2 * n * n",
+		},
+
+		// Stair 33 Engine 5: Finite Ramsey R(3, 3) = 6 (R(3, 3) ≤ N for N ≥ 6)
+		{
+			name:   "a40_graph_ramsey_r33",
+			domain: "extremal_graph_ramsey",
+			stmt:   "∀ (adj : Nat → Nat → Bool), (∀ u v : Nat, adj u v = adj v u) → (∀ u : Nat, adj u u = false) → ∃ u v w : Nat, u < 6 ∧ v < 6 ∧ w < 6 ∧ u < v ∧ v < w ∧ ((adj u v = true ∧ adj v w = true ∧ adj u w = true) ∨ (adj u v = false ∧ adj v w = false ∧ adj u w = false))",
+		},
+		{
+			name:   "cg_e5_ramsey_r33_n7_rev_flipped",
+			domain: "extremal_graph_ramsey",
+			stmt:   "∀ (G : Nat → Nat → Bool), (∀ a b : Nat, G a b = G b a) → ∃ x y z : Nat, x < y ∧ y < z ∧ z < 7 ∧ ((G x y = false ∧ G y z = false ∧ G z x = false) ∨ (G x y = true ∧ G y z = true ∧ G z x = true))",
+		},
+		{
+			name:   "cg_e5_ramsey_r33_parametric_n_ge_6",
+			domain: "extremal_graph_ramsey",
+			stmt:   "∀ (adj : Nat → Nat → Bool) (n : Nat), 6 ≤ n → (∀ u v : Nat, adj u v = adj v u) → ∃ u v w : Nat, u < n ∧ v < n ∧ w < n ∧ u < v ∧ v < w ∧ ((adj u v = true ∧ adj v w = true ∧ adj u w = true) ∨ (adj u v = false ∧ adj v w = false ∧ adj u w = false))",
+		},
+
+		// Stair 33 Engine 2 Upgrades: Full Fibonacci GCD & Signed Int Cassini / d'Ocagne
+		{
+			name:   "a40_comb_fib_gcd",
+			domain: "deep_combinatorics",
+			stmt:   "∀ m n : Nat, Nat.gcd (noetherFib m) (noetherFib n) = noetherFib (Nat.gcd m n)",
+		},
+		{
+			name:   "cg_e2_fib_gcd_commuted_flipped",
+			domain: "deep_combinatorics",
+			stmt:   "∀ y x : Nat, noetherFib (Nat.gcd x y) = Nat.gcd (noetherFib y) (noetherFib x)",
+		},
+		{
+			name:   "cg_e2_fib_consec_coprime",
+			domain: "deep_combinatorics",
+			stmt:   "∀ n : Nat, Nat.gcd (noetherFib (n + 1)) (noetherFib n) = 1",
+		},
+		{
+			name:   "a40_comb_cassini_int",
+			domain: "deep_combinatorics",
+			stmt:   "∀ n : Nat, (noetherFib (n + 2) : Int) * (noetherFib n : Int) - (noetherFib (n + 1) : Int) ^ 2 = (-1 : Int) ^ (n + 1)",
+		},
+		{
+			name:   "cg_e2_cassini_int_shifted_n3",
+			domain: "deep_combinatorics",
+			stmt:   "∀ n : Nat, (noetherFib (n + 3) : Int) * (noetherFib n : Int) - (noetherFib (n + 2) : Int) * (noetherFib (n + 1) : Int) = (-1 : Int) ^ (n + 1)",
+		},
+		{
+			name:   "cg_e2_cassini_int_sign_flip_n3",
+			domain: "deep_combinatorics",
+			stmt:   "∀ n : Nat, (noetherFib (n + 2) : Int) * (noetherFib (n + 1) : Int) - (noetherFib (n + 3) : Int) * (noetherFib n : Int) = (-1 : Int) ^ n",
+		},
+		{
+			name:   "cg_e2_cassini_int_threshold_sub1",
+			domain: "deep_combinatorics",
+			stmt:   "∀ n : Nat, 1 ≤ n → (noetherFib (n + 1) : Int) * (noetherFib (n - 1) : Int) - (noetherFib n : Int) ^ 2 = (-1 : Int) ^ n",
+		},
+		{
+			name:   "cg_e2_docagne_int_2var",
+			domain: "deep_combinatorics",
+			stmt:   "∀ m n : Nat, (noetherFib (m + n) : Int) * (noetherFib (n + 1) : Int) - (noetherFib (m + n + 1) : Int) * (noetherFib n : Int) = (-1 : Int) ^ n * (noetherFib m : Int)",
+		},
+
+		// Stair 33 Engine 3 Upgrades: Weighted Binomial Sum & Pascal Absorption
+		{
+			name:   "a40_comb_weighted_binom_sum",
+			domain: "deep_combinatorics",
+			stmt:   "∀ n : Nat, 2 * noetherSum (fun k => k * noetherChoose n k) (n + 1) = n * 2 ^ n",
+		},
+		{
+			name:   "cg_e3_weighted_binom_shifted",
+			domain: "deep_combinatorics",
+			stmt:   "∀ n : Nat, noetherSum (fun k => k * noetherChoose (n + 1) k) (n + 2) = (n + 1) * 2 ^ n",
+		},
+		{
+			name:   "cg_e3_weighted_binom_scaled_commuted",
+			domain: "deep_combinatorics",
+			stmt:   "∀ n : Nat, noetherSum (fun k => noetherChoose n k * k) (n + 2) * 4 = 2 ^ (n + 1) * n",
+		},
+		{
+			name:   "a40_comb_pascal_absorption",
+			domain: "deep_combinatorics",
+			stmt:   "∀ n k : Nat, (k + 1) * noetherChoose (n + 1) (k + 1) = (n + 1) * noetherChoose n k",
+		},
+		{
+			name:   "cg_e3_pascal_absorption_threshold",
+			domain: "deep_combinatorics",
+			stmt:   "∀ n k : Nat, 1 ≤ k → 1 ≤ n → k * noetherChoose n k = n * noetherChoose (n - 1) (k - 1)",
+		},
+		{
+			name:   "cg_e3_pascal_absorption_scaled_flipped",
+			domain: "deep_combinatorics",
+			stmt:   "∀ k n : Nat, 3 * (n + 1) * noetherChoose n k = 3 * noetherChoose (n + 1) (k + 1) * (k + 1)",
+		},
 	}
 
 	for _, tc := range cases {
@@ -330,6 +448,20 @@ func TestCombGraphSynthesizerRejectsFalseClaims(t *testing.T) {
 		{"false_simple_no_irrefl", "∀ (adj : Nat → Nat → Bool) (n : Nat), noetherDegSum adj n + n ≤ n * n"},
 		{"false_edge_deg_no_edge", "∀ (adj : Nat → Nat → Bool) (n u v : Nat), (∀ a b : Nat, adj a b = adj b a) → (∀ a b c : Nat, a < n → b < n → c < n → adj a b = true → adj b c = true → adj a c = false) → u < n → v < n → noetherDeg adj n u + noetherDeg adj n v ≤ n"},
 		{"false_edge_deg_strict", "∀ (adj : Nat → Nat → Bool) (n u v : Nat), (∀ a b : Nat, adj a b = adj b a) → (∀ a b c : Nat, a < n → b < n → c < n → adj a b = true → adj b c = true → adj a c = false) → u < n → v < n → adj u v = true → noetherDeg adj n u + noetherDeg adj n v < n"},
+		// Stair 33 false-claim rejections
+		{"false_ramsey_n5", "∀ (adj : Nat → Nat → Bool), (∀ u v : Nat, adj u v = adj v u) → (∀ u : Nat, adj u u = false) → ∃ u v w : Nat, u < 5 ∧ v < 5 ∧ w < 5 ∧ u < v ∧ v < w ∧ ((adj u v = true ∧ adj v w = true ∧ adj u w = true) ∨ (adj u v = false ∧ adj v w = false ∧ adj u w = false))"},
+		{"false_ramsey_missing_color", "∀ (adj : Nat → Nat → Bool), (∀ u v : Nat, adj u v = adj v u) → (∀ u : Nat, adj u u = false) → ∃ u v w : Nat, u < 6 ∧ v < 6 ∧ w < 6 ∧ u < v ∧ v < w ∧ adj u v = true ∧ adj v w = true ∧ adj u w = true"},
+		{"false_ramsey_rev_no_sym", "∀ (adj : Nat → Nat → Bool), ∃ u v w : Nat, u < 6 ∧ v < 6 ∧ w < 6 ∧ u < v ∧ v < w ∧ ((adj u v = true ∧ adj v w = true ∧ adj w u = true) ∨ (adj u v = false ∧ adj v w = false ∧ adj w u = false))"},
+		{"false_turan_k4_mantel_bound", "∀ (adj : Nat → Nat → Bool) (n : Nat), (∀ u v : Nat, adj u v = adj v u) → (∀ u : Nat, adj u u = false) → (∀ a b c d : Nat, a < n → b < n → c < n → d < n → adj a b = true → adj a c = true → adj a d = true → adj b c = true → adj b d = true → adj c d = false) → 2 * noetherDegSum adj n ≤ n * n"},
+		{"false_turan_k5_k4_bound", "∀ (adj : Nat → Nat → Bool) (n : Nat), (∀ u v : Nat, adj u v = adj v u) → (∀ u : Nat, adj u u = false) → (∀ a b c d e : Nat, a < n → b < n → c < n → d < n → e < n → adj a b = true → adj a c = true → adj a d = true → adj a e = true → adj b c = true → adj b d = true → adj b e = true → adj c d = true → adj c e = true → adj d e = false) → 3 * noetherDegSum adj n ≤ 2 * n * n"},
+		{"false_cassini_int_wrong_sign", "∀ n : Nat, (noetherFib (n + 2) : Int) * (noetherFib n : Int) - (noetherFib (n + 1) : Int) ^ 2 = (-1 : Int) ^ n"},
+		{"false_shifted_cassini_wrong_sign", "∀ n : Nat, (noetherFib (n + 3) : Int) * (noetherFib n : Int) - (noetherFib (n + 2) : Int) * (noetherFib (n + 1) : Int) = (-1 : Int) ^ n"},
+		{"false_weighted_binom_missing_2", "∀ n : Nat, noetherSum (fun k => k * noetherChoose n k) (n + 1) = n * 2 ^ n"},
+		{"false_pascal_absorption_missing_hyp", "∀ n k : Nat, k * noetherChoose n k = n * noetherChoose (n - 1) (k - 1)"},
+		{"false_fib_gcd_shift", "∀ m n : Nat, Nat.gcd (noetherFib m) (noetherFib n) = noetherFib (Nat.gcd m (n + 1))"},
+		{"false_ramsey_parametric_n_lt_100", "∀ (adj : Nat → Nat → Bool) (n : Nat), 6 ≤ n → (∀ u v : Nat, adj u v = adj v u) → ∃ u v w : Nat, u < n ∧ v < n ∧ w < n ∧ u < v ∧ v < w ∧ n < 100 ∧ ((adj u v = true ∧ adj v w = true ∧ adj u w = true) ∨ (adj u v = false ∧ adj v w = false ∧ adj u w = false))"},
+		{"false_ramsey_parametric_n_ne_100", "∀ (adj : Nat → Nat → Bool) (n : Nat), 6 ≤ n → (∀ u v : Nat, adj u v = adj v u) → ∃ u v w : Nat, u < n ∧ v < n ∧ w < n ∧ u < v ∧ v < w ∧ n ≠ 100 ∧ ((adj u v = true ∧ adj v w = true ∧ adj u w = true) ∨ (adj u v = false ∧ adj v w = false ∧ adj u w = false))"},
+		{"false_turan_concl_pair_in_prem", "∀ (adj : Nat → Nat → Bool) (n : Nat), (∀ u v : Nat, adj u v = adj v u) → (∀ u : Nat, adj u u = false) → (∀ a b c d : Nat, a < n → b < n → c < n → d < n → adj a b = true → adj a c = true → adj a d = true → adj b c = true → adj b d = true → adj c d = true → adj c d = false) → 3 * noetherDegSum adj n ≤ 2 * n * n"},
 	}
 
 	for _, tc := range rejects {

@@ -15,6 +15,7 @@ func TestSymbolicEngineNamesOrderAndImmutability(t *testing.T) {
 		"threshold_induction",
 		"comb_graph",
 		"order_div_descent",
+		"prime_nt_field",
 	}
 	if len(got) != len(want) {
 		t.Fatalf("SymbolicEngineNames() len=%d, want %d (%v)", len(got), len(want), got)
@@ -30,7 +31,7 @@ func TestSymbolicEngineNamesOrderAndImmutability(t *testing.T) {
 	}
 }
 
-func TestSymbolicEngineDispatchesAndProvesAllSixEnginesZeroAI(t *testing.T) {
+func TestSymbolicEngineDispatchesAndProvesAllSevenEnginesZeroAI(t *testing.T) {
 	leanBin := findLeanBinary(t)
 	ctx := context.Background()
 
@@ -154,6 +155,42 @@ func TestSymbolicEngineDispatchesAndProvesAllSixEnginesZeroAI(t *testing.T) {
 			wantEngine: "order_div_descent",
 			domain:     "deep_descent_primes",
 		},
+		{
+			name:       "sym_pn_bezout_int",
+			stmt:       "∀ a b : Nat, ∃ x y : Int, (Nat.gcd a b : Int) = x * (a : Int) + y * (b : Int)",
+			wantEngine: "prime_nt_field",
+			domain:     "deep_number_theory",
+		},
+		{
+			name:       "sym_pn_fermat_little_gen",
+			stmt:       "∀ p a : Nat, NoetherPrime p → (a ^ p) % p = a % p",
+			wantEngine: "prime_nt_field",
+			domain:     "deep_descent_primes",
+		},
+		{
+			name:       "sym_pn_wilson_gen",
+			stmt:       "∀ p : Nat, NoetherPrime p → (noetherFact (p - 1) + 1) % p = 0",
+			wantEngine: "prime_nt_field",
+			domain:     "deep_descent_primes",
+		},
+		{
+			name:       "sym_pn_sum_two_sq_prime3mod4",
+			stmt:       "∀ p a b : Nat, NoetherPrime p → p % 4 = 3 → p ∣ a ^ 2 + b ^ 2 → p ∣ a ∧ p ∣ b",
+			wantEngine: "prime_nt_field",
+			domain:     "deep_number_theory",
+		},
+		{
+			name:       "sym_pn_inf_primes_mod4_eq3",
+			stmt:       "∀ n : Nat, ∃ p : Nat, n < p ∧ NoetherPrime p ∧ p % 4 = 3",
+			wantEngine: "prime_nt_field",
+			domain:     "deep_number_theory",
+		},
+		{
+			name:       "sym_pn_prime_sq_diff_dvd24",
+			stmt:       "∀ p q : Nat, NoetherPrime p → NoetherPrime q → 5 ≤ p → 5 ≤ q → (24 : Int) ∣ ((p : Int) ^ 2 - (q : Int) ^ 2)",
+			wantEngine: "prime_nt_field",
+			domain:     "deep_number_theory",
+		},
 	}
 
 	for _, tc := range cases {
@@ -185,6 +222,9 @@ func TestSymbolicEngineDispatchesAndProvesAllSixEnginesZeroAI(t *testing.T) {
 			if strings.Contains(out.Axioms, "sorryAx") {
 				t.Fatalf("proof used sorryAx: %s", out.Axioms)
 			}
+			if strings.Contains(out.Axioms, "ofReduceBool") || strings.Contains(out.Axioms, "trustCompiler") {
+				t.Fatalf("proof used native_decide/ofReduceBool: %s", out.Axioms)
+			}
 		})
 	}
 }
@@ -209,6 +249,12 @@ func TestSymbolicEngineRejectsFalseAndLinearClaims(t *testing.T) {
 		"∀ (a b : Int) (n : Nat), (a + b) ∣ (a ^ (2 * n) + b ^ (2 * n))",
 		"∀ (f : Nat → Bool) (n : Nat), f 0 = false → f n = false → ∃ k : Nat, k < n ∧ f k = false ∧ f (k + 1) = true",
 		"∀ a b c : Nat, a ^ 2 + b ^ 2 = 5 * c ^ 2 → a = 0 ∧ b = 0 ∧ c = 0",
+		"∀ a b : Nat, ∃ x y : Nat, Nat.gcd a b = x * a + y * b",
+		"∀ p a : Nat, NoetherPrime p → (a ^ (p - 1)) % p = a % p",
+		"∀ p a b : Nat, NoetherPrime p → p % 4 = 1 → p ∣ a ^ 2 + b ^ 2 → p ∣ a ∧ p ∣ b",
+		"∀ n : Nat, ∃ p : Nat, n < p ∧ NoetherPrime p ∧ p % 4 = 2",
+		"∀ n : Nat, ∃ n : Nat, n < n ∧ NoetherPrime n ∧ n % 4 = 3",
+		"∀ p q : Nat, NoetherPrime p → NoetherPrime q → 3 ≤ p → 3 ≤ q → (24 : Int) ∣ ((p : Int) ^ 2 - (q : Int) ^ 2)",
 	}
 	for _, stmt := range rejects {
 		if hit, ok := SynthesizeSymbolicProof(stmt); ok {
@@ -234,6 +280,7 @@ func TestSymbolicEngineTier15TelemetryInEscalatingProposer(t *testing.T) {
 		{Name: "t15_ind", Statement: "∀ n : Nat, 5 ≤ n → n * n < 2 ^ n", Domain: "induction", MaxAttempts: 1, SkipCounterexample: true},
 		{Name: "t15_comb", Statement: "∀ m n : Nat, noetherFib m ∣ noetherFib (m * n)", Domain: "hard_combinatorics_graphs", MaxAttempts: 1, SkipCounterexample: true},
 		{Name: "t15_od", Statement: "∀ x y : Int, x ^ 2 - 2 * y ^ 2 = 1 → (3 * x + 4 * y) ^ 2 - 2 * (2 * x + 3 * y) ^ 2 = 1", Domain: "pell_diophantine", MaxAttempts: 1, SkipCounterexample: true},
+		{Name: "t15_prime_nt", Statement: "∀ a b : Nat, ∃ x y : Int, (Nat.gcd a b : Int) = x * (a : Int) + y * (b : Int)", Domain: "deep_number_theory", MaxAttempts: 1, SkipCounterexample: true},
 	}
 	for _, c := range conjs {
 		out, err := ProveConjectureLoop(ctx, c, NewLemmaLibrary(), ep, leanBin, t.TempDir())
@@ -243,8 +290,8 @@ func TestSymbolicEngineTier15TelemetryInEscalatingProposer(t *testing.T) {
 	}
 
 	st := ep.Stats()
-	if st.OfflineHits != 6 || st.PrimaryCalls != 0 || st.EscalatedCalls != 0 {
-		t.Fatalf("expected OfflineHits=6 Primary=0 Escalated=0, got %+v", st)
+	if st.OfflineHits != 7 || st.PrimaryCalls != 0 || st.EscalatedCalls != 0 {
+		t.Fatalf("expected OfflineHits=7 Primary=0 Escalated=0, got %+v", st)
 	}
 	for _, eng := range SymbolicEngineNames() {
 		if st.SymbolicEngineHits[eng] != 1 {

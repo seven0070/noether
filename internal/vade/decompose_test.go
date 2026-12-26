@@ -41,13 +41,21 @@ func TestOfflinePatternDecomposer(t *testing.T) {
 		t.Fatalf("unexpected ground split: %+v", subs)
 	}
 
-	// 3. Conjunction inside parens / implication must NOT be split.
+	// 3. Conjunction inside parens / implication / existential / quantifier must NOT be split.
 	noSplit := []string{
 		"∀ n : Nat, n < 10 → (n = n ∧ n + 0 = n)",
 		"∀ n : Nat, (n = n ∧ n + 0 = n)",
 		"∀ n : Nat, (2 * n) % 2 = 0",
+		"∀ n : Nat, ∃ p : Nat, n < p ∧ NoetherPrime p ∧ p % 4 = 3",
+		`forall n : Nat, exists p : Nat, n < p /\ NoetherPrime p /\ p % 4 = 3`,
+		"∃ x y : Int, x = y ∧ y = x",
+		"∀ n : Nat, exists (p : Nat), n < p ∧ NoetherPrime p",
 	}
 	for _, stmt := range noSplit {
+		_, body := splitLeadingForallPrefix(stmt)
+		if l, r, ok := splitTopLevelConjunction(body); ok {
+			t.Errorf("splitTopLevelConjunction(%q) must not split, got left=%q right=%q", body, l, r)
+		}
 		got, gerr := d.Decompose(ctx, LeanConjecture{Name: "nosplit", Statement: stmt}, nil, "")
 		if gerr != nil {
 			t.Fatalf("unexpected error on %q: %v", stmt, gerr)
@@ -55,6 +63,13 @@ func TestOfflinePatternDecomposer(t *testing.T) {
 		if len(got) != 0 {
 			t.Errorf("expected no split for %q, got %+v", stmt, got)
 		}
+	}
+
+	// 4. Genuine top-level conjunction after leading ∀ prefix still splits cleanly
+	// (including when an identifier merely contains "exists" as a substring).
+	_, bodySub := splitLeadingForallPrefix("∀ exists_n : Nat, exists_n = exists_n ∧ exists_n + 0 = exists_n")
+	if l, r, ok := splitTopLevelConjunction(bodySub); !ok || l != "exists_n = exists_n" || r != "exists_n + 0 = exists_n" {
+		t.Fatalf("expected clean split for non-keyword identifier, got ok=%v left=%q right=%q", ok, l, r)
 	}
 }
 
