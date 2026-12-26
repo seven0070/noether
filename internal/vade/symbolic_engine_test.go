@@ -14,6 +14,7 @@ func TestSymbolicEngineNamesOrderAndImmutability(t *testing.T) {
 		"algebraic_gap_cone_sos",
 		"threshold_induction",
 		"comb_graph",
+		"order_div_descent",
 	}
 	if len(got) != len(want) {
 		t.Fatalf("SymbolicEngineNames() len=%d, want %d (%v)", len(got), len(want), got)
@@ -29,7 +30,7 @@ func TestSymbolicEngineNamesOrderAndImmutability(t *testing.T) {
 	}
 }
 
-func TestSymbolicEngineDispatchesAndProvesAllFiveEnginesZeroAI(t *testing.T) {
+func TestSymbolicEngineDispatchesAndProvesAllSixEnginesZeroAI(t *testing.T) {
 	leanBin := findLeanBinary(t)
 	ctx := context.Background()
 
@@ -129,6 +130,30 @@ func TestSymbolicEngineDispatchesAndProvesAllFiveEnginesZeroAI(t *testing.T) {
 			wantEngine: "comb_graph",
 			domain:     "hard_combinatorics_graphs",
 		},
+		{
+			name:       "sym_od_pell_doubling",
+			stmt:       "∀ d x y : Int, x ^ 2 - d * y ^ 2 = 1 → (x ^ 2 + d * y ^ 2) ^ 2 - d * (2 * x * y) ^ 2 = 1",
+			wantEngine: "order_div_descent",
+			domain:     "pell_diophantine",
+		},
+		{
+			name:       "sym_od_int_diff_pow",
+			stmt:       "∀ (a b : Int) (n : Nat), (a - b) ∣ (a ^ n - b ^ n)",
+			wantEngine: "order_div_descent",
+			domain:     "geometric_divisibility",
+		},
+		{
+			name:       "sym_od_discrete_ivt",
+			stmt:       "∀ (f : Nat → Bool) (n : Nat), f 0 = false → f n = true → ∃ k : Nat, k < n ∧ f k = false ∧ f (k + 1) = true",
+			wantEngine: "order_div_descent",
+			domain:     "order_pigeonhole",
+		},
+		{
+			name:       "sym_od_ternary_quad_3",
+			stmt:       "∀ a b c : Nat, a ^ 2 + b ^ 2 = 3 * c ^ 2 → a = 0 ∧ b = 0 ∧ c = 0",
+			wantEngine: "order_div_descent",
+			domain:     "deep_descent_primes",
+		},
 	}
 
 	for _, tc := range cases {
@@ -168,6 +193,7 @@ func TestSymbolicEngineRejectsFalseAndLinearClaims(t *testing.T) {
 	rejects := []string{
 		"∀ a b : Nat, a + b = b + a",
 		"∀ a b : Nat, a + b + 0 = b + a",
+		"∀ a b : Int, a = b → a + 1 = b + 1",
 		"∀ n : Nat, 4 ≤ n → n * n < 2 ^ n",
 		"∀ n : Nat, 9 ≤ n → n ^ 3 < 2 ^ n",
 		"∀ n : Nat, 3 ≤ n → 2 ^ n < noetherFact n",
@@ -179,6 +205,10 @@ func TestSymbolicEngineRejectsFalseAndLinearClaims(t *testing.T) {
 		"∀ p a b : Nat, NoetherPrime p → a ^ 3 = p ^ 3 * b ^ 3 → a = 0 ∧ b = 0",
 		"∀ m n : Nat, noetherFib m ∣ noetherFib (m * n + 1)",
 		"∀ (adj : Nat → Nat → Bool) (n : Nat), (∀ u v : Nat, adj u v = adj v u) → (∀ u : Nat, adj u u = false) → (∀ u v w : Nat, u < n → v < n → w < n → adj u v = true → adj v w = true → adj u w = false) → 3 * noetherDegSum adj n ≤ n * n",
+		"∀ x y : Int, x ^ 2 - 2 * y ^ 2 = 1 → (x + y) ^ 2 - 2 * y ^ 2 = 1",
+		"∀ (a b : Int) (n : Nat), (a + b) ∣ (a ^ (2 * n) + b ^ (2 * n))",
+		"∀ (f : Nat → Bool) (n : Nat), f 0 = false → f n = false → ∃ k : Nat, k < n ∧ f k = false ∧ f (k + 1) = true",
+		"∀ a b c : Nat, a ^ 2 + b ^ 2 = 5 * c ^ 2 → a = 0 ∧ b = 0 ∧ c = 0",
 	}
 	for _, stmt := range rejects {
 		if hit, ok := SynthesizeSymbolicProof(stmt); ok {
@@ -203,6 +233,7 @@ func TestSymbolicEngineTier15TelemetryInEscalatingProposer(t *testing.T) {
 		{Name: "t15_alg", Statement: "∀ a b c : Nat, a * a * b + b * b * c + c * c * a ≤ a ^ 3 + b ^ 3 + c ^ 3", Domain: "inequalities", MaxAttempts: 1, SkipCounterexample: true},
 		{Name: "t15_ind", Statement: "∀ n : Nat, 5 ≤ n → n * n < 2 ^ n", Domain: "induction", MaxAttempts: 1, SkipCounterexample: true},
 		{Name: "t15_comb", Statement: "∀ m n : Nat, noetherFib m ∣ noetherFib (m * n)", Domain: "hard_combinatorics_graphs", MaxAttempts: 1, SkipCounterexample: true},
+		{Name: "t15_od", Statement: "∀ x y : Int, x ^ 2 - 2 * y ^ 2 = 1 → (3 * x + 4 * y) ^ 2 - 2 * (2 * x + 3 * y) ^ 2 = 1", Domain: "pell_diophantine", MaxAttempts: 1, SkipCounterexample: true},
 	}
 	for _, c := range conjs {
 		out, err := ProveConjectureLoop(ctx, c, NewLemmaLibrary(), ep, leanBin, t.TempDir())
@@ -212,8 +243,8 @@ func TestSymbolicEngineTier15TelemetryInEscalatingProposer(t *testing.T) {
 	}
 
 	st := ep.Stats()
-	if st.OfflineHits != 5 || st.PrimaryCalls != 0 || st.EscalatedCalls != 0 {
-		t.Fatalf("expected OfflineHits=5 Primary=0 Escalated=0, got %+v", st)
+	if st.OfflineHits != 6 || st.PrimaryCalls != 0 || st.EscalatedCalls != 0 {
+		t.Fatalf("expected OfflineHits=6 Primary=0 Escalated=0, got %+v", st)
 	}
 	for _, eng := range SymbolicEngineNames() {
 		if st.SymbolicEngineHits[eng] != 1 {
@@ -222,13 +253,20 @@ func TestSymbolicEngineTier15TelemetryInEscalatingProposer(t *testing.T) {
 	}
 }
 
-func TestBenchmarkResolveSuiteIncludesFrontier30(t *testing.T) {
+func TestBenchmarkResolveSuiteIncludesFrontier30AndApex40(t *testing.T) {
 	f30, err := ResolveBenchmarkSuite("frontier30")
 	if err != nil {
 		t.Fatalf("ResolveBenchmarkSuite(frontier30) failed: %v", err)
 	}
 	if len(f30) != 30 {
 		t.Fatalf("expected 30 cases in frontier30, got %d", len(f30))
+	}
+	a40, err := ResolveBenchmarkSuite("apex40")
+	if err != nil {
+		t.Fatalf("ResolveBenchmarkSuite(apex40) failed: %v", err)
+	}
+	if len(a40) != 40 {
+		t.Fatalf("expected 40 cases in apex40, got %d", len(a40))
 	}
 	m50, err := ResolveBenchmarkSuite("master50")
 	if err != nil || len(m50) != 50 {
@@ -239,7 +277,7 @@ func TestBenchmarkResolveSuiteIncludesFrontier30(t *testing.T) {
 		t.Fatalf("ResolveBenchmarkSuite(olympiad30) got len=%d err=%v", len(oly), err)
 	}
 	all, err := ResolveBenchmarkSuite("all")
-	if err != nil || len(all) < 80 {
+	if err != nil || len(all) < 120 {
 		t.Fatalf("ResolveBenchmarkSuite(all) got len=%d err=%v", len(all), err)
 	}
 	if _, err := ResolveBenchmarkSuite("bogus_suite"); err == nil {
