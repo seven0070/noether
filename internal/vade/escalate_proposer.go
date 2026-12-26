@@ -9,15 +9,17 @@ import (
 
 // EscalationStats reports how many proposals were served by each tier of EscalatingProposer.
 type EscalationStats struct {
-	MemoryHits     int `json:"memory_hits"`
-	OfflineHits    int `json:"offline_hits"`
-	PrimaryCalls   int `json:"primary_calls"`
-	EscalatedCalls int `json:"escalated_calls"`
+	MemoryHits         int            `json:"memory_hits"`
+	OfflineHits        int            `json:"offline_hits"`
+	SymbolicEngineHits map[string]int `json:"symbolic_engine_hits,omitempty"`
+	PrimaryCalls       int            `json:"primary_calls"`
+	EscalatedCalls     int            `json:"escalated_calls"`
 }
 
 // EscalatingProposer routes proof attempts across a cost-and-latency ladder:
-//  1. StrategyMemory (0 AI calls, arity-matched short tactic on attempt 1)
-//  2. Exact-match prelude/library lemma reuse via `exact <name>` (0 AI calls on attempt 1)
+//  1. Exact-match prelude/library lemma reuse via `exact <name>` (0 AI calls on attempt 1)
+//     1.5. Unified zero-AI symbolic engines (`SynthesizeSymbolicProof`: quotient_ring, algebraic_gap_cone_sos, threshold_induction)
+//  2. StrategyMemory (0 AI calls, arity-matched short tactic on attempt 1)
 //  3. Primary fast model (e.g. claude-sonnet-5-6) for attempts 1..EscalateAfterAttempt
 //  4. Strong escalated model (e.g. claude-opus-5-6) only for attempts > EscalateAfterAttempt
 type EscalatingProposer struct {
@@ -45,11 +47,18 @@ func NewEscalatingProposer(mem *StrategyMemory, primary, escalated LeanProposer,
 	}
 }
 
-// Stats returns a snapshot of tier routing counts.
+// Stats returns a thread-safe snapshot of tier routing counts.
 func (e *EscalatingProposer) Stats() EscalationStats {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.stats
+	snap := e.stats
+	if len(e.stats.SymbolicEngineHits) > 0 {
+		snap.SymbolicEngineHits = make(map[string]int, len(e.stats.SymbolicEngineHits))
+		for k, v := range e.stats.SymbolicEngineHits {
+			snap.SymbolicEngineHits[k] = v
+		}
+	}
+	return snap
 }
 
 // Propose routes conj to the cheapest/fastest eligible tier.
@@ -71,19 +80,18 @@ func (e *EscalatingProposer) Propose(ctx context.Context, conj LeanConjecture, p
 		}
 	}
 
-	// Tier 1.5 (0 AI calls): universal quotient-ring & algebraic/SOS/Gap-Cone synthesizers.
+	// Tier 1.5 (0 AI calls): unified zero-AI symbolic engine registry
+	// (quotient_ring, algebraic_gap_cone_sos, threshold_induction).
 	if attempt == 1 {
-		if synth, ok := SynthesizeQuotientProof(conj.Statement); ok {
+		if hit, ok := SynthesizeSymbolicProof(conj.Statement); ok {
 			e.mu.Lock()
 			e.stats.OfflineHits++
+			if e.stats.SymbolicEngineHits == nil {
+				e.stats.SymbolicEngineHits = make(map[string]int)
+			}
+			e.stats.SymbolicEngineHits[hit.Engine]++
 			e.mu.Unlock()
-			return synth, nil
-		}
-		if synth, ok := SynthesizeAlgebraicProof(conj.Statement); ok {
-			e.mu.Lock()
-			e.stats.OfflineHits++
-			e.mu.Unlock()
-			return synth, nil
+			return hit.Tactic, nil
 		}
 	}
 

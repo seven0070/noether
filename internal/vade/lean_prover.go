@@ -42,13 +42,13 @@ type VerifiedLemma struct {
 
 // LeanProofOutcome summarizes the result of ProveConjectureLoop.
 type LeanProofOutcome struct {
-	Name             string   `json:"name"`
-	Statement        string   `json:"statement"`
-	Domain           string   `json:"domain,omitempty"`
-	EpistemicStatus  string   `json:"epistemic_status"` // "PROVED" | "REFUTED" | "UNKNOWN"
-	VerifiedByLean   bool     `json:"verified_by_lean"`
-	Axioms           string   `json:"axioms,omitempty"`
-	Counterexample   string   `json:"counterexample,omitempty"`
+	Name              string   `json:"name"`
+	Statement         string   `json:"statement"`
+	Domain            string   `json:"domain,omitempty"`
+	EpistemicStatus   string   `json:"epistemic_status"` // "PROVED" | "REFUTED" | "UNKNOWN"
+	VerifiedByLean    bool     `json:"verified_by_lean"`
+	Axioms            string   `json:"axioms,omitempty"`
+	Counterexample    string   `json:"counterexample,omitempty"`
 	Decomposed        bool     `json:"decomposed,omitempty"`
 	SubLemmas         []string `json:"sub_lemmas,omitempty"`
 	RefutedSubLemmas  []string `json:"refuted_sub_lemmas,omitempty"`
@@ -219,9 +219,9 @@ var (
 	reLeanIdent     = regexp.MustCompile(`\A[A-Za-z_][A-Za-z0-9_]*\z`)
 	reLeanQualIdent = regexp.MustCompile(`\A[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*\z`)
 	reLeanPrefix    = regexp.MustCompile(`\bLean\s*\.`)
-	reHashIdent   = regexp.MustCompile(`#\s*[A-Za-z_]`)
-	reWordToken   = regexp.MustCompile(`[A-Za-z0-9_]+`)
-	allowedAxioms = map[string]bool{
+	reHashIdent     = regexp.MustCompile(`#\s*[A-Za-z_]`)
+	reWordToken     = regexp.MustCompile(`[A-Za-z0-9_]+`)
+	allowedAxioms   = map[string]bool{
 		"propext":          true,
 		"Classical.choice": true,
 		"Quot.sound":       true,
@@ -586,11 +586,8 @@ func (OfflineTacticProposer) Propose(ctx context.Context, conj LeanConjecture, p
 		"intro a b; omega",
 	}
 
-	if synth, ok := SynthesizeQuotientProof(conj.Statement); ok {
-		ladder = append([]string{synth}, ladder...)
-	}
-	if synth, ok := SynthesizeAlgebraicProof(conj.Statement); ok {
-		ladder = append([]string{synth}, ladder...)
+	if hit, ok := SynthesizeSymbolicProof(conj.Statement); ok {
+		ladder = append([]string{hit.Tactic}, ladder...)
 	}
 
 	var exactHit string

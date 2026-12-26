@@ -1,0 +1,193 @@
+package vade
+
+import (
+	"context"
+	"strings"
+	"testing"
+)
+
+func TestSymbolicEngineNamesOrderAndImmutability(t *testing.T) {
+	got := SymbolicEngineNames()
+	want := []string{"quotient_ring", "algebraic_gap_cone_sos", "threshold_induction"}
+	if len(got) != len(want) {
+		t.Fatalf("SymbolicEngineNames() len=%d, want %d (%v)", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("SymbolicEngineNames()[%d]=%q, want %q", i, got[i], want[i])
+		}
+	}
+	got[0] = "mutated"
+	if SymbolicEngineNames()[0] != "quotient_ring" {
+		t.Fatalf("SymbolicEngineNames() returned mutable shared slice")
+	}
+}
+
+func TestSymbolicEngineDispatchesAndProvesAllThreeEnginesZeroAI(t *testing.T) {
+	leanBin := findLeanBinary(t)
+	ctx := context.Background()
+
+	cases := []struct {
+		name       string
+		stmt       string
+		wantEngine string
+		domain     string
+	}{
+		{
+			name:       "sym_quot_fermat_7",
+			stmt:       "∀ n : Nat, (n ^ 7) % 7 = n % 7",
+			wantEngine: "quotient_ring",
+			domain:     "number_theory",
+		},
+		{
+			name:       "sym_quot_pyth_60",
+			stmt:       "∀ a b c : Int, a * a + b * b = c * c → (60 : Int) ∣ a * b * c",
+			wantEngine: "quotient_ring",
+			domain:     "number_theory",
+		},
+		{
+			name:       "sym_alg_cyclic_cubic",
+			stmt:       "∀ a b c : Nat, a * a * b + b * b * c + c * c * a ≤ a ^ 3 + b ^ 3 + c ^ 3",
+			wantEngine: "algebraic_gap_cone_sos",
+			domain:     "inequalities",
+		},
+		{
+			name:       "sym_alg_4var_am_gm",
+			stmt:       "∀ a b c d : Nat, 4 * a * b * c * d ≤ a ^ 4 + b ^ 4 + c ^ 4 + d ^ 4",
+			wantEngine: "algebraic_gap_cone_sos",
+			domain:     "inequalities",
+		},
+		{
+			name:       "sym_alg_int_sos_cs",
+			stmt:       "∀ a b c d : Int, (a * c + b * d) * (a * c + b * d) ≤ (a * a + b * b) * (c * c + d * d)",
+			wantEngine: "algebraic_gap_cone_sos",
+			domain:     "inequalities",
+		},
+		{
+			name:       "sym_ind_cube_lt_pow2",
+			stmt:       "∀ n : Nat, 10 ≤ n → n ^ 3 < 2 ^ n",
+			wantEngine: "threshold_induction",
+			domain:     "induction",
+		},
+		{
+			name:       "sym_ind_pow3_lt_fact",
+			stmt:       "∀ n : Nat, 7 ≤ n → 3 ^ n < noetherFact n",
+			wantEngine: "threshold_induction",
+			domain:     "induction",
+		},
+		{
+			name:       "sym_ind_bernoulli_quad",
+			stmt:       "∀ n x : Nat, 2 + 2 * n * x + n * (n - 1) * x * x ≤ 2 * (1 + x) ^ n",
+			wantEngine: "threshold_induction",
+			domain:     "induction",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hit, ok := SynthesizeSymbolicProof(tc.stmt)
+			if !ok {
+				t.Fatalf("SynthesizeSymbolicProof declined %q", tc.stmt)
+			}
+			if hit.Engine != tc.wantEngine {
+				t.Fatalf("SynthesizeSymbolicProof(%q) engine=%q, want %q", tc.stmt, hit.Engine, tc.wantEngine)
+			}
+			if err := VerifyCandidateProofBody(hit.Tactic); err != nil {
+				t.Fatalf("anti-cheat guard rejected synthesized tactic: %v\n%s", err, hit.Tactic)
+			}
+
+			out, err := ProveConjectureLoop(ctx, LeanConjecture{
+				Name:               tc.name,
+				Statement:          tc.stmt,
+				Domain:             tc.domain,
+				MaxAttempts:        1,
+				SkipCounterexample: true,
+			}, NewLemmaLibrary(), OfflineTacticProposer{}, leanBin, t.TempDir())
+			if err != nil {
+				t.Fatalf("ProveConjectureLoop errored: %v", err)
+			}
+			if out.EpistemicStatus != "PROVED" || !out.VerifiedByLean || out.Attempts != 1 {
+				t.Fatalf("expected PROVED on attempt 1 via OfflineTacticProposer, got %+v", out)
+			}
+			if strings.Contains(out.Axioms, "sorryAx") {
+				t.Fatalf("proof used sorryAx: %s", out.Axioms)
+			}
+		})
+	}
+}
+
+func TestSymbolicEngineRejectsFalseAndLinearClaims(t *testing.T) {
+	rejects := []string{
+		"∀ a b : Nat, a + b = b + a",
+		"∀ a b : Nat, a + b + 0 = b + a",
+		"∀ n : Nat, 4 ≤ n → n * n < 2 ^ n",
+		"∀ n : Nat, 9 ≤ n → n ^ 3 < 2 ^ n",
+		"∀ n : Nat, 3 ≤ n → 2 ^ n < noetherFact n",
+		"∀ a b : Nat, a * a + b * b ≤ 2 * a * b",
+		"∀ n : Nat, (n ^ 4) % 4 = n % 4",
+		"∀ a b c : Nat, a * a * b + b * b * c + c * c * a ≤ a * b * b + b * c * c + c * a * a",
+	}
+	for _, stmt := range rejects {
+		if hit, ok := SynthesizeSymbolicProof(stmt); ok {
+			t.Fatalf("SynthesizeSymbolicProof must NOT claim %q, got engine=%q:\n%s", stmt, hit.Engine, hit.Tactic)
+		}
+	}
+}
+
+func TestSymbolicEngineTier15TelemetryInEscalatingProposer(t *testing.T) {
+	leanBin := findLeanBinary(t)
+	ctx := context.Background()
+
+	neverCalled := scriptedProposer{fn: func(_ context.Context, conj LeanConjecture, _ []VerifiedLemma, _ int, _ string) (string, error) {
+		t.Fatalf("AI proposer should not be invoked for Tier 1.5 symbolic hit %q", conj.Name)
+		return "", nil
+	}}
+	ep := NewEscalatingProposer(NewStrategyMemory(), neverCalled, neverCalled, 2)
+
+	conjs := []LeanConjecture{
+		{Name: "t15_quot", Statement: "∀ n : Nat, (n ^ 5) % 5 = n % 5", Domain: "number_theory", MaxAttempts: 1, SkipCounterexample: true},
+		{Name: "t15_alg", Statement: "∀ a b c : Nat, a * a * b + b * b * c + c * c * a ≤ a ^ 3 + b ^ 3 + c ^ 3", Domain: "inequalities", MaxAttempts: 1, SkipCounterexample: true},
+		{Name: "t15_ind", Statement: "∀ n : Nat, 5 ≤ n → n * n < 2 ^ n", Domain: "induction", MaxAttempts: 1, SkipCounterexample: true},
+	}
+	for _, c := range conjs {
+		out, err := ProveConjectureLoop(ctx, c, NewLemmaLibrary(), ep, leanBin, t.TempDir())
+		if err != nil || out.EpistemicStatus != "PROVED" || !out.VerifiedByLean || out.Attempts != 1 {
+			t.Fatalf("Tier 1.5 failed for %q: out=%+v err=%v", c.Name, out, err)
+		}
+	}
+
+	st := ep.Stats()
+	if st.OfflineHits != 3 || st.PrimaryCalls != 0 || st.EscalatedCalls != 0 {
+		t.Fatalf("expected OfflineHits=3 Primary=0 Escalated=0, got %+v", st)
+	}
+	for _, eng := range SymbolicEngineNames() {
+		if st.SymbolicEngineHits[eng] != 1 {
+			t.Fatalf("expected SymbolicEngineHits[%q]=1, got %+v", eng, st.SymbolicEngineHits)
+		}
+	}
+}
+
+func TestBenchmarkResolveSuiteIncludesFrontier30(t *testing.T) {
+	f30, err := ResolveBenchmarkSuite("frontier30")
+	if err != nil {
+		t.Fatalf("ResolveBenchmarkSuite(frontier30) failed: %v", err)
+	}
+	if len(f30) != 30 {
+		t.Fatalf("expected 30 cases in frontier30, got %d", len(f30))
+	}
+	m50, err := ResolveBenchmarkSuite("master50")
+	if err != nil || len(m50) != 50 {
+		t.Fatalf("ResolveBenchmarkSuite(master50) got len=%d err=%v", len(m50), err)
+	}
+	oly, err := ResolveBenchmarkSuite("olympiad30")
+	if err != nil || len(oly) != 30 {
+		t.Fatalf("ResolveBenchmarkSuite(olympiad30) got len=%d err=%v", len(oly), err)
+	}
+	all, err := ResolveBenchmarkSuite("all")
+	if err != nil || len(all) < 80 {
+		t.Fatalf("ResolveBenchmarkSuite(all) got len=%d err=%v", len(all), err)
+	}
+	if _, err := ResolveBenchmarkSuite("bogus_suite"); err == nil {
+		t.Fatalf("expected error for unknown suite")
+	}
+}
