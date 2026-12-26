@@ -175,26 +175,29 @@ func RunFrontierBenchmark(ctx context.Context, suite []BenchmarkCase, lib *Lemma
 	return rep, nil
 }
 
-// ResolveBenchmarkSuite resolves a named benchmark suite including "frontier30"
-// and "apex40" ("frontier", "frontier30", "apex40", "olympiad30", "master50", "int", or "all").
+// ResolveBenchmarkSuite resolves a named benchmark suite including "frontier30",
+// "apex40", and "compose30" ("frontier", "frontier30", "apex40", "compose30",
+// "olympiad30", "master50", "int", or "all").
 func ResolveBenchmarkSuite(name string) ([]BenchmarkCase, error) {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "frontier30":
 		return Frontier30Benchmark(), nil
 	case "apex40":
 		return Apex40Benchmark(), nil
+	case "compose30":
+		return Compose30Benchmark(), nil
 	case "all":
 		base, err := SelectBenchmarkSuite("all")
 		if err != nil {
 			return nil, err
 		}
-		seen := make(map[string]struct{}, len(base)+70)
-		out := make([]BenchmarkCase, 0, len(base)+70)
+		seen := make(map[string]struct{}, len(base)+100)
+		out := make([]BenchmarkCase, 0, len(base)+100)
 		for _, c := range base {
 			seen[c.Conjecture.Name] = struct{}{}
 			out = append(out, c)
 		}
-		for _, extra := range [][]BenchmarkCase{Frontier30Benchmark(), Apex40Benchmark()} {
+		for _, extra := range [][]BenchmarkCase{Frontier30Benchmark(), Apex40Benchmark(), Compose30Benchmark()} {
 			for _, c := range extra {
 				if _, dup := seen[c.Conjecture.Name]; dup {
 					continue
@@ -207,7 +210,7 @@ func ResolveBenchmarkSuite(name string) ([]BenchmarkCase, error) {
 	default:
 		suite, err := SelectBenchmarkSuite(name)
 		if err != nil {
-			return nil, fmt.Errorf("unknown benchmark suite %q (expected frontier|frontier30|apex40|olympiad30|master50|int|all)", name)
+			return nil, fmt.Errorf("unknown benchmark suite %q (expected frontier|frontier30|apex40|compose30|olympiad30|master50|int|all)", name)
 		}
 		return suite, nil
 	}
