@@ -8,7 +8,13 @@ import (
 
 func TestSymbolicEngineNamesOrderAndImmutability(t *testing.T) {
 	got := SymbolicEngineNames()
-	want := []string{"quotient_ring", "algebraic_gap_cone_sos", "threshold_induction"}
+	want := []string{
+		"quotient_ring",
+		"gcd_descent",
+		"algebraic_gap_cone_sos",
+		"threshold_induction",
+		"comb_graph",
+	}
 	if len(got) != len(want) {
 		t.Fatalf("SymbolicEngineNames() len=%d, want %d (%v)", len(got), len(want), got)
 	}
@@ -23,7 +29,7 @@ func TestSymbolicEngineNamesOrderAndImmutability(t *testing.T) {
 	}
 }
 
-func TestSymbolicEngineDispatchesAndProvesAllThreeEnginesZeroAI(t *testing.T) {
+func TestSymbolicEngineDispatchesAndProvesAllFiveEnginesZeroAI(t *testing.T) {
 	leanBin := findLeanBinary(t)
 	ctx := context.Background()
 
@@ -44,6 +50,30 @@ func TestSymbolicEngineDispatchesAndProvesAllThreeEnginesZeroAI(t *testing.T) {
 			stmt:       "∀ a b c : Int, a * a + b * b = c * c → (60 : Int) ∣ a * b * c",
 			wantEngine: "quotient_ring",
 			domain:     "number_theory",
+		},
+		{
+			name:       "sym_quot_prime_pow4_mod240",
+			stmt:       "∀ p : Nat, NoetherPrime p → 7 ≤ p → (p ^ 4) % 240 = 1",
+			wantEngine: "quotient_ring",
+			domain:     "hard_primes_gcd",
+		},
+		{
+			name:       "sym_gcd_imo1959_p1",
+			stmt:       "∀ n : Nat, Nat.gcd (21 * n + 4) (14 * n + 3) = 1",
+			wantEngine: "gcd_descent",
+			domain:     "hard_primes_gcd",
+		},
+		{
+			name:       "sym_gcd_sq_dvd_quad",
+			stmt:       "∀ a b : Nat, Nat.gcd a b * Nat.gcd a b ∣ (a * a + 3 * a * b + b * b)",
+			wantEngine: "gcd_descent",
+			domain:     "hard_primes_gcd",
+		},
+		{
+			name:       "sym_gcd_prime_cbrt_irrational",
+			stmt:       "∀ p a b : Nat, NoetherPrime p → a ^ 3 = p * b ^ 3 → a = 0 ∧ b = 0",
+			wantEngine: "gcd_descent",
+			domain:     "hard_primes_gcd",
 		},
 		{
 			name:       "sym_alg_cyclic_cubic",
@@ -80,6 +110,24 @@ func TestSymbolicEngineDispatchesAndProvesAllThreeEnginesZeroAI(t *testing.T) {
 			stmt:       "∀ n x : Nat, 2 + 2 * n * x + n * (n - 1) * x * x ≤ 2 * (1 + x) ^ n",
 			wantEngine: "threshold_induction",
 			domain:     "induction",
+		},
+		{
+			name:       "sym_comb_fib_div",
+			stmt:       "∀ m n : Nat, noetherFib m ∣ noetherFib (m * n)",
+			wantEngine: "comb_graph",
+			domain:     "hard_combinatorics_graphs",
+		},
+		{
+			name:       "sym_comb_vandermonde",
+			stmt:       "∀ m n r : Nat, noetherSum (fun k => noetherChoose m k * noetherChoose n (r - k)) (r + 1) = noetherChoose (m + n) r",
+			wantEngine: "comb_graph",
+			domain:     "hard_combinatorics_graphs",
+		},
+		{
+			name:       "sym_comb_graph_mantel",
+			stmt:       "∀ (adj : Nat → Nat → Bool) (n : Nat), (∀ u v : Nat, adj u v = adj v u) → (∀ u : Nat, adj u u = false) → (∀ u v w : Nat, u < n → v < n → w < n → adj u v = true → adj v w = true → adj u w = false) → 2 * noetherDegSum adj n ≤ n * n",
+			wantEngine: "comb_graph",
+			domain:     "hard_combinatorics_graphs",
 		},
 	}
 
@@ -126,6 +174,11 @@ func TestSymbolicEngineRejectsFalseAndLinearClaims(t *testing.T) {
 		"∀ a b : Nat, a * a + b * b ≤ 2 * a * b",
 		"∀ n : Nat, (n ^ 4) % 4 = n % 4",
 		"∀ a b c : Nat, a * a * b + b * b * c + c * c * a ≤ a * b * b + b * c * c + c * a * a",
+		"∀ n : Nat, Nat.gcd (2 * n) (4 * n) = 1",
+		"∀ a b : Nat, Nat.gcd a b ^ 2 ∣ a * a + a",
+		"∀ p a b : Nat, NoetherPrime p → a ^ 3 = p ^ 3 * b ^ 3 → a = 0 ∧ b = 0",
+		"∀ m n : Nat, noetherFib m ∣ noetherFib (m * n + 1)",
+		"∀ (adj : Nat → Nat → Bool) (n : Nat), (∀ u v : Nat, adj u v = adj v u) → (∀ u : Nat, adj u u = false) → (∀ u v w : Nat, u < n → v < n → w < n → adj u v = true → adj v w = true → adj u w = false) → 3 * noetherDegSum adj n ≤ n * n",
 	}
 	for _, stmt := range rejects {
 		if hit, ok := SynthesizeSymbolicProof(stmt); ok {
@@ -146,8 +199,10 @@ func TestSymbolicEngineTier15TelemetryInEscalatingProposer(t *testing.T) {
 
 	conjs := []LeanConjecture{
 		{Name: "t15_quot", Statement: "∀ n : Nat, (n ^ 5) % 5 = n % 5", Domain: "number_theory", MaxAttempts: 1, SkipCounterexample: true},
+		{Name: "t15_gcd", Statement: "∀ n : Nat, Nat.gcd (21 * n + 4) (14 * n + 3) = 1", Domain: "hard_primes_gcd", MaxAttempts: 1, SkipCounterexample: true},
 		{Name: "t15_alg", Statement: "∀ a b c : Nat, a * a * b + b * b * c + c * c * a ≤ a ^ 3 + b ^ 3 + c ^ 3", Domain: "inequalities", MaxAttempts: 1, SkipCounterexample: true},
 		{Name: "t15_ind", Statement: "∀ n : Nat, 5 ≤ n → n * n < 2 ^ n", Domain: "induction", MaxAttempts: 1, SkipCounterexample: true},
+		{Name: "t15_comb", Statement: "∀ m n : Nat, noetherFib m ∣ noetherFib (m * n)", Domain: "hard_combinatorics_graphs", MaxAttempts: 1, SkipCounterexample: true},
 	}
 	for _, c := range conjs {
 		out, err := ProveConjectureLoop(ctx, c, NewLemmaLibrary(), ep, leanBin, t.TempDir())
@@ -157,8 +212,8 @@ func TestSymbolicEngineTier15TelemetryInEscalatingProposer(t *testing.T) {
 	}
 
 	st := ep.Stats()
-	if st.OfflineHits != 3 || st.PrimaryCalls != 0 || st.EscalatedCalls != 0 {
-		t.Fatalf("expected OfflineHits=3 Primary=0 Escalated=0, got %+v", st)
+	if st.OfflineHits != 5 || st.PrimaryCalls != 0 || st.EscalatedCalls != 0 {
+		t.Fatalf("expected OfflineHits=5 Primary=0 Escalated=0, got %+v", st)
 	}
 	for _, eng := range SymbolicEngineNames() {
 		if st.SymbolicEngineHits[eng] != 1 {
