@@ -1064,7 +1064,7 @@ func cmFlatten(p cmProp) cmFlatStmt {
 func cmBinderTypeMap(binders []cmBinder) map[string]string {
 	m := make(map[string]string, len(binders))
 	for _, b := range binders {
-		m[b.Name] = b.Type
+		m[b.Name] = cmStripOuterParens(b.Type)
 	}
 	return m
 }
@@ -1257,7 +1257,38 @@ func cmExprEqual(a, b cmExpr) bool {
 	return false
 }
 
+func cmStripOuterParens(s string) string {
+	s = strings.TrimSpace(s)
+	for len(s) >= 2 && s[0] == '(' && s[len(s)-1] == ')' {
+		depth := 0
+		wrapsWhole := true
+		for i := 0; i < len(s); i++ {
+			switch s[i] {
+			case '(':
+				depth++
+			case ')':
+				depth--
+				if depth == 0 && i < len(s)-1 {
+					wrapsWhole = false
+				}
+			}
+			if !wrapsWhole {
+				break
+			}
+		}
+		if !wrapsWhole || depth != 0 {
+			break
+		}
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	return s
+}
+
 func cmSplitArrowType(typ string) []string {
+	typ = cmStripOuterParens(typ)
+	if typ == "" {
+		return nil
+	}
 	var parts []string
 	depth := 0
 	start := 0
@@ -1273,11 +1304,11 @@ func cmSplitArrowType(typ string) []string {
 			i++
 		default:
 			if depth == 0 && strings.HasPrefix(typ[i:], "→") {
-				parts = append(parts, strings.TrimSpace(typ[start:i]))
+				parts = append(parts, cmStripOuterParens(typ[start:i]))
 				i += len("→")
 				start = i
 			} else if depth == 0 && strings.HasPrefix(typ[i:], "->") {
-				parts = append(parts, strings.TrimSpace(typ[start:i]))
+				parts = append(parts, cmStripOuterParens(typ[start:i]))
 				i += 2
 				start = i
 			} else {
@@ -1285,35 +1316,136 @@ func cmSplitArrowType(typ string) []string {
 			}
 		}
 	}
-	parts = append(parts, strings.TrimSpace(typ[start:]))
+	tail := cmStripOuterParens(typ[start:])
+	if len(parts) > 0 && tail != "" {
+		// Right-associativity of `→`: flatten parenthesized codomains like `Nat → (Int → Nat)`.
+		if tailParts := cmSplitArrowType(tail); len(tailParts) > 1 {
+			return append(parts, tailParts...)
+		}
+	}
+	parts = append(parts, tail)
 	return parts
 }
 
 func cmTypeReturnType(typ string, numArgs int) string {
-	typ = strings.TrimSpace(typ)
-	if typ == "" {
-		return ""
-	}
 	parts := cmSplitArrowType(typ)
 	if numArgs < 0 || numArgs >= len(parts) {
 		return ""
 	}
 	if numArgs == len(parts)-1 {
-		return parts[numArgs]
+		return cmStripOuterParens(parts[numArgs])
 	}
 	return strings.Join(parts[numArgs:], " → ")
 }
 
 func cmTypeArgType(typ string, argIdx int) string {
-	typ = strings.TrimSpace(typ)
-	if typ == "" {
-		return ""
-	}
 	parts := cmSplitArrowType(typ)
 	if argIdx < 0 || argIdx >= len(parts)-1 {
 		return ""
 	}
-	return parts[argIdx]
+	return cmStripOuterParens(parts[argIdx])
+}
+
+type cmFnSig struct {
+	Params []string // exact arg domains: "Nat", "Int", or "" (higher-order/other)
+	Ret    string   // exact return type: "Nat", "Int", or ""
+}
+
+// cmKnownFnSigs is an explicit parameter & return-type allowlist for Noether
+// core definitions and Lean 4 core Nat/Int functions (replacing blanket prefix
+// heuristics that can misclassify Nat-taking or Nat-returning Int.* functions).
+var cmKnownFnSigs = map[string]cmFnSig{
+	"noetherFib":    {Params: []string{"Nat"}, Ret: "Nat"},
+	"noetherFact":   {Params: []string{"Nat"}, Ret: "Nat"},
+	"noetherChoose": {Params: []string{"Nat", "Nat"}, Ret: "Nat"},
+	"noetherSum":    {Params: []string{"", "Nat"}, Ret: "Nat"},
+	"noetherDeg":    {Params: []string{"", "Nat", "Nat"}, Ret: "Nat"},
+	"noetherDegSum": {Params: []string{"", "Nat"}, Ret: "Nat"},
+
+	"Nat.gcd":  {Params: []string{"Nat", "Nat"}, Ret: "Nat"},
+	"Nat.lcm":  {Params: []string{"Nat", "Nat"}, Ret: "Nat"},
+	"Nat.succ": {Params: []string{"Nat"}, Ret: "Nat"},
+	"Nat.pred": {Params: []string{"Nat"}, Ret: "Nat"},
+	"Nat.add":  {Params: []string{"Nat", "Nat"}, Ret: "Nat"},
+	"Nat.sub":  {Params: []string{"Nat", "Nat"}, Ret: "Nat"},
+	"Nat.mul":  {Params: []string{"Nat", "Nat"}, Ret: "Nat"},
+	"Nat.div":  {Params: []string{"Nat", "Nat"}, Ret: "Nat"},
+	"Nat.mod":  {Params: []string{"Nat", "Nat"}, Ret: "Nat"},
+	"Nat.pow":  {Params: []string{"Nat", "Nat"}, Ret: "Nat"},
+	"Nat.min":  {Params: []string{"Nat", "Nat"}, Ret: "Nat"},
+	"Nat.max":  {Params: []string{"Nat", "Nat"}, Ret: "Nat"},
+
+	"Int.ofNat":     {Params: []string{"Nat"}, Ret: "Int"},
+	"Int.negSucc":   {Params: []string{"Nat"}, Ret: "Int"},
+	"Int.subNatNat": {Params: []string{"Nat", "Nat"}, Ret: "Int"},
+	"Int.natAbs":    {Params: []string{"Int"}, Ret: "Nat"},
+	"Int.toNat":     {Params: []string{"Int"}, Ret: "Nat"},
+	"Int.gcd":       {Params: []string{"Int", "Int"}, Ret: "Nat"},
+	"Int.neg":       {Params: []string{"Int"}, Ret: "Int"},
+	"Int.abs":       {Params: []string{"Int"}, Ret: "Int"},
+	"Int.add":       {Params: []string{"Int", "Int"}, Ret: "Int"},
+	"Int.sub":       {Params: []string{"Int", "Int"}, Ret: "Int"},
+	"Int.mul":       {Params: []string{"Int", "Int"}, Ret: "Int"},
+	"Int.ediv":      {Params: []string{"Int", "Int"}, Ret: "Int"},
+	"Int.emod":      {Params: []string{"Int", "Int"}, Ret: "Int"},
+	"Int.tdiv":      {Params: []string{"Int", "Int"}, Ret: "Int"},
+	"Int.tmod":      {Params: []string{"Int", "Int"}, Ret: "Int"},
+	"Int.pow":       {Params: []string{"Int", "Nat"}, Ret: "Int"},
+	"Int.min":       {Params: []string{"Int", "Int"}, Ret: "Int"},
+	"Int.max":       {Params: []string{"Int", "Int"}, Ret: "Int"},
+}
+
+// cmIsPureNumeralExpr reports whether e is a nonnegative literal numeral (or
+// sum/product of literals with no subtraction, casts, variables, or calls).
+func cmIsPureNumeralExpr(e cmExpr) bool {
+	switch n := e.(type) {
+	case cmIntLit:
+		return n.Val != nil && n.Val.Sign() >= 0
+	case cmBin:
+		if n.Op == "+" || n.Op == "*" {
+			return cmIsPureNumeralExpr(n.Left) && cmIsPureNumeralExpr(n.Right)
+		}
+	}
+	return false
+}
+
+// cmIsPureNatGroundExpr reports whether e is a closed ground expression using
+// exclusively integer literals, Nat casts, arithmetic operators, and Noether's
+// ground-evaluable Nat functions (no variables, Int casts, unary `-`, or unknown calls).
+func cmIsPureNatGroundExpr(e cmExpr) bool {
+	return cmIsPureNatGroundExprBound(e, nil)
+}
+
+func cmIsPureNatGroundExprBound(e cmExpr, bound map[string]bool) bool {
+	switch n := e.(type) {
+	case cmIntLit:
+		return n.Val != nil && n.Val.Sign() >= 0
+	case cmVar:
+		return bound[n.Name]
+	case cmCast:
+		return cmStripOuterParens(n.Type) == "Nat" && cmIsPureNatGroundExprBound(n.Sub, bound)
+	case cmBin:
+		return cmIsPureNatGroundExprBound(n.Left, bound) && cmIsPureNatGroundExprBound(n.Right, bound)
+	case cmCall:
+		switch n.Fn {
+		case "noetherFib", "noetherFact":
+			return len(n.Args) == 1 && cmIsPureNatGroundExprBound(n.Args[0], bound)
+		case "noetherChoose", "Nat.gcd":
+			return len(n.Args) == 2 && cmIsPureNatGroundExprBound(n.Args[0], bound) && cmIsPureNatGroundExprBound(n.Args[1], bound)
+		case "noetherSum":
+			if len(n.Args) != 2 || !cmIsPureNatGroundExprBound(n.Args[1], bound) {
+				return false
+			}
+			lam, ok := n.Args[0].(cmLam)
+			if !ok || len(lam.Params) != 1 {
+				return false
+			}
+			nb := cmCloneBoolMap(bound)
+			nb[lam.Params[0].Name] = true
+			return cmIsPureNatGroundExprBound(lam.Body, nb)
+		}
+	}
+	return false
 }
 
 // cmInferExprType returns the inferred Lean type ("Nat", "Int", "Bool", or ""
@@ -1329,7 +1461,7 @@ func cmInferExprType(e cmExpr, btypes map[string]string) string {
 		return "Bool"
 	case cmVar:
 		if btypes != nil {
-			return btypes[n.Name]
+			return cmStripOuterParens(btypes[n.Name])
 		}
 		return ""
 	case cmNeg:
@@ -1338,29 +1470,32 @@ func cmInferExprType(e cmExpr, btypes map[string]string) string {
 		if n.Type == "" {
 			return "Int"
 		}
-		return n.Type
+		return cmStripOuterParens(n.Type)
 	case cmBin:
 		lt := cmInferExprType(n.Left, btypes)
+		if n.Op == "^" {
+			if lt == "Int" || lt == "Nat" {
+				return lt
+			}
+			return ""
+		}
 		rt := cmInferExprType(n.Right, btypes)
 		if lt == "Int" || rt == "Int" {
 			return "Int"
 		}
-		if lt == "Nat" || rt == "Nat" {
+		if lt == "Nat" && rt == "Nat" {
+			return "Nat"
+		}
+		if (lt == "Nat" && cmIsPureNumeralExpr(n.Right)) || (rt == "Nat" && cmIsPureNumeralExpr(n.Left)) {
 			return "Nat"
 		}
 		return ""
 	case cmCall:
-		switch n.Fn {
-		case "Int.natAbs", "Int.toNat",
-			"noetherFib", "noetherFact", "noetherChoose", "noetherSum", "noetherDeg", "noetherDegSum",
-			"Nat.gcd":
-			return "Nat"
-		}
-		if strings.HasPrefix(n.Fn, "Nat.") {
-			return "Nat"
-		}
-		if strings.HasPrefix(n.Fn, "Int.") {
-			return "Int"
+		if sig, ok := cmKnownFnSigs[n.Fn]; ok {
+			if len(n.Args) == len(sig.Params) {
+				return sig.Ret
+			}
+			return ""
 		}
 		if btypes != nil {
 			if bt, ok := btypes[n.Fn]; ok {
@@ -1376,7 +1511,10 @@ func cmInferExprType(e cmExpr, btypes map[string]string) string {
 		if tt == "Int" || et == "Int" {
 			return "Int"
 		}
-		if (tt == "Nat" && (et == "Nat" || et == "")) || (et == "Nat" && tt == "") {
+		if tt == "Nat" && et == "Nat" {
+			return "Nat"
+		}
+		if (tt == "Nat" && cmIsPureNumeralExpr(n.ElseExpr)) || (et == "Nat" && cmIsPureNumeralExpr(n.ThenExpr)) {
 			return "Nat"
 		}
 		return ""
@@ -1388,24 +1526,47 @@ func cmInferExprIsInt(e cmExpr, btypes map[string]string) bool {
 	return cmInferExprType(e, btypes) == "Int"
 }
 
-func cmCallArgIsInt(fn string, argIdx int, arg cmExpr, btypes map[string]string) bool {
-	switch fn {
-	case "noetherFib", "noetherFact", "noetherChoose", "noetherSum", "noetherDeg", "noetherDegSum", "Nat.gcd":
-		return false
-	case "Int.natAbs", "Int.toNat":
-		return true
-	}
-	if strings.HasPrefix(fn, "Int.") {
-		return true
+// cmCallArgDomain returns the 3-valued expected numeric domain ("Nat", "Int",
+// or "" when unknown) of argument argIdx in a call to fn.
+func cmCallArgDomain(fn string, argIdx int, btypes map[string]string) string {
+	if sig, ok := cmKnownFnSigs[fn]; ok {
+		if argIdx >= 0 && argIdx < len(sig.Params) {
+			pt := sig.Params[argIdx]
+			if pt == "Nat" || pt == "Int" {
+				return pt
+			}
+		}
+		return ""
 	}
 	if btypes != nil {
 		if bt, ok := btypes[fn]; ok {
-			if cmTypeArgType(bt, argIdx) == "Int" {
-				return true
+			pt := cmTypeArgType(bt, argIdx)
+			if pt == "Nat" || pt == "Int" {
+				return pt
 			}
 		}
 	}
-	return cmInferExprType(arg, btypes) == "Int"
+	return ""
+}
+
+// cmInferCmpDomain returns the 3-valued numeric domain ("Nat", "Int", or ""
+// when unknown/ambiguous) shared by both sides of a comparison `l op r`.
+func cmInferCmpDomain(l, r cmExpr, btypes map[string]string) string {
+	lt := cmInferExprType(l, btypes)
+	rt := cmInferExprType(r, btypes)
+	if lt == "Int" || rt == "Int" {
+		return "Int"
+	}
+	if lt == "Nat" && rt == "Nat" {
+		return "Nat"
+	}
+	if (lt == "Nat" && cmIsPureNumeralExpr(r)) || (rt == "Nat" && cmIsPureNumeralExpr(l)) {
+		return "Nat"
+	}
+	if cmIsPureNatGroundExpr(l) && cmIsPureNatGroundExpr(r) {
+		return "Nat"
+	}
+	return ""
 }
 
 func cmExprPrec(e cmExpr) int {
@@ -2519,9 +2680,9 @@ func cmVerifyReducedPropTrue(p cmProp, binders []cmBinder, zeroSet map[string]bo
 	if !ok {
 		return cmReducedFalse, nil
 	}
-	isInt := cmInferExprIsInt(cmp.Left, btypes) || cmInferExprIsInt(cmp.Right, btypes)
-	sl := cmSimplifyExpr(cmp.Left, isInt, btypes, usedCore)
-	sr := cmSimplifyExpr(cmp.Right, isInt, btypes, usedCore)
+	dom := cmInferCmpDomain(cmp.Left, cmp.Right, btypes)
+	sl := cmSimplifyExpr(cmp.Left, dom, btypes, usedCore)
+	sr := cmSimplifyExpr(cmp.Right, dom, btypes, usedCore)
 	defs := cmSortedKeys(usedCore)
 
 	allVarsNat := func(vars []string) bool {
@@ -2538,17 +2699,19 @@ func cmVerifyReducedPropTrue(p cmProp, binders []cmBinder, zeroSet map[string]bo
 		if cmExprEqual(sl, sr) {
 			return cmReducedSymTrue, defs
 		}
-		// Exact multivariate polynomial identity check.
-		vars := cmSortedVarsFromExprs(sl, sr)
-		if len(vars) > 0 && len(vars) <= 8 {
-			pl, okL := cmExprToPoly(sl, vars, isInt, btypes)
-			pr, okR := cmExprToPoly(sr, vars, isInt, btypes)
-			if okL && okR && pl.sub(pr).isZero() {
-				return cmReducedSymTrue, defs
+		// Exact multivariate polynomial identity check (only when numeric domain is known).
+		if dom == "Nat" || dom == "Int" {
+			vars := cmSortedVarsFromExprs(sl, sr)
+			if len(vars) > 0 && len(vars) <= 8 {
+				pl, okL := cmExprToPoly(sl, vars, dom == "Int", btypes)
+				pr, okR := cmExprToPoly(sr, vars, dom == "Int", btypes)
+				if okL && okR && pl.sub(pr).isZero() {
+					return cmReducedSymTrue, defs
+				}
 			}
 		}
 	case "≤":
-		if !isInt && cmInferExprType(sr, btypes) == "Nat" {
+		if dom == "Nat" && cmInferExprType(sr, btypes) == "Nat" {
 			if lit, ok := sl.(cmIntLit); ok && lit.Val.Sign() == 0 {
 				return cmReducedSymTrue, defs
 			}
@@ -2556,7 +2719,7 @@ func cmVerifyReducedPropTrue(p cmProp, binders []cmBinder, zeroSet map[string]bo
 		if cmExprEqual(sl, sr) {
 			return cmReducedSymTrue, defs
 		}
-		if !isInt {
+		if dom == "Nat" {
 			vars := cmSortedVarsFromExprs(sl, sr)
 			if len(vars) > 0 && len(vars) <= 8 && allVarsNat(vars) {
 				pl, okL := cmExprToPoly(sl, vars, false, btypes)
@@ -2567,7 +2730,7 @@ func cmVerifyReducedPropTrue(p cmProp, binders []cmBinder, zeroSet map[string]bo
 			}
 		}
 	case "≥":
-		if !isInt && cmInferExprType(sl, btypes) == "Nat" {
+		if dom == "Nat" && cmInferExprType(sl, btypes) == "Nat" {
 			if lit, ok := sr.(cmIntLit); ok && lit.Val.Sign() == 0 {
 				return cmReducedSymTrue, defs
 			}
@@ -2605,9 +2768,9 @@ func cmEvalGroundProp(p cmProp, btypes map[string]string, usedCore map[string]bo
 		r, okR := cmEvalGroundProp(n.Body, btypes, usedCore)
 		return (!l) || r, okL && okR
 	case cmCmp:
-		isInt := cmInferExprIsInt(n.Left, btypes) || cmInferExprIsInt(n.Right, btypes)
-		lv, okL := cmEvalGroundExpr(n.Left, isInt, btypes, nil, usedCore)
-		rv, okR := cmEvalGroundExpr(n.Right, isInt, btypes, nil, usedCore)
+		dom := cmInferCmpDomain(n.Left, n.Right, btypes)
+		lv, okL := cmEvalGroundExpr(n.Left, dom, btypes, nil, usedCore)
+		rv, okR := cmEvalGroundExpr(n.Right, dom, btypes, nil, usedCore)
 		if !okL || !okR {
 			return false, false
 		}
@@ -2636,7 +2799,7 @@ func cmEvalGroundProp(p cmProp, btypes map[string]string, usedCore map[string]bo
 	return false, false
 }
 
-func cmEvalGroundExpr(e cmExpr, isInt bool, btypes map[string]string, env map[string]*big.Int, usedCore map[string]bool) (*big.Int, bool) {
+func cmEvalGroundExpr(e cmExpr, dom string, btypes map[string]string, env map[string]*big.Int, usedCore map[string]bool) (*big.Int, bool) {
 	switch n := e.(type) {
 	case cmIntLit:
 		return new(big.Int).Set(n.Val), true
@@ -2648,30 +2811,40 @@ func cmEvalGroundExpr(e cmExpr, isInt bool, btypes map[string]string, env map[st
 		}
 		return nil, false
 	case cmNeg:
-		v, ok := cmEvalGroundExpr(n.Sub, true, btypes, env, usedCore)
+		v, ok := cmEvalGroundExpr(n.Sub, "Int", btypes, env, usedCore)
 		if !ok {
 			return nil, false
 		}
 		return new(big.Int).Neg(v), true
 	case cmCast:
-		subInt := false
-		switch n.Type {
+		castType := cmStripOuterParens(n.Type)
+		subDom := ""
+		switch castType {
 		case "Nat":
-			subInt = false
+			subDom = "Nat"
 		case "", "Int":
 			// Guard against Nat truncating subtraction leaking Int semantics inside `↑(...)` or `(... : Int)`.
 			subTyp := cmInferExprType(n.Sub, btypes)
 			if cmExprHasBinOp(n.Sub, "-") && subTyp != "Int" {
 				return nil, false
 			}
-			subInt = subTyp == "Int"
+			if subTyp == "Int" {
+				subDom = "Int"
+			} else if subTyp == "Nat" || cmIsPureNatGroundExpr(n.Sub) {
+				subDom = "Nat"
+			}
 		default:
 			return nil, false
 		}
-		return cmEvalGroundExpr(n.Sub, subInt, btypes, env, usedCore)
+		return cmEvalGroundExpr(n.Sub, subDom, btypes, env, usedCore)
 	case cmBin:
-		lv, okL := cmEvalGroundExpr(n.Left, isInt, btypes, env, usedCore)
-		rv, okR := cmEvalGroundExpr(n.Right, isInt, btypes, env, usedCore)
+		rightDom := dom
+		if n.Op == "^" {
+			// Lean 4 core HPow (Nat ^ Nat and Int ^ Nat) always evaluates the exponent in Nat.
+			rightDom = "Nat"
+		}
+		lv, okL := cmEvalGroundExpr(n.Left, dom, btypes, env, usedCore)
+		rv, okR := cmEvalGroundExpr(n.Right, rightDom, btypes, env, usedCore)
 		if !okL || !okR {
 			return nil, false
 		}
@@ -2679,18 +2852,27 @@ func cmEvalGroundExpr(e cmExpr, isInt bool, btypes map[string]string, env map[st
 		case "+":
 			return new(big.Int).Add(lv, rv), true
 		case "-":
+			if dom != "Nat" && dom != "Int" {
+				return nil, false
+			}
 			res := new(big.Int).Sub(lv, rv)
-			if !isInt && res.Sign() < 0 {
+			if dom == "Nat" && res.Sign() < 0 {
 				return big.NewInt(0), true
 			}
 			return res, true
 		case "*":
 			return new(big.Int).Mul(lv, rv), true
 		case "/":
+			if dom != "Nat" && dom != "Int" {
+				return nil, false
+			}
 			if rv.Sign() == 0 {
 				return big.NewInt(0), true
 			}
-			if !isInt {
+			if dom == "Nat" {
+				if lv.Sign() < 0 || rv.Sign() < 0 {
+					return nil, false
+				}
 				return new(big.Int).Quo(lv, rv), true
 			}
 			// Lean 4 Int ediv (Euclidean division).
@@ -2704,10 +2886,16 @@ func cmEvalGroundExpr(e cmExpr, isInt bool, btypes map[string]string, env map[st
 			}
 			return q, true
 		case "%":
+			if dom != "Nat" && dom != "Int" {
+				return nil, false
+			}
 			if rv.Sign() == 0 {
 				return new(big.Int).Set(lv), true
 			}
-			if !isInt {
+			if dom == "Nat" {
+				if lv.Sign() < 0 || rv.Sign() < 0 {
+					return nil, false
+				}
 				return new(big.Int).Rem(lv, rv), true
 			}
 			_, r := new(big.Int).QuoRem(lv, rv, new(big.Int))
@@ -2728,7 +2916,7 @@ func cmEvalGroundExpr(e cmExpr, isInt bool, btypes map[string]string, env map[st
 			if len(n.Args) != 1 {
 				return nil, false
 			}
-			v, ok := cmEvalGroundExpr(n.Args[0], false, btypes, env, usedCore)
+			v, ok := cmEvalGroundExpr(n.Args[0], "Nat", btypes, env, usedCore)
 			if !ok || v.Sign() < 0 || v.Cmp(big.NewInt(40)) > 0 {
 				return nil, false
 			}
@@ -2740,7 +2928,7 @@ func cmEvalGroundExpr(e cmExpr, isInt bool, btypes map[string]string, env map[st
 			if len(n.Args) != 1 {
 				return nil, false
 			}
-			v, ok := cmEvalGroundExpr(n.Args[0], false, btypes, env, usedCore)
+			v, ok := cmEvalGroundExpr(n.Args[0], "Nat", btypes, env, usedCore)
 			if !ok || v.Sign() < 0 || v.Cmp(big.NewInt(20)) > 0 {
 				return nil, false
 			}
@@ -2752,8 +2940,8 @@ func cmEvalGroundExpr(e cmExpr, isInt bool, btypes map[string]string, env map[st
 			if len(n.Args) != 2 {
 				return nil, false
 			}
-			nv, ok1 := cmEvalGroundExpr(n.Args[0], false, btypes, env, usedCore)
-			kv, ok2 := cmEvalGroundExpr(n.Args[1], false, btypes, env, usedCore)
+			nv, ok1 := cmEvalGroundExpr(n.Args[0], "Nat", btypes, env, usedCore)
+			kv, ok2 := cmEvalGroundExpr(n.Args[1], "Nat", btypes, env, usedCore)
 			if !ok1 || !ok2 || nv.Sign() < 0 || kv.Sign() < 0 || nv.Cmp(big.NewInt(20)) > 0 || kv.Cmp(big.NewInt(20)) > 0 {
 				return nil, false
 			}
@@ -2765,8 +2953,8 @@ func cmEvalGroundExpr(e cmExpr, isInt bool, btypes map[string]string, env map[st
 			if len(n.Args) != 2 {
 				return nil, false
 			}
-			av, ok1 := cmEvalGroundExpr(n.Args[0], false, btypes, env, usedCore)
-			bv, ok2 := cmEvalGroundExpr(n.Args[1], false, btypes, env, usedCore)
+			av, ok1 := cmEvalGroundExpr(n.Args[0], "Nat", btypes, env, usedCore)
+			bv, ok2 := cmEvalGroundExpr(n.Args[1], "Nat", btypes, env, usedCore)
 			if !ok1 || !ok2 || av.Sign() < 0 || bv.Sign() < 0 {
 				return nil, false
 			}
@@ -2775,7 +2963,7 @@ func cmEvalGroundExpr(e cmExpr, isInt bool, btypes map[string]string, env map[st
 			if len(n.Args) != 2 {
 				return nil, false
 			}
-			nv, okN := cmEvalGroundExpr(n.Args[1], false, btypes, env, usedCore)
+			nv, okN := cmEvalGroundExpr(n.Args[1], "Nat", btypes, env, usedCore)
 			if !okN || nv.Sign() < 0 || nv.Cmp(big.NewInt(20)) > 0 {
 				return nil, false
 			}
@@ -2797,7 +2985,7 @@ func cmEvalGroundExpr(e cmExpr, isInt bool, btypes map[string]string, env map[st
 					subEnv[k] = val
 				}
 				subEnv[lam.Params[0].Name] = big.NewInt(int64(i))
-				term, okT := cmEvalGroundExpr(lam.Body, false, btypes, subEnv, usedCore)
+				term, okT := cmEvalGroundExpr(lam.Body, "Nat", btypes, subEnv, usedCore)
 				if !okT {
 					return nil, false
 				}
@@ -2836,14 +3024,19 @@ func cmEvalChoose(n, k int) *big.Int {
 	return new(big.Int).Binomial(int64(n), int64(k))
 }
 
-func cmSimplifyExpr(e cmExpr, isInt bool, btypes map[string]string, usedCore map[string]bool) cmExpr {
-	if v, ok := cmEvalGroundExpr(e, isInt, btypes, nil, usedCore); ok {
+func cmSimplifyExpr(e cmExpr, dom string, btypes map[string]string, usedCore map[string]bool) cmExpr {
+	if v, ok := cmEvalGroundExpr(e, dom, btypes, nil, usedCore); ok {
 		return cmIntLit{Val: v}
 	}
 	switch n := e.(type) {
 	case cmBin:
-		l := cmSimplifyExpr(n.Left, isInt, btypes, usedCore)
-		r := cmSimplifyExpr(n.Right, isInt, btypes, usedCore)
+		rightDom := dom
+		if n.Op == "^" {
+			// Lean 4 core HPow always evaluates the exponent in Nat.
+			rightDom = "Nat"
+		}
+		l := cmSimplifyExpr(n.Left, dom, btypes, usedCore)
+		r := cmSimplifyExpr(n.Right, rightDom, btypes, usedCore)
 		ll, okL := l.(cmIntLit)
 		rl, okR := r.(cmIntLit)
 		switch n.Op {
@@ -2858,8 +3051,8 @@ func cmSimplifyExpr(e cmExpr, isInt bool, btypes map[string]string, usedCore map
 			if okR && rl.Val.Sign() == 0 {
 				return l
 			}
-			// Only apply Nat truncating `0 - r = 0` when affirmatively Nat-typed.
-			if !isInt && cmInferExprType(n, btypes) == "Nat" && okL && ll.Val.Sign() == 0 {
+			// Only apply Nat truncating `0 - r = 0` when both domain and expression are affirmatively Nat.
+			if dom == "Nat" && cmInferExprType(n, btypes) == "Nat" && okL && ll.Val.Sign() == 0 {
 				return cmIntLit{Val: big.NewInt(0)}
 			}
 		case "*":
@@ -2885,32 +3078,37 @@ func cmSimplifyExpr(e cmExpr, isInt bool, btypes map[string]string, usedCore map
 		}
 		return cmBin{Op: n.Op, Left: l, Right: r}
 	case cmNeg:
-		sub := cmSimplifyExpr(n.Sub, true, btypes, usedCore)
+		sub := cmSimplifyExpr(n.Sub, "Int", btypes, usedCore)
 		if lit, ok := sub.(cmIntLit); ok {
 			return cmIntLit{Val: new(big.Int).Neg(lit.Val)}
 		}
 		return cmNeg{Sub: sub}
 	case cmCast:
-		subIsInt := false
-		switch n.Type {
+		castType := cmStripOuterParens(n.Type)
+		subDom := ""
+		switch castType {
 		case "Nat":
-			subIsInt = false
+			subDom = "Nat"
 		case "", "Int":
 			subTyp := cmInferExprType(n.Sub, btypes)
 			if cmExprHasBinOp(n.Sub, "-") && subTyp != "Int" {
 				return n
 			}
-			subIsInt = subTyp == "Int"
+			if subTyp == "Int" {
+				subDom = "Int"
+			} else if subTyp == "Nat" || cmIsPureNatGroundExpr(n.Sub) {
+				subDom = "Nat"
+			}
 		default:
 			return n
 		}
-		sub := cmSimplifyExpr(n.Sub, subIsInt, btypes, usedCore)
+		sub := cmSimplifyExpr(n.Sub, subDom, btypes, usedCore)
 		return cmCast{Sub: sub, Type: n.Type}
 	case cmCall:
 		args := make([]cmExpr, len(n.Args))
 		for i, a := range n.Args {
-			argIsInt := cmCallArgIsInt(n.Fn, i, a, btypes)
-			args[i] = cmSimplifyExpr(a, argIsInt, btypes, usedCore)
+			argDom := cmCallArgDomain(n.Fn, i, btypes)
+			args[i] = cmSimplifyExpr(a, argDom, btypes, usedCore)
 		}
 		return cmCall{Fn: n.Fn, Args: args}
 	}
@@ -3088,7 +3286,7 @@ func cmExprToPoly(e cmExpr, vars []string, allowSub bool, btypes map[string]stri
 		case cmCast:
 			// Never treat Nat truncating subtraction inside `↑(...)`, `(... : Int)`,
 			// or `(... : Nat)` as exact ring subtraction.
-			switch n.Type {
+			switch cmStripOuterParens(n.Type) {
 			case "Nat":
 				return conv(n.Sub, false)
 			case "", "Int":

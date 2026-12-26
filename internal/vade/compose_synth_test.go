@@ -331,8 +331,9 @@ func TestComposeRejectsAllFalseTrapsAndExtraFalseClaims(t *testing.T) {
 }
 
 func TestComposeMixedNatIntSoundnessRegressions(t *testing.T) {
-	// Concrete mixed Nat/Int false claims exercising cmSimplifyExpr, cmCast in
-	// cmEvalGroundExpr/cmExprToPoly, and cmInferExprIsInt/cmInferExprType.
+	// Concrete mixed Nat/Int false claims exercising 3-valued domain inference,
+	// parenthesized arrow types, explicit core Nat/Int allowlists, cmCast guards,
+	// and Nat-exponent evaluation for `^`.
 	falseClaims := []struct {
 		name string
 		stmt string
@@ -351,6 +352,21 @@ func TestComposeMixedNatIntSoundnessRegressions(t *testing.T) {
 			// Finding 1 (ground Int arg inside Int → Nat function): `0 - 1` is Int (-1), not Nat 0.
 			name: "false_int_fn_ground_sub_collapse",
 			stmt: "∀ (f : Int → Nat) (a b : Nat), a ^ 2 = 6 * b ^ 2 → f ((a : Int) - 1) = f 0",
+		},
+		{
+			// Finding 1 (Round 2): parenthesized `(Int → Nat)` binder arg must NOT truncate `a - x -> 0`.
+			name: "false_paren_int_to_nat_arg_sub",
+			stmt: "∀ (f : (Int → Nat)) (a b x : Nat), a ^ 2 = 6 * b ^ 2 → f (a - x) = f a",
+		},
+		{
+			// Finding 1 (Round 2): right-nested `Nat → (Int → Nat)` second arg must NOT truncate `a - x -> 0`.
+			name: "false_nested_paren_int_arg_sub",
+			stmt: "∀ (f : Nat → (Int → Nat)) (a b x : Nat), a ^ 2 = 6 * b ^ 2 → f a (a - x) = f a a",
+		},
+		{
+			// Finding 1 (Round 2): parenthesized `(Int → Nat)` ground arg `0 - 1` is Int (-1), not Nat 0.
+			name: "false_paren_int_to_nat_ground_sub",
+			stmt: "∀ (f : (Int → Nat)) (a b : Nat), a ^ 2 = 6 * b ^ 2 → f (0 - 1) = f a",
 		},
 		{
 			// Finding 2a: `↑(a - 1)` is coerced Nat subtraction (= 0 at a=0), NOT Int -1.
@@ -387,6 +403,56 @@ func TestComposeMixedNatIntSoundnessRegressions(t *testing.T) {
 			name: "false_curried_fn_returning_int_nonneg",
 			stmt: "∀ (f : Nat → Nat → Int) (a b x y : Nat), a ^ 2 = 6 * b ^ 2 → 0 ≤ f x y",
 		},
+		{
+			// Finding 3 (Round 2): unknown call `Neg.neg (1 : Int)` + Nat var `y` must NOT infer Nat!
+			name: "false_unknown_neg_plus_nat_nonneg",
+			stmt: "∀ (a b y : Nat), a ^ 2 = 6 * b ^ 2 → 0 ≤ Neg.neg (1 : Int) + y",
+		},
+		{
+			// Finding 3 (Round 2): parenthesized `(Nat → Int)` return type in `0 ≤ f x + y`.
+			name: "false_paren_nat_to_int_sum_nonneg",
+			stmt: "∀ (f : (Nat → Int)) (a b x y : Nat), a ^ 2 = 6 * b ^ 2 → 0 ≤ f x + y",
+		},
+		{
+			// Finding 3 (Round 2): right-nested `Nat → (Nat → Int)` return type in `0 ≤ f x y + a`.
+			name: "false_nested_paren_ret_int_nonneg",
+			stmt: "∀ (f : Nat → (Nat → Int)) (a b x y : Nat), a ^ 2 = 6 * b ^ 2 → 0 ≤ f x y + a",
+		},
+		{
+			// Finding 3 (Round 2): right-nested `Nat → (Nat → Int)` in `f x a + (0 - 1) = f x 0`.
+			name: "false_nested_paren_ret_int_ground_sub",
+			stmt: "∀ (f : Nat → (Nat → Int)) (a b x : Nat), a ^ 2 = 6 * b ^ 2 → f x a + (0 - 1) = f x 0",
+		},
+		{
+			// Finding 3 (Round 2): right-nested `Nat → (Nat → Int)` in `f x a + (a - x) = f x 0`.
+			name: "false_nested_paren_ret_int_sym_sub",
+			stmt: "∀ (f : Nat → (Nat → Int)) (a b x : Nat), a ^ 2 = 6 * b ^ 2 → f x a + (a - x) = f x 0",
+		},
+		{
+			// Finding 3 (Round 2): `Int.gcd : Int → Int → Nat` returns Nat, NOT Int.
+			name: "false_int_gcd_ret_nat_sub",
+			stmt: "∀ (a b : Nat) (x : Int), a ^ 2 = 6 * b ^ 2 → Int.gcd x (a : Int) + (a - 1 + 1) = Int.gcd x 0 + 0",
+		},
+		{
+			// Round 2 allowlist: `Int.ofNat : Nat → Int` takes a Nat argument, NOT Int.
+			name: "false_int_ofnat_nat_arg_sub",
+			stmt: "∀ (a b : Nat) (x : Int), a ^ 2 = 6 * b ^ 2 → Int.ofNat (a - 1 + 1) + x = Int.ofNat 0 + x",
+		},
+		{
+			// Round 2 allowlist: `Int.negSucc : Nat → Int` takes a Nat argument, NOT Int.
+			name: "false_int_negsucc_nat_arg_sub",
+			stmt: "∀ (a b : Nat) (x : Int), a ^ 2 = 6 * b ^ 2 → Int.negSucc (a - 1 + 1) + x = Int.negSucc 0 + x",
+		},
+		{
+			// Round 2 allowlist: `Int.subNatNat : Nat → Nat → Int` takes Nat arguments, NOT Int.
+			name: "false_int_subnatnat_nat_arg_sub",
+			stmt: "∀ (a b : Nat) (x : Int), a ^ 2 = 6 * b ^ 2 → Int.subNatNat (a - 1 + 1) 0 + x = Int.subNatNat 0 0 + x",
+		},
+		{
+			// Round 2 exponent domain: `Int ^ Nat` always evaluates exponent in Nat (`2 ^ (0 - 2 + 2) = 4 ≠ 1`).
+			name: "false_int_pow_nat_exponent_sub",
+			stmt: "∀ (a b : Nat), a ^ 2 = 6 * b ^ 2 → (2 : Int) ^ (a - 2 + 2) = (1 : Int)",
+		},
 	}
 
 	for _, tc := range falseClaims {
@@ -396,16 +462,21 @@ func TestComposeMixedNatIntSoundnessRegressions(t *testing.T) {
 		}
 	}
 
-	// Direct unit verification of type inference for arrow return types and Int.natAbs.
+	// Direct unit verification of arrow-type unwrapping, explicit allowlists, and 3-valued domains.
 	btypes := map[string]string{
-		"f": "Nat → Int",
-		"g": "Nat → Nat → Int",
-		"h": "Int → Nat",
-		"x": "Int",
-		"n": "Nat",
+		"f":  "Nat → Int",
+		"fp": "(Nat → Int)",
+		"g":  "Nat → (Nat → Int)",
+		"h":  "(Int → Nat)",
+		"h2": "Nat → (Int → Nat)",
+		"x":  "Int",
+		"n":  "Nat",
 	}
 	if got := cmInferExprType(cmCall{Fn: "f", Args: []cmExpr{cmVar{Name: "n"}}}, btypes); got != "Int" {
 		t.Fatalf("cmInferExprType(f n) = %q, want Int", got)
+	}
+	if got := cmInferExprType(cmCall{Fn: "fp", Args: []cmExpr{cmVar{Name: "n"}}}, btypes); got != "Int" {
+		t.Fatalf("cmInferExprType(fp n) = %q, want Int", got)
 	}
 	if got := cmInferExprType(cmCall{Fn: "g", Args: []cmExpr{cmVar{Name: "n"}, cmVar{Name: "n"}}}, btypes); got != "Int" {
 		t.Fatalf("cmInferExprType(g n n) = %q, want Int", got)
@@ -413,13 +484,34 @@ func TestComposeMixedNatIntSoundnessRegressions(t *testing.T) {
 	if got := cmInferExprType(cmCall{Fn: "Int.natAbs", Args: []cmExpr{cmVar{Name: "x"}}}, btypes); got != "Nat" {
 		t.Fatalf("cmInferExprType(Int.natAbs x) = %q, want Nat", got)
 	}
+	if got := cmInferExprType(cmCall{Fn: "Int.gcd", Args: []cmExpr{cmVar{Name: "x"}, cmVar{Name: "x"}}}, btypes); got != "Nat" {
+		t.Fatalf("cmInferExprType(Int.gcd x x) = %q, want Nat", got)
+	}
 	if cmInferExprIsInt(cmCall{Fn: "Int.natAbs", Args: []cmExpr{cmVar{Name: "x"}}}, btypes) {
 		t.Fatalf("cmInferExprIsInt(Int.natAbs x) must be false")
 	}
-	if !cmCallArgIsInt("Int.natAbs", 0, cmVar{Name: "x"}, btypes) {
-		t.Fatalf("cmCallArgIsInt(Int.natAbs, 0, x) must be true")
+	if got := cmCallArgDomain("Int.natAbs", 0, btypes); got != "Int" {
+		t.Fatalf("cmCallArgDomain(Int.natAbs, 0) = %q, want Int", got)
 	}
-	if !cmCallArgIsInt("h", 0, cmIntLit{Val: nil}, btypes) {
-		t.Fatalf("cmCallArgIsInt(h : Int → Nat, 0) must be true")
+	if got := cmCallArgDomain("Int.ofNat", 0, btypes); got != "Nat" {
+		t.Fatalf("cmCallArgDomain(Int.ofNat, 0) = %q, want Nat", got)
+	}
+	if got := cmCallArgDomain("Int.negSucc", 0, btypes); got != "Nat" {
+		t.Fatalf("cmCallArgDomain(Int.negSucc, 0) = %q, want Nat", got)
+	}
+	if got := cmCallArgDomain("Int.subNatNat", 0, btypes); got != "Nat" {
+		t.Fatalf("cmCallArgDomain(Int.subNatNat, 0) = %q, want Nat", got)
+	}
+	if got := cmCallArgDomain("Int.pow", 1, btypes); got != "Nat" {
+		t.Fatalf("cmCallArgDomain(Int.pow, 1) = %q, want Nat", got)
+	}
+	if got := cmCallArgDomain("h", 0, btypes); got != "Int" {
+		t.Fatalf("cmCallArgDomain(h : (Int → Nat), 0) = %q, want Int", got)
+	}
+	if got := cmCallArgDomain("h2", 1, btypes); got != "Int" {
+		t.Fatalf("cmCallArgDomain(h2 : Nat → (Int → Nat), 1) = %q, want Int", got)
+	}
+	if got := cmCallArgDomain("UnknownFn", 0, btypes); got != "" {
+		t.Fatalf("cmCallArgDomain(UnknownFn, 0) = %q, want empty", got)
 	}
 }
