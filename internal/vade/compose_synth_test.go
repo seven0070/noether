@@ -329,3 +329,97 @@ func TestComposeRejectsAllFalseTrapsAndExtraFalseClaims(t *testing.T) {
 		}
 	}
 }
+
+func TestComposeMixedNatIntSoundnessRegressions(t *testing.T) {
+	// Concrete mixed Nat/Int false claims exercising cmSimplifyExpr, cmCast in
+	// cmEvalGroundExpr/cmExprToPoly, and cmInferExprIsInt/cmInferExprType.
+	falseClaims := []struct {
+		name string
+		stmt string
+	}{
+		{
+			// Finding 1: Int.natAbs arg must NOT be simplified with Nat truncating `0 - x -> 0`.
+			name: "false_natabs_int_sub_zero_collapse",
+			stmt: "∀ (a b : Nat) (x : Int), a ^ 2 = 6 * b ^ 2 → Int.natAbs ((a : Int) - x) = Int.natAbs 0",
+		},
+		{
+			// Finding 1 (binder function taking Int): `f : Int → Nat` arg must keep Int subtraction semantics.
+			name: "false_int_fn_arg_sub_zero_collapse",
+			stmt: "∀ (f : Int → Nat) (a b : Nat) (x : Int), a ^ 2 = 6 * b ^ 2 → f ((a : Int) - x) = f 0",
+		},
+		{
+			// Finding 1 (ground Int arg inside Int → Nat function): `0 - 1` is Int (-1), not Nat 0.
+			name: "false_int_fn_ground_sub_collapse",
+			stmt: "∀ (f : Int → Nat) (a b : Nat), a ^ 2 = 6 * b ^ 2 → f ((a : Int) - 1) = f 0",
+		},
+		{
+			// Finding 2a: `↑(a - 1)` is coerced Nat subtraction (= 0 at a=0), NOT Int -1.
+			name: "false_up_arrow_nat_sub_ground",
+			stmt: "∀ a b : Nat, a ^ 2 = 6 * b ^ 2 → ↑(a - 1) = (-1 : Int)",
+		},
+		{
+			// Finding 2b: `↑(x - 1) + (1 : Int) = ↑x + ↑a` fails at x=0 (`0 + 1 = 1 ≠ 0`).
+			name: "false_up_arrow_nat_sub_poly",
+			stmt: "∀ a b x : Nat, a ^ 2 = 6 * b ^ 2 → ↑(x - 1) + (1 : Int) = ↑x + ↑a",
+		},
+		{
+			// Finding 2b (explicit Nat cast inside Int cast): `((x - 1 : Nat) : Int) + 1 ≠ (x : Int) + (a : Int)` at x=0.
+			name: "false_nested_cast_nat_sub_poly",
+			stmt: "∀ a b x : Nat, a ^ 2 = 6 * b ^ 2 → ((x - 1 : Nat) : Int) + (1 : Int) = (x : Int) + (a : Int)",
+		},
+		{
+			// Finding 2b in Combinator 3D: must NOT expand Nat subtraction inside `↑(...)` as Int ring polynomial.
+			name: "false_lift_up_arrow_nat_sub_poly",
+			stmt: "∀ p a b : Nat, NoetherPrime p → p % 4 = 3 → p ∣ a ^ 2 + b ^ 2 → (p : Int) ^ 2 ∣ ↑(a - 1) * ↑a + ↑(a ^ 2) + ↑(b ^ 2)",
+		},
+		{
+			// Finding 3: `f : Nat → Int` returns Int, so `0 ≤ f x` is FALSE (e.g. f _ = -1).
+			name: "false_fn_returning_int_nonneg_le",
+			stmt: "∀ (f : Nat → Int) (a b x : Nat), a ^ 2 = 6 * b ^ 2 → 0 ≤ f x",
+		},
+		{
+			// Finding 3 (reversed `≥`): `f x ≥ 0` for `f : Nat → Int` is FALSE.
+			name: "false_fn_returning_int_nonneg_ge",
+			stmt: "∀ (f : Nat → Int) (a b x : Nat), a ^ 2 = 6 * b ^ 2 → f x ≥ 0",
+		},
+		{
+			// Finding 3 (curried `Nat → Nat → Int`): `0 ≤ f x y` is FALSE.
+			name: "false_curried_fn_returning_int_nonneg",
+			stmt: "∀ (f : Nat → Nat → Int) (a b x y : Nat), a ^ 2 = 6 * b ^ 2 → 0 ≤ f x y",
+		},
+	}
+
+	for _, tc := range falseClaims {
+		if res, ok := SynthesizeComposedProof(tc.stmt); ok {
+			t.Errorf("SynthesizeComposedProof MUST reject mixed Nat/Int false claim %q (%s), got engines=%v tactic:\n%s",
+				tc.name, tc.stmt, res.Engines, res.Tactic)
+		}
+	}
+
+	// Direct unit verification of type inference for arrow return types and Int.natAbs.
+	btypes := map[string]string{
+		"f": "Nat → Int",
+		"g": "Nat → Nat → Int",
+		"h": "Int → Nat",
+		"x": "Int",
+		"n": "Nat",
+	}
+	if got := cmInferExprType(cmCall{Fn: "f", Args: []cmExpr{cmVar{Name: "n"}}}, btypes); got != "Int" {
+		t.Fatalf("cmInferExprType(f n) = %q, want Int", got)
+	}
+	if got := cmInferExprType(cmCall{Fn: "g", Args: []cmExpr{cmVar{Name: "n"}, cmVar{Name: "n"}}}, btypes); got != "Int" {
+		t.Fatalf("cmInferExprType(g n n) = %q, want Int", got)
+	}
+	if got := cmInferExprType(cmCall{Fn: "Int.natAbs", Args: []cmExpr{cmVar{Name: "x"}}}, btypes); got != "Nat" {
+		t.Fatalf("cmInferExprType(Int.natAbs x) = %q, want Nat", got)
+	}
+	if cmInferExprIsInt(cmCall{Fn: "Int.natAbs", Args: []cmExpr{cmVar{Name: "x"}}}, btypes) {
+		t.Fatalf("cmInferExprIsInt(Int.natAbs x) must be false")
+	}
+	if !cmCallArgIsInt("Int.natAbs", 0, cmVar{Name: "x"}, btypes) {
+		t.Fatalf("cmCallArgIsInt(Int.natAbs, 0, x) must be true")
+	}
+	if !cmCallArgIsInt("h", 0, cmIntLit{Val: nil}, btypes) {
+		t.Fatalf("cmCallArgIsInt(h : Int → Nat, 0) must be true")
+	}
+}
