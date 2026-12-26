@@ -43,7 +43,9 @@ func TestExportVerifiedTheoryFullPrelude(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), "theorem noether_euclid_inf_primes") ||
 		!strings.Contains(string(raw), "theorem noether_gauss_sum") ||
-		!strings.Contains(string(raw), "theorem noether_handshaking_even") {
+		!strings.Contains(string(raw), "theorem noether_handshaking_even") ||
+		!strings.Contains(string(raw), "theorem noether_sqrt_prime_irrational") ||
+		!strings.Contains(string(raw), "theorem noether_sum_cubes") {
 		t.Fatalf("exported file missing expected prelude theorems")
 	}
 	cmd := exec.Command(leanBin, outPath)

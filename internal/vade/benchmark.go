@@ -32,6 +32,9 @@ type BenchmarkReport struct {
 	FalseCatchRate      float64                `json:"false_catch_rate"`
 	ZeroCallRefutations int                    `json:"zero_call_refutations"`
 	DecomposedCount     int                    `json:"decomposed_count"`
+	AbsorbedLemmasCount int                    `json:"absorbed_lemmas_count,omitempty"`
+	BlockedRepeatsCount int                    `json:"blocked_repeats_count,omitempty"`
+	StoppedEarlyCount   int                    `json:"stopped_early_count,omitempty"`
 	LibrarySize         int                    `json:"library_size"`
 	MemoryHits          int                    `json:"memory_hits"`
 	ElapsedMs           int64                  `json:"elapsed_ms"`
@@ -143,6 +146,11 @@ func RunFrontierBenchmark(ctx context.Context, suite []BenchmarkCase, lib *Lemma
 		}
 		if out.Decomposed {
 			rep.DecomposedCount++
+		}
+		rep.AbsorbedLemmasCount += len(out.AbsorbedLemmas)
+		rep.BlockedRepeatsCount += out.BlockedRepeats
+		if out.StoppedEarly {
+			rep.StoppedEarlyCount++
 		}
 		rep.ByDomain[dom] = ds
 	}
