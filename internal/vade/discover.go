@@ -56,6 +56,10 @@ type DiscoveryReport struct {
 	TotalRefuted        int                    `json:"total_refuted"`
 	TotalUnknown        int                    `json:"total_unknown"`
 	ZeroCallRefutations int                    `json:"zero_call_refutations"`
+	TotalAbsorbedLemmas int                    `json:"total_absorbed_lemmas,omitempty"`
+	TotalBlockedRepeats int                    `json:"total_blocked_repeats,omitempty"`
+	StoppedEarly        bool                   `json:"stopped_early,omitempty"`
+	StopReason          string                 `json:"stop_reason,omitempty"`
 	LibrarySizeBefore   int                    `json:"library_size_before"`
 	LibrarySizeAfter    int                    `json:"library_size_after"`
 	NewTheorems         []string               `json:"new_theorems"`
@@ -381,6 +385,7 @@ func RunDiscoveryLoop(
 		seenStmts[normalizeStatementKey(l.Statement)] = struct{}{}
 	}
 	refutedStmts := make([]string, 0)
+	consecutiveEmptyRounds := 0
 
 	for r := 1; r <= rounds; r++ {
 		if err := ctx.Err(); err != nil {
@@ -445,6 +450,11 @@ func RunDiscoveryLoop(
 			}
 			roundRep.Outcomes = outcomes
 			for _, o := range outcomes {
+				report.TotalBlockedRepeats += o.BlockedRepeats
+				report.TotalAbsorbedLemmas += len(o.AbsorbedLemmas)
+				for _, absName := range o.AbsorbedLemmas {
+					seenNames[absName] = struct{}{}
+				}
 				switch {
 				case o.EpistemicStatus == "PROVED" && o.VerifiedByLean:
 					roundRep.Proved++
@@ -460,6 +470,10 @@ func RunDiscoveryLoop(
 					roundRep.Unknown++
 				}
 			}
+			for _, l := range lib.All() {
+				seenNames[l.Name] = struct{}{}
+				seenStmts[normalizeStatementKey(l.Statement)] = struct{}{}
+			}
 		}
 
 		roundRep.LibrarySizeAfter = len(lib.Names())
@@ -474,7 +488,20 @@ func RunDiscoveryLoop(
 		report.ZeroCallRefutations += roundRep.ZeroCallRefutations
 		report.Rounds = append(report.Rounds, roundRep)
 
+		if roundRep.Attempted == 0 && roundRep.Proved == 0 {
+			consecutiveEmptyRounds++
+			if consecutiveEmptyRounds >= 2 {
+				report.StoppedEarly = true
+				report.StopReason = "stagnant_duplicate_rounds"
+				break
+			}
+		} else {
+			consecutiveEmptyRounds = 0
+		}
+
 		if cfg.StopOnNoProgress && roundRep.Proved == 0 {
+			report.StoppedEarly = true
+			report.StopReason = "no_progress"
 			break
 		}
 	}

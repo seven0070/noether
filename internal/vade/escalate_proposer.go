@@ -93,8 +93,8 @@ func (e *EscalatingProposer) Propose(ctx context.Context, conj LeanConjecture, p
 		e.mu.Unlock()
 	}
 
-	// Tier 3 & 4: Primary fast model -> Escalated strong model on hard failures.
-	if attempt > e.EscalateAfterAttempt && e.Escalated != nil {
+	// Tier 3 & 4: Primary fast model -> Escalated strong model on hard failures or membrane pivot.
+	if (attempt > e.EscalateAfterAttempt || strings.Contains(prevErr, "[MEMBRANE PIVOT]")) && e.Escalated != nil {
 		e.mu.Lock()
 		e.stats.EscalatedCalls++
 		e.mu.Unlock()

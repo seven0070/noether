@@ -101,6 +101,11 @@ func ProveWithTreeSearch(ctx context.Context, conj LeanConjecture, lib *LemmaLib
 	branches, perBranch, hints := opts.normalized()
 	totalAttempts := 0
 	var lastOut *LeanProofOutcome
+	sharedMembrane := ProofMembraneFromContext(ctx)
+	if sharedMembrane == nil {
+		sharedMembrane = NewProofMembrane()
+	}
+	branchCtx := WithProofMembrane(ctx, sharedMembrane)
 
 	// Phase 2: Branching proof-tree search with backtracking.
 	for b := 0; b < branches; b++ {
@@ -110,6 +115,9 @@ func ProveWithTreeSearch(ctx context.Context, conj LeanConjecture, lib *LemmaLib
 				return lastOut, err
 			}
 			return nil, err
+		}
+		if b > 0 {
+			sharedMembrane.ResetBranchStalls()
 		}
 
 		branchConj := conj
@@ -127,7 +135,7 @@ func ProveWithTreeSearch(ctx context.Context, conj LeanConjecture, lib *LemmaLib
 			}
 		}
 
-		out, err := ProveConjectureLoop(ctx, branchConj, lib, branchProposer, leanBin, outDir)
+		out, err := ProveConjectureLoop(branchCtx, branchConj, lib, branchProposer, leanBin, outDir)
 		if err != nil {
 			return nil, err
 		}
