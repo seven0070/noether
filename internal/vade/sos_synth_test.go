@@ -214,3 +214,72 @@ func TestSOSSynthUnseenHomogeneousAndRejections(t *testing.T) {
 		})
 	}
 }
+
+func TestSOSSynthMultiplierAndBarrierNewton(t *testing.T) {
+	// 1. Asymmetric coupled quartic (zero symmetry, tight interior) solved by Phase-I log-barrier Newton SDP.
+	t.Run("asymmetric_coupled_quartic_barrier_sdp", func(t *testing.T) {
+		out, err := RunAlgebraTask(AlgebraTask{
+			Name:       "asymmetric_coupled_quartic_sos",
+			Kind:       "sos_synth",
+			Poly:       "a^4 + b^4 + c^4 + 2*a^2*b^2 + 2*a^2*c^2 + 4*b^2*c^2 - 2*a^3*b - 8*a*b^2*c + 2*a*b*c^2",
+			LowerBound: "0",
+		}, t.TempDir())
+		if err != nil {
+			t.Fatalf("RunAlgebraTask: %v", err)
+		}
+		if out.EpistemicStatus != "PROVED" || !out.VerifiedByTCB {
+			t.Fatalf("expected PROVED+TCB, got %+v", out)
+		}
+		cert, err := kernel.ReadJSON(out.CertPath)
+		if err != nil {
+			t.Fatalf("ReadJSON: %v", err)
+		}
+		if err := kernel.Verify(cert); err != nil {
+			t.Fatalf("kernel.Verify rejected asymmetric coupled quartic cert: %v", err)
+		}
+	})
+
+	// 2. Non-SOS nonnegative forms (Motzkin deg-6 homogeneous & inhomogeneous) via Artin/Reznick multiplier-SOS.
+	multCases := []struct {
+		name string
+		poly string
+		vars []string
+	}{
+		{
+			name: "motzkin_inhomog_deg6",
+			poly: "u^4*v^2 + u^2*v^4 + 1 - 3*u^2*v^2",
+			vars: []string{"u", "v"},
+		},
+		{
+			name: "motzkin_homog_ternary_deg6",
+			poly: "x^4*y^2 + x^2*y^4 + z^6 - 3*x^2*y^2*z^2",
+			vars: []string{"x", "y", "z"},
+		},
+	}
+	for _, tc := range multCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := parseRatPoly(tc.poly, tc.vars)
+			if err != nil {
+				t.Fatalf("parseRatPoly: %v", err)
+			}
+			mult, _, _, terms, ok := synthesizeMultiplierSOS(p)
+			if !ok || mult == nil || len(terms) == 0 {
+				t.Fatalf("expected synthesizeMultiplierSOS to certify %s", tc.name)
+			}
+			if !verifySOSTermsExact(mult.mul(p), terms) {
+				t.Fatalf("multiplier SOS terms failed exact identity check for %s", tc.name)
+			}
+		})
+	}
+
+	// 3. False non-SOS form must be rejected by synthesizeMultiplierSOS.
+	t.Run("false_motzkin_coeff4_rejected", func(t *testing.T) {
+		p, err := parseRatPoly("x^4*y^2 + x^2*y^4 + z^6 - 4*x^2*y^2*z^2", []string{"x", "y", "z"})
+		if err != nil {
+			t.Fatalf("parseRatPoly: %v", err)
+		}
+		if _, _, _, _, ok := synthesizeMultiplierSOS(p); ok {
+			t.Fatalf("synthesizeMultiplierSOS MUST reject false Motzkin coeff-4 form")
+		}
+	})
+}

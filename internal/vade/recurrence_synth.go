@@ -52,6 +52,25 @@ func SynthesizeRecurrenceProof(stmt string) (string, bool) {
 		return "", false
 	}
 
+	// Standalone general synthesizers for multi-arg parametric `let rec`,
+	// coupled m-D linear systems, and recurrence + mod-obstruction composition.
+	if hasLetRec {
+		if body, ok := rcSynthParametricPairInvariant(stmt); ok {
+			return body, true
+		}
+		if body, ok := rcSynthModObstructionGap(stmt); ok {
+			return body, true
+		}
+	}
+	if hasFnType {
+		if body, ok := rcSynthCoupledQuadraticScaling(stmt); ok {
+			return body, true
+		}
+		if body, ok := rcSynthCoupledUnimodularGCD(stmt); ok {
+			return body, true
+		}
+	}
+
 	prob, ok := rcParseStatement(stmt)
 	if !ok {
 		return "", false
@@ -59,6 +78,44 @@ func SynthesizeRecurrenceProof(stmt string) (string, bool) {
 
 	// Mandatory exact big.Int numerical soundness guard before emitting any tactic.
 	if !rcEvaluateAndCheckSoundness(prob) {
+		// Doubly-exponential nonlinear order-1 recurrences (e.g. Sylvester) exceed
+		// rcEvalMaxBits before index 36; only enter this path when evaluation actually
+		// overflowed (not when the goal evaluated to false) and only dispatch R2-F.
+		if prob.IsLetRec && len(prob.Defs) == 1 && prob.Defs[0].Order == 1 && !prob.Defs[0].IsLinear && prob.Defs[0].RetType == rcTypeNat && len(prob.GoalVars) == 1 {
+			d := prob.Defs[0]
+			if _, okPoly := rcStepExprToUniPoly(d.StepExpr, d.Name, d.StepVar, 1); okPoly {
+				vals := make([]*big.Int, 0, 7)
+				overflowed := false
+				if len(d.BaseExprs) == 1 {
+					if v0, ok0 := rcEvalExpr(d.BaseExprs[0], nil, map[string][]*big.Int{}, prob.DefByName, rcTypeNat); ok0 && v0.Sign() >= 0 {
+						vals = append(vals, v0)
+						recMap := map[string][]*big.Int{d.Name: vals}
+						env := map[string]*big.Int{}
+						for k := 0; k < rcEvalMaxIndex; k++ {
+							env[d.StepVar] = big.NewInt(int64(k))
+							recMap[d.Name] = append(vals, nil)
+							vk, okK := rcEvalExpr(d.StepExpr, env, recMap, prob.DefByName, rcTypeNat)
+							if !okK {
+								overflowed = true
+								break
+							}
+							if vk.Sign() < 0 {
+								overflowed = false
+								break
+							}
+							vals = append(vals, vk)
+						}
+						if overflowed && len(vals) >= 4 {
+							d.Base = []*big.Int{new(big.Int).Set(vals[0])}
+							prob.RecVals = map[string][]*big.Int{d.Name: vals}
+							if coreProof, okC := rcSynthNonlinearOnly(prob); okC {
+								return rcWrapLetRecProof(prob, coreProof), true
+							}
+						}
+					}
+				}
+			}
+		}
 		return "", false
 	}
 
@@ -529,7 +586,8 @@ type rcParser struct {
 	toks    []rcTok
 	pos     int
 	used    map[string]bool
-	fnNames map[string]rcValType // known unary recurrence functions
+	fnNames map[string]rcValType // known recurrence functions
+	fnArity map[string]int       // optional arity (>1 for parametric recurrences)
 }
 
 func (p *rcParser) peek() rcTok {
@@ -1108,11 +1166,19 @@ func (p *rcParser) parseApp() (rcExpr, bool) {
 		default:
 			if _, isFn := p.fnNames[t.text]; isFn {
 				p.next()
-				arg, ok := p.parseAtom()
-				if !ok {
-					return nil, false
+				arity := 1
+				if p.fnArity != nil && p.fnArity[t.text] > 1 {
+					arity = p.fnArity[t.text]
 				}
-				return p.parsePostfix(rcCall{Fn: t.text, Args: []rcExpr{arg}})
+				args := make([]rcExpr, 0, arity)
+				for i := 0; i < arity; i++ {
+					arg, ok := p.parseAtom()
+					if !ok {
+						return nil, false
+					}
+					args = append(args, arg)
+				}
+				return p.parsePostfix(rcCall{Fn: t.text, Args: args})
 			}
 		}
 	}
@@ -2551,6 +2617,11 @@ func rcSynthAtomicGoal(ctx *rcCtx, v string, goal rcProp) ([]string, bool) {
 		return lines, true
 	}
 
+	// Engine R2-F: Nonlinear 1st-order Nat recurrences (coprimality & lower bounds, e.g. Sylvester).
+	if lines, ok := rcSynthNonlinearOrder1(ctx, v, goal); ok {
+		return lines, true
+	}
+
 	// Engine R1: 1st-order telescoping accumulator induction (single or dual `let rec`).
 	if lines, ok := rcSynthAccum(ctx, v, goal); ok {
 		return lines, true
@@ -2568,6 +2639,11 @@ func rcSynthAtomicGoal(ctx *rcCtx, v string, goal rcProp) ([]string, bool) {
 
 	// Engine R2-B: Order-2 order-reduction linear identity (`u (n + 1) = a * u n + b`).
 	if lines, ok := rcSynthOrderReduction(ctx, v, goal); ok {
+		return lines, true
+	}
+
+	// Engine R2-D: Order-2 linear Nat-subtraction exponential lower bounds (`f n ≥ r ^ n`).
+	if lines, ok := rcSynthNatSubExpBound(ctx, v, goal); ok {
 		return lines, true
 	}
 
@@ -2589,6 +2665,9 @@ func rcSynthAccum(ctx *rcCtx, v string, goal rcProp) ([]string, bool) {
 	var helpers []*rcRecDef
 	for _, d := range ctx.prob.Defs {
 		if d.IsAccum && d.Order == 1 && rcPropMentionsFn(goal, d.Name) {
+			if acc != nil {
+				helpers = append(helpers, acc)
+			}
 			acc = d
 		} else {
 			helpers = append(helpers, d)
@@ -2765,6 +2844,8 @@ func rcSynthAccum(ctx *rcCtx, v string, goal rcProp) ([]string, bool) {
 	// If goal has `v - c` Nat subtraction, split `v` for `0..c-1` so `(m + c) - c` reduces cleanly.
 	if maxVarSub > 0 {
 		lines = append(lines, rcEmitNatSubSplit(v, maxVarSub, "  ", ctx.prob.Used)...)
+	} else if cmp, okC := goal.(rcCmpProp); okC && cmp.Op == "=" && acc.RetType == rcTypeNat {
+		lines = append(lines, "  first | grind | (have _rc_ihi := congrArg Int.ofNat "+ihName+"; apply Int.ofNat.inj; grind)")
 	} else {
 		lines = append(lines, "  grind")
 	}
@@ -2922,6 +3003,9 @@ type rcModTarget struct {
 }
 
 func rcSynthPeriodicMod(ctx *rcCtx, v string, goal rcProp) ([]string, bool) {
+	if lines, ok := rcSynthSelfPeriodMod(ctx, v, goal); ok {
+		return lines, true
+	}
 	mt, ok := rcExtractModTarget(goal, v, ctx.prob.DefByName)
 	if !ok || mt.mod < 2 || mt.mod > 64 {
 		return nil, false
@@ -3344,7 +3428,7 @@ func rcMatchScaledFnCall(e rcExpr, v string, defs map[string]*rcRecDef) (*rcRecD
 		return nil, 0, 0, false
 	}
 	s, o, ok := rcExtractLinearVar(call.Args[0], v)
-	if !ok || s < 1 || s > 6 || o < 0 || o > 6 {
+	if !ok || s < 1 || s > 6 || o < 0 || o > 64 {
 		return nil, 0, 0, false
 	}
 	return d, s, o, true
@@ -5342,4 +5426,2656 @@ func rcDedupeBigInts(xs []*big.Int) []*big.Int {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Cmp(out[j]) < 0 })
 	return out
+}
+
+// ============================================================================
+// Engine R2-E (ext) — Self-Period Modular Invariants (`f(n+P) % M = f n % M`)
+// ============================================================================
+
+func rcSynthSelfPeriodMod(ctx *rcCtx, v string, goal rcProp) ([]string, bool) {
+	cmp, ok := goal.(rcCmpProp)
+	if !ok || cmp.Op != "=" {
+		return nil, false
+	}
+	bl, okL := cmp.Left.(rcBin)
+	br, okR := cmp.Right.(rcBin)
+	if !okL || !okR || bl.Op != "%" || br.Op != "%" {
+		return nil, false
+	}
+	mL, okML := rcEvalConstInt(bl.Right)
+	mR, okMR := rcEvalConstInt(br.Right)
+	if !okML || !okMR || !mL.IsInt64() || mL.Cmp(mR) != 0 || mL.Int64() < 2 || mL.Int64() > 64 {
+		return nil, false
+	}
+	mod := int(mL.Int64())
+
+	dL, sL, oL, okFL := rcMatchScaledFnCall(bl.Left, v, ctx.prob.DefByName)
+	dR, sR, oR, okFR := rcMatchScaledFnCall(br.Left, v, ctx.prob.DefByName)
+	if !okFL || !okFR || dL != dR || sL != sR || oL == oR {
+		return nil, false
+	}
+	d := dL
+	if !d.IsLinear || d.Order < 1 || d.Order > 3 {
+		return nil, false
+	}
+	stride := sL
+	loOff, hiOff := oL, oR
+	if loOff > hiOff {
+		loOff, hiOff = hiOff, loOff
+	}
+	P := hiOff - loOff
+	if P < 1 || P > 64 {
+		return nil, false
+	}
+
+	var ord1 *rcExtraLemma
+	for i := range ctx.extraLemmas {
+		if ctx.extraLemmas[i].Ord1Fn == d.Name {
+			ord1 = &ctx.extraLemmas[i]
+			break
+		}
+	}
+	var monoP, monoQ int64
+	needMono := false
+	if ord1 == nil && d.RetType == rcTypeNat && d.HasNatSub {
+		if d.Order != 2 || d.LinConst.Sign() != 0 || d.LinCoeffs[1].Sign() <= 0 || d.LinCoeffs[0].Sign() >= 0 {
+			return nil, false
+		}
+		p, q, found := rcFindNatNonUnderflowGuard(d)
+		if !found {
+			return nil, false
+		}
+		monoP, monoQ = p, q
+		needMono = true
+	}
+
+	effOrder := d.Order
+	if ord1 != nil {
+		effOrder = 1
+	}
+	t0, period, residues, okC := rcFindModCycle(d, ord1, effOrder, mod)
+	if !okC || period < 1 || P%period != 0 || loOff+P+effOrder > 72 {
+		return nil, false
+	}
+	// Verify exact agreement for all indices starting at loOff (including any preperiod).
+	for idx := loOff; idx <= t0+P+2*period+effOrder; idx++ {
+		if rcLookupCycleMod(idx+P, t0, period, residues) != rcLookupCycleMod(idx, t0, period, residues) {
+			return nil, false
+		}
+	}
+
+	var lines []string
+	var monoHyp string
+	if needMono {
+		monoHyp = rcFreshName(ctx.prob.Used, "_rc_mono")
+		mk := rcFreshName(ctx.prob.Used, "_rc_mk")
+		mih := rcFreshName(ctx.prob.Used, "_rc_mih")
+		mhs := rcFreshName(ctx.prob.Used, "_rc_mhs")
+		lines = append(lines, fmt.Sprintf("have %s : ∀ %s : Nat, %d * %s %s ≤ %d * %s (%s + 1) := by",
+			monoHyp, mk, monoP, d.Name, mk, monoQ, d.Name, mk))
+		lines = append(lines, fmt.Sprintf("  intro %s", mk))
+		lines = append(lines, fmt.Sprintf("  induction %s with", mk))
+		lines = append(lines, "  | zero => "+rcZeroSimp+"; omega")
+		lines = append(lines, fmt.Sprintf("  | succ %s %s =>", mk, mih))
+		rhs := rcSubstExpr(d.StepExpr, d.StepVar, rcVar{Name: mk})
+		lines = append(lines, fmt.Sprintf("    have %s : %s (%s + 1 + 1) = %s := %s %s",
+			mhs, d.Name, mk, rcFormatExprClean(rhs), ctx.stepHyps[d.Name], mk))
+		lines = append(lines, "    omega")
+	}
+
+	// Precompute concrete mod values step-by-step up to loOff + P + effOrder - 1 (O(P) time).
+	maxPre := loOff + P + effOrder - 1
+	for i := d.Order; i <= maxPre; i++ {
+		lines = append(lines, rcEmitConcreteModVal(ctx, d, ord1, monoHyp, i, mod, rcLookupCycleMod(i, t0, period, residues))...)
+	}
+
+	perName := rcFreshName(ctx.prob.Used, "_rc_sper")
+	pk := rcFreshName(ctx.prob.Used, "_rc_pk")
+	pih := rcFreshName(ctx.prob.Used, "_rc_pih")
+
+	var perParts []string
+	for j := 0; j < effOrder; j++ {
+		idxL := rcVarPlus(pk, loOff+j+P)
+		idxR := rcVarPlus(pk, loOff+j)
+		perParts = append(perParts, fmt.Sprintf("%s (%s) %% %d = %s (%s) %% %d",
+			d.Name, rcFormatExprClean(idxL), mod, d.Name, rcFormatExprClean(idxR), mod))
+	}
+	lines = append(lines, fmt.Sprintf("have %s : ∀ %s : Nat, %s := by", perName, pk, strings.Join(perParts, " ∧ ")))
+	lines = append(lines, fmt.Sprintf("  intro %s", pk))
+	lines = append(lines, fmt.Sprintf("  induction %s with", pk))
+	lines = append(lines, "  | zero => "+rcZeroSimp+"; omega")
+	lines = append(lines, fmt.Sprintf("  | succ %s %s =>", pk, pih))
+
+	// Link overlapping indices `pk + 1 + c = pk + (c + 1)`.
+	for j := 1; j < effOrder; j++ {
+		hlL := rcFreshName(ctx.prob.Used, fmt.Sprintf("_rc_plL%d", j))
+		hlR := rcFreshName(ctx.prob.Used, fmt.Sprintf("_rc_plR%d", j))
+		aL1 := rcExprPlus(rcVarPlus(pk, 1), loOff+j-1+P)
+		aL2 := rcVarPlus(pk, loOff+j+P)
+		aR1 := rcExprPlus(rcVarPlus(pk, 1), loOff+j-1)
+		aR2 := rcVarPlus(pk, loOff+j)
+		lines = append(lines, fmt.Sprintf("    have %s : %s (%s) = %s (%s) := congrArg %s (by omega)",
+			hlL, d.Name, rcFormatExprClean(aL1), d.Name, rcFormatExprClean(aL2), d.Name))
+		lines = append(lines, fmt.Sprintf("    have %s : %s (%s) = %s (%s) := congrArg %s (by omega)",
+			hlR, d.Name, rcFormatExprClean(aR1), d.Name, rcFormatExprClean(aR2), d.Name))
+	}
+
+	// Unfold both sides once at `pk + loOff + P` and `pk + loOff` with explicit index alignment.
+	emitAlignedStep := func(hName string, baseOff int, tgtExpr rcExpr) {
+		baseArg := rcVarPlus(pk, baseOff)
+		canonRHS := rcReplaceStepFnArgs(d.StepExpr, d.Name, d.StepVar, func() []rcExpr {
+			as := make([]rcExpr, d.Order)
+			for j := 0; j < d.Order; j++ {
+				as[j] = rcVarPlus(pk, baseOff+j)
+			}
+			return as
+		}())
+		rawRHS := rcSubstExpr(d.StepExpr, d.StepVar, baseArg)
+		lines = append(lines, fmt.Sprintf("    have %s : %s (%s) = %s := by", hName, d.Name, rcFormatExprClean(tgtExpr), rcFormatExprClean(canonRHS)))
+		lines = append(lines, fmt.Sprintf("      have _t := %s (%s)", ctx.stepHyps[d.Name], rcFormatExprClean(baseArg)))
+		lines = append(lines, fmt.Sprintf("      have _el : %s (%s) = %s ((%s) + %d) := congrArg %s (by omega)",
+			d.Name, rcFormatExprClean(tgtExpr), d.Name, rcFormatExprClean(baseArg), d.Order, d.Name))
+		lines = append(lines, fmt.Sprintf("      have _er : %s = %s := by", rcFormatExprClean(rawRHS), rcFormatExprClean(canonRHS)))
+		for j := 0; j < d.Order; j++ {
+			rawJ := rcExprPlus(baseArg, j)
+			canJ := rcVarPlus(pk, baseOff+j)
+			if rcFormatExprClean(rawJ) != rcFormatExprClean(canJ) {
+				lines = append(lines, fmt.Sprintf("        have _aj%d : %s (%s) = %s (%s) := congrArg %s (by omega)",
+					j, d.Name, rcFormatExprClean(rawJ), d.Name, rcFormatExprClean(canJ), d.Name))
+			}
+		}
+		lines = append(lines, "        omega")
+		lines = append(lines, "      rw [_el, _t, _er]")
+	}
+	argsL := make([]rcExpr, d.Order+1)
+	argsR := make([]rcExpr, d.Order+1)
+	for j := 0; j < d.Order; j++ {
+		argsL[j] = rcVarPlus(pk, loOff+j+P)
+		argsR[j] = rcVarPlus(pk, loOff+j)
+	}
+	argsL[d.Order] = rcExprPlus(rcVarPlus(pk, 1), loOff+effOrder-1+P)
+	argsR[d.Order] = rcExprPlus(rcVarPlus(pk, 1), loOff+effOrder-1)
+	hsL := rcFreshName(ctx.prob.Used, "_rc_spL")
+	hsR := rcFreshName(ctx.prob.Used, "_rc_spR")
+	emitAlignedStep(hsL, loOff+P, argsL[d.Order])
+	emitAlignedStep(hsR, loOff, argsR[d.Order])
+	if monoHyp != "" {
+		hmL := rcFreshName(ctx.prob.Used, "_rc_smL")
+		hmR := rcFreshName(ctx.prob.Used, "_rc_smR")
+		lines = append(lines, fmt.Sprintf("    have %s : %d * %s (%s) ≤ %d * %s (%s) := by have _t := %s (%s); have _e : %s = (%s) + 1 := by omega; rw [_e]; exact _t",
+			hmL, monoP, d.Name, rcFormatExprClean(argsL[0]), monoQ, d.Name, rcFormatExprClean(argsL[1]), monoHyp, rcFormatExprClean(argsL[0]), rcFormatExprClean(argsL[1]), rcFormatExprClean(argsL[0])))
+		lines = append(lines, fmt.Sprintf("    have %s : %d * %s (%s) ≤ %d * %s (%s) := by have _t := %s (%s); have _e : %s = (%s) + 1 := by omega; rw [_e]; exact _t",
+			hmR, monoP, d.Name, rcFormatExprClean(argsR[0]), monoQ, d.Name, rcFormatExprClean(argsR[1]), monoHyp, rcFormatExprClean(argsR[0]), rcFormatExprClean(argsR[1]), rcFormatExprClean(argsR[0])))
+	}
+	lines = append(lines, "    omega")
+
+	// Instantiate at `stride * v` and close goal (allowing either orientation).
+	instArg := rcFormatExprClean(rcScaledVar(stride, v, 0))
+	hv := rcFreshName(ctx.prob.Used, "_rc_spv")
+	if effOrder == 1 {
+		lines = append(lines, fmt.Sprintf("have %s := %s (%s)", hv, perName, instArg))
+	} else {
+		lines = append(lines, fmt.Sprintf("have %s := (%s (%s)).1", hv, perName, instArg))
+	}
+	if oL > oR {
+		lines = append(lines, fmt.Sprintf("have _rc_sp1 : %s (%s) = %s (%s) := congrArg %s (by omega)",
+			d.Name, rcFormatExprClean(bl.Left.(rcCall).Args[0]), d.Name, rcFormatExprClean(rcVarPlus(instArg, loOff+P)), d.Name))
+		lines = append(lines, fmt.Sprintf("have _rc_sp2 : %s (%s) = %s (%s) := congrArg %s (by omega)",
+			d.Name, rcFormatExprClean(br.Left.(rcCall).Args[0]), d.Name, rcFormatExprClean(rcVarPlus(instArg, loOff)), d.Name))
+		lines = append(lines, fmt.Sprintf("rw [_rc_sp1, _rc_sp2]; exact %s", hv))
+	} else {
+		lines = append(lines, fmt.Sprintf("have _rc_sp1 : %s (%s) = %s (%s) := congrArg %s (by omega)",
+			d.Name, rcFormatExprClean(bl.Left.(rcCall).Args[0]), d.Name, rcFormatExprClean(rcVarPlus(instArg, loOff)), d.Name))
+		lines = append(lines, fmt.Sprintf("have _rc_sp2 : %s (%s) = %s (%s) := congrArg %s (by omega)",
+			d.Name, rcFormatExprClean(br.Left.(rcCall).Args[0]), d.Name, rcFormatExprClean(rcVarPlus(instArg, loOff+P)), d.Name))
+		lines = append(lines, fmt.Sprintf("rw [_rc_sp1, _rc_sp2]; exact %s.symm", hv))
+	}
+	return lines, true
+}
+
+// ============================================================================
+// Engine R2-D — Order-2 Linear Nat-Subtraction Exponential Lower Bounds
+// (`f (n + o) ≥ [c *] r ^ n` for `f(k+2) = c1 * f(k+1) - c0 * f(k)`)
+// ============================================================================
+
+func rcMatchConstMulPow(e rcExpr, v string) (coeff *big.Int, base *big.Int, ok bool) {
+	if b, isB := e.(rcBin); isB && b.Op == "^" {
+		if bv, okB := rcEvalConstInt(b.Left); okB && bv.Cmp(big.NewInt(2)) >= 0 {
+			if ev, okV := b.Right.(rcVar); okV && ev.Name == v {
+				return big.NewInt(1), bv, true
+			}
+		}
+	}
+	if b, isB := e.(rcBin); isB && b.Op == "*" {
+		if cv, okC := rcEvalConstInt(b.Left); okC && cv.Sign() >= 1 {
+			if c2, bv, okP := rcMatchConstMulPow(b.Right, v); okP && c2.Cmp(big.NewInt(1)) == 0 {
+				return cv, bv, true
+			}
+		}
+		if cv, okC := rcEvalConstInt(b.Right); okC && cv.Sign() >= 1 {
+			if c2, bv, okP := rcMatchConstMulPow(b.Left, v); okP && c2.Cmp(big.NewInt(1)) == 0 {
+				return cv, bv, true
+			}
+		}
+	}
+	return nil, nil, false
+}
+
+func rcSynthNatSubExpBound(ctx *rcCtx, v string, goal rcProp) ([]string, bool) {
+	cmp, ok := goal.(rcCmpProp)
+	if !ok {
+		return nil, false
+	}
+	var loE, hiE rcExpr
+	switch cmp.Op {
+	case "≤":
+		loE, hiE = cmp.Left, cmp.Right
+	case "≥":
+		loE, hiE = cmp.Right, cmp.Left
+	default:
+		return nil, false
+	}
+	d, s, off, okF := rcMatchScaledFnCall(hiE, v, ctx.prob.DefByName)
+	if !okF || s != 1 || d.RetType != rcTypeNat || !d.IsLinear || !d.HasNatSub || d.Order != 2 {
+		return nil, false
+	}
+	if d.LinConst.Sign() != 0 || d.LinCoeffs[1].Sign() <= 0 || d.LinCoeffs[0].Sign() >= 0 {
+		return nil, false
+	}
+	coeff, base, okP := rcMatchConstMulPow(loE, v)
+	if !okP || !base.IsInt64() || !coeff.IsInt64() {
+		return nil, false
+	}
+	c1 := d.LinCoeffs[1]
+	c0 := new(big.Int).Neg(d.LinCoeffs[0])
+	if !c1.IsInt64() || !c0.IsInt64() {
+		return nil, false
+	}
+	rInt := base.Int64()
+	cInt := coeff.Int64()
+	c1Int := c1.Int64()
+	c0Int := c0.Int64()
+
+	// Precompute concrete values f(0..off+1).
+	vals := ctx.prob.RecVals[d.Name]
+	if len(vals) <= off+1 {
+		return nil, false
+	}
+	fOff := vals[off]
+	fOff1 := vals[off+1]
+	if fOff.Cmp(coeff) < 0 {
+		return nil, false
+	}
+
+	// Find integer growth ratio alpha in [rInt .. c1Int-1] such that:
+	//   alpha * (c1 - alpha) >= c0  and  alpha * f(off) <= f(off+1).
+	var alpha int64
+	found := false
+	for a := rInt; a < c1Int; a++ {
+		if a*(c1Int-a) < c0Int {
+			continue
+		}
+		if new(big.Int).Mul(big.NewInt(a), fOff).Cmp(fOff1) <= 0 {
+			alpha = a
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil, false
+	}
+
+	var lines []string
+	for i := d.Order; i <= off+1; i++ {
+		lines = append(lines, rcEmitConcreteStepVal(ctx, d, i)...)
+	}
+
+	lemName := rcFreshName(ctx.prob.Used, "_rc_nseb")
+	kVar := rcFreshName(ctx.prob.Used, "_rc_k")
+	ihName := rcFreshName(ctx.prob.Used, "_rc_ih")
+
+	powTerm := fmt.Sprintf("%d ^ %s", rInt, kVar)
+	if cInt != 1 {
+		powTerm = fmt.Sprintf("%d * %d ^ %s", cInt, rInt, kVar)
+	}
+	fk0 := rcFormatExprClean(rcVarPlus(kVar, off))
+	fk1 := rcFormatExprClean(rcVarPlus(kVar, off+1))
+
+	lines = append(lines, fmt.Sprintf("have %s : ∀ %s : Nat, %s ≤ %s (%s) ∧ %d * %s (%s) ≤ %s (%s) := by",
+		lemName, kVar, powTerm, d.Name, fk0, alpha, d.Name, fk0, d.Name, fk1))
+	lines = append(lines, fmt.Sprintf("  intro %s", kVar))
+	lines = append(lines, fmt.Sprintf("  induction %s with", kVar))
+	lines = append(lines, "  | zero => "+rcZeroSimp+"; omega")
+	lines = append(lines, fmt.Sprintf("  | succ %s %s =>", kVar, ihName))
+
+	fk1s := rcFormatExprClean(rcVarPlus(fmt.Sprintf("(%s + 1)", kVar), off))
+	args := []rcExpr{rcVarPlus(kVar, off), rcVarPlus(kVar, off+1), rcVarPlus(fmt.Sprintf("(%s + 1)", kVar), off+1)}
+	lines = append(lines, fmt.Sprintf("    have _rc_el : %s (%s) = %s (%s) := congrArg %s (by omega)", d.Name, fk1s, d.Name, fk1, d.Name))
+	lines = append(lines, rcEmitStepWithCanonicalArgs("_rc_es", ctx.stepHyps[d.Name], d, args, "    ")...)
+	lines = append(lines, fmt.Sprintf("    have _rc_pw : %d ^ (%s + 1) = %d ^ %s * %d := Nat.pow_succ %d %s", rInt, kVar, rInt, kVar, rInt, rInt, kVar))
+	lines = append(lines, fmt.Sprintf("    have _rc_mul1 : %d * (%d ^ %s) ≤ %d * %s (%s) := Nat.mul_le_mul_left %d %s.1",
+		rInt, rInt, kVar, rInt, d.Name, fk0, rInt, ihName))
+	if cInt != 1 {
+		lines = append(lines, fmt.Sprintf("    have _rc_cm : %d * (%d ^ %s * %d) ≤ %d * %s (%s) := by",
+			cInt, rInt, kVar, rInt, rInt, d.Name, fk0))
+		lines = append(lines, fmt.Sprintf("      have := Nat.mul_le_mul_left %d %s.1; omega", rInt, ihName))
+	}
+	lines = append(lines, fmt.Sprintf("    have _rc_ra : %d * %s (%s) ≤ %d * %s (%s) := Nat.mul_le_mul_right _ (show %d ≤ %d by decide)",
+		rInt, d.Name, fk0, alpha, d.Name, fk0, rInt, alpha))
+	lines = append(lines, fmt.Sprintf("    have _rc_cm1 : %d * %s (%s) ≤ %d * (%d * %s (%s)) := by rw [← Nat.mul_assoc]; exact Nat.mul_le_mul_right _ (show %d ≤ %d by decide)",
+		c0Int, d.Name, fk0, c1Int-alpha, alpha, d.Name, fk0, c0Int, (c1Int-alpha)*alpha))
+	lines = append(lines, fmt.Sprintf("    have _rc_cm2 : %d * (%d * %s (%s)) ≤ %d * %s (%s) := Nat.mul_le_mul_left _ %s.2",
+		c1Int-alpha, alpha, d.Name, fk0, c1Int-alpha, d.Name, fk1, ihName))
+	lines = append(lines, "    refine ⟨?_, ?_⟩")
+	lines = append(lines, "    · rw [_rc_el, _rc_pw]; omega")
+	lines = append(lines, fmt.Sprintf("    · rw [_rc_el, _rc_es]; omega"))
+	lines = append(lines, fmt.Sprintf("exact (%s %s).1", lemName, v))
+	return lines, true
+}
+
+// ============================================================================
+// Engine R2-F — Nonlinear 1st-Order Nat Recurrences (`f(k+1) = P(f k)`)
+// Supports lower bounds `f n ≥ B` and consecutive coprimality `gcd(f(n+1), f n) = 1`
+// (e.g., Sylvester `s(n+1) = s n * s n - s n + 1`, Fermat `f(n+1) = (f n - 1)^2 + 1`).
+// ============================================================================
+
+type rcUniPoly struct {
+	coeffs []*big.Int // coeffs[d] = coeff of x^d
+}
+
+func rcStepExprToUniPoly(e rcExpr, fn, svar string, xMin int64) (rcUniPoly, bool) {
+	add := func(a, b rcUniPoly) rcUniPoly {
+		n := len(a.coeffs)
+		if len(b.coeffs) > n {
+			n = len(b.coeffs)
+		}
+		out := make([]*big.Int, n)
+		for i := 0; i < n; i++ {
+			s := big.NewInt(0)
+			if i < len(a.coeffs) {
+				s.Add(s, a.coeffs[i])
+			}
+			if i < len(b.coeffs) {
+				s.Add(s, b.coeffs[i])
+			}
+			out[i] = s
+		}
+		return rcUniPoly{coeffs: out}
+	}
+	sub := func(a, b rcUniPoly) rcUniPoly {
+		neg := make([]*big.Int, len(b.coeffs))
+		for i, c := range b.coeffs {
+			neg[i] = new(big.Int).Neg(c)
+		}
+		return add(a, rcUniPoly{coeffs: neg})
+	}
+	mul := func(a, b rcUniPoly) rcUniPoly {
+		if len(a.coeffs) == 0 || len(b.coeffs) == 0 {
+			return rcUniPoly{}
+		}
+		out := make([]*big.Int, len(a.coeffs)+len(b.coeffs)-1)
+		for i := range out {
+			out[i] = big.NewInt(0)
+		}
+		for i, ca := range a.coeffs {
+			for j, cb := range b.coeffs {
+				out[i+j].Add(out[i+j], new(big.Int).Mul(ca, cb))
+			}
+		}
+		return rcUniPoly{coeffs: out}
+	}
+	shiftNonneg := func(p rcUniPoly, shift int64) bool {
+		// Expand p(shift + t) and verify every coefficient is >= 0.
+		if len(p.coeffs) == 0 {
+			return true
+		}
+		deg := len(p.coeffs) - 1
+		acc := make([]*big.Int, deg+1)
+		for i := range acc {
+			acc[i] = big.NewInt(0)
+		}
+		base := rcUniPoly{coeffs: []*big.Int{big.NewInt(shift), big.NewInt(1)}}
+		pw := rcUniPoly{coeffs: []*big.Int{big.NewInt(1)}}
+		for d := 0; d <= deg; d++ {
+			c := p.coeffs[d]
+			for j, pc := range pw.coeffs {
+				acc[j].Add(acc[j], new(big.Int).Mul(c, pc))
+			}
+			pw = mul(pw, base)
+		}
+		for _, v := range acc {
+			if v.Sign() < 0 {
+				return false
+			}
+		}
+		return true
+	}
+
+	var conv func(ex rcExpr) (rcUniPoly, bool)
+	conv = func(ex rcExpr) (rcUniPoly, bool) {
+		switch node := ex.(type) {
+		case rcIntLit:
+			return rcUniPoly{coeffs: []*big.Int{new(big.Int).Set(node.Val)}}, true
+		case rcCall:
+			if node.Fn == fn && len(node.Args) == 1 {
+				if vr, okV := node.Args[0].(rcVar); okV && vr.Name == svar {
+					return rcUniPoly{coeffs: []*big.Int{big.NewInt(0), big.NewInt(1)}}, true
+				}
+			}
+			return rcUniPoly{}, false
+		case rcBin:
+			switch node.Op {
+			case "+":
+				l, okL := conv(node.Left)
+				r, okR := conv(node.Right)
+				if !okL || !okR {
+					return rcUniPoly{}, false
+				}
+				return add(l, r), true
+			case "-":
+				l, okL := conv(node.Left)
+				r, okR := conv(node.Right)
+				if !okL || !okR {
+					return rcUniPoly{}, false
+				}
+				diff := sub(l, r)
+				// Ensure Nat subtraction never underflows for x >= xMin.
+				if !shiftNonneg(diff, xMin) {
+					return rcUniPoly{}, false
+				}
+				return diff, true
+			case "*":
+				l, okL := conv(node.Left)
+				r, okR := conv(node.Right)
+				if !okL || !okR {
+					return rcUniPoly{}, false
+				}
+				return mul(l, r), true
+			case "^":
+				ev, okE := rcEvalConstInt(node.Right)
+				if !okE || !ev.IsInt64() || ev.Int64() < 0 || ev.Int64() > 6 {
+					return rcUniPoly{}, false
+				}
+				b, okB := conv(node.Left)
+				if !okB {
+					return rcUniPoly{}, false
+				}
+				res := rcUniPoly{coeffs: []*big.Int{big.NewInt(1)}}
+				for i := int64(0); i < ev.Int64(); i++ {
+					res = mul(res, b)
+				}
+				return res, true
+			}
+		}
+		return rcUniPoly{}, false
+	}
+	return conv(e)
+}
+
+func rcUniPolyShift(p rcUniPoly, shift int64) []*big.Int {
+	if len(p.coeffs) == 0 {
+		return nil
+	}
+	deg := len(p.coeffs) - 1
+	acc := make([]*big.Int, deg+1)
+	for i := range acc {
+		acc[i] = big.NewInt(0)
+	}
+	mul := func(a, b []*big.Int) []*big.Int {
+		out := make([]*big.Int, len(a)+len(b)-1)
+		for i := range out {
+			out[i] = big.NewInt(0)
+		}
+		for i, ca := range a {
+			for j, cb := range b {
+				out[i+j].Add(out[i+j], new(big.Int).Mul(ca, cb))
+			}
+		}
+		return out
+	}
+	base := []*big.Int{big.NewInt(shift), big.NewInt(1)}
+	pw := []*big.Int{big.NewInt(1)}
+	for d := 0; d <= deg; d++ {
+		for j, pc := range pw {
+			acc[j].Add(acc[j], new(big.Int).Mul(p.coeffs[d], pc))
+		}
+		pw = mul(pw, base)
+	}
+	return acc
+}
+
+func rcFormatUniPolyNat(coeffs []*big.Int, v string) string {
+	var parts []string
+	for d := len(coeffs) - 1; d >= 0; d-- {
+		c := coeffs[d]
+		if c == nil || c.Sign() <= 0 {
+			continue
+		}
+		switch {
+		case d == 0:
+			parts = append(parts, c.String())
+		case d == 1 && c.Cmp(big.NewInt(1)) == 0:
+			parts = append(parts, v)
+		case d == 1:
+			parts = append(parts, fmt.Sprintf("%s * %s", c.String(), v))
+		case c.Cmp(big.NewInt(1)) == 0:
+			parts = append(parts, fmt.Sprintf("%s ^ %d", v, d))
+		default:
+			parts = append(parts, fmt.Sprintf("%s * %s ^ %d", c.String(), v, d))
+		}
+	}
+	if len(parts) == 0 {
+		return "0"
+	}
+	return strings.Join(parts, " + ")
+}
+
+func rcFormatUniPolyInt(coeffs []*big.Int, v string) string {
+	var parts []string
+	for d := len(coeffs) - 1; d >= 0; d-- {
+		c := coeffs[d]
+		if c == nil || c.Sign() == 0 {
+			continue
+		}
+		cs := c.String()
+		if c.Sign() < 0 {
+			cs = "(" + cs + ")"
+		}
+		switch d {
+		case 0:
+			parts = append(parts, cs)
+		case 1:
+			parts = append(parts, fmt.Sprintf("%s * %s", cs, v))
+		default:
+			parts = append(parts, fmt.Sprintf("%s * %s ^ %d", cs, v, d))
+		}
+	}
+	if len(parts) == 0 {
+		return "0"
+	}
+	return strings.Join(parts, " + ")
+}
+
+func rcEmitNatStepNoUnderflowLines(d *rcRecDef, xVar string, p rcUniPoly, xMin int64, indent string) ([]string, bool) {
+	// Emit proof of `((stepExpr[f k := xVar]) : Int) = pInt(xVar)` given `hx : xMin ≤ xVar`.
+	// First check every subexpression subtraction is nonneg for x >= xMin (already guaranteed by rcStepExprToUniPoly!).
+	var lines []string
+	var walkSub func(ex rcExpr) (string, bool)
+	idx := 0
+	walkSub = func(ex rcExpr) (string, bool) {
+		switch node := ex.(type) {
+		case rcIntLit:
+			return node.Val.String(), true
+		case rcCall:
+			if node.Fn == d.Name && len(node.Args) == 1 {
+				return xVar, true
+			}
+			return "", false
+		case rcBin:
+			ls, okL := walkSub(node.Left)
+			rs, okR := walkSub(node.Right)
+			if !okL || !okR {
+				return "", false
+			}
+			if node.Op == "-" {
+				lp, okLP := rcStepExprToUniPoly(node.Left, d.Name, d.StepVar, xMin)
+				rp, okRP := rcStepExprToUniPoly(node.Right, d.Name, d.StepVar, xMin)
+				if !okLP || !okRP {
+					return "", false
+				}
+				// diff(xMin + t) has all nonneg coeffs!
+				diff := make([]*big.Int, max(len(lp.coeffs), len(rp.coeffs)))
+				for i := range diff {
+					s := big.NewInt(0)
+					if i < len(lp.coeffs) {
+						s.Add(s, lp.coeffs[i])
+					}
+					if i < len(rp.coeffs) {
+						s.Sub(s, rp.coeffs[i])
+					}
+					diff[i] = s
+				}
+				sh := rcUniPolyShift(rcUniPoly{coeffs: diff}, xMin)
+				for _, v := range sh {
+					if v.Sign() < 0 {
+						return "", false
+					}
+				}
+				hnm := fmt.Sprintf("_rc_ns%d", idx)
+				idx++
+				shStr := rcFormatUniPolyNat(sh, "_rc_t")
+				lines = append(lines, fmt.Sprintf("%shave %s : %s ≤ %s := by", indent, hnm, rs, ls))
+				lines = append(lines, fmt.Sprintf("%s  have _hnn : (0 : Int) ≤ ((%s : Nat) : Int) := Int.natCast_nonneg _", indent, shStr))
+				lines = append(lines, fmt.Sprintf("%s  have _hid : ((%s : Nat) : Int) - ((%s : Nat) : Int) = ((%s : Nat) : Int) := by grind", indent, ls, rs, shStr))
+				lines = append(lines, fmt.Sprintf("%s  omega", indent))
+			}
+			return fmt.Sprintf("(%s %s %s)", ls, node.Op, rs), true
+		}
+		return "", false
+	}
+	if _, ok := walkSub(d.StepExpr); !ok {
+		return nil, false
+	}
+	return lines, true
+}
+
+func rcSynthNonlinearOrder1(ctx *rcCtx, v string, goal rcProp) ([]string, bool) {
+	// Helper to prove `∀ k : Nat, B ≤ d.Name (k + off)` for a nonlinear polynomial order-1 Nat recurrence.
+	emitLowerBound := func(d *rcRecDef, off int, B int64) ([]string, bool) {
+		p, okP := rcStepExprToUniPoly(d.StepExpr, d.Name, d.StepVar, B)
+		if !okP {
+			return nil, false
+		}
+		// Check f(off) >= B.
+		vals := ctx.prob.RecVals[d.Name]
+		if len(vals) <= off || vals[off].Cmp(big.NewInt(B)) < 0 {
+			return nil, false
+		}
+		// Check p(B + t) - B has all nonneg coefficients!
+		sh := rcUniPolyShift(p, B)
+		if len(sh) == 0 {
+			sh = []*big.Int{big.NewInt(0)}
+		}
+		sh[0] = new(big.Int).Sub(sh[0], big.NewInt(B))
+		for _, c := range sh {
+			if c.Sign() < 0 {
+				return nil, false
+			}
+		}
+		shStr := rcFormatUniPolyNat(sh, "_rc_t")
+		pIntStr := rcFormatUniPolyInt(p.coeffs, fmt.Sprintf("(%s (%s) : Int)", d.Name, rcFormatExprClean(rcVarPlus("_rc_k", off))))
+		stepSubLines, okSub := rcEmitNatStepNoUnderflowLines(d, fmt.Sprintf("(%s (%s))", d.Name, rcFormatExprClean(rcVarPlus("_rc_k", off))), p, B, "    ")
+		if !okSub {
+			return nil, false
+		}
+		var out []string
+		for i := 1; i <= off; i++ {
+			out = append(out, rcEmitConcreteStepVal(ctx, d, i)...)
+		}
+		out = append(out,
+			"induction "+v+" with",
+			"| zero => "+rcZeroSimp+"; omega",
+			"| succ _rc_k _rc_ih =>",
+		)
+		fk0 := rcFormatExprClean(rcVarPlus("_rc_k", off))
+		fk1 := rcFormatExprClean(rcVarPlus("(_rc_k + 1)", off))
+		rhs := rcSubstExpr(d.StepExpr, d.StepVar, rcVarPlus("_rc_k", off))
+		out = append(out,
+			fmt.Sprintf("  have _rc_el : %s (%s) = %s (%s + 1) := congrArg %s (by omega)", d.Name, fk1, d.Name, fk0, d.Name),
+			fmt.Sprintf("  have _rc_st : %s (%s + 1) = %s := %s (%s)", d.Name, fk0, rcFormatExprClean(rhs), ctx.stepHyps[d.Name], fk0),
+			"  obtain ⟨_rc_t, _rc_ht⟩ := Nat.exists_eq_add_of_le _rc_ih",
+			fmt.Sprintf("  have _rc_hti : (%s (%s) : Int) = %d + (_rc_t : Int) := congrArg Int.ofNat _rc_ht", d.Name, fk0, B),
+		)
+		for _, sl := range stepSubLines {
+			out = append(out, sl[2:])
+		}
+		out = append(out,
+			fmt.Sprintf("  have _rc_peq : ((%s : Nat) : Int) = %s := by grind", rcFormatExprClean(rhs), pIntStr),
+			fmt.Sprintf("  have _rc_hnn : (0 : Int) ≤ ((%s : Nat) : Int) := Int.natCast_nonneg _", shStr),
+			fmt.Sprintf("  have _rc_hid : %s - %d = ((%s : Nat) : Int) := by grind", pIntStr, B, shStr),
+			"  rw [_rc_el, _rc_st]; omega",
+		)
+		return out, true
+	}
+
+	// Case 1: Lower bound `f (v + off) ≥ B` (or `B ≤ f (v + off)` or `f (v + off) > B - 1`).
+	if cmp, ok := goal.(rcCmpProp); ok && (cmp.Op == "≥" || cmp.Op == "≤" || cmp.Op == ">" || cmp.Op == "<") {
+		var fnE, bE rcExpr
+		var strict bool
+		switch cmp.Op {
+		case "≥":
+			fnE, bE = cmp.Left, cmp.Right
+		case "≤":
+			fnE, bE = cmp.Right, cmp.Left
+		case ">":
+			fnE, bE, strict = cmp.Left, cmp.Right, true
+		case "<":
+			fnE, bE, strict = cmp.Right, cmp.Left, true
+		}
+		d, s, off, okF := rcMatchScaledFnCall(fnE, v, ctx.prob.DefByName)
+		bv, okB := rcEvalConstInt(bE)
+		if okF && okB && s == 1 && d.Order == 1 && !d.IsLinear && d.RetType == rcTypeNat && bv.IsInt64() {
+			B := bv.Int64()
+			if strict {
+				B++
+			}
+			if B >= 0 {
+				return emitLowerBound(d, off, B)
+			}
+		}
+	}
+
+	// Case 2: Consecutive coprimality `Nat.gcd (f (v + off + 1)) (f (v + off)) = 1`.
+	if cmp, ok := goal.(rcCmpProp); ok && cmp.Op == "=" {
+		var gcdCall rcCall
+		var okG bool
+		if c, isC := cmp.Left.(rcCall); isC && c.Fn == "Nat.gcd" && len(c.Args) == 2 {
+			if lit, isL := rcEvalConstInt(cmp.Right); isL && lit.Cmp(big.NewInt(1)) == 0 {
+				gcdCall, okG = c, true
+			}
+		} else if c, isC := cmp.Right.(rcCall); isC && c.Fn == "Nat.gcd" && len(c.Args) == 2 {
+			if lit, isL := rcEvalConstInt(cmp.Left); isL && lit.Cmp(big.NewInt(1)) == 0 {
+				gcdCall, okG = c, true
+			}
+		}
+		if !okG {
+			return nil, false
+		}
+		d0, s0, o0, ok0 := rcMatchScaledFnCall(gcdCall.Args[0], v, ctx.prob.DefByName)
+		d1, s1, o1, ok1 := rcMatchScaledFnCall(gcdCall.Args[1], v, ctx.prob.DefByName)
+		if !ok0 || !ok1 || d0 != d1 || s0 != 1 || s1 != 1 {
+			return nil, false
+		}
+		d := d0
+		if d.Order != 1 || d.IsLinear || d.RetType != rcTypeNat {
+			return nil, false
+		}
+		hiFirst := false
+		off := 0
+		if o0 == o1+1 {
+			hiFirst, off = true, o1
+		} else if o1 == o0+1 {
+			hiFirst, off = false, o0
+		} else {
+			return nil, false
+		}
+		// Require f(k) >= 1 (proved automatically) and P(0) == 1 so P(x) = x * Q(x) + 1.
+		p, okP := rcStepExprToUniPoly(d.StepExpr, d.Name, d.StepVar, 1)
+		if !okP || len(p.coeffs) < 2 || p.coeffs[0].Cmp(big.NewInt(1)) != 0 {
+			return nil, false
+		}
+		lbLines, okLB := emitLowerBound(d, off, 1)
+		if !okLB {
+			return nil, false
+		}
+		qCoeffs := p.coeffs[1:]
+		// Shift Q(1 + t) must be all nonneg so qNat has no Nat subtraction!
+		qSh := rcUniPolyShift(rcUniPoly{coeffs: qCoeffs}, 1)
+		for _, c := range qSh {
+			if c.Sign() < 0 {
+				return nil, false
+			}
+		}
+		qNatStr := rcFormatUniPolyNat(qSh, "_rc_t")
+		pIntStr := rcFormatUniPolyInt(p.coeffs, fmt.Sprintf("(%s (%s) : Int)", d.Name, rcFormatExprClean(rcVarPlus(v, off))))
+		fk0 := rcFormatExprClean(rcVarPlus(v, off))
+		fk1 := rcFormatExprClean(rcVarPlus(v, off+1))
+		rhs := rcSubstExpr(d.StepExpr, d.StepVar, rcVarPlus(v, off))
+		stepSubLines, okSub := rcEmitNatStepNoUnderflowLines(d, fmt.Sprintf("(%s (%s))", d.Name, fk0), p, 1, "  ")
+		if !okSub {
+			return nil, false
+		}
+
+		// Wrap lower bound at `v` inside a `have`.
+		var out []string
+		out = append(out, fmt.Sprintf("have _rc_ge1 : 1 ≤ %s (%s) := by", d.Name, fk0))
+		for _, l := range lbLines {
+			out = append(out, "  "+l)
+		}
+		out = append(out,
+			"obtain ⟨_rc_t, _rc_ht⟩ := Nat.exists_eq_add_of_le _rc_ge1",
+			fmt.Sprintf("have _rc_hti : (%s (%s) : Int) = 1 + (_rc_t : Int) := congrArg Int.ofNat _rc_ht", d.Name, fk0),
+			fmt.Sprintf("have _rc_st : %s (%s) = %s := %s (%s)", d.Name, fk1, rcFormatExprClean(rhs), ctx.stepHyps[d.Name], fk0),
+		)
+		for _, sl := range stepSubLines {
+			out = append(out, sl[2:])
+		}
+		out = append(out,
+			fmt.Sprintf("have _rc_peq : ((%s : Nat) : Int) = %s := by grind", rcFormatExprClean(rhs), pIntStr),
+			fmt.Sprintf("have _rc_fac : %s (%s) = %s (%s) * (%s) + 1 := by", d.Name, fk1, d.Name, fk0, qNatStr),
+			"  rw [_rc_st]; apply Int.ofNat.inj; grind",
+			"have _rc_g1 : ∀ _x _q : Nat, Nat.gcd (_x * _q + 1) _x = 1 := by",
+			"  intro _x _q",
+			"  have _h1 := Nat.gcd_dvd_left (_x * _q + 1) _x",
+			"  have _h2 := Nat.gcd_dvd_right (_x * _q + 1) _x",
+			"  have _h3 : Nat.gcd (_x * _q + 1) _x ∣ _x * _q := Nat.dvd_trans _h2 (Nat.dvd_mul_right _x _q)",
+			"  exact Nat.eq_one_of_dvd_one ((Nat.dvd_add_right _h3).mp _h1)",
+		)
+		_, leftIsCall := cmp.Left.(rcCall)
+		if !leftIsCall {
+			out = append(out, "symm")
+		}
+		if hiFirst {
+			out = append(out, fmt.Sprintf("rw [_rc_fac]; exact _rc_g1 (%s (%s)) (%s)", d.Name, fk0, qNatStr))
+		} else {
+			out = append(out, fmt.Sprintf("rw [_rc_fac, Nat.gcd_comm]; exact _rc_g1 (%s (%s)) (%s)", d.Name, fk0, qNatStr))
+		}
+		return out, true
+	}
+	return nil, false
+}
+
+// ============================================================================
+// Engine R4 — Parametric Order-2 Pair Invariant (`let rec f, g : Int → Nat → Int`)
+// (e.g., Chebyshev `(T_n(x), U_n(x))`, parametric Pell / Lucas pairs)
+// ============================================================================
+
+type rcParamRecDef struct {
+	name      string
+	paramName string
+	stepVar   string
+	base0     rcUniPoly // over x in Z[x]
+	base1     rcUniPoly
+	base0Expr string
+	base1Expr string
+	coeffA    rcUniPoly // f(x, n+2) = A(x)*f(x, n+1) + B(x)*f(x, n)
+	coeffB    rcUniPoly
+	stepExpr  string
+	arm0Pat   string
+	arm1Pat   string
+}
+
+func rcLexParamExprToUni(src string, paramName string) (rcUniPoly, bool) {
+	toks, ok := rcLex(src)
+	if !ok {
+		return rcUniPoly{}, false
+	}
+	p := &rcParser{toks: toks, fnNames: map[string]rcValType{}, used: map[string]bool{paramName: true}}
+	e, ok := p.parseExpr()
+	if !ok || p.peek().kind != rcTokEOF {
+		return rcUniPoly{}, false
+	}
+	return rcExprToUniPolyInt(e, paramName)
+}
+
+func rcExprToUniPolyInt(e rcExpr, vName string) (rcUniPoly, bool) {
+	add := func(a, b rcUniPoly) rcUniPoly {
+		n := max(len(a.coeffs), len(b.coeffs))
+		out := make([]*big.Int, n)
+		for i := 0; i < n; i++ {
+			s := big.NewInt(0)
+			if i < len(a.coeffs) {
+				s.Add(s, a.coeffs[i])
+			}
+			if i < len(b.coeffs) {
+				s.Add(s, b.coeffs[i])
+			}
+			out[i] = s
+		}
+		return rcUniPoly{coeffs: out}
+	}
+	sub := func(a, b rcUniPoly) rcUniPoly {
+		neg := make([]*big.Int, len(b.coeffs))
+		for i, c := range b.coeffs {
+			neg[i] = new(big.Int).Neg(c)
+		}
+		return add(a, rcUniPoly{coeffs: neg})
+	}
+	mul := func(a, b rcUniPoly) rcUniPoly {
+		if len(a.coeffs) == 0 || len(b.coeffs) == 0 {
+			return rcUniPoly{}
+		}
+		out := make([]*big.Int, len(a.coeffs)+len(b.coeffs)-1)
+		for i := range out {
+			out[i] = big.NewInt(0)
+		}
+		for i, ca := range a.coeffs {
+			for j, cb := range b.coeffs {
+				out[i+j].Add(out[i+j], new(big.Int).Mul(ca, cb))
+			}
+		}
+		return rcUniPoly{coeffs: out}
+	}
+	var conv func(ex rcExpr) (rcUniPoly, bool)
+	conv = func(ex rcExpr) (rcUniPoly, bool) {
+		switch node := ex.(type) {
+		case rcIntLit:
+			return rcUniPoly{coeffs: []*big.Int{new(big.Int).Set(node.Val)}}, true
+		case rcVar:
+			if node.Name == vName {
+				return rcUniPoly{coeffs: []*big.Int{big.NewInt(0), big.NewInt(1)}}, true
+			}
+			return rcUniPoly{}, false
+		case rcNeg:
+			s, ok := conv(node.Sub)
+			if !ok {
+				return rcUniPoly{}, false
+			}
+			neg := make([]*big.Int, len(s.coeffs))
+			for i, c := range s.coeffs {
+				neg[i] = new(big.Int).Neg(c)
+			}
+			return rcUniPoly{coeffs: neg}, true
+		case rcBin:
+			switch node.Op {
+			case "+":
+				l, okL := conv(node.Left)
+				r, okR := conv(node.Right)
+				if !okL || !okR {
+					return rcUniPoly{}, false
+				}
+				return add(l, r), true
+			case "-":
+				l, okL := conv(node.Left)
+				r, okR := conv(node.Right)
+				if !okL || !okR {
+					return rcUniPoly{}, false
+				}
+				return sub(l, r), true
+			case "*":
+				l, okL := conv(node.Left)
+				r, okR := conv(node.Right)
+				if !okL || !okR {
+					return rcUniPoly{}, false
+				}
+				return mul(l, r), true
+			case "^":
+				ev, okE := rcEvalConstInt(node.Right)
+				if !okE || !ev.IsInt64() || ev.Int64() < 0 || ev.Int64() > 6 {
+					return rcUniPoly{}, false
+				}
+				b, okB := conv(node.Left)
+				if !okB {
+					return rcUniPoly{}, false
+				}
+				res := rcUniPoly{coeffs: []*big.Int{big.NewInt(1)}}
+				for i := int64(0); i < ev.Int64(); i++ {
+					res = mul(res, b)
+				}
+				return res, true
+			}
+		}
+		return rcUniPoly{}, false
+	}
+	return conv(e)
+}
+
+func rcUniPolyTrim(p rcUniPoly) rcUniPoly {
+	n := len(p.coeffs)
+	for n > 0 && (p.coeffs[n-1] == nil || p.coeffs[n-1].Sign() == 0) {
+		n--
+	}
+	return rcUniPoly{coeffs: p.coeffs[:n]}
+}
+
+func rcUniPolyEq(a, b rcUniPoly) bool {
+	ta, tb := rcUniPolyTrim(a), rcUniPolyTrim(b)
+	if len(ta.coeffs) != len(tb.coeffs) {
+		return false
+	}
+	for i := range ta.coeffs {
+		if ta.coeffs[i].Cmp(tb.coeffs[i]) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func rcUniPolyAdd(a, b rcUniPoly) rcUniPoly {
+	n := max(len(a.coeffs), len(b.coeffs))
+	out := make([]*big.Int, n)
+	for i := 0; i < n; i++ {
+		s := big.NewInt(0)
+		if i < len(a.coeffs) && a.coeffs[i] != nil {
+			s.Add(s, a.coeffs[i])
+		}
+		if i < len(b.coeffs) && b.coeffs[i] != nil {
+			s.Add(s, b.coeffs[i])
+		}
+		out[i] = s
+	}
+	return rcUniPolyTrim(rcUniPoly{coeffs: out})
+}
+
+func rcUniPolySub(a, b rcUniPoly) rcUniPoly {
+	neg := make([]*big.Int, len(b.coeffs))
+	for i, c := range b.coeffs {
+		if c != nil {
+			neg[i] = new(big.Int).Neg(c)
+		} else {
+			neg[i] = big.NewInt(0)
+		}
+	}
+	return rcUniPolyAdd(a, rcUniPoly{coeffs: neg})
+}
+
+func rcUniPolyMul(a, b rcUniPoly) rcUniPoly {
+	ta, tb := rcUniPolyTrim(a), rcUniPolyTrim(b)
+	if len(ta.coeffs) == 0 || len(tb.coeffs) == 0 {
+		return rcUniPoly{}
+	}
+	out := make([]*big.Int, len(ta.coeffs)+len(tb.coeffs)-1)
+	for i := range out {
+		out[i] = big.NewInt(0)
+	}
+	for i, ca := range ta.coeffs {
+		for j, cb := range tb.coeffs {
+			out[i+j].Add(out[i+j], new(big.Int).Mul(ca, cb))
+		}
+	}
+	return rcUniPolyTrim(rcUniPoly{coeffs: out})
+}
+
+func rcUniPolyDivExact(num, den rcUniPoly) (rcUniPoly, bool) {
+	tn, td := rcUniPolyTrim(num), rcUniPolyTrim(den)
+	if len(td.coeffs) == 0 {
+		return rcUniPoly{}, false
+	}
+	if len(tn.coeffs) == 0 {
+		return rcUniPoly{}, true
+	}
+	if len(tn.coeffs) < len(td.coeffs) {
+		return rcUniPoly{}, false
+	}
+	rem := make([]*big.Int, len(tn.coeffs))
+	for i, c := range tn.coeffs {
+		rem[i] = new(big.Int).Set(c)
+	}
+	q := make([]*big.Int, len(tn.coeffs)-len(td.coeffs)+1)
+	lead := td.coeffs[len(td.coeffs)-1]
+	for i := len(q) - 1; i >= 0; i-- {
+		top := rem[i+len(td.coeffs)-1]
+		quo, r := new(big.Int).QuoRem(top, lead, new(big.Int))
+		if r.Sign() != 0 {
+			return rcUniPoly{}, false
+		}
+		q[i] = quo
+		for j := 0; j < len(td.coeffs); j++ {
+			rem[i+j].Sub(rem[i+j], new(big.Int).Mul(quo, td.coeffs[j]))
+		}
+	}
+	for _, r := range rem {
+		if r.Sign() != 0 {
+			return rcUniPoly{}, false
+		}
+	}
+	return rcUniPolyTrim(rcUniPoly{coeffs: q}), true
+}
+
+func rcUniPolyToRatPoly(p rcUniPoly, vars []string, xIdx int) *ratPoly {
+	out := newRatPoly(vars)
+	for d, c := range p.coeffs {
+		if c == nil || c.Sign() == 0 {
+			continue
+		}
+		exps := make([]int, len(vars))
+		exps[xIdx] = d
+		out.addExp(exps, new(big.Rat).SetInt(c))
+	}
+	return out
+}
+
+func rcSynthParametricPairInvariant(stmt string) (string, bool) {
+	if !strings.Contains(stmt, "let rec") || (!strings.Contains(stmt, "Int → Nat → Int") && !strings.Contains(stmt, "Int -> Nat -> Int")) {
+		return "", false
+	}
+	// Split on ';' or newlines preserving structure of two `let rec` definitions + trailing `∀` goal.
+	flat := strings.ReplaceAll(stmt, "\r\n", "\n")
+	flat = strings.ReplaceAll(flat, "\n", " ")
+	idx1 := strings.Index(flat, "let rec ")
+	if idx1 < 0 {
+		return "", false
+	}
+	idx2 := strings.Index(flat[idx1+8:], "let rec ")
+	if idx2 < 0 {
+		return "", false
+	}
+	idx2 += idx1 + 8
+	idxGoal := strings.Index(flat[idx2:], "∀")
+	if idxGoal < 0 {
+		idxGoal = strings.Index(flat[idx2:], "forall ")
+	}
+	if idxGoal < 0 {
+		return "", false
+	}
+	idxGoal += idx2
+
+	parseParamDef := func(chunk string) (rcParamRecDef, bool) {
+		chunk = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(chunk), ";"))
+		rest := strings.TrimPrefix(chunk, "let rec ")
+		colonIdx := strings.Index(rest, ":")
+		if colonIdx < 0 {
+			return rcParamRecDef{}, false
+		}
+		fnName := strings.TrimSpace(rest[:colonIdx])
+		afterColon := strings.TrimSpace(rest[colonIdx+1:])
+		if strings.HasPrefix(afterColon, "Int → Nat → Int") {
+			afterColon = strings.TrimPrefix(afterColon, "Int → Nat → Int")
+		} else if strings.HasPrefix(afterColon, "Int -> Nat -> Int") {
+			afterColon = strings.TrimPrefix(afterColon, "Int -> Nat -> Int")
+		} else {
+			return rcParamRecDef{}, false
+		}
+		arms := strings.Split(afterColon, "|")
+		var def rcParamRecDef
+		def.name = fnName
+		got0, got1, got2 := false, false, false
+		for _, arm := range arms {
+			arm = strings.TrimSpace(arm)
+			if arm == "" {
+				continue
+			}
+			arrowIdx := strings.Index(arm, "=>")
+			if arrowIdx < 0 {
+				return rcParamRecDef{}, false
+			}
+			pat := strings.TrimSpace(arm[:arrowIdx])
+			rhs := strings.TrimSpace(arm[arrowIdx+2:])
+			commaIdx := strings.Index(pat, ",")
+			if commaIdx < 0 {
+				return rcParamRecDef{}, false
+			}
+			pVar := strings.TrimSpace(pat[:commaIdx])
+			nPat := strings.TrimSpace(pat[commaIdx+1:])
+			switch {
+			case nPat == "0":
+				if pVar != "_" {
+					if def.paramName == "" {
+						def.paramName = pVar
+					} else if def.paramName != pVar {
+						return rcParamRecDef{}, false
+					}
+				}
+				pn := pVar
+				if pn == "_" {
+					pn = "_x_unused"
+				}
+				u, ok := rcLexParamExprToUni(rhs, pn)
+				if !ok {
+					return rcParamRecDef{}, false
+				}
+				def.base0, def.base0Expr, def.arm0Pat, got0 = u, rhs, pVar, true
+			case nPat == "1":
+				if pVar != "_" {
+					if def.paramName == "" {
+						def.paramName = pVar
+					} else if def.paramName != pVar {
+						return rcParamRecDef{}, false
+					}
+				}
+				pn := pVar
+				if pn == "_" {
+					pn = "_x_unused"
+				}
+				u, ok := rcLexParamExprToUni(rhs, pn)
+				if !ok {
+					return rcParamRecDef{}, false
+				}
+				def.base1, def.base1Expr, def.arm1Pat, got1 = u, rhs, pVar, true
+			case strings.Contains(nPat, "+") && strings.HasSuffix(nPat, "2"):
+				if pVar == "_" {
+					return rcParamRecDef{}, false
+				}
+				if def.paramName == "" {
+					def.paramName = pVar
+				} else if def.paramName != pVar {
+					return rcParamRecDef{}, false
+				}
+				sv := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(nPat[:strings.LastIndex(nPat, "+")]), "+"))
+				def.stepVar, def.stepExpr, got2 = sv, rhs, true
+			default:
+				return rcParamRecDef{}, false
+			}
+		}
+		if !got0 || !got1 || !got2 {
+			return rcParamRecDef{}, false
+		}
+		// Parse stepExpr into coeffA(x) * f(x, n+1) + coeffB(x) * f(x, n).
+		toks, ok := rcLex(def.stepExpr)
+		if !ok {
+			return rcParamRecDef{}, false
+		}
+		p := &rcParser{toks: toks, fnNames: map[string]rcValType{fnName: rcTypeInt}, fnArity: map[string]int{fnName: 2}, used: map[string]bool{def.paramName: true, def.stepVar: true}}
+		se, ok := p.parseExpr()
+		if !ok || p.peek().kind != rcTokEOF {
+			return rcParamRecDef{}, false
+		}
+		// Walk linear combination of f(x, n+1) and f(x, n) with polynomial coeffs in x.
+		cA := rcUniPoly{}
+		cB := rcUniPoly{}
+		var extractLin func(ex rcExpr, sign int) bool
+		extractLin = func(ex rcExpr, sign int) bool {
+			switch node := ex.(type) {
+			case rcNeg:
+				return extractLin(node.Sub, -sign)
+			case rcBin:
+				if node.Op == "+" {
+					return extractLin(node.Left, sign) && extractLin(node.Right, sign)
+				}
+				if node.Op == "-" {
+					return extractLin(node.Left, sign) && extractLin(node.Right, -sign)
+				}
+				if node.Op == "*" {
+					// Check if one side is f x (n+1) or f x n and the other is a poly in x!
+					matchFn := func(e rcExpr) (int, bool) {
+						cl, okC := e.(rcCall)
+						if !okC || cl.Fn != fnName || len(cl.Args) != 2 {
+							return 0, false
+						}
+						if pv, okP := cl.Args[0].(rcVar); !okP || pv.Name != def.paramName {
+							return 0, false
+						}
+						a, b, okL := rcExtractLinearVar(cl.Args[1], def.stepVar)
+						if !okL || a != 1 || (b != 0 && b != 1) {
+							return 0, false
+						}
+						return b, true
+					}
+					if idx, okF := matchFn(node.Right); okF {
+						poly, okP := rcExprToUniPolyInt(node.Left, def.paramName)
+						if !okP {
+							return false
+						}
+						if sign < 0 {
+							poly = rcUniPolySub(rcUniPoly{}, poly)
+						}
+						if idx == 1 {
+							cA = rcUniPolyAdd(cA, poly)
+						} else {
+							cB = rcUniPolyAdd(cB, poly)
+						}
+						return true
+					}
+					if idx, okF := matchFn(node.Left); okF {
+						poly, okP := rcExprToUniPolyInt(node.Right, def.paramName)
+						if !okP {
+							return false
+						}
+						if sign < 0 {
+							poly = rcUniPolySub(rcUniPoly{}, poly)
+						}
+						if idx == 1 {
+							cA = rcUniPolyAdd(cA, poly)
+						} else {
+							cB = rcUniPolyAdd(cB, poly)
+						}
+						return true
+					}
+				}
+			case rcCall:
+				if node.Fn == fnName && len(node.Args) == 2 {
+					if pv, okP := node.Args[0].(rcVar); okP && pv.Name == def.paramName {
+						if a, b, okL := rcExtractLinearVar(node.Args[1], def.stepVar); okL && a == 1 && (b == 0 || b == 1) {
+							one := rcUniPoly{coeffs: []*big.Int{big.NewInt(int64(sign))}}
+							if b == 1 {
+								cA = rcUniPolyAdd(cA, one)
+							} else {
+								cB = rcUniPolyAdd(cB, one)
+							}
+							return true
+						}
+					}
+				}
+			}
+			return false
+		}
+		if !extractLin(se, 1) {
+			return rcParamRecDef{}, false
+		}
+		def.coeffA, def.coeffB = cA, cB
+		return def, true
+	}
+
+	defF, okF := parseParamDef(flat[idx1:idx2])
+	defG, okG := parseParamDef(flat[idx2:idxGoal])
+	if !okF || !okG || defF.name == defG.name {
+		return "", false
+	}
+	if !rcUniPolyEq(defF.coeffA, defG.coeffA) || !rcUniPolyEq(defF.coeffB, defG.coeffB) {
+		return "", false
+	}
+
+	// Solve for 2x2 shift matrix M(x) = [[alpha, beta], [gamma, delta]] over Z[x]:
+	//   [f1, g1] = [f0, g0] * M^T, [f2, g2] = [f1, g1] * M^T
+	f0, f1 := defF.base0, defF.base1
+	g0, g1 := defG.base0, defG.base1
+	A, B := defF.coeffA, defF.coeffB
+	f2 := rcUniPolyAdd(rcUniPolyMul(A, f1), rcUniPolyMul(B, f0))
+	g2 := rcUniPolyAdd(rcUniPolyMul(A, g1), rcUniPolyMul(B, g0))
+	det0 := rcUniPolySub(rcUniPolyMul(f0, g1), rcUniPolyMul(f1, g0))
+	if len(det0.coeffs) == 0 {
+		return "", false
+	}
+	alpha, okA := rcUniPolyDivExact(rcUniPolySub(rcUniPolyMul(f1, g1), rcUniPolyMul(g0, f2)), det0)
+	beta, okB := rcUniPolyDivExact(rcUniPolySub(rcUniPolyMul(f0, f2), rcUniPolyMul(f1, f1)), det0)
+	gamma, okC := rcUniPolyDivExact(rcUniPolySub(rcUniPolyMul(g1, g1), rcUniPolyMul(g0, g2)), det0)
+	delta, okD := rcUniPolyDivExact(rcUniPolySub(rcUniPolyMul(f0, g2), rcUniPolyMul(f1, g1)), det0)
+	if !okA || !okB || !okC || !okD {
+		return "", false
+	}
+	// Verify Cayley-Hamilton: tr(M) = A and det(M) = -B!
+	if !rcUniPolyEq(rcUniPolyAdd(alpha, delta), A) {
+		return "", false
+	}
+	detM := rcUniPolySub(rcUniPolyMul(alpha, delta), rcUniPolyMul(beta, gamma))
+	if !rcUniPolyEq(detM, rcUniPolySub(rcUniPoly{}, B)) {
+		return "", false
+	}
+
+	// Parse trailing goal `∀ (x : Int) (n : Nat), LHS = RHS`.
+	goalStr := strings.TrimSpace(flat[idxGoal:])
+	toksG, okTG := rcLex(goalStr)
+	if !okTG {
+		return "", false
+	}
+	pg := &rcParser{
+		toks:    toksG,
+		fnNames: map[string]rcValType{defF.name: rcTypeInt, defG.name: rcTypeInt},
+		fnArity: map[string]int{defF.name: 2, defG.name: 2},
+		used:    map[string]bool{},
+	}
+	if pg.next().kind != rcTokForall {
+		return "", false
+	}
+	binders, okBG := pg.parseBinders()
+	if !okBG || len(binders) != 2 {
+		return "", false
+	}
+	var xVar, nVar string
+	for _, b := range binders {
+		pg.used[b.Name] = true
+		if b.Kind == rcBindInt {
+			xVar = b.Name
+		} else if b.Kind == rcBindNat {
+			nVar = b.Name
+		} else {
+			return "", false
+		}
+	}
+	if xVar == "" || nVar == "" {
+		return "", false
+	}
+	goalProp, okGP := pg.parseProp()
+	if !okGP || pg.peek().kind != rcTokEOF {
+		return "", false
+	}
+	cmp, okCmp := goalProp.(rcCmpProp)
+	if !okCmp || cmp.Op != "=" {
+		return "", false
+	}
+
+	// Convert LHS - RHS into multivariate ratPoly over [x, u, v] where u = F x n, v = G x n.
+	mVars := []string{xVar, "_rc_u", "_rc_v"}
+	convMV := func(e rcExpr) (*ratPoly, bool) {
+		var conv func(ex rcExpr) (*ratPoly, bool)
+		conv = func(ex rcExpr) (*ratPoly, bool) {
+			switch node := ex.(type) {
+			case rcIntLit:
+				return newRatPolyConst(mVars, new(big.Rat).SetInt(node.Val)), true
+			case rcVar:
+				if node.Name == xVar {
+					p := newRatPoly(mVars)
+					p.setExp([]int{1, 0, 0}, big.NewRat(1, 1))
+					return p, true
+				}
+				return nil, false
+			case rcNeg:
+				s, ok := conv(node.Sub)
+				if !ok {
+					return nil, false
+				}
+				return s.neg(), true
+			case rcCall:
+				if len(node.Args) == 2 {
+					if pv, okP := node.Args[0].(rcVar); okP && pv.Name == xVar {
+						if nv, okN := node.Args[1].(rcVar); okN && nv.Name == nVar {
+							if node.Fn == defF.name {
+								p := newRatPoly(mVars)
+								p.setExp([]int{0, 1, 0}, big.NewRat(1, 1))
+								return p, true
+							}
+							if node.Fn == defG.name {
+								p := newRatPoly(mVars)
+								p.setExp([]int{0, 0, 1}, big.NewRat(1, 1))
+								return p, true
+							}
+						}
+					}
+				}
+				return nil, false
+			case rcBin:
+				switch node.Op {
+				case "+":
+					l, okL := conv(node.Left)
+					r, okR := conv(node.Right)
+					if !okL || !okR {
+						return nil, false
+					}
+					return l.add(r), true
+				case "-":
+					l, okL := conv(node.Left)
+					r, okR := conv(node.Right)
+					if !okL || !okR {
+						return nil, false
+					}
+					return l.sub(r), true
+				case "*":
+					l, okL := conv(node.Left)
+					r, okR := conv(node.Right)
+					if !okL || !okR {
+						return nil, false
+					}
+					return l.mul(r), true
+				case "^":
+					ev, okE := rcEvalConstInt(node.Right)
+					if !okE || !ev.IsInt64() || ev.Int64() < 0 || ev.Int64() > 6 {
+						return nil, false
+					}
+					b, okB := conv(node.Left)
+					if !okB {
+						return nil, false
+					}
+					res := newRatPolyConst(mVars, big.NewRat(1, 1))
+					for i := int64(0); i < ev.Int64(); i++ {
+						res = res.mul(b)
+					}
+					return res, true
+				}
+			}
+			return nil, false
+		}
+		return conv(e)
+	}
+	pL, okPL := convMV(cmp.Left)
+	pR, okPR := convMV(cmp.Right)
+	if !okPL || !okPR {
+		return "", false
+	}
+	diff := pL.sub(pR)
+	// Verify base case (x, f0(x), g0(x)) gives diff == 0 identically in Z[x].
+	xRP := rcUniPolyToRatPoly(rcUniPoly{coeffs: []*big.Int{big.NewInt(0), big.NewInt(1)}}, mVars, 0)
+	f0RP := rcUniPolyToRatPoly(f0, mVars, 0)
+	g0RP := rcUniPolyToRatPoly(g0, mVars, 0)
+	baseDiff := substituteRatPoly(diff, mVars, []*ratPoly{xRP, f0RP, g0RP})
+	if len(baseDiff.terms) != 0 {
+		return "", false
+	}
+	// Verify invariance: diff(x, alpha*u + beta*v, gamma*u + delta*v) == diff(x, u, v) (up to constant diff = 0).
+	uRP := newRatPoly(mVars)
+	uRP.setExp([]int{0, 1, 0}, big.NewRat(1, 1))
+	vRP := newRatPoly(mVars)
+	vRP.setExp([]int{0, 0, 1}, big.NewRat(1, 1))
+	nextU := rcUniPolyToRatPoly(alpha, mVars, 0).mul(uRP).add(rcUniPolyToRatPoly(beta, mVars, 0).mul(vRP))
+	nextV := rcUniPolyToRatPoly(gamma, mVars, 0).mul(uRP).add(rcUniPolyToRatPoly(delta, mVars, 0).mul(vRP))
+	stepDiff := substituteRatPoly(diff, mVars, []*ratPoly{xRP, nextU, nextV})
+	if len(stepDiff.sub(diff).terms) != 0 {
+		return "", false
+	}
+
+	// Render pure-core Lean 4 proof!
+	aStr := rcFormatUniPolyInt(alpha.coeffs, xVar)
+	bStr := rcFormatUniPolyInt(beta.coeffs, xVar)
+	cStr := rcFormatUniPolyInt(gamma.coeffs, xVar)
+	dStr := rcFormatUniPolyInt(delta.coeffs, xVar)
+	lhsStr := rcFormatExprClean(cmp.Left)
+	rhsStr := rcFormatExprClean(cmp.Right)
+
+	// Reorder intro vars to match exact binder order of goal!
+	bOrder := fmt.Sprintf("(%s : %s) (%s : %s)", binders[0].Name, binders[0].Kind.String(), binders[1].Name, binders[1].Kind.String())
+	introVars := fmt.Sprintf("%s %s", binders[0].Name, binders[1].Name)
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "have _rc_pmain : ∀ (%s %s : Int → Nat → Int),\n", defF.name, defG.name)
+	fmt.Fprintf(&sb, "  (∀ %s : Int, %s %s 0 = %s) → (∀ %s : Int, %s %s 1 = %s) →\n", xVar, defF.name, xVar, defF.base0Expr, xVar, defF.name, xVar, defF.base1Expr)
+	fmt.Fprintf(&sb, "  (∀ (%s : Int) (%s : Nat), %s %s (%s + 2) = %s) →\n", defF.paramName, defF.stepVar, defF.name, defF.paramName, defF.stepVar, defF.stepExpr)
+	fmt.Fprintf(&sb, "  (∀ %s : Int, %s %s 0 = %s) → (∀ %s : Int, %s %s 1 = %s) →\n", xVar, defG.name, xVar, defG.base0Expr, xVar, defG.name, xVar, defG.base1Expr)
+	fmt.Fprintf(&sb, "  (∀ (%s : Int) (%s : Nat), %s %s (%s + 2) = %s) →\n", defG.paramName, defG.stepVar, defG.name, defG.paramName, defG.stepVar, defG.stepExpr)
+	fmt.Fprintf(&sb, "  ∀ %s, %s = %s := by\n", bOrder, lhsStr, rhsStr)
+	fmt.Fprintf(&sb, "  intro %s %s _hb0F _hb1F _hsF _hb0G _hb1G _hsG %s\n", defF.name, defG.name, introVars)
+	fmt.Fprintf(&sb, "  have _hshift : ∀ _k : Nat,\n")
+	fmt.Fprintf(&sb, "    %s %s (_k + 1) = (%s) * %s %s _k + (%s) * %s %s _k ∧\n", defF.name, xVar, aStr, defF.name, xVar, bStr, defG.name, xVar)
+	fmt.Fprintf(&sb, "    %s %s (_k + 1) = (%s) * %s %s _k + (%s) * %s %s _k := by\n", defG.name, xVar, cStr, defF.name, xVar, dStr, defG.name, xVar)
+	sb.WriteString("    intro _k\n")
+	sb.WriteString("    induction _k with\n")
+	sb.WriteString("    | zero =>\n")
+	fmt.Fprintf(&sb, "      have := _hb0F %s; have := _hb1F %s; have := _hb0G %s; have := _hb1G %s\n", xVar, xVar, xVar, xVar)
+	sb.WriteString("      constructor <;> grind\n")
+	sb.WriteString("    | succ _k _ih =>\n")
+	fmt.Fprintf(&sb, "      have _hf2 := _hsF %s _k\n", xVar)
+	fmt.Fprintf(&sb, "      have _hg2 := _hsG %s _k\n", xVar)
+	sb.WriteString("      have _h1 := _ih.1; have _h2 := _ih.2\n")
+	sb.WriteString("      constructor <;> grind\n")
+	fmt.Fprintf(&sb, "  induction %s with\n", nVar)
+	sb.WriteString("  | zero =>\n")
+	fmt.Fprintf(&sb, "    have := _hb0F %s; have := _hb0G %s; grind\n", xVar, xVar)
+	fmt.Fprintf(&sb, "  | succ %s _ih =>\n", nVar)
+	fmt.Fprintf(&sb, "    have _h1 := (_hshift %s).1; have _h2 := (_hshift %s).2\n", nVar, nVar)
+	sb.WriteString("    grind\n")
+	sb.WriteString("apply _rc_pmain\n")
+	sb.WriteString("· intro _; rfl\n")
+	sb.WriteString("· intro _; rfl\n")
+	sb.WriteString("· intro _ _; rfl\n")
+	sb.WriteString("· intro _; rfl\n")
+	sb.WriteString("· intro _; rfl\n")
+	sb.WriteString("· intro _ _; rfl")
+	return sb.String(), true
+}
+
+// ============================================================================
+// Engine R5 — Coupled m-D Linear Map Quadratic-Form Scaling Invariant
+// (`∀ f₁..f_m : Nat → Int, (∀ k, f_i (k+1) = ∑ M_ij f_j k) → ∀ n, Q(f n) = λ^n * Q(f 0)`)
+// ============================================================================
+
+func rcSynthCoupledQuadraticScaling(stmt string) (string, bool) {
+	if (!strings.Contains(stmt, "Nat → Int") && !strings.Contains(stmt, "Nat -> Int")) || strings.Contains(stmt, "let rec") {
+		return "", false
+	}
+	toks, ok := rcLex(stmt)
+	if !ok {
+		return "", false
+	}
+	p := &rcParser{toks: toks, fnNames: map[string]rcValType{}, used: map[string]bool{}}
+	if p.next().kind != rcTokForall {
+		return "", false
+	}
+	binders, okB := p.parseBinders()
+	if !okB || len(binders) < 2 || len(binders) > 4 {
+		return "", false
+	}
+	var fns []string
+	fnSet := make(map[string]bool)
+	for _, b := range binders {
+		if b.Kind != rcBindNatToInt {
+			return "", false
+		}
+		fns = append(fns, b.Name)
+		fnSet[b.Name] = true
+		p.fnNames[b.Name] = rcTypeInt
+	}
+	m := len(fns)
+
+	// Parse implication chain of step hyps (and optional base hyps).
+	var hyps []rcProp
+	var cur rcProp
+	cur, ok = p.parseProp()
+	if !ok || p.peek().kind != rcTokEOF {
+		return "", false
+	}
+	for {
+		imp, isImp := cur.(rcImpProp)
+		if !isImp {
+			break
+		}
+		hyps = append(hyps, imp.Prem)
+		cur = imp.Concl
+	}
+	// Goal must be `∀ n : Nat, LHS = RHS`.
+	fp, okFP := cur.(rcForallProp)
+	if !okFP || len(fp.Binders) != 1 || fp.Binders[0].Kind != rcBindNat {
+		return "", false
+	}
+	nVar := fp.Binders[0].Name
+	cmp, okC := fp.Body.(rcCmpProp)
+	if !okC || cmp.Op != "=" {
+		return "", false
+	}
+
+	// Extract step matrix M (m x m) from hypotheses `∀ k : Nat, f_i (k + 1) = linear(f_j k)`.
+	stepHypIdx := make([]int, m)
+	for i := range stepHypIdx {
+		stepHypIdx[i] = -1
+	}
+	matrix := make([][]*big.Int, m)
+	for i := range matrix {
+		matrix[i] = make([]*big.Int, m)
+		for j := range matrix[i] {
+			matrix[i][j] = big.NewInt(0)
+		}
+	}
+	fnIdx := make(map[string]int, m)
+	for i, fn := range fns {
+		fnIdx[fn] = i
+	}
+	for hi, h := range hyps {
+		hf, isF := h.(rcForallProp)
+		if !isF || len(hf.Binders) != 1 || hf.Binders[0].Kind != rcBindNat {
+			return "", false
+		}
+		kVar := hf.Binders[0].Name
+		hc, isC := hf.Body.(rcCmpProp)
+		if !isC || hc.Op != "=" {
+			return "", false
+		}
+		lc, okLC := hc.Left.(rcCall)
+		if !okLC || !fnSet[lc.Fn] || len(lc.Args) != 1 {
+			return "", false
+		}
+		a, b, okA := rcExtractLinearVar(lc.Args[0], kVar)
+		if !okA || a != 1 || b != 1 {
+			return "", false
+		}
+		row := fnIdx[lc.Fn]
+		if stepHypIdx[row] >= 0 {
+			return "", false
+		}
+		// Extract linear combination of f_j k.
+		var walk func(ex rcExpr, scale *big.Int) bool
+		walk = func(ex rcExpr, scale *big.Int) bool {
+			switch node := ex.(type) {
+			case rcNeg:
+				return walk(node.Sub, new(big.Int).Neg(scale))
+			case rcBin:
+				if node.Op == "+" {
+					return walk(node.Left, scale) && walk(node.Right, scale)
+				}
+				if node.Op == "-" {
+					return walk(node.Left, scale) && walk(node.Right, new(big.Int).Neg(scale))
+				}
+				if node.Op == "*" {
+					if cv, okCV := rcEvalConstInt(node.Left); okCV {
+						return walk(node.Right, new(big.Int).Mul(scale, cv))
+					}
+					if cv, okCV := rcEvalConstInt(node.Right); okCV {
+						return walk(node.Left, new(big.Int).Mul(scale, cv))
+					}
+				}
+			case rcCall:
+				if fnSet[node.Fn] && len(node.Args) == 1 {
+					if kv, okKV := node.Args[0].(rcVar); okKV && kv.Name == kVar {
+						col := fnIdx[node.Fn]
+						matrix[row][col].Add(matrix[row][col], scale)
+						return true
+					}
+				}
+			}
+			return false
+		}
+		if !walk(hc.Right, big.NewInt(1)) {
+			return "", false
+		}
+		stepHypIdx[row] = hi
+	}
+	for i := range stepHypIdx {
+		if stepHypIdx[i] < 0 {
+			return "", false
+		}
+	}
+
+	// Parse LHS as polynomial Q(f_1 n, ..., f_m n) and RHS as λ^n * Q(f_1 0, ..., f_m 0) (or Q(f 0)).
+	qVars := make([]string, m)
+	for i := 0; i < m; i++ {
+		qVars[i] = fmt.Sprintf("_q%d", i)
+	}
+	exprToQPoly := func(e rcExpr, wantArg string) (*ratPoly, bool) {
+		var conv func(ex rcExpr) (*ratPoly, bool)
+		conv = func(ex rcExpr) (*ratPoly, bool) {
+			switch node := ex.(type) {
+			case rcIntLit:
+				return newRatPolyConst(qVars, new(big.Rat).SetInt(node.Val)), true
+			case rcNeg:
+				s, ok := conv(node.Sub)
+				if !ok {
+					return nil, false
+				}
+				return s.neg(), true
+			case rcCall:
+				if fnSet[node.Fn] && len(node.Args) == 1 {
+					if wantArg == "0" {
+						if l, okL := rcEvalConstInt(node.Args[0]); okL && l.Sign() == 0 {
+							out := newRatPoly(qVars)
+							ex := make([]int, m)
+							ex[fnIdx[node.Fn]] = 1
+							out.setExp(ex, big.NewRat(1, 1))
+							return out, true
+						}
+					} else if vr, okV := node.Args[0].(rcVar); okV && vr.Name == wantArg {
+						out := newRatPoly(qVars)
+						ex := make([]int, m)
+						ex[fnIdx[node.Fn]] = 1
+						out.setExp(ex, big.NewRat(1, 1))
+						return out, true
+					}
+				}
+				return nil, false
+			case rcBin:
+				switch node.Op {
+				case "+":
+					l, okL := conv(node.Left)
+					r, okR := conv(node.Right)
+					if !okL || !okR {
+						return nil, false
+					}
+					return l.add(r), true
+				case "-":
+					l, okL := conv(node.Left)
+					r, okR := conv(node.Right)
+					if !okL || !okR {
+						return nil, false
+					}
+					return l.sub(r), true
+				case "*":
+					l, okL := conv(node.Left)
+					r, okR := conv(node.Right)
+					if !okL || !okR {
+						return nil, false
+					}
+					return l.mul(r), true
+				case "^":
+					ev, okE := rcEvalConstInt(node.Right)
+					if !okE || !ev.IsInt64() || ev.Int64() < 0 || ev.Int64() > 6 {
+						return nil, false
+					}
+					b, okB := conv(node.Left)
+					if !okB {
+						return nil, false
+					}
+					res := newRatPolyConst(qVars, big.NewRat(1, 1))
+					for i := int64(0); i < ev.Int64(); i++ {
+						res = res.mul(b)
+					}
+					return res, true
+				}
+			}
+			return nil, false
+		}
+		return conv(e)
+	}
+
+	var qLHS, qRHS *ratPoly
+	var lambda *big.Int
+	hasLambdaPow := false
+	flipped := false
+
+	tryOrient := func(lhs, rhs rcExpr) bool {
+		qL, okL := exprToQPoly(lhs, nVar)
+		if !okL || qL.totalDegree() < 1 {
+			return false
+		}
+		// Match rhs = λ^n * Q0 or Q0 * λ^n or Q0 (λ = 1).
+		if rb, okB := rhs.(rcBin); okB && rb.Op == "*" {
+			checkPow := func(pwE, qE rcExpr) bool {
+				pb, okPB := pwE.(rcBin)
+				if !okPB || pb.Op != "^" {
+					return false
+				}
+				lv, okLV := rcEvalConstInt(pb.Left)
+				ev, okEV := pb.Right.(rcVar)
+				if !okLV || !okEV || ev.Name != nVar {
+					return false
+				}
+				q0, ok0 := exprToQPoly(qE, "0")
+				if !ok0 {
+					return false
+				}
+				if len(qL.sub(q0).terms) != 0 {
+					return false
+				}
+				qLHS, qRHS, lambda, hasLambdaPow = qL, q0, lv, true
+				return true
+			}
+			if checkPow(rb.Left, rb.Right) || checkPow(rb.Right, rb.Left) {
+				return true
+			}
+		}
+		if q0, ok0 := exprToQPoly(rhs, "0"); ok0 && len(qL.sub(q0).terms) == 0 {
+			qLHS, qRHS, lambda, hasLambdaPow = qL, q0, big.NewInt(1), false
+			return true
+		}
+		return false
+	}
+	if !tryOrient(cmp.Left, cmp.Right) {
+		if !tryOrient(cmp.Right, cmp.Left) {
+			return "", false
+		}
+		flipped = true
+	}
+	_ = qRHS
+
+	// Verify exact polynomial identity: Q(M * v) == λ * Q(v).
+	subs := make([]*ratPoly, m)
+	for i := 0; i < m; i++ {
+		sp := newRatPoly(qVars)
+		for j := 0; j < m; j++ {
+			if matrix[i][j].Sign() == 0 {
+				continue
+			}
+			ex := make([]int, m)
+			ex[j] = 1
+			sp.addExp(ex, new(big.Rat).SetInt(matrix[i][j]))
+		}
+		subs[i] = sp
+	}
+	qMV := substituteRatPoly(qLHS, qVars, subs)
+	qScaled := qLHS.mul(newRatPolyConst(qVars, new(big.Rat).SetInt(lambda)))
+	if len(qMV.sub(qScaled).terms) != 0 {
+		return "", false
+	}
+
+	// Emit pure-core Lean 4 induction proof!
+	hypNames := make([]string, len(hyps))
+	for i := range hyps {
+		hypNames[i] = fmt.Sprintf("_rc_h%d", i)
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "intro %s %s %s\n", strings.Join(fns, " "), strings.Join(hypNames, " "), nVar)
+	fmt.Fprintf(&sb, "induction %s with\n", nVar)
+	sb.WriteString("| zero => simp\n")
+	fmt.Fprintf(&sb, "| succ %s _ih =>\n", nVar)
+	var stepRw []string
+	for i := 0; i < m; i++ {
+		stepRw = append(stepRw, fmt.Sprintf("%s %s", hypNames[stepHypIdx[i]], nVar))
+	}
+	if hasLambdaPow {
+		fmt.Fprintf(&sb, "  have _rc_pw : (%s : Int) ^ (%s + 1) = (%s : Int) * (%s : Int) ^ %s := by rw [Int.pow_succ]; grind\n",
+			lambda.String(), nVar, lambda.String(), lambda.String(), nVar)
+	}
+	fmt.Fprintf(&sb, "  rw [%s]\n", strings.Join(stepRw, ", "))
+	if hasLambdaPow {
+		sb.WriteString("  rw [_rc_pw]\n")
+	}
+	_ = flipped
+	sb.WriteString("  have _rc_ihi := _ih\n")
+	sb.WriteString("  grind")
+	return sb.String(), true
+}
+
+// ============================================================================
+// Engine R6 — Coupled 2D Unimodular Matrix-Step Coprime Walk
+// (`∀ p q : Nat → Nat, [p 0 = p0 → q 0 = q0 →] (∀ k, p(k+1)=a*p k+b*q k) →
+//   (∀ k, q(k+1)=c*p k+d*q k) → ∀ n, Nat.gcd (p n) (q n) = g` with |a*d-b*c|=1)
+// ============================================================================
+
+func rcSynthCoupledUnimodularGCD(stmt string) (string, bool) {
+	if !strings.Contains(stmt, "Nat.gcd") || (!strings.Contains(stmt, "Nat → Nat") && !strings.Contains(stmt, "Nat -> Nat")) || strings.Contains(stmt, "let rec") {
+		return "", false
+	}
+	toks, ok := rcLex(stmt)
+	if !ok {
+		return "", false
+	}
+	p := &rcParser{toks: toks, fnNames: map[string]rcValType{}, used: map[string]bool{}}
+	if p.next().kind != rcTokForall {
+		return "", false
+	}
+	binders, okB := p.parseBinders()
+	if !okB || len(binders) != 2 {
+		return "", false
+	}
+	if binders[0].Kind != rcBindNatToNat || binders[1].Kind != rcBindNatToNat {
+		return "", false
+	}
+	pFn, qFn := binders[0].Name, binders[1].Name
+	p.fnNames[pFn], p.fnNames[qFn] = rcTypeNat, rcTypeNat
+	cur, okP := p.parseProp()
+	if !okP || p.peek().kind != rcTokEOF {
+		return "", false
+	}
+	var hyps []rcProp
+	for {
+		imp, isI := cur.(rcImpProp)
+		if !isI {
+			break
+		}
+		hyps = append(hyps, imp.Prem)
+		cur = imp.Concl
+	}
+	fp, okF := cur.(rcForallProp)
+	if !okF || len(fp.Binders) != 1 || fp.Binders[0].Kind != rcBindNat {
+		return "", false
+	}
+	nVar := fp.Binders[0].Name
+	cmp, okC := fp.Body.(rcCmpProp)
+	if !okC || cmp.Op != "=" {
+		return "", false
+	}
+
+	var gcdCall rcCall
+	var targetConst *big.Int
+	targetIsBaseGCD := false
+	flipped := false
+	checkGoal := func(l, r rcExpr) bool {
+		cl, okL := l.(rcCall)
+		if !okL || cl.Fn != "Nat.gcd" || len(cl.Args) != 2 {
+			return false
+		}
+		c0, ok0 := cl.Args[0].(rcCall)
+		c1, ok1 := cl.Args[1].(rcCall)
+		if !ok0 || !ok1 || len(c0.Args) != 1 || len(c1.Args) != 1 {
+			return false
+		}
+		a0, okA0 := c0.Args[0].(rcVar)
+		a1, okA1 := c1.Args[0].(rcVar)
+		if !okA0 || !okA1 || a0.Name != nVar || a1.Name != nVar {
+			return false
+		}
+		if !((c0.Fn == pFn && c1.Fn == qFn) || (c0.Fn == qFn && c1.Fn == pFn)) {
+			return false
+		}
+		if cv, okCV := rcEvalConstInt(r); okCV && cv.Sign() >= 0 {
+			gcdCall, targetConst = cl, cv
+			return true
+		}
+		if cr, okR := r.(rcCall); okR && cr.Fn == "Nat.gcd" && len(cr.Args) == 2 {
+			b0, okB0 := cr.Args[0].(rcCall)
+			b1, okB1 := cr.Args[1].(rcCall)
+			if okB0 && okB1 && len(b0.Args) == 1 && len(b1.Args) == 1 {
+				z0, okZ0 := rcEvalConstInt(b0.Args[0])
+				z1, okZ1 := rcEvalConstInt(b1.Args[0])
+				if okZ0 && okZ1 && z0.Sign() == 0 && z1.Sign() == 0 &&
+					((b0.Fn == pFn && b1.Fn == qFn) || (b0.Fn == qFn && b1.Fn == pFn)) {
+					gcdCall, targetIsBaseGCD = cl, true
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if !checkGoal(cmp.Left, cmp.Right) {
+		if !checkGoal(cmp.Right, cmp.Left) {
+			return "", false
+		}
+		flipped = true
+	}
+
+	// Parse base hyps and 2x2 linear step hyps.
+	baseVal := map[string]*big.Int{}
+	baseHyp := map[string]int{}
+	stepHyp := map[string]int{}
+	mat := [2][2]*big.Int{{big.NewInt(0), big.NewInt(0)}, {big.NewInt(0), big.NewInt(0)}}
+	fnIdx := map[string]int{pFn: 0, qFn: 1}
+	for hi, h := range hyps {
+		if hc, isC := h.(rcCmpProp); isC && hc.Op == "=" {
+			matchBase := func(callE, valE rcExpr) bool {
+				cl, okCL := callE.(rcCall)
+				if !okCL || len(cl.Args) != 1 {
+					return false
+				}
+				if _, okFn := fnIdx[cl.Fn]; !okFn {
+					return false
+				}
+				zv, okZ := rcEvalConstInt(cl.Args[0])
+				vv, okV := rcEvalConstInt(valE)
+				if !okZ || !okV || zv.Sign() != 0 || vv.Sign() < 0 {
+					return false
+				}
+				baseVal[cl.Fn] = vv
+				baseHyp[cl.Fn] = hi
+				return true
+			}
+			if !matchBase(hc.Left, hc.Right) && !matchBase(hc.Right, hc.Left) {
+				return "", false
+			}
+			continue
+		}
+		hf, isF := h.(rcForallProp)
+		if !isF || len(hf.Binders) != 1 || hf.Binders[0].Kind != rcBindNat {
+			return "", false
+		}
+		kVar := hf.Binders[0].Name
+		hc, isC := hf.Body.(rcCmpProp)
+		if !isC || hc.Op != "=" {
+			return "", false
+		}
+		lc, okLC := hc.Left.(rcCall)
+		row, okRow := fnIdx[lc.Fn]
+		if !okLC || !okRow || len(lc.Args) != 1 {
+			return "", false
+		}
+		a, b, okA := rcExtractLinearVar(lc.Args[0], kVar)
+		if !okA || a != 1 || b != 1 {
+			return "", false
+		}
+		var walk func(ex rcExpr, scale *big.Int) bool
+		walk = func(ex rcExpr, scale *big.Int) bool {
+			switch node := ex.(type) {
+			case rcBin:
+				if node.Op == "+" {
+					return walk(node.Left, scale) && walk(node.Right, scale)
+				}
+				if node.Op == "*" {
+					if cv, okCV := rcEvalConstInt(node.Left); okCV && cv.Sign() >= 0 {
+						return walk(node.Right, new(big.Int).Mul(scale, cv))
+					}
+					if cv, okCV := rcEvalConstInt(node.Right); okCV && cv.Sign() >= 0 {
+						return walk(node.Left, new(big.Int).Mul(scale, cv))
+					}
+				}
+			case rcCall:
+				if col, okCol := fnIdx[node.Fn]; okCol && len(node.Args) == 1 {
+					if kv, okKV := node.Args[0].(rcVar); okKV && kv.Name == kVar {
+						mat[row][col].Add(mat[row][col], scale)
+						return true
+					}
+				}
+			}
+			return false
+		}
+		if !walk(hc.Right, big.NewInt(1)) {
+			return "", false
+		}
+		stepHyp[lc.Fn] = hi
+	}
+	if _, okP := stepHyp[pFn]; !okP {
+		return "", false
+	}
+	if _, okQ := stepHyp[qFn]; !okQ {
+		return "", false
+	}
+
+	// Verify unimodularity: a*d - b*c ∈ {1, -1}.
+	a, b, c, d := mat[0][0], mat[0][1], mat[1][0], mat[1][1]
+	det := new(big.Int).Sub(new(big.Int).Mul(a, d), new(big.Int).Mul(b, c))
+	if det.Cmp(big.NewInt(1)) != 0 && det.Cmp(big.NewInt(-1)) != 0 {
+		return "", false
+	}
+	if !targetIsBaseGCD {
+		v0, ok0 := baseVal[pFn]
+		v1, ok1 := baseVal[qFn]
+		if !ok0 || !ok1 {
+			return "", false
+		}
+		g0 := new(big.Int).GCD(nil, nil, v0, v1)
+		if g0.Cmp(targetConst) != 0 {
+			return "", false
+		}
+	}
+
+	hypNames := make([]string, len(hyps))
+	for i := range hyps {
+		hypNames[i] = fmt.Sprintf("_rc_h%d", i)
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "intro %s %s %s %s\n", pFn, qFn, strings.Join(hypNames, " "), nVar)
+	// Prove general unimodular step lemma over Nat via Int Bézout inverse.
+	sb.WriteString("have _rc_uni : ∀ _u _v : Nat, Nat.gcd (" + a.String() + " * _u + " + b.String() + " * _v) (" + c.String() + " * _u + " + d.String() + " * _v) = Nat.gcd _u _v := by\n")
+	sb.WriteString("  intro _u _v\n")
+	sb.WriteString("  apply Nat.dvd_antisymm\n")
+	sb.WriteString("  · have _h1 : (Int.ofNat (Nat.gcd (" + a.String() + " * _u + " + b.String() + " * _v) (" + c.String() + " * _u + " + d.String() + " * _v))) ∣ (" + a.String() + " * (_u : Int) + " + b.String() + " * (_v : Int)) := Int.ofNat_dvd.mpr (by simpa using Nat.gcd_dvd_left _ _)\n")
+	sb.WriteString("    have _h2 : (Int.ofNat (Nat.gcd (" + a.String() + " * _u + " + b.String() + " * _v) (" + c.String() + " * _u + " + d.String() + " * _v))) ∣ (" + c.String() + " * (_u : Int) + " + d.String() + " * (_v : Int)) := Int.ofNat_dvd.mpr (by simpa using Nat.gcd_dvd_right _ _)\n")
+	// d*(a*u+b*v) - b*(c*u+d*v) = det*u, -c*(a*u+b*v) + a*(c*u+d*v) = det*v
+	sb.WriteString("    have _hu_det : (Int.ofNat (Nat.gcd (" + a.String() + " * _u + " + b.String() + " * _v) (" + c.String() + " * _u + " + d.String() + " * _v))) ∣ ((" + det.String() + " : Int) * (_u : Int)) := by\n")
+	sb.WriteString("      have _hl := Int.dvd_sub (Int.dvd_mul_of_dvd_right _h1 : _ ∣ (" + d.String() + " : Int) * (" + a.String() + " * (_u : Int) + " + b.String() + " * (_v : Int))) (Int.dvd_mul_of_dvd_right _h2 : _ ∣ (" + b.String() + " : Int) * (" + c.String() + " * (_u : Int) + " + d.String() + " * (_v : Int)))\n")
+	sb.WriteString("      have _heq : (" + d.String() + " : Int) * (" + a.String() + " * (_u : Int) + " + b.String() + " * (_v : Int)) - (" + b.String() + " : Int) * (" + c.String() + " * (_u : Int) + " + d.String() + " * (_v : Int)) = (" + det.String() + " : Int) * (_u : Int) := by grind\n")
+	sb.WriteString("      rwa [_heq] at _hl\n")
+	sb.WriteString("    have _hv_det : (Int.ofNat (Nat.gcd (" + a.String() + " * _u + " + b.String() + " * _v) (" + c.String() + " * _u + " + d.String() + " * _v))) ∣ ((" + det.String() + " : Int) * (_v : Int)) := by\n")
+	sb.WriteString("      have _hl := Int.dvd_sub (Int.dvd_mul_of_dvd_right _h2 : _ ∣ (" + a.String() + " : Int) * (" + c.String() + " * (_u : Int) + " + d.String() + " * (_v : Int))) (Int.dvd_mul_of_dvd_right _h1 : _ ∣ (" + c.String() + " : Int) * (" + a.String() + " * (_u : Int) + " + b.String() + " * (_v : Int)))\n")
+	sb.WriteString("      have _heq : (" + a.String() + " : Int) * (" + c.String() + " * (_u : Int) + " + d.String() + " * (_v : Int)) - (" + c.String() + " : Int) * (" + a.String() + " * (_u : Int) + " + b.String() + " * (_v : Int)) = (" + det.String() + " : Int) * (_v : Int) := by grind\n")
+	sb.WriteString("      rwa [_heq] at _hl\n")
+	if det.Cmp(big.NewInt(1)) == 0 {
+		sb.WriteString("    exact Nat.dvd_gcd (Int.ofNat_dvd.mp (by simpa using _hu_det)) (Int.ofNat_dvd.mp (by simpa using _hv_det))\n")
+	} else {
+		sb.WriteString("    have _hu : (Int.ofNat (Nat.gcd (" + a.String() + " * _u + " + b.String() + " * _v) (" + c.String() + " * _u + " + d.String() + " * _v))) ∣ (_u : Int) := by simpa using Int.dvd_neg.mpr _hu_det\n")
+		sb.WriteString("    have _hv : (Int.ofNat (Nat.gcd (" + a.String() + " * _u + " + b.String() + " * _v) (" + c.String() + " * _u + " + d.String() + " * _v))) ∣ (_v : Int) := by simpa using Int.dvd_neg.mpr _hv_det\n")
+		sb.WriteString("    exact Nat.dvd_gcd (Int.ofNat_dvd.mp _hu) (Int.ofNat_dvd.mp _hv)\n")
+	}
+	sb.WriteString("  · have _h1 := Nat.gcd_dvd_left _u _v; have _h2 := Nat.gcd_dvd_right _u _v\n")
+	sb.WriteString("    exact Nat.dvd_gcd (Nat.dvd_add (Nat.dvd_trans _h1 (Nat.dvd_mul_left _ _)) (Nat.dvd_trans _h2 (Nat.dvd_mul_left _ _))) (Nat.dvd_add (Nat.dvd_trans _h1 (Nat.dvd_mul_left _ _)) (Nat.dvd_trans _h2 (Nat.dvd_mul_left _ _)))\n")
+	fmt.Fprintf(&sb, "have _rc_inv : ∀ _k : Nat, Nat.gcd (%s _k) (%s _k) = Nat.gcd (%s 0) (%s 0) := by\n", pFn, qFn, pFn, qFn)
+	sb.WriteString("  intro _k; induction _k with\n")
+	sb.WriteString("  | zero => rfl\n")
+	sb.WriteString("  | succ _k _ih =>\n")
+	fmt.Fprintf(&sb, "    have _hsp := %s _k; have _hsq := %s _k\n", hypNames[stepHyp[pFn]], hypNames[stepHyp[qFn]])
+	fmt.Fprintf(&sb, "    have _he1 : %s (_k + 1) = %s * %s _k + %s * %s _k := by omega\n", pFn, a.String(), pFn, b.String(), qFn)
+	fmt.Fprintf(&sb, "    have _he2 : %s (_k + 1) = %s * %s _k + %s * %s _k := by omega\n", qFn, c.String(), pFn, d.String(), qFn)
+	sb.WriteString("    rw [_he1, _he2, _rc_uni, _ih]\n")
+	_ = flipped
+	_ = gcdCall
+	if targetIsBaseGCD {
+		sb.WriteString("first | (rw [Nat.gcd_comm]; exact _rc_inv " + nVar + ") | exact _rc_inv " + nVar + " | (symm; first | exact _rc_inv " + nVar + " | (rw [Nat.gcd_comm]; exact _rc_inv " + nVar + "))")
+	} else {
+		bp, bq := hypNames[baseHyp[pFn]], hypNames[baseHyp[qFn]]
+		sb.WriteString(fmt.Sprintf("have _h0 : Nat.gcd (%s 0) (%s 0) = %s := by rw [%s, %s]; decide\n", pFn, qFn, targetConst.String(), bp, bq))
+		sb.WriteString(fmt.Sprintf("have _hfin : Nat.gcd (%s %s) (%s %s) = %s := (_rc_inv %s).trans _h0\n", pFn, nVar, qFn, nVar, targetConst.String(), nVar))
+		sb.WriteString("first | exact _hfin | (rw [Nat.gcd_comm]; exact _hfin) | exact _hfin.symm | (symm; rw [Nat.gcd_comm]; exact _hfin)")
+	}
+	return sb.String(), true
+}
+
+// ============================================================================
+// Engine R7 — `let rec` Modular Residue Cycle + Diophantine Obstruction Gap
+// (`let rec w : Nat → Int ...; ∀ n x₁..x_k, (w n - P(x))^(2*e) ≥ 1`)
+// ============================================================================
+
+func rcSynthModObstructionGap(stmt string) (string, bool) {
+	if !strings.Contains(stmt, "let rec") || !strings.Contains(stmt, "Int") || !strings.Contains(stmt, "^") {
+		return "", false
+	}
+	toks, ok := rcLex(stmt)
+	if !ok {
+		return "", false
+	}
+	p := &rcParser{toks: toks, used: map[string]bool{}, fnNames: map[string]rcValType{}}
+	d, okD := p.parseLetRecDef()
+	if !okD {
+		return "", false
+	}
+	if p.peek().kind == rcTokSemi {
+		p.next()
+	}
+	if d.RetType != rcTypeInt || d.Order < 1 || d.Order > 3 {
+		return "", false
+	}
+	rcClassifyRecDef(d)
+	if !d.IsLinear {
+		return "", false
+	}
+	// Evaluate base values for rcFindModCycle.
+	d.Base = make([]*big.Int, d.Order)
+	recVals := map[string][]*big.Int{}
+	for i := 0; i < d.Order; i++ {
+		v, okV := rcEvalExpr(d.BaseExprs[i], nil, recVals, map[string]*rcRecDef{d.Name: d}, rcTypeInt)
+		if !okV {
+			return "", false
+		}
+		d.Base[i] = v
+	}
+	rawBody, okRB := p.parseProp()
+	if !okRB || p.peek().kind != rcTokEOF {
+		return "", false
+	}
+	// Parse full `rawBody` as `∀ (n : Nat) (x₁ ... x_k : Int), (LHS) ^ (2*e) ≥ 1` (or `1 ≤ ...`).
+	var allBinders []rcBinder
+	cur := rawBody
+	for {
+		fp, isF := cur.(rcForallProp)
+		if !isF {
+			break
+		}
+		allBinders = append(allBinders, fp.Binders...)
+		cur = fp.Body
+	}
+	var nVar string
+	var xVars []string
+	xSet := make(map[string]bool)
+	for _, b := range allBinders {
+		if b.Kind == rcBindNat && nVar == "" {
+			nVar = b.Name
+		} else if b.Kind == rcBindInt {
+			xVars = append(xVars, b.Name)
+			xSet[b.Name] = true
+		} else {
+			return "", false
+		}
+	}
+	if nVar == "" || len(xVars) == 0 || len(xVars) > 3 {
+		return "", false
+	}
+	cmp, okC := cur.(rcCmpProp)
+	if !okC {
+		return "", false
+	}
+	var powExpr rcExpr
+	switch cmp.Op {
+	case "≥":
+		if r, okR := rcEvalConstInt(cmp.Right); okR && r.Cmp(big.NewInt(1)) == 0 {
+			powExpr = cmp.Left
+		}
+	case "≤":
+		if l, okL := rcEvalConstInt(cmp.Left); okL && l.Cmp(big.NewInt(1)) == 0 {
+			powExpr = cmp.Right
+		}
+	}
+	if powExpr == nil {
+		return "", false
+	}
+	pb, okPB := powExpr.(rcBin)
+	if !okPB || pb.Op != "^" {
+		return "", false
+	}
+	expV, okEV := rcEvalConstInt(pb.Right)
+	if !okEV || !expV.IsInt64() || expV.Int64() < 2 || expV.Int64()%2 != 0 || expV.Int64() > 8 {
+		return "", false
+	}
+	evenExp := expV.Int64()
+	baseExpr := pb.Left
+
+	// Check baseExpr is linear `± (d n - P(x))` by extracting coeff of `d n` (must be ±1) and polynomial P(x).
+	xOnly := make([]string, len(xVars))
+	copy(xOnly, xVars)
+	var mVars = append([]string{nVar + "_fn"}, xOnly...)
+	var toPoly func(ex rcExpr) (*ratPoly, bool)
+	toPoly = func(ex rcExpr) (*ratPoly, bool) {
+		switch node := ex.(type) {
+		case rcIntLit:
+			return newRatPolyConst(mVars, new(big.Rat).SetInt(node.Val)), true
+		case rcVar:
+			for i, xv := range xVars {
+				if node.Name == xv {
+					p := newRatPoly(mVars)
+					e := make([]int, len(mVars))
+					e[i+1] = 1
+					p.setExp(e, big.NewRat(1, 1))
+					return p, true
+				}
+			}
+			return nil, false
+		case rcNeg:
+			s, ok := toPoly(node.Sub)
+			if !ok {
+				return nil, false
+			}
+			return s.neg(), true
+		case rcCall:
+			if node.Fn == d.Name && len(node.Args) == 1 {
+				if nv, okN := node.Args[0].(rcVar); okN && nv.Name == nVar {
+					p := newRatPoly(mVars)
+					e := make([]int, len(mVars))
+					e[0] = 1
+					p.setExp(e, big.NewRat(1, 1))
+					return p, true
+				}
+			}
+			return nil, false
+		case rcBin:
+			switch node.Op {
+			case "+":
+				l, okL := toPoly(node.Left)
+				r, okR := toPoly(node.Right)
+				if !okL || !okR {
+					return nil, false
+				}
+				return l.add(r), true
+			case "-":
+				l, okL := toPoly(node.Left)
+				r, okR := toPoly(node.Right)
+				if !okL || !okR {
+					return nil, false
+				}
+				return l.sub(r), true
+			case "*":
+				l, okL := toPoly(node.Left)
+				r, okR := toPoly(node.Right)
+				if !okL || !okR {
+					return nil, false
+				}
+				return l.mul(r), true
+			case "^":
+				ev, okE := rcEvalConstInt(node.Right)
+				if !okE || !ev.IsInt64() || ev.Int64() < 0 || ev.Int64() > 6 {
+					return nil, false
+				}
+				b, okB := toPoly(node.Left)
+				if !okB {
+					return nil, false
+				}
+				res := newRatPolyConst(mVars, big.NewRat(1, 1))
+				for i := int64(0); i < ev.Int64(); i++ {
+					res = res.mul(b)
+				}
+				return res, true
+			}
+		}
+		return nil, false
+	}
+	diffP, okDP := toPoly(baseExpr)
+	if !okDP {
+		return "", false
+	}
+	// Ensure `fn` appears linearly with coeff +1 or -1 and no higher power or cross term.
+	eFn := make([]int, len(mVars))
+	eFn[0] = 1
+	cFn := diffP.terms[monoKey(eFn)]
+	if cFn == nil || (cFn.Cmp(big.NewRat(1, 1)) != 0 && cFn.Cmp(big.NewRat(-1, 1)) != 0) {
+		return "", false
+	}
+	for k := range diffP.terms {
+		ex := parseMonoKey(k, len(mVars))
+		if ex[0] > 1 || (ex[0] == 1 && func() bool {
+			for i := 1; i < len(ex); i++ {
+				if ex[i] != 0 {
+					return true
+				}
+			}
+			return false
+		}()) {
+			return "", false
+		}
+	}
+
+	// Search small moduli for a modular obstruction between d.Name n % M and baseExpr % M.
+	modCands := []int{3, 4, 5, 7, 8, 9, 11, 12, 16}
+	for _, M := range modCands {
+		space := 1
+		for range xVars {
+			space *= M
+		}
+		if space > 1024 {
+			continue
+		}
+		t0, period, residues, okC := rcFindModCycle(d, nil, d.Order, M)
+		if !okC || t0 > 4 || period < 1 || period > 8 {
+			continue
+		}
+		// Collect reachable residues of d.Name n mod M.
+		resSet := make(map[int]bool)
+		var resList []int
+		for i := 0; i < t0+period; i++ {
+			r := rcLookupCycleMod(i, t0, period, residues)
+			if !resSet[r] {
+				resSet[r] = true
+				resList = append(resList, r)
+			}
+		}
+		sort.Ints(resList)
+		// Only handle constant residue (len == 1) or tiny periodic set (<= 3).
+		if len(resList) > 3 {
+			continue
+		}
+		// Check over all tuples (x_1..x_k) in [0..M-1]^k that diffP(r, x) % M != 0 for every r ∈ resList.
+		m64 := int64(M)
+		okObs := true
+		vals := make([]int64, len(mVars))
+		var evalDiffMod func(k string) int64
+		evalDiffMod = func(k string) int64 {
+			ex := parseMonoKey(k, len(mVars))
+			c := diffP.terms[k]
+			if c == nil || !c.IsInt() {
+				okObs = false
+				return 0
+			}
+			acc := ((c.Num().Int64() % m64) + m64) % m64
+			for i, e := range ex {
+				for j := 0; j < e; j++ {
+					acc = (acc * vals[i]) % m64
+				}
+			}
+			return acc
+		}
+		var dfs func(pos int)
+		dfs = func(pos int) {
+			if !okObs {
+				return
+			}
+			if pos == len(xVars) {
+				sum := int64(0)
+				for k := range diffP.terms {
+					sum = (sum + evalDiffMod(k)) % m64
+				}
+				if sum == 0 {
+					okObs = false
+				}
+				return
+			}
+			for r := int64(0); r < m64; r++ {
+				vals[pos+1] = r
+				dfs(pos + 1)
+			}
+		}
+		for _, r := range resList {
+			vals[0] = int64(r)
+			dfs(0)
+			if !okObs {
+				break
+			}
+		}
+		if !okObs {
+			continue
+		}
+
+		// Found valid modular obstruction at modulus M! Emit self-contained Lean proof!
+		var sb strings.Builder
+		resDisj := func(expr string) string {
+			parts := make([]string, len(resList))
+			for i, r := range resList {
+				parts[i] = fmt.Sprintf("%s %% %d = %d", expr, M, r)
+			}
+			return strings.Join(parts, " ∨ ")
+		}
+
+		// 1. Prove recurrence residue invariant via `have _rc_main`.
+		fmt.Fprintf(&sb, "have _rc_rmain : ∀ (%s : Nat → Int),\n", d.Name)
+		for i := 0; i < d.Order; i++ {
+			fmt.Fprintf(&sb, "  %s %d = %s → ", d.Name, i, rcFormatExprClean(d.BaseExprs[i]))
+		}
+		fmt.Fprintf(&sb, "(∀ %s : Nat, %s (%s + %d) = %s) →\n", d.StepVar, d.Name, d.StepVar, d.Order, rcFormatExprClean(d.StepExpr))
+		fmt.Fprintf(&sb, "  ∀ _n : Nat, %s := by\n", resDisj(d.Name+" _n"))
+		sb.WriteString(fmt.Sprintf("  intro %s ", d.Name))
+		for i := 0; i < d.Order; i++ {
+			fmt.Fprintf(&sb, "_hb%d ", i)
+		}
+		sb.WriteString("_hs _n\n")
+		// Prove d-tuple state invariant by induction on _n.
+		if len(resList) == 1 {
+			r0 := resList[0]
+			var conj []string
+			for j := 0; j < d.Order; j++ {
+				conj = append(conj, fmt.Sprintf("%s (_k + %d) %% %d = %d", d.Name, j, M, r0))
+			}
+			fmt.Fprintf(&sb, "  have _htup : ∀ _k : Nat, %s := by\n", strings.Join(conj, " ∧ "))
+			sb.WriteString("    intro _k; induction _k with\n")
+			sb.WriteString("    | zero => simp only [Nat.zero_add]; omega\n")
+			sb.WriteString("    | succ _k _ih =>\n")
+			args := make([]rcExpr, d.Order+1)
+			for j := 0; j < d.Order; j++ {
+				args[j] = rcVarPlus("_k", j)
+			}
+			args[d.Order] = rcVarPlus("(_k + 1)", d.Order-1)
+			for _, ln := range rcEmitStepWithCanonicalArgs("_hst", "_hs", d, args, "      ") {
+				sb.WriteString(ln + "\n")
+			}
+			for j := 1; j < d.Order; j++ {
+				fmt.Fprintf(&sb, "      have _hl%d : %s (_k + 1 + %d) = %s (_k + %d) := congrArg %s (by omega)\n",
+					j, d.Name, j-1, d.Name, j, d.Name)
+			}
+			if d.Order == 1 {
+				fmt.Fprintf(&sb, "      have _hih0 : %s _k %% %d = %d := by simpa using _ih\n", d.Name, M, r0)
+			} else {
+				fmt.Fprintf(&sb, "      have _hih0 : %s _k %% %d = %d := by simpa using _ih.1\n", d.Name, M, r0)
+			}
+			sb.WriteString("      omega\n")
+			if d.Order == 1 {
+				sb.WriteString("  exact _htup _n\n")
+			} else {
+				sb.WriteString("  exact (_htup _n).1\n")
+			}
+		} else {
+			// Disjunctive periodic state: prove via `Fin`-free concrete tuple induction mod period.
+			continue
+		}
+
+		// 2. Prove modular gap: for any v and x_i, v % M = r0 -> (baseExpr[d n := v]) ^ evenExp >= 1.
+		baseStr := rcFormatExprClean(baseExpr)
+		baseVStr := strings.ReplaceAll(baseStr, d.Name+" "+nVar, nVar+"_v")
+		vBinders := make([]string, len(xVars))
+		for i, xv := range xVars {
+			vBinders[i] = fmt.Sprintf("(%s : Int)", xv)
+		}
+		fmt.Fprintf(&sb, "have _rc_gap : ∀ (%s : Int) %s, %s → (%s) ^ %d ≥ 1 := by\n",
+			nVar+"_v", strings.Join(vBinders, " "), resDisj(nVar+"_v"), baseVStr, evenExp)
+		sb.WriteString(fmt.Sprintf("  intro %s_v %s _hr\n", nVar, strings.Join(xVars, " ")))
+		sb.WriteString(fmt.Sprintf("  have _hcong : ∀ _a _b _c _d : Int, _a %% %d = _c %% %d → _b %% %d = _d %% %d → (_a + _b) %% %d = (_c + _d) %% %d ∧ (_a - _b) %% %d = (_c - _d) %% %d ∧ (_a * _b) %% %d = (_c * _d) %% %d := by\n", M, M, M, M, M, M, M, M, M, M))
+		sb.WriteString("    intro _a _b _c _d _h1 _h2\n")
+		sb.WriteString("    exact ⟨by rw [Int.add_emod, _h1, _h2, ← Int.add_emod], by rw [Int.sub_emod, _h1, _h2, ← Int.sub_emod], by rw [Int.mul_emod, _h1, _h2, ← Int.mul_emod]⟩\n")
+		sb.WriteString(fmt.Sprintf("  have _hpow : ∀ _a _b : Int, ∀ _k : Nat, _a %% %d = _b %% %d → (_a ^ _k) %% %d = (_b ^ _k) %% %d := by\n", M, M, M, M))
+		sb.WriteString("    intro _a _b _k _ha; induction _k with\n")
+		sb.WriteString("    | zero => simp\n")
+		sb.WriteString("    | succ _k _ih => rw [Int.pow_succ, Int.pow_succ, Int.mul_emod, _ih, _ha, ← Int.mul_emod]\n")
+		sb.WriteString("  have _hne : (" + baseVStr + ") ≠ 0 := by\n")
+		// Build nested rcases on x_i % M and emit a non-looping bottom-up congruence term!
+		var buildModCong func(ex rcExpr, xMod map[string]string, vMod string) (string, string, bool)
+		tmpIdx := 0
+		var congLines []string
+		buildModCong = func(ex rcExpr, xMod map[string]string, vMod string) (string, string, bool) {
+			switch node := ex.(type) {
+			case rcIntLit:
+				return node.Val.String(), "rfl", true
+			case rcVar:
+				if rStr, okX := xMod[node.Name]; okX {
+					return rStr, fmt.Sprintf("(%s.trans (by decide : (%s : Int) = %s %% %d))", xMod[node.Name+"_h"], rStr, rStr, M), true
+				}
+				return "", "", false
+			case rcCall:
+				if node.Fn == d.Name && len(node.Args) == 1 {
+					return vMod, fmt.Sprintf("(_hr.trans (by decide : (%s : Int) = %s %% %d))", vMod, vMod, M), true
+				}
+				return "", "", false
+			case rcNeg:
+				rs, rp, okS := buildModCong(node.Sub, xMod, vMod)
+				if !okS {
+					return "", "", false
+				}
+				nm := fmt.Sprintf("_hc%d", tmpIdx)
+				tmpIdx++
+				congLines = append(congLines, fmt.Sprintf("have %s : (-(%s)) %% %d = (-(%s)) %% %d := by have := (_hcong 0 (%s) 0 (%s) rfl %s).2.1; simpa using this",
+					nm, rcFormatExprClean(node.Sub), M, rs, M, rcFormatExprClean(node.Sub), rs, rp))
+				return "(-(" + rs + "))", nm, true
+			case rcBin:
+				ls, lp, okL := buildModCong(node.Left, xMod, vMod)
+				rs, rp, okR := buildModCong(node.Right, xMod, vMod)
+				if !okL || !okR {
+					return "", "", false
+				}
+				nm := fmt.Sprintf("_hc%d", tmpIdx)
+				tmpIdx++
+				lOrig := strings.ReplaceAll(rcFormatExprClean(node.Left), d.Name+" "+nVar, nVar+"_v")
+				rOrig := strings.ReplaceAll(rcFormatExprClean(node.Right), d.Name+" "+nVar, nVar+"_v")
+				switch node.Op {
+				case "+":
+					congLines = append(congLines, fmt.Sprintf("have %s : ((%s) + (%s)) %% %d = ((%s) + (%s)) %% %d := (_hcong (%s) (%s) (%s) (%s) %s %s).1",
+						nm, lOrig, rOrig, M, ls, rs, M, lOrig, rOrig, ls, rs, lp, rp))
+				case "-":
+					congLines = append(congLines, fmt.Sprintf("have %s : ((%s) - (%s)) %% %d = ((%s) - (%s)) %% %d := (_hcong (%s) (%s) (%s) (%s) %s %s).2.1",
+						nm, lOrig, rOrig, M, ls, rs, M, lOrig, rOrig, ls, rs, lp, rp))
+				case "*":
+					congLines = append(congLines, fmt.Sprintf("have %s : ((%s) * (%s)) %% %d = ((%s) * (%s)) %% %d := (_hcong (%s) (%s) (%s) (%s) %s %s).2.2",
+						nm, lOrig, rOrig, M, ls, rs, M, lOrig, rOrig, ls, rs, lp, rp))
+				case "^":
+					ev, okE := rcEvalConstInt(node.Right)
+					if !okE {
+						return "", "", false
+					}
+					congLines = append(congLines, fmt.Sprintf("have %s : ((%s) ^ %s) %% %d = ((%s) ^ %s) %% %d := _hpow (%s) (%s) %s %s",
+						nm, lOrig, ev.String(), M, ls, ev.String(), M, lOrig, ls, ev.String(), lp))
+					return fmt.Sprintf("((%s) ^ %s)", ls, ev.String()), nm, true
+				default:
+					return "", "", false
+				}
+				return fmt.Sprintf("((%s) %s (%s))", ls, node.Op, rs), nm, true
+			}
+			return "", "", false
+		}
+		xModMap := map[string]string{}
+		var emitXS func(pos int, indent string)
+		emitXS = func(pos int, indent string) {
+			if pos == len(xVars) {
+				congLines = nil
+				tmpIdx = 0
+				resExpr, resProof, okC := buildModCong(baseExpr, xModMap, fmt.Sprintf("%d", resList[0]))
+				if !okC {
+					fmt.Fprintf(&sb, "%somega\n", indent)
+					return
+				}
+				for _, cl := range congLines {
+					fmt.Fprintf(&sb, "%s%s\n", indent, cl)
+				}
+				fmt.Fprintf(&sb, "%shave _hm_eq : (%s) %% %d = (%s) %% %d := %s\n", indent, baseVStr, M, resExpr, M, resProof)
+				fmt.Fprintf(&sb, "%shave _hm_nz : ((%s) : Int) %% %d ≠ 0 := by decide\n", indent, resExpr, M)
+				fmt.Fprintf(&sb, "%somega\n", indent)
+				return
+			}
+			xv := xVars[pos]
+			disj := make([]string, M)
+			labs := make([]string, M)
+			for r := 0; r < M; r++ {
+				disj[r] = fmt.Sprintf("%s %% %d = %d", xv, M, r)
+				labs[r] = fmt.Sprintf("_hrx%d", pos)
+			}
+			fmt.Fprintf(&sb, "%shave _hsp%d : %s := by omega\n", indent, pos, strings.Join(disj, " ∨ "))
+			fmt.Fprintf(&sb, "%srcases _hsp%d with %s\n", indent, pos, strings.Join(labs, " | "))
+			for r := 0; r < M; r++ {
+				fmt.Fprintf(&sb, "%s·\n", indent)
+				xModMap[xv] = fmt.Sprintf("%d", r)
+				xModMap[xv+"_h"] = fmt.Sprintf("_hrx%d", pos)
+				emitXS(pos+1, indent+"  ")
+			}
+		}
+		emitXS(0, "    ")
+		sb.WriteString("  have _hsq1 : ∀ _z : Int, _z ≠ 0 → 1 ≤ _z * _z := fun _z _hz => by\n")
+		sb.WriteString("    rcases Int.le_total 0 _z with _h | _h\n")
+		sb.WriteString("    · have _h1 : 1 ≤ _z := by omega\n")
+		sb.WriteString("      have _h2 : 1 * 1 ≤ _z * _z := Int.mul_le_mul _h1 _h1 (by decide) (by omega)\n")
+		sb.WriteString("      omega\n")
+		sb.WriteString("    · have _h1 : 1 ≤ -_z := by omega\n")
+		sb.WriteString("      have _h2 : 1 * 1 ≤ (-_z) * (-_z) := Int.mul_le_mul _h1 _h1 (by decide) (by omega)\n")
+		sb.WriteString("      grind\n")
+		fmt.Fprintf(&sb, "  have _hpe : ∀ _z : Int, ∀ _e : Nat, _z ≠ 0 → 1 ≤ _z ^ (2 * (_e + 1)) := by\n")
+		sb.WriteString("    intro _z _e _hz; induction _e with\n")
+		sb.WriteString("    | zero => simpa [Int.pow_succ, Int.pow_zero] using _hsq1 _z _hz\n")
+		sb.WriteString("    | succ _e _ih =>\n")
+		sb.WriteString("      have : 2 * (_e + 1 + 1) = 2 * (_e + 1) + 2 := by omega\n")
+		sb.WriteString("      rw [this, Int.pow_succ, Int.pow_succ]\n")
+		sb.WriteString("      have := _hsq1 _z _hz\n")
+		sb.WriteString("      have : 1 ≤ _z ^ (2 * (_e + 1)) * (_z * _z) := Int.le_trans (by decide) (Int.mul_le_mul _ih this (by decide) (by omega))\n")
+		sb.WriteString("      grind\n")
+		fmt.Fprintf(&sb, "  exact _hpe _ %d _hne\n", evenExp/2-1)
+
+		// 3. Wrap inside `have _rc_main` so `d.Name` binds cleanly against the `let rec` definition!
+		binderSig := make([]string, len(allBinders))
+		introAll := make([]string, len(allBinders))
+		for i, b := range allBinders {
+			binderSig[i] = fmt.Sprintf("(%s : %s)", b.Name, b.Kind.String())
+			introAll[i] = b.Name
+		}
+		fmt.Fprintf(&sb, "have _rc_main : ∀ (%s : Nat → Int),\n", d.Name)
+		for i := 0; i < d.Order; i++ {
+			fmt.Fprintf(&sb, "  %s %d = %s → ", d.Name, i, rcFormatExprClean(d.BaseExprs[i]))
+		}
+		fmt.Fprintf(&sb, "(∀ %s : Nat, %s (%s + %d) = %s) →\n", d.StepVar, d.Name, d.StepVar, d.Order, rcFormatExprClean(d.StepExpr))
+		fmt.Fprintf(&sb, "  ∀ %s, (%s) ^ %d ≥ 1 := by\n", strings.Join(binderSig, " "), baseStr, evenExp)
+		sb.WriteString(fmt.Sprintf("  intro %s ", d.Name))
+		for i := 0; i < d.Order; i++ {
+			fmt.Fprintf(&sb, "_hb%d ", i)
+		}
+		fmt.Fprintf(&sb, "_hs %s\n", strings.Join(introAll, " "))
+		fmt.Fprintf(&sb, "  exact _rc_gap (%s %s) %s (_rc_rmain %s ", d.Name, nVar, strings.Join(xVars, " "), d.Name)
+		for i := 0; i < d.Order; i++ {
+			fmt.Fprintf(&sb, "_hb%d ", i)
+		}
+		fmt.Fprintf(&sb, "_hs %s)\n", nVar)
+		sb.WriteString("apply _rc_main\n")
+		for i := 0; i < d.Order; i++ {
+			sb.WriteString("· rfl\n")
+		}
+		sb.WriteString("· intro _; rfl")
+		return sb.String(), true
+	}
+	return "", false
+}
+
+func rcSynthNonlinearOnly(prob *rcProblem) (string, bool) {
+	if len(prob.SideHyps) > 0 || len(prob.GoalVars) != 1 || len(prob.Defs) != 1 {
+		return "", false
+	}
+	d := prob.Defs[0]
+	ctx := &rcCtx{
+		prob:     prob,
+		stepHyps: make(map[string]string),
+		baseHyps: make(map[string][]string),
+	}
+	var introNames []string
+	introNames = append(introNames, d.Name)
+	bh := rcFreshName(prob.Used, fmt.Sprintf("_rc_%s_b0", d.Name))
+	hs := rcFreshName(prob.Used, fmt.Sprintf("_rc_%s_step", d.Name))
+	d.BaseHyps = []string{bh}
+	d.StepHyp = hs
+	ctx.baseHyps[d.Name] = d.BaseHyps
+	ctx.stepHyps[d.Name] = hs
+	introNames = append(introNames, bh, hs, prob.GoalVars[0])
+	v := prob.GoalVars[0]
+	var body []string
+	body = append(body, "intro "+strings.Join(introNames, " "))
+	if _, isAnd := prob.Goal.(rcAndProp); isAnd {
+		conjs := rcFlattenAnd(prob.Goal)
+		if len(conjs) < 2 || len(conjs) > 4 {
+			return "", false
+		}
+		lemNames := make([]string, len(conjs))
+		for i, c := range conjs {
+			kv := rcFreshName(prob.Used, "_rc_k")
+			ck := rcSubstProp(c, v, rcVar{Name: kv})
+			sub, ok := rcSynthNonlinearOrder1(ctx, kv, ck)
+			if !ok {
+				return "", false
+			}
+			ln := rcFreshName(prob.Used, fmt.Sprintf("_rc_c%d", i))
+			lemNames[i] = ln
+			body = append(body, fmt.Sprintf("have %s : ∀ %s : Nat, %s := by", ln, kv, rcFormatProp(ck)))
+			body = append(body, fmt.Sprintf("  intro %s", kv))
+			for _, sl := range sub {
+				body = append(body, "  "+sl)
+			}
+		}
+		expr := fmt.Sprintf("%s %s", lemNames[len(lemNames)-1], v)
+		for i := len(lemNames) - 2; i >= 0; i-- {
+			expr = fmt.Sprintf("⟨%s %s, %s⟩", lemNames[i], v, expr)
+		}
+		body = append(body, "exact "+expr)
+		return strings.Join(body, "\n"), true
+	}
+	sub, ok := rcSynthNonlinearOrder1(ctx, v, prob.Goal)
+	if !ok {
+		return "", false
+	}
+	body = append(body, sub...)
+	return strings.Join(body, "\n"), true
 }

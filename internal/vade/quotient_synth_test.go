@@ -239,3 +239,58 @@ func TestQuotientSynthesizerStair35IntDirectModZeroAI(t *testing.T) {
 		})
 	}
 }
+
+func TestQuotientCyclicPowerDescentZeroAI(t *testing.T) {
+	leanBin := findLeanBinary(t)
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		stmt string
+	}{
+		{"s37_cyclic_cube_mod3", "∀ (x y z : Int), x ^ 3 + 3 * y ^ 3 + 9 * z ^ 3 = 0 → (3 ∣ x ∧ 3 ∣ y ∧ 3 ∣ z)"},
+		{"s37_unseen_cyclic_cube_mod5", "∀ (a b c : Int), a ^ 3 + 5 * b ^ 3 + 25 * c ^ 3 = 0 → (5 ∣ a ∧ 5 ∣ b ∧ 5 ∣ c)"},
+		{"s37_unseen_cyclic_sq_mod2", "∀ (u v : Int), u ^ 2 + 2 * v ^ 2 = 0 → (2 ∣ u ∧ 2 ∣ v)"},
+		{"s37_unseen_cyclic_joint_mod7", "∀ (p q r : Int), p ^ 2 + q ^ 2 + 7 * r ^ 2 = 0 → (7 ∣ p ∧ 7 ∣ q ∧ 7 ∣ r)"},
+		{"s37_unseen_cyclic_cube_bonus_mod27", "∀ (x y z : Int), x ^ 3 + 3 * y ^ 3 + 9 * z ^ 3 = 0 → (3 ∣ x ∧ 3 ∣ y ∧ 3 ∣ z ∧ 27 ∣ (x ^ 3 + 3 * y ^ 3 + 9 * z ^ 3))"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synth, ok := SynthesizeQuotientProof(tc.stmt)
+			if !ok {
+				t.Fatalf("expected SynthesizeQuotientProof to prove %q", tc.stmt)
+			}
+			if err := VerifyCandidateProofBody(synth); err != nil {
+				t.Fatalf("anti-cheat failed: %v\n%s", err, synth)
+			}
+			out, err := ProveConjectureLoop(ctx, LeanConjecture{
+				Name:               tc.name,
+				Statement:          tc.stmt,
+				Domain:             "number_theory",
+				MaxAttempts:        1,
+				SkipCounterexample: true,
+			}, NewLemmaLibrary(), OfflineTacticProposer{}, leanBin, t.TempDir())
+			if err != nil {
+				t.Fatalf("ProveConjectureLoop errored: %v", err)
+			}
+			if out.EpistemicStatus != "PROVED" || !out.VerifiedByLean || out.Attempts != 1 {
+				t.Fatalf("expected PROVED, got %+v\nsynth:\n%s", out, synth)
+			}
+			if strings.Contains(out.Axioms, "sorryAx") || strings.Contains(out.Axioms, "ofReduceBool") || strings.Contains(out.Axioms, "trustCompiler") {
+				t.Fatalf("forbidden axioms: %s", out.Axioms)
+			}
+		})
+	}
+
+	traps := []string{
+		"∀ (x y z : Int), x ^ 3 + y ^ 3 + 3 * z ^ 3 = 0 → (3 ∣ x ∧ 3 ∣ y ∧ 3 ∣ z)",
+		"∀ (x y z : Int), x ^ 3 + 9 * y ^ 3 + 9 * z ^ 3 = 0 → (3 ∣ x ∧ 3 ∣ y ∧ 3 ∣ z)",
+		"∀ (x y z : Int), x ^ 3 + 3 * y ^ 3 + 9 * z ^ 3 = 1 → (3 ∣ x ∧ 3 ∣ y ∧ 3 ∣ z)",
+	}
+	for _, stmt := range traps {
+		if synth, ok := SynthesizeQuotientProof(stmt); ok {
+			t.Errorf("must reject false claim %q, got:\n%s", stmt, synth)
+		}
+	}
+}

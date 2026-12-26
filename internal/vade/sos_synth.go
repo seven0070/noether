@@ -1314,6 +1314,58 @@ type orbitGramSpace struct {
 	freeRep [][2]int       // representative entry (r, c) where Q(t)[r][c] == t[idx]
 }
 
+// pruneZeroDiagBasis losslessly removes basis monomials b_i whose Gram diagonal
+// entry Q[i][i] is mathematically forced to 0: if target has coefficient 0 at
+// 2*b_i and no other active unordered pair (j <= k, (j,k) != (i,i)) satisfies
+// b_j + b_k == 2*b_i, then v^T Q v = target forces Q[i][i] = 0, which by PSD
+// forces the entire row and column i of Q to be identically 0. Iterates to a
+// fixed point and returns ok=false if any uniquely-determined diagonal is < 0.
+func pruneZeroDiagBasis(target *ratPoly, basis [][]int) ([][]int, bool) {
+	if len(basis) == 0 {
+		return nil, false
+	}
+	nv := len(target.vars)
+	active := make([][]int, len(basis))
+	copy(active, basis)
+	twoBuf := make([]int, nv)
+	for {
+		m := len(active)
+		if m == 0 {
+			return nil, false
+		}
+		counts := make(map[string]int, m*(m+1)/2)
+		for i := 0; i < m; i++ {
+			for j := i; j < m; j++ {
+				k := monoKey(addExps(active[i], active[j]))
+				counts[k]++
+			}
+		}
+		changed := false
+		next := make([][]int, 0, m)
+		for i := 0; i < m; i++ {
+			for d := 0; d < nv; d++ {
+				twoBuf[d] = 2 * active[i][d]
+			}
+			k := monoKey(twoBuf)
+			if counts[k] == 1 {
+				c := target.terms[k]
+				if c != nil && c.Sign() < 0 {
+					return nil, false
+				}
+				if c == nil || c.Sign() == 0 {
+					changed = true
+					continue
+				}
+			}
+			next = append(next, active[i])
+		}
+		active = next
+		if !changed {
+			return active, true
+		}
+	}
+}
+
 // buildOrbitGramAffineSpace builds the exact rational affine space of
 // G-invariant (permutation + sign-flip) symmetric Gram matrices Q satisfying
 // v^T Q v = target over basis.
@@ -1551,6 +1603,21 @@ func buildOrbitGramAffineSpace(target *ratPoly, basis [][]int) (*orbitGramSpace,
 				pt := make([]int64, nv)
 				pt[i] = 1
 				pt[j] = -1
+				addPt(pt)
+			}
+		}
+		// Full sign orthant points {-1, 1}^nv for nv <= 3.
+		if nv <= 3 {
+			lim := 1 << uint(nv)
+			for mask := 1; mask < lim-1; mask++ {
+				pt := make([]int64, nv)
+				for i := 0; i < nv; i++ {
+					if (mask & (1 << uint(i))) != 0 {
+						pt[i] = -1
+					} else {
+						pt[i] = 1
+					}
+				}
 				addPt(pt)
 			}
 		}
@@ -1956,6 +2023,11 @@ func evalFloatGram(q0 [][]float64, fMats [][][]float64, t []float64) [][]float64
 // projections + concave λ_min Polyak supergradient ascent, continued-fraction
 // exact rational rounding, exact LDL^T verification, and exact polynomial check.
 func tryOrbitSDPSOS(target *ratPoly, basis [][]int) ([]kernel.SOSTerm, bool) {
+	pruned, okP := pruneZeroDiagBasis(target, basis)
+	if !okP || len(pruned) == 0 {
+		return nil, false
+	}
+	basis = pruned
 	space, ok := buildOrbitGramAffineSpace(target, basis)
 	if !ok {
 		return nil, false
@@ -1987,11 +2059,26 @@ func tryOrbitSDPSOS(target *ratPoly, basis [][]int) ([]kernel.SOSTerm, bool) {
 	}
 
 	tryRound := func(t []float64, exhaustive bool) ([]kernel.SOSTerm, bool) {
-		dens := []int64{1, 2, 3, 4, 6, 8, 12, 24, 60, 120}
+		params := make([]*big.Rat, space.k)
+		// First try fixed common denominators D so all Gram entries share a single
+		// denominator (avoiding LCM blowup like lcm(5,7,8)=280 during exact LDL^T).
+		commonDens := []int64{1, 2, 3, 4, 5, 6, 8, 10, 12}
+		if exhaustive {
+			commonDens = append(commonDens, 16, 20, 24, 32, 64)
+		}
+		for _, D := range commonDens {
+			df := float64(D)
+			for i := 0; i < space.k; i++ {
+				params[i] = big.NewRat(int64(math.Round(t[i]*df)), D)
+			}
+			if terms, ok := verifyRatParams(params); ok {
+				return terms, true
+			}
+		}
+		dens := []int64{1, 2, 3, 4, 5, 6, 8, 12, 16, 24, 32, 60, 120}
 		if exhaustive {
 			dens = append(dens, 240, 480, 1000)
 		}
-		params := make([]*big.Rat, space.k)
 		for _, maxDen := range dens {
 			for i := 0; i < space.k; i++ {
 				params[i] = bestRatApprox(t[i], maxDen)
@@ -2370,7 +2457,483 @@ func tryOrbitSDPSOS(target *ratPoly, basis [][]int) ([]kernel.SOSTerm, bool) {
 			return terms, true
 		}
 	}
+
+	// Stage 3: Phase-I log-barrier Newton SDP + analytic center (quadratic
+	// convergence for tight/asymmetric interior-feasible PSD Gram matrices).
+	if space.k >= 1 && space.k <= 20 && m <= 18 {
+		if terms, ok := tryBarrierNewtonSDPSOS(q0F, fMatsF, bestT, bestMinEv, tryRound); ok {
+			return terms, true
+		}
+	}
 	return nil, false
+}
+
+func choleskySPD(A [][]float64) ([][]float64, bool) {
+	n := len(A)
+	L := make([][]float64, n)
+	for i := 0; i < n; i++ {
+		L[i] = make([]float64, n)
+		for j := 0; j <= i; j++ {
+			s := A[i][j]
+			for k := 0; k < j; k++ {
+				s -= L[i][k] * L[j][k]
+			}
+			if i == j {
+				if s <= 1e-15 {
+					return nil, false
+				}
+				L[i][j] = math.Sqrt(s)
+			} else {
+				L[i][j] = s / L[j][j]
+			}
+		}
+	}
+	return L, true
+}
+
+func invFromCholesky(L [][]float64) [][]float64 {
+	n := len(L)
+	linv := make([][]float64, n)
+	for i := 0; i < n; i++ {
+		linv[i] = make([]float64, n)
+		linv[i][i] = 1.0 / L[i][i]
+		for j := 0; j < i; j++ {
+			s := 0.0
+			for k := j; k < i; k++ {
+				s += L[i][k] * linv[k][j]
+			}
+			linv[i][j] = -s / L[i][i]
+		}
+	}
+	inv := make([][]float64, n)
+	for i := 0; i < n; i++ {
+		inv[i] = make([]float64, n)
+	}
+	for i := 0; i < n; i++ {
+		for j := i; j < n; j++ {
+			s := 0.0
+			for k := j; k < n; k++ {
+				s += linv[k][i] * linv[k][j]
+			}
+			inv[i][j] = s
+			inv[j][i] = s
+		}
+	}
+	return inv
+}
+
+func solveLinearFloat(H [][]float64, rhs []float64) ([]float64, bool) {
+	n := len(rhs)
+	M := make([][]float64, n)
+	for i := 0; i < n; i++ {
+		M[i] = make([]float64, n+1)
+		copy(M[i], H[i])
+		M[i][n] = rhs[i]
+	}
+	for c := 0; c < n; c++ {
+		piv := c
+		best := math.Abs(M[c][c])
+		for r := c + 1; r < n; r++ {
+			if v := math.Abs(M[r][c]); v > best {
+				best = v
+				piv = r
+			}
+		}
+		if best < 1e-18 {
+			return nil, false
+		}
+		M[c], M[piv] = M[piv], M[c]
+		d := M[c][c]
+		for j := c; j <= n; j++ {
+			M[c][j] /= d
+		}
+		for r := 0; r < n; r++ {
+			if r == c {
+				continue
+			}
+			f := M[r][c]
+			if f == 0 {
+				continue
+			}
+			for j := c; j <= n; j++ {
+				M[r][j] -= f * M[c][j]
+			}
+		}
+	}
+	out := make([]float64, n)
+	for i := 0; i < n; i++ {
+		out[i] = M[i][n]
+	}
+	return out, true
+}
+
+func matMulFloat(A, B [][]float64) [][]float64 {
+	n := len(A)
+	C := make([][]float64, n)
+	for i := 0; i < n; i++ {
+		C[i] = make([]float64, n)
+		for k := 0; k < n; k++ {
+			aik := A[i][k]
+			if aik == 0 {
+				continue
+			}
+			for j := 0; j < n; j++ {
+				C[i][j] += aik * B[k][j]
+			}
+		}
+	}
+	return C
+}
+
+func tryBarrierNewtonSDPSOS(q0F [][]float64, fMatsF [][][]float64, initT []float64, initMinEv float64, tryRound func([]float64, bool) ([]kernel.SOSTerm, bool)) ([]kernel.SOSTerm, bool) {
+	m := len(q0F)
+	k := len(fMatsF)
+	dim := k + 1
+
+	// Augment basis with identity matrix for slack variable s.
+	fAug := make([][][]float64, dim)
+	for i := 0; i < k; i++ {
+		fAug[i] = fMatsF[i]
+	}
+	eye := make([][]float64, m)
+	for i := 0; i < m; i++ {
+		eye[i] = make([]float64, m)
+		eye[i][i] = 1.0
+	}
+	fAug[k] = eye
+
+	evalAug := func(x []float64) [][]float64 {
+		Q := evalFloatGram(q0F, fMatsF, x[:k])
+		s := x[k]
+		for i := 0; i < m; i++ {
+			Q[i][i] += s
+		}
+		return Q
+	}
+
+	x := make([]float64, dim)
+	if len(initT) == k {
+		copy(x, initT)
+	}
+	s0 := 2.0
+	if initMinEv < 0 && -initMinEv+1.0 > s0 {
+		s0 = -initMinEv + 1.0
+	}
+	x[k] = s0
+	// Ensure strict initial feasibility.
+	for attempt := 0; attempt < 20; attempt++ {
+		if _, ok := choleskySPD(evalAug(x)); ok {
+			break
+		}
+		x[k] = x[k]*2.0 + 1.0
+	}
+	if _, ok := choleskySPD(evalAug(x)); !ok {
+		return nil, false
+	}
+
+	g := make([]float64, dim)
+	negG := make([]float64, dim)
+	H := make([][]float64, dim)
+	for i := range H {
+		H[i] = make([]float64, dim)
+	}
+	WF := make([][][]float64, dim)
+	xn := make([]float64, dim)
+
+	mus := []float64{1.0, 0.25, 0.05, 0.01, 0.002, 0.0005, 0.0001, 0.00002}
+	for _, mu := range mus {
+		for iter := 0; iter < 30; iter++ {
+			Q := evalAug(x)
+			L, okL := choleskySPD(Q)
+			if !okL {
+				break
+			}
+			W := invFromCholesky(L)
+			logDet := 0.0
+			for i := 0; i < m; i++ {
+				logDet += 2.0 * math.Log(L[i][i])
+			}
+			f0 := x[k] - mu*logDet
+			for a := 0; a < dim; a++ {
+				WF[a] = matMulFloat(W, fAug[a])
+				tr := 0.0
+				for i := 0; i < m; i++ {
+					tr += WF[a][i][i]
+				}
+				ga := -mu * tr
+				if a == k {
+					ga += 1.0
+				}
+				g[a] = ga
+				negG[a] = -ga
+			}
+			for a := 0; a < dim; a++ {
+				for b := a; b < dim; b++ {
+					hab := mu * matFrobDot(WF[a], WF[b])
+					H[a][b] = hab
+					H[b][a] = hab
+				}
+				H[a][a] += 1e-12
+			}
+			dx, okS := solveLinearFloat(H, negG)
+			if !okS {
+				break
+			}
+			dec := 0.0
+			for a := 0; a < dim; a++ {
+				dec += g[a] * dx[a]
+			}
+			if dec >= -1e-11 {
+				break
+			}
+			step := 1.0
+			accepted := false
+			for step > 1e-8 {
+				for a := 0; a < dim; a++ {
+					xn[a] = x[a] + step*dx[a]
+				}
+				if Ln, okN := choleskySPD(evalAug(xn)); okN {
+					ldn := 0.0
+					for i := 0; i < m; i++ {
+						ldn += 2.0 * math.Log(Ln[i][i])
+					}
+					fv := xn[k] - mu*ldn
+					if fv <= f0+1e-4*step*dec {
+						copy(x, xn)
+						accepted = true
+						break
+					}
+				}
+				step *= 0.5
+			}
+			if !accepted {
+				break
+			}
+		}
+
+		// Once slack < 0, try rounding immediately (and refine toward analytic center if needed).
+		if x[k] < 0 {
+			Q := evalFloatGram(q0F, fMatsF, x[:k])
+			if _, okSPD := choleskySPD(Q); okSPD {
+				if terms, okR := tryRound(x[:k], true); okR {
+					return terms, true
+				}
+				// Phase-II analytic center inside {t : Q(t) > 0} for cleaner rationals.
+				tc := make([]float64, k)
+				copy(tc, x[:k])
+				g2 := make([]float64, k)
+				negG2 := make([]float64, k)
+				H2 := make([][]float64, k)
+				for i := range H2 {
+					H2[i] = make([]float64, k)
+				}
+				WF2 := make([][][]float64, k)
+				tn := make([]float64, k)
+				for it2 := 0; it2 < 12; it2++ {
+					Qc := evalFloatGram(q0F, fMatsF, tc)
+					Lc, okLc := choleskySPD(Qc)
+					if !okLc {
+						break
+					}
+					Wc := invFromCholesky(Lc)
+					ldc := 0.0
+					for i := 0; i < m; i++ {
+						ldc += 2.0 * math.Log(Lc[i][i])
+					}
+					f0c := -ldc
+					for a := 0; a < k; a++ {
+						WF2[a] = matMulFloat(Wc, fMatsF[a])
+						tr := 0.0
+						for i := 0; i < m; i++ {
+							tr += WF2[a][i][i]
+						}
+						g2[a] = -tr
+						negG2[a] = tr
+					}
+					for a := 0; a < k; a++ {
+						for b := a; b < k; b++ {
+							hab := matFrobDot(WF2[a], WF2[b])
+							H2[a][b] = hab
+							H2[b][a] = hab
+						}
+						H2[a][a] += 1e-12
+					}
+					dt, okSt := solveLinearFloat(H2, negG2)
+					if !okSt {
+						break
+					}
+					dec := 0.0
+					for a := 0; a < k; a++ {
+						dec += g2[a] * dt[a]
+					}
+					if dec >= -1e-9 {
+						break
+					}
+					step := 1.0
+					acc := false
+					for step > 1e-8 {
+						for a := 0; a < k; a++ {
+							tn[a] = tc[a] + step*dt[a]
+						}
+						if Ln, okN := choleskySPD(evalFloatGram(q0F, fMatsF, tn)); okN {
+							ldn := 0.0
+							for i := 0; i < m; i++ {
+								ldn += 2.0 * math.Log(Ln[i][i])
+							}
+							if -ldn <= f0c+1e-4*step*dec {
+								copy(tc, tn)
+								acc = true
+								break
+							}
+						}
+						step *= 0.5
+					}
+					if !acc {
+						break
+					}
+					if terms, okR := tryRound(tc, true); okR {
+						return terms, true
+					}
+				}
+			}
+		}
+	}
+	return nil, false
+}
+
+// isPolyHomogeneous reports whether all nonzero monomials of p share the same total degree.
+func isPolyHomogeneous(p *ratPoly) bool {
+	if len(p.terms) == 0 {
+		return true
+	}
+	nv := len(p.vars)
+	deg := -1
+	for k, c := range p.terms {
+		if c == nil || c.Sign() == 0 {
+			continue
+		}
+		exps := parseMonoKey(k, nv)
+		d := 0
+		for _, e := range exps {
+			d += e
+		}
+		if deg == -1 {
+			deg = d
+		} else if d != deg {
+			return false
+		}
+	}
+	return true
+}
+
+// synthesizeMultiplierSOS implements Artin / Reznick denominator-multiplier
+// rational SOS synthesis for non-SOS nonnegative polynomials (e.g., Motzkin,
+// Robinson, Choi-Lam forms). It searches quadratic SOS multipliers
+// m = c + sum_{i in S} x_i^2 (with c in {0, 1}) such that m * target is an
+// exact rational SOS, and whenever c == 0 ensures target restricted to
+// {x_i = 0 : i in S} is nonnegative (all-nonneg even-power coefficients).
+func synthesizeMultiplierSOS(target *ratPoly) (mult *ratPoly, hasConst bool, sqVarIdx []int, terms []kernel.SOSTerm, ok bool) {
+	nv := len(target.vars)
+	deg := target.totalDegree()
+	if nv == 0 || nv > 4 || deg < 2 || deg > 6 || deg%2 != 0 {
+		return nil, false, nil, nil, false
+	}
+
+	type cand struct {
+		hc   bool
+		idxs []int
+	}
+	all := make([]int, nv)
+	for i := 0; i < nv; i++ {
+		all[i] = i
+	}
+	var cands []cand
+	if isPolyHomogeneous(target) {
+		cands = append(cands, cand{hc: false, idxs: all})
+		if nv >= 3 {
+			for skip := nv - 1; skip >= 0; skip-- {
+				sub := make([]int, 0, nv-1)
+				for i := 0; i < nv; i++ {
+					if i != skip {
+						sub = append(sub, i)
+					}
+				}
+				cands = append(cands, cand{hc: false, idxs: sub})
+			}
+		}
+	} else {
+		cands = append(cands, cand{hc: true, idxs: all})
+		cands = append(cands, cand{hc: false, idxs: all})
+	}
+
+	for _, cd := range cands {
+		if !cd.hc {
+			// Verify face restriction target|_{x_i = 0 : i in cd.idxs} is trivially nonneg (even-power coeffs >= 0).
+			inS := make(map[int]bool, len(cd.idxs))
+			for _, idx := range cd.idxs {
+				inS[idx] = true
+			}
+			faceOK := true
+			for k, c := range target.terms {
+				if c == nil || c.Sign() == 0 {
+					continue
+				}
+				exps := parseMonoKey(k, nv)
+				survives := true
+				for _, idx := range cd.idxs {
+					if exps[idx] > 0 {
+						survives = false
+						break
+					}
+				}
+				if !survives {
+					continue
+				}
+				if c.Sign() < 0 {
+					faceOK = false
+					break
+				}
+				for i, e := range exps {
+					if !inS[i] && e%2 != 0 {
+						faceOK = false
+						break
+					}
+				}
+				if !faceOK {
+					break
+				}
+			}
+			if !faceOK {
+				continue
+			}
+		}
+
+		m := newRatPoly(target.vars)
+		if cd.hc {
+			m.setExp(make([]int, nv), big.NewRat(1, 1))
+		}
+		for _, idx := range cd.idxs {
+			e := make([]int, nv)
+			e[idx] = 2
+			m.setExp(e, big.NewRat(1, 1))
+		}
+
+		lifted := m.mul(target)
+		npBasis, okNP := buildNewtonPolytopeBasis(lifted, 24)
+		if !okNP || len(npBasis) == 0 {
+			continue
+		}
+		pruned, okPr := pruneZeroDiagBasis(lifted, npBasis)
+		if !okPr || len(pruned) == 0 {
+			continue
+		}
+		if len(pruned) <= 18 {
+			if ts, okS := tryOrbitSDPSOS(lifted, pruned); okS && len(ts) > 0 && verifySOSTermsExact(lifted, ts) {
+				return m, cd.hc, cd.idxs, ts, true
+			}
+		}
+	}
+	return nil, false, nil, nil, false
 }
 
 // findSOSCounterexample searches a small exact rational grid for p(x) < lb.

@@ -190,8 +190,9 @@ func buildBenchmarkCase(raw rawBenchmarkCase, path, loc string, seen map[string]
 // normalizeBenchmarkStatement folds multi-line Lean 4 propositions into
 // layout-insensitive single-line form compatible with ValidateLeanStatement.
 // Single-line statements are only trimmed. For multi-line statements, indented
-// `let rec ... | ... => ...` blocks are terminated with `; ` before the body
-// or subsequent `let rec` declaration so Lean 4 parses the identical AST.
+// `let rec ... | ... => ...` and local `let <ident> [: <type>] := <expr>` blocks
+// are terminated with `; ` before the body or subsequent `let`/`let rec`
+// declaration so Lean 4 parses the identical AST.
 func normalizeBenchmarkStatement(stmt string) string {
 	if !strings.ContainsAny(stmt, "\r\n") {
 		return strings.TrimSpace(stmt)
@@ -202,8 +203,11 @@ func normalizeBenchmarkStatement(stmt string) string {
 
 	var sb strings.Builder
 	inLetRec := false
-	letRecIndent := 0
+	inLet := false
+	blockIndent := 0
 	prevEndedSemicolon := false
+	prevContinuesExpr := false
+	parenDepth := 0
 
 	for _, raw := range rawLines {
 		trimmed := strings.TrimSpace(raw)
@@ -212,23 +216,31 @@ func normalizeBenchmarkStatement(stmt string) string {
 		}
 		indent := leadingIndentWidth(raw)
 		startsLetRec := trimmed == "let rec" || strings.HasPrefix(trimmed, "let rec ")
+		startsLet := !startsLetRec && strings.HasPrefix(trimmed, "let ")
+		startsIn := trimmed == "in" || strings.HasPrefix(trimmed, "in ")
 
 		if sb.Len() == 0 {
 			sb.WriteString(trimmed)
 			if startsLetRec {
 				inLetRec = true
-				letRecIndent = indent
+				blockIndent = indent
+			} else if startsLet && !strings.HasSuffix(trimmed, ";") {
+				inLet = true
+				blockIndent = indent
 			}
 			prevEndedSemicolon = strings.HasSuffix(trimmed, ";")
+			prevContinuesExpr = lineContinuesLetExpr(trimmed)
+			parenDepth = updateParenDepth(parenDepth, trimmed)
 			continue
 		}
 
-		if inLetRec {
+		switch {
+		case inLetRec:
 			if strings.HasPrefix(trimmed, "|") {
 				sb.WriteByte(' ')
 				sb.WriteString(trimmed)
-			} else if indent <= letRecIndent {
-				if prevEndedSemicolon {
+			} else if parenDepth == 0 && indent <= blockIndent && !prevContinuesExpr {
+				if prevEndedSemicolon || startsIn {
 					sb.WriteByte(' ')
 				} else {
 					sb.WriteString("; ")
@@ -236,26 +248,92 @@ func normalizeBenchmarkStatement(stmt string) string {
 				sb.WriteString(trimmed)
 				if startsLetRec {
 					inLetRec = true
-					letRecIndent = indent
+					inLet = false
+					blockIndent = indent
+				} else if startsLet {
+					inLetRec = false
+					inLet = true
+					blockIndent = indent
 				} else {
 					inLetRec = false
+					inLet = false
 				}
 			} else {
 				sb.WriteByte(' ')
 				sb.WriteString(trimmed)
 			}
-		} else {
+		case inLet:
+			if parenDepth == 0 && indent <= blockIndent && !prevContinuesExpr && !strings.HasPrefix(trimmed, "|") {
+				if prevEndedSemicolon || startsIn {
+					sb.WriteByte(' ')
+				} else {
+					sb.WriteString("; ")
+				}
+				sb.WriteString(trimmed)
+				if startsLetRec {
+					inLetRec = true
+					inLet = false
+					blockIndent = indent
+				} else if startsLet {
+					inLet = true
+					blockIndent = indent
+				} else {
+					inLet = false
+				}
+			} else {
+				sb.WriteByte(' ')
+				sb.WriteString(trimmed)
+			}
+		default:
 			sb.WriteByte(' ')
 			sb.WriteString(trimmed)
 			if startsLetRec {
 				inLetRec = true
-				letRecIndent = indent
+				blockIndent = indent
+			} else if startsLet {
+				inLet = true
+				blockIndent = indent
 			}
 		}
 		prevEndedSemicolon = strings.HasSuffix(trimmed, ";")
+		prevContinuesExpr = lineContinuesLetExpr(trimmed)
+		parenDepth = updateParenDepth(parenDepth, trimmed)
 	}
 
 	return sb.String()
+}
+
+func lineContinuesLetExpr(trimmed string) bool {
+	for _, suf := range []string{":=", "=>", "->", "→", "(", "[", "{", ",", "+", "-", "*", "/", "^", "∧", "∨", "=", "≤", "≥", "<", ">", "≠", "then", "else"} {
+		if strings.HasSuffix(trimmed, suf) {
+			if suf == "then" || suf == "else" {
+				if len(trimmed) == len(suf) {
+					return true
+				}
+				prev := trimmed[len(trimmed)-len(suf)-1]
+				if prev == ' ' || prev == '\t' || prev == '(' {
+					return true
+				}
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func updateParenDepth(depth int, line string) int {
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth > 0 {
+				depth--
+			}
+		}
+	}
+	return depth
 }
 
 func leadingIndentWidth(s string) int {

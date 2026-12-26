@@ -247,3 +247,65 @@ func TestLoadBenchmarkCasesFromFileMultilineStatements(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadBenchmarkCasesFromFileMultilineLetBindings(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "multiline_let.json")
+	content := `[
+  {
+    "name": "chained_let",
+    "category": "algebra",
+    "statement": "∀ (a b : Int),\n  let s := a + b\n  let d := a - b\n  s * s - d * d = 4 * a * b",
+    "expected": true
+  },
+  {
+    "name": "wrapped_let_lambda",
+    "category": "algebra",
+    "statement": "∀ (a b c d : Int),\n  let f := fun x y : Int =>\n    x * y + 1\n  let p := f a b\n  p = a * b + 1",
+    "expected": true
+  },
+  {
+    "name": "multi_let_same_line",
+    "category": "algebra",
+    "statement": "∀ (a b : Int),\n  let s := a + b; let p := a * b\n  s = b + a ∧\n  p = b * a",
+    "expected": true
+  },
+  {
+    "name": "let_then_in",
+    "category": "algebra",
+    "statement": "∀ (a : Int),\n  let x := a + 1\n  in x > a",
+    "expected": true
+  },
+  {
+    "name": "let_rec_then_let",
+    "category": "lists",
+    "statement": "let rec f : Nat → Nat\n  | 0 => 0\n  | n + 1 => f n + 1\n∀ (n : Nat),\n  let y := f n\n  y = n",
+    "expected": true
+  }
+]`
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write multiline_let json: %v", err)
+	}
+	cases, err := LoadBenchmarkCasesFromFile(path)
+	if err != nil {
+		t.Fatalf("LoadBenchmarkCasesFromFile(%q) error = %v", path, err)
+	}
+	wants := []string{
+		"∀ (a b : Int), let s := a + b; let d := a - b; s * s - d * d = 4 * a * b",
+		"∀ (a b c d : Int), let f := fun x y : Int => x * y + 1; let p := f a b; p = a * b + 1",
+		"∀ (a b : Int), let s := a + b; let p := a * b; s = b + a ∧ p = b * a",
+		"∀ (a : Int), let x := a + 1 in x > a",
+		"let rec f : Nat → Nat | 0 => 0 | n + 1 => f n + 1; ∀ (n : Nat), let y := f n; y = n",
+	}
+	if len(cases) != len(wants) {
+		t.Fatalf("len(cases) = %d, want %d", len(cases), len(wants))
+	}
+	for i, w := range wants {
+		if cases[i].Conjecture.Statement != w {
+			t.Errorf("case[%d] (%s):\n got: %q\nwant: %q", i, cases[i].Conjecture.Name, cases[i].Conjecture.Statement, w)
+		}
+		if err := ValidateLeanStatement(cases[i].Conjecture.Statement); err != nil {
+			t.Errorf("ValidateLeanStatement(%q) failed: %v", cases[i].Conjecture.Name, err)
+		}
+	}
+}

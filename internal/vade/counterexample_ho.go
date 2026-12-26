@@ -26,6 +26,9 @@ func HuntQuantifierAndHOCounterexample(stmt string) CounterexampleResult {
 	if res := huntInnerLinearDiophantineCounterexample(stmt); res.Found {
 		return res
 	}
+	if res := huntBoundedFactorizationExistsCounterexample(stmt); res.Found {
+		return res
+	}
 	if res := huntHigherOrderCounterexample(stmt); res.Found {
 		return res
 	}
@@ -870,12 +873,16 @@ type hoTypeKind int
 const (
 	hoTyNat hoTypeKind = iota
 	hoTyInt
+	hoTyBool
 	hoTyProp
 	hoTyNatToProp
 	hoTyIntToProp
+	hoTyNatToNatToProp
 	hoTyNatToNat
 	hoTyNatToInt
 	hoTyIntToInt
+	hoTyBoolToBool
+	hoTyNatToBool
 	hoTyFnNatToNat // (Nat → Nat) → Nat
 )
 
@@ -894,14 +901,20 @@ type hoProp interface {
 }
 
 type hoVal struct {
-	kind     hoTypeKind
-	numVal   int64
-	propVal  bool
-	predFn   func(int64) bool
-	numFn    func(int64) int64
-	hoFn     func(func(int64) int64) int64
-	leanExpr string
-	label    string
+	kind        hoTypeKind
+	numVal      int64
+	boolVal     bool
+	propVal     bool
+	predFn      func(int64) bool
+	binPredFn   func(int64, int64) bool
+	skolemFn    func(int64) int64
+	skolemLean  func(xVar string) string
+	numFn       func(int64) int64
+	boolFn      func(bool) bool
+	natToBoolFn func(int64) bool
+	hoFn        func(func(int64) int64) int64
+	leanExpr    string
+	label       string
 }
 
 type hoEvalCfg struct {
@@ -919,6 +932,18 @@ type hoIntLit struct {
 
 func (l hoIntLit) evalTerm(_ map[string]hoVal) (int64, error) { return l.val, nil }
 func (l hoIntLit) isIntTerm() bool                            { return l.isInt }
+
+type hoBoolLit struct {
+	val bool
+}
+
+func (b hoBoolLit) evalTerm(_ map[string]hoVal) (int64, error) {
+	if b.val {
+		return 1, nil
+	}
+	return 0, nil
+}
+func (b hoBoolLit) isIntTerm() bool { return false }
 
 type hoVarTerm struct {
 	name  string
@@ -1029,14 +1054,29 @@ func (f hoFnAppTerm) isIntTerm() bool { return f.retInt }
 
 func (f hoFnAppTerm) evalTerm(env map[string]hoVal) (int64, error) {
 	fnVal, ok := env[f.fnName]
-	if !ok || fnVal.numFn == nil {
+	if !ok {
 		return 0, errCexUnsupported
 	}
 	av, err := f.arg.evalTerm(env)
 	if err != nil {
 		return 0, err
 	}
-	return fnVal.numFn(av), nil
+	if fnVal.numFn != nil {
+		return fnVal.numFn(av), nil
+	}
+	if fnVal.boolFn != nil {
+		if fnVal.boolFn(av != 0) {
+			return 1, nil
+		}
+		return 0, nil
+	}
+	if fnVal.natToBoolFn != nil {
+		if fnVal.natToBoolFn(av) {
+			return 1, nil
+		}
+		return 0, nil
+	}
+	return 0, errCexUnsupported
 }
 
 type hoHoFnAppTerm struct {
@@ -1084,6 +1124,28 @@ func (p hoPredAppProp) evalProp(env map[string]hoVal, _ *hoEvalCfg) (bool, error
 		return false, err
 	}
 	return pv.predFn(av), nil
+}
+
+type hoPred2AppProp struct {
+	predName string
+	arg1     hoTerm
+	arg2     hoTerm
+}
+
+func (p hoPred2AppProp) evalProp(env map[string]hoVal, _ *hoEvalCfg) (bool, error) {
+	pv, ok := env[p.predName]
+	if !ok || pv.binPredFn == nil {
+		return false, errCexUnsupported
+	}
+	v1, err := p.arg1.evalTerm(env)
+	if err != nil {
+		return false, err
+	}
+	v2, err := p.arg2.evalTerm(env)
+	if err != nil {
+		return false, err
+	}
+	return pv.binPredFn(v1, v2), nil
 }
 
 type hoCmpProp struct {
@@ -1214,6 +1276,39 @@ func hoCatalogFor(typ hoTypeKind, innerForall bool, cfg *hoEvalCfg) []hoVal {
 			{kind: hoTyIntToProp, predFn: func(_ int64) bool { return true }, leanExpr: "(fun _ => True)", label: "fun _ => True"},
 			{kind: hoTyIntToProp, predFn: func(_ int64) bool { return false }, leanExpr: "(fun _ => False)", label: "fun _ => False"},
 		}
+	case hoTyBool:
+		return []hoVal{
+			{kind: hoTyBool, numVal: 0, boolVal: false, leanExpr: "false", label: "false"},
+			{kind: hoTyBool, numVal: 1, boolVal: true, leanExpr: "true", label: "true"},
+		}
+	case hoTyBoolToBool:
+		return []hoVal{
+			{kind: hoTyBoolToBool, boolFn: func(_ bool) bool { return false }, leanExpr: "(fun _ => false)", label: "fun _ => false"},
+			{kind: hoTyBoolToBool, boolFn: func(_ bool) bool { return true }, leanExpr: "(fun _ => true)", label: "fun _ => true"},
+			{kind: hoTyBoolToBool, boolFn: func(b bool) bool { return b }, leanExpr: "(fun b => b)", label: "fun b => b"},
+			{kind: hoTyBoolToBool, boolFn: func(b bool) bool { return !b }, leanExpr: "(fun b => !b)", label: "fun b => !b"},
+		}
+	case hoTyNatToBool:
+		return []hoVal{
+			{kind: hoTyNatToBool, natToBoolFn: func(_ int64) bool { return false }, leanExpr: "(fun _ => false)", label: "fun _ => false"},
+			{kind: hoTyNatToBool, natToBoolFn: func(_ int64) bool { return true }, leanExpr: "(fun _ => true)", label: "fun _ => true"},
+			{kind: hoTyNatToBool, natToBoolFn: func(n int64) bool { return n%2 == 0 }, leanExpr: "(fun n => n % 2 == 0)", label: "fun n => n % 2 == 0"},
+			{kind: hoTyNatToBool, natToBoolFn: func(n int64) bool { return n%2 == 1 }, leanExpr: "(fun n => n % 2 == 1)", label: "fun n => n % 2 == 1"},
+			{kind: hoTyNatToBool, natToBoolFn: func(n int64) bool { return n == 0 }, leanExpr: "(fun n => n == 0)", label: "fun n => n == 0"},
+			{kind: hoTyNatToBool, natToBoolFn: func(n int64) bool { return n <= 1 }, leanExpr: "(fun n => n <= 1)", label: "fun n => n <= 1"},
+		}
+	case hoTyNatToNatToProp:
+		return []hoVal{
+			{kind: hoTyNatToNatToProp, binPredFn: func(x, y int64) bool { return y == 2*x+1 }, skolemFn: func(x int64) int64 { return 2*x + 1 }, skolemLean: func(x string) string { return fmt.Sprintf("(2 * %s + 1)", x) }, leanExpr: "(fun x y => y = 2 * x + 1)", label: "fun x y => y = 2*x+1"},
+			{kind: hoTyNatToNatToProp, binPredFn: func(x, y int64) bool { return y == 2*x }, skolemFn: func(x int64) int64 { return 2 * x }, skolemLean: func(x string) string { return fmt.Sprintf("(2 * %s)", x) }, leanExpr: "(fun x y => y = 2 * x)", label: "fun x y => y = 2*x"},
+			{kind: hoTyNatToNatToProp, binPredFn: func(x, y int64) bool { return y == x+1 }, skolemFn: func(x int64) int64 { return x + 1 }, skolemLean: func(x string) string { return fmt.Sprintf("(%s + 1)", x) }, leanExpr: "(fun x y => y = x + 1)", label: "fun x y => y = x+1"},
+			{kind: hoTyNatToNatToProp, binPredFn: func(x, y int64) bool { return x < y }, skolemFn: func(x int64) int64 { return x + 1 }, skolemLean: func(x string) string { return fmt.Sprintf("(%s + 1)", x) }, leanExpr: "(fun x y => x < y)", label: "fun x y => x < y"},
+			{kind: hoTyNatToNatToProp, binPredFn: func(x, y int64) bool { return x <= y }, skolemFn: func(x int64) int64 { return x }, skolemLean: func(x string) string { return x }, leanExpr: "(fun x y => x ≤ y)", label: "fun x y => x ≤ y"},
+			{kind: hoTyNatToNatToProp, binPredFn: func(x, y int64) bool { return x == y }, skolemFn: func(x int64) int64 { return x }, skolemLean: func(x string) string { return x }, leanExpr: "(fun x y => x = y)", label: "fun x y => x = y"},
+			{kind: hoTyNatToNatToProp, binPredFn: func(x, y int64) bool { return y == x*x }, skolemFn: func(x int64) int64 { return x * x }, skolemLean: func(x string) string { return fmt.Sprintf("(%s * %s)", x, x) }, leanExpr: "(fun x y => y = x * x)", label: "fun x y => y = x*x"},
+			{kind: hoTyNatToNatToProp, binPredFn: func(_, _ int64) bool { return true }, skolemFn: func(_ int64) int64 { return 0 }, skolemLean: func(_ string) string { return "0" }, leanExpr: "(fun _ _ => True)", label: "fun _ _ => True"},
+			{kind: hoTyNatToNatToProp, binPredFn: func(_, _ int64) bool { return false }, leanExpr: "(fun _ _ => False)", label: "fun _ _ => False"},
+		}
 	case hoTyNatToNat:
 		base := []hoVal{
 			{kind: hoTyNatToNat, numFn: func(_ int64) int64 { return 0 }, leanExpr: "(fun _ => 0)", label: "fun _ => 0"},
@@ -1222,6 +1317,35 @@ func hoCatalogFor(typ hoTypeKind, innerForall bool, cfg *hoEvalCfg) []hoVal {
 			{kind: hoTyNatToNat, numFn: func(n int64) int64 { return n + 1 }, leanExpr: "(fun n => n + 1)", label: "fun n => n + 1"},
 			{kind: hoTyNatToNat, numFn: func(n int64) int64 { return 2 * n }, leanExpr: "(fun n => 2 * n)", label: "fun n => 2 * n"},
 			{kind: hoTyNatToNat, numFn: func(n int64) int64 { return n % 2 }, leanExpr: "(fun n => n % 2)", label: "fun n => n % 2"},
+		}
+		if !innerForall {
+			base = append(base,
+				hoVal{
+					kind: hoTyNatToNat,
+					numFn: func(n int64) int64 {
+						if n == 0 {
+							return 1
+						}
+						return 0
+					},
+					leanExpr: "(fun n => if n = 0 then 1 else 0)",
+					label:    "swap01",
+				},
+				hoVal{kind: hoTyNatToNat, numFn: func(n int64) int64 { return (n + 1) % 2 }, leanExpr: "(fun n => (n + 1) % 2)", label: "fun n => (n+1)%2"},
+				hoVal{kind: hoTyNatToNat, numFn: func(n int64) int64 { return (n + 1) % 3 }, leanExpr: "(fun n => (n + 1) % 3)", label: "fun n => (n+1)%3"},
+				hoVal{
+					kind: hoTyNatToNat,
+					numFn: func(n int64) int64 {
+						if n == 0 {
+							return 0
+						}
+						return n - 1
+					},
+					leanExpr: "(fun n => if n = 0 then 0 else n - 1)",
+					label:    "pred",
+				},
+				hoVal{kind: hoTyNatToNat, numFn: func(n int64) int64 { return n * n }, leanExpr: "(fun n => n * n)", label: "fun n => n*n"},
+			)
 		}
 		if innerForall {
 			// Include point-mass indicator functions δ_k and 1-δ_k over {0, 1, 2} so finite-model
@@ -1263,6 +1387,9 @@ func hoCatalogFor(typ hoTypeKind, innerForall bool, cfg *hoEvalCfg) []hoVal {
 			{kind: hoTyNatToInt, numFn: func(n int64) int64 { return n }, leanExpr: "(fun n => Int.ofNat n)", label: "fun n => Int.ofNat n"},
 			{kind: hoTyNatToInt, numFn: func(n int64) int64 { return -n }, leanExpr: "(fun n => -Int.ofNat n)", label: "fun n => -Int.ofNat n"},
 			{kind: hoTyNatToInt, numFn: func(n int64) int64 { return n % 2 }, leanExpr: "(fun n => Int.ofNat (n % 2))", label: "fun n => n % 2"},
+			{kind: hoTyNatToInt, numFn: func(n int64) int64 { return 2*n - 1 }, leanExpr: "(fun n => 2 * Int.ofNat n - 1)", label: "fun n => 2*n - 1"},
+			{kind: hoTyNatToInt, numFn: func(n int64) int64 { return 1 - 2*n }, leanExpr: "(fun n => 1 - 2 * Int.ofNat n)", label: "fun n => 1 - 2*n"},
+			{kind: hoTyNatToInt, numFn: func(n int64) int64 { return n*n - 2 }, leanExpr: "(fun n => Int.ofNat n * Int.ofNat n - 2)", label: "fun n => n^2 - 2"},
 		}
 	case hoTyIntToInt:
 		return []hoVal{
@@ -1288,6 +1415,20 @@ func hoCatalogFor(typ hoTypeKind, innerForall bool, cfg *hoEvalCfg) []hoVal {
 }
 
 func (q hoQuantProp) evalProp(env map[string]hoVal, cfg *hoEvalCfg) (bool, error) {
+	// Exact infinite-domain Skolem check for `∀ x : Nat, ∃ y : Nat, R x y` when R exposes skolemFn.
+	if !q.isExists && len(q.binders) == 1 && q.binders[0].typ == hoTyNat {
+		if innerEx, okEx := q.body.(hoQuantProp); okEx && innerEx.isExists && len(innerEx.binders) == 1 && innerEx.binders[0].typ == hoTyNat {
+			if p2, okP2 := innerEx.body.(hoPred2AppProp); okP2 {
+				if rv, okR := env[p2.predName]; okR && rv.skolemFn != nil {
+					if a1, ok1 := p2.arg1.(hoVarTerm); ok1 && a1.name == q.binders[0].name {
+						if a2, ok2 := p2.arg2.(hoVarTerm); ok2 && a2.name == innerEx.binders[0].name {
+							return true, nil
+						}
+					}
+				}
+			}
+		}
+	}
 	return q.evalRec(0, env, cfg, nil)
 }
 
@@ -1419,12 +1560,18 @@ func (p *hoParser) parseType() (hoTypeKind, error) {
 			return hoTyNatToProp, nil
 		case lhs == hoTyInt && rhs == hoTyProp:
 			return hoTyIntToProp, nil
+		case lhs == hoTyNat && rhs == hoTyNatToProp:
+			return hoTyNatToNatToProp, nil
 		case lhs == hoTyNat && rhs == hoTyNat:
 			return hoTyNatToNat, nil
 		case lhs == hoTyNat && rhs == hoTyInt:
 			return hoTyNatToInt, nil
 		case lhs == hoTyInt && rhs == hoTyInt:
 			return hoTyIntToInt, nil
+		case lhs == hoTyBool && rhs == hoTyBool:
+			return hoTyBoolToBool, nil
+		case lhs == hoTyNat && rhs == hoTyBool:
+			return hoTyNatToBool, nil
 		case lhs == hoTyNatToNat && rhs == hoTyNat:
 			return hoTyFnNatToNat, nil
 		default:
@@ -1454,6 +1601,8 @@ func (p *hoParser) parseAtomicType() (hoTypeKind, error) {
 		return hoTyNat, nil
 	case "Int":
 		return hoTyInt, nil
+	case "Bool":
+		return hoTyBool, nil
 	case "Prop":
 		return hoTyProp, nil
 	default:
@@ -1642,6 +1791,17 @@ func (p *hoParser) parsePrimaryProp() (hoProp, error) {
 					return nil, err
 				}
 				return hoPredAppProp{predName: name, arg: arg}, nil
+			case hoTyNatToNatToProp:
+				p.next()
+				arg1, err := p.parseTermAtom()
+				if err != nil {
+					return nil, err
+				}
+				arg2, err := p.parseTermAtom()
+				if err != nil {
+					return nil, err
+				}
+				return hoPred2AppProp{predName: name, arg1: arg1, arg2: arg2}, nil
 			}
 		}
 	}
@@ -1742,18 +1902,26 @@ func (p *hoParser) parseTermAtom() (hoTerm, error) {
 		p.lits[v] = true
 		return hoIntLit{val: v, isInt: false}, nil
 	case tokIdent:
+		if t.text == "true" {
+			p.next()
+			return hoBoolLit{val: true}, nil
+		}
+		if t.text == "false" {
+			p.next()
+			return hoBoolLit{val: false}, nil
+		}
 		typ, ok := p.types[t.text]
 		if !ok {
 			return nil, errCexUnsupported
 		}
 		switch typ {
-		case hoTyNat:
+		case hoTyNat, hoTyBool:
 			p.next()
 			return hoVarTerm{name: t.text, isInt: false}, nil
 		case hoTyInt:
 			p.next()
 			return hoVarTerm{name: t.text, isInt: true}, nil
-		case hoTyNatToNat, hoTyNatToInt, hoTyIntToInt:
+		case hoTyNatToNat, hoTyNatToInt, hoTyIntToInt, hoTyBoolToBool, hoTyNatToBool:
 			p.next()
 			arg, err := p.parseTermAtom()
 			if err != nil {
@@ -1815,7 +1983,7 @@ func (s *hoSynth) synthTrueTerm(node hoProp, env map[string]hoVal) (string, bool
 			return "trivial", true
 		}
 		return "", false
-	case hoCmpProp, hoPredAppProp, hoPropVar:
+	case hoCmpProp, hoPredAppProp, hoPred2AppProp, hoPropVar:
 		return "(by first | rfl | decide | omega | grind | simp_all)", true
 	case hoNotProp:
 		hn := s.fresh("_hn")
@@ -1886,7 +2054,22 @@ func (s *hoSynth) synthTrueTerm(node hoProp, env map[string]hoVal) (string, bool
 			}
 			return fmt.Sprintf("⟨%s, %s⟩", strings.Join(exprs, ", "), bodyTerm), true
 		}
-		// Universal true premise (e.g. `∀ g : Nat → Nat, g 0 = 0 → g 0 = 0`):
+		// Skolem witness for `∀ x : Nat, ∃ y : Nat, R x y` when R has a known Lean Skolem term.
+		if len(n.binders) == 1 && n.binders[0].typ == hoTyNat {
+			if innerEx, okEx := n.body.(hoQuantProp); okEx && innerEx.isExists && len(innerEx.binders) == 1 && innerEx.binders[0].typ == hoTyNat {
+				if p2, okP2 := innerEx.body.(hoPred2AppProp); okP2 {
+					if rv, okR := env[p2.predName]; okR && rv.skolemLean != nil {
+						if a1, ok1 := p2.arg1.(hoVarTerm); ok1 && a1.name == n.binders[0].name {
+							if a2, ok2 := p2.arg2.(hoVarTerm); ok2 && a2.name == innerEx.binders[0].name {
+								xv := s.fresh("_sx")
+								return fmt.Sprintf("(by intro %s; exact ⟨%s, by first | rfl | omega | grind | simp_all⟩)", xv, rv.skolemLean(xv)), true
+							}
+						}
+					}
+				}
+			}
+		}
+		// Universal true premise (e.g. `∀ g : Nat → Nat, g 0 = 0 → g 0 = 0` or `∀ x ≤ B, f x ≤ B`):
 		return "(by intros; first | omega | grind | simp_all | decide | rfl)", true
 	}
 	return "", false
@@ -1899,7 +2082,7 @@ func (s *hoSynth) synthRefuteLines(node hoProp, env map[string]hoVal, hypName st
 			return []string{"exact " + hypName}, true
 		}
 		return nil, false
-	case hoCmpProp, hoPredAppProp, hoPropVar:
+	case hoCmpProp, hoPredAppProp, hoPred2AppProp, hoPropVar:
 		return []string{fmt.Sprintf("first | (revert %s; decide) | omega | grind | simp_all | exact %s", hypName, hypName)}, true
 	case hoNotProp:
 		term, ok := s.synthTrueTerm(n.sub, env)
@@ -1997,6 +2180,96 @@ func (s *hoSynth) synthRefuteLines(node hoProp, env map[string]hoVal, hypName st
 			}
 			return append([]string{fmt.Sprintf("have %s := %s %s", hNext, hypName, strings.Join(exprs, " "))}, tail...), true
 		}
+		// Inner `∃ z : Nat, ...`: handle (A) bounded existential and (B) alternating `∃ s, ∀ x, P s x`.
+		if len(n.binders) == 1 && n.binders[0].typ == hoTyNat {
+			zOrig := n.binders[0].name
+			// (B) Alternating `∃ s : Nat, ∀ x : Nat, body` via symbolic diagonalization.
+			if innerAll, okAll := n.body.(hoQuantProp); okAll && !innerAll.isExists && len(innerAll.binders) == 1 && innerAll.binders[0].typ == hoTyNat {
+				xOrig := innerAll.binders[0].name
+				type hoDiag struct {
+					expr string
+					fn   func(int64) int64
+				}
+				sv := s.fresh("_s")
+				hs := s.fresh("_hs")
+				hd := s.fresh("_hd")
+				diags := []hoDiag{
+					{sv + " + 1", func(sVal int64) int64 { return sVal + 1 }},
+					{sv, func(sVal int64) int64 { return sVal }},
+					{"2 * " + sv + " + 1", func(sVal int64) int64 { return 2*sVal + 1 }},
+					{"0", func(_ int64) int64 { return 0 }},
+					{"1", func(_ int64) int64 { return 1 }},
+				}
+				testEnv := copyHOEnv(env)
+				for _, d := range diags {
+					allFalse := true
+					for sVal := int64(0); sVal <= 48; sVal++ {
+						testEnv[zOrig] = hoVal{kind: hoTyNat, numVal: sVal}
+						testEnv[xOrig] = hoVal{kind: hoTyNat, numVal: d.fn(sVal)}
+						res, err := innerAll.body.evalProp(testEnv, s.cfg)
+						if err != nil || res {
+							allFalse = false
+							break
+						}
+					}
+					if allFalse {
+						return []string{
+							fmt.Sprintf("obtain ⟨%s, %s⟩ := %s", sv, hs, hypName),
+							fmt.Sprintf("have %s := %s (%s)", hd, hs, d.expr),
+							fmt.Sprintf("try simp only at %s", hd),
+							fmt.Sprintf("first | omega | grind | (rcases %s with _hl | _hr <;> omega)", hd),
+						}, true
+					}
+				}
+			}
+			// (A) Bounded existential `∃ z : Nat, z ≤ K ∧ ...` (or `z < K`).
+			extractUpper := func(p hoProp) (int64, bool) {
+				if bin, okB := p.(hoBinPropNode); okB && bin.op == tokAnd {
+					if c, okC := bin.left.(hoCmpProp); okC {
+						if lv, okL := c.left.(hoVarTerm); okL && lv.name == zOrig {
+							if rv, errR := c.right.evalTerm(env); errR == nil && rv >= 0 && rv <= 12 {
+								if c.op == tokLe {
+									return rv, true
+								}
+								if c.op == tokLt && rv > 0 {
+									return rv - 1, true
+								}
+							}
+						}
+						if rv, okR := c.right.(hoVarTerm); okR && rv.name == zOrig {
+							if lv, errL := c.left.evalTerm(env); errL == nil && lv >= 0 && lv <= 12 {
+								if c.op == tokGe {
+									return lv, true
+								}
+								if c.op == tokGt && lv > 0 {
+									return lv - 1, true
+								}
+							}
+						}
+					}
+				}
+				return 0, false
+			}
+			if maxK, okK := extractUpper(n.body); okK {
+				zv := s.fresh("_z")
+				hz := s.fresh("_hz")
+				hb := s.fresh("_hb")
+				disj := make([]string, maxK+1)
+				for k := int64(0); k <= maxK; k++ {
+					disj[k] = fmt.Sprintf("%s = %d", zv, k)
+				}
+				pats := make([]string, maxK+1)
+				for k := int64(0); k <= maxK; k++ {
+					pats[k] = "rfl"
+				}
+				return []string{
+					fmt.Sprintf("obtain ⟨%s, %s⟩ := %s", zv, hz, hypName),
+					fmt.Sprintf("try simp only at %s", hz),
+					fmt.Sprintf("first | omega | grind | (have %s : %s := by omega; rcases %s with %s <;> simp_all)",
+						hb, strings.Join(disj, " ∨ "), hb, strings.Join(pats, " | ")),
+				}, true
+			}
+		}
 	}
 	return nil, false
 }
@@ -2013,7 +2286,7 @@ func hoPropHasQuantOrHO(p hoProp) bool {
 	switch n := p.(type) {
 	case hoQuantProp:
 		return true
-	case hoPropVar, hoPredAppProp:
+	case hoPropVar, hoPredAppProp, hoPred2AppProp:
 		return true
 	case hoNotProp:
 		return hoPropHasQuantOrHO(n.sub)
@@ -2124,5 +2397,263 @@ func huntHigherOrderCounterexample(stmt string) CounterexampleResult {
 		Found:         true,
 		Summary:       summary,
 		CustomTactics: []string{tac},
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 5. Universal claim with inner bounded multiplicative factorization `∃`
+//    e.g. `∀ (n : Nat), n ≥ 1 → ∃ (a b : Nat), a > 1 ∧ b > 1 ∧ P(n) = a * b`
+// ---------------------------------------------------------------------------
+
+func flattenAndProps(node propNode, out *[]propNode) {
+	if bp, ok := node.(binProp); ok && bp.op == tokAnd {
+		flattenAndProps(bp.left, out)
+		flattenAndProps(bp.right, out)
+		return
+	}
+	*out = append(*out, node)
+}
+
+func huntBoundedFactorizationExistsCounterexample(stmt string) CounterexampleResult {
+	toks, err := lexCex(stmt)
+	if err != nil {
+		return CounterexampleResult{Supported: false}
+	}
+	p := &cexParser{toks: toks, vars: make(map[string]bool), varTypes: make(map[string]bool)}
+	outerVars, err := p.parseQuantifiersOfType("Nat")
+	if err != nil || len(outerVars) == 0 || len(outerVars) > 3 {
+		return CounterexampleResult{Supported: false}
+	}
+	for _, v := range outerVars {
+		p.vars[v] = true
+		p.varTypes[v] = false
+	}
+
+	var hyps []propNode
+	for p.peek().kind != tokExists {
+		save := p.pos
+		h, herr := p.parseOr()
+		if herr != nil || p.peek().kind != tokArrow {
+			p.pos = save
+			return CounterexampleResult{Supported: false}
+		}
+		p.next()
+		hyps = append(hyps, h)
+	}
+	exVars, err := p.parseQuantifiersOfTypeExists("Nat")
+	if err != nil || len(exVars) != 2 {
+		return CounterexampleResult{Supported: false}
+	}
+	exSet := map[string]bool{exVars[0]: true, exVars[1]: true}
+	for _, v := range exVars {
+		if p.vars[v] {
+			return CounterexampleResult{Supported: false}
+		}
+		p.vars[v] = true
+		p.varTypes[v] = false
+	}
+	exBody, err := p.parseIff()
+	if err != nil || p.peek().kind != tokEOF {
+		return CounterexampleResult{Supported: false}
+	}
+
+	var conjuncts []propNode
+	flattenAndProps(exBody, &conjuncts)
+	if len(conjuncts) < 2 {
+		return CounterexampleResult{Supported: false}
+	}
+
+	// Find a multiplicative factorization equality `a * b = target(outer)` (either side/order).
+	isVarPairMul := func(n arithNode) bool {
+		ba, ok := n.(binArith)
+		if !ok || ba.op != tokStar || ba.signed {
+			return false
+		}
+		l, okL := ba.left.(varRef)
+		r, okR := ba.right.(varRef)
+		if !okL || !okR {
+			return false
+		}
+		return (l.name == exVars[0] && r.name == exVars[1]) || (l.name == exVars[1] && r.name == exVars[0])
+	}
+	var targetExpr arithNode
+	for _, c := range conjuncts {
+		cmp, ok := c.(cmpProp)
+		if !ok || cmp.op != tokEq {
+			continue
+		}
+		if isVarPairMul(cmp.left) {
+			tv := make(map[string]bool)
+			cexCollectArithVars(cmp.right, tv)
+			hasEx := false
+			for v := range tv {
+				if exSet[v] {
+					hasEx = true
+				}
+			}
+			if !hasEx {
+				targetExpr = cmp.right
+				break
+			}
+		}
+		if isVarPairMul(cmp.right) {
+			tv := make(map[string]bool)
+			cexCollectArithVars(cmp.left, tv)
+			hasEx := false
+			for v := range tv {
+				if exSet[v] {
+					hasEx = true
+				}
+			}
+			if !hasEx {
+				targetExpr = cmp.left
+				break
+			}
+		}
+	}
+	if targetExpr == nil {
+		return CounterexampleResult{Supported: false}
+	}
+
+	// Probe boundary values first (0, 1, 2, ..., 24 plus literal neighborhoods).
+	lits := make(map[int64]bool)
+	for _, h := range hyps {
+		collectIntLiteralsProp(h, lits)
+	}
+	var candVals []uint64
+	seen := make(map[uint64]bool)
+	addVal := func(v uint64) {
+		if !seen[v] {
+			seen[v] = true
+			candVals = append(candVals, v)
+		}
+	}
+	maxV := uint64(32)
+	if len(outerVars) == 2 {
+		maxV = 10
+	} else if len(outerVars) == 3 {
+		maxV = 5
+	}
+	for v := uint64(0); v <= maxV; v++ {
+		addVal(v)
+	}
+	for l := range lits {
+		if l >= 0 && l <= 1000 {
+			for d := int64(0); d <= 8; d++ {
+				addVal(uint64(l + d))
+			}
+		}
+	}
+
+	env := make(map[string]*big.Int, len(outerVars)+2)
+	for _, v := range outerVars {
+		env[v] = new(big.Int)
+	}
+	env[exVars[0]] = new(big.Int)
+	env[exVars[1]] = new(big.Int)
+	cur := make([]uint64, len(outerVars))
+	found := false
+	var foundM int64
+
+	hasFactor := func(m int64) bool {
+		for d := int64(1); d*d <= m; d++ {
+			if m%d != 0 {
+				continue
+			}
+			q := m / d
+			pairs := [][2]int64{{d, q}}
+			if q != d {
+				pairs = append(pairs, [2]int64{q, d})
+			}
+			for _, pr := range pairs {
+				env[exVars[0]].SetInt64(pr[0])
+				env[exVars[1]].SetInt64(pr[1])
+				if ok, err := exBody.eval(env); err == nil && ok {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	var search func(idx int)
+	search = func(idx int) {
+		if found {
+			return
+		}
+		if idx == len(outerVars) {
+			for i, name := range outerVars {
+				env[name].SetUint64(cur[i])
+			}
+			for _, h := range hyps {
+				if okH, errH := h.eval(env); errH != nil || !okH {
+					return
+				}
+			}
+			mv, errM := targetExpr.eval(env)
+			if errM != nil || !mv.IsInt64() || mv.Sign() <= 0 || mv.Int64() > 100000 {
+				return
+			}
+			m := mv.Int64()
+			if !hasFactor(m) {
+				found = true
+				foundM = m
+			}
+			return
+		}
+		for _, v := range candVals {
+			cur[idx] = v
+			search(idx + 1)
+			if found {
+				return
+			}
+		}
+	}
+	search(0)
+
+	if !found || foundM > 120 {
+		return CounterexampleResult{Supported: false}
+	}
+
+	assign := make(map[string]uint64, len(outerVars))
+	parts := make([]string, len(outerVars))
+	appArgs := make([]string, 0, len(outerVars)+len(hyps))
+	for i, name := range outerVars {
+		assign[name] = cur[i]
+		parts[i] = fmt.Sprintf("%s=%d", name, cur[i])
+		appArgs = append(appArgs, strconv.FormatUint(cur[i], 10))
+	}
+	for range hyps {
+		appArgs = append(appArgs, "(by first | decide | omega)")
+	}
+	aN, bN := exVars[0], exVars[1]
+	// Fast pure-core Lean 4 contradiction:
+	// 1. If a > 1 ∧ b > 1 ∧ a * b = M with M < 4, Nat.mul_le_mul gives 4 ≤ M.
+	// 2. Otherwise bound both factors by M (since M > 0 implies a ≤ M ∧ b ≤ M) and decide over Fin (M+1).
+	var tacs []string
+	if foundM < 4 {
+		tacs = append(tacs, fmt.Sprintf(
+			"intro h\nobtain ⟨%s, %s, hbody⟩ := h %s\nhave ha2 : 2 ≤ %s := by omega\nhave hb2 : 2 ≤ %s := by omega\nhave hmul : 2 * 2 ≤ %s * %s := Nat.mul_le_mul ha2 hb2\nomega\n",
+			aN, bN, strings.Join(appArgs, " "), aN, bN, aN, bN))
+	}
+	if foundM <= 30 {
+		disj := make([]string, foundM+1)
+		pats := make([]string, foundM+1)
+		for k := int64(0); k <= foundM; k++ {
+			disj[k] = fmt.Sprintf("%s = %d", aN, k)
+			pats[k] = "rfl"
+		}
+		tacs = append(tacs, fmt.Sprintf(
+			"intro h\nobtain ⟨%s, %s, hbody⟩ := h %s\nhave hle_a : %s ≤ %d := by\n  cases %s with\n  | zero => simp at hbody\n  | succ _k => have : %s * (_k + 1) = %s * _k + %s := Nat.mul_succ %s _k; omega\nhave hda : %s := by omega\nrcases hda with %s <;> simp_all <;> omega\n",
+			aN, bN, strings.Join(appArgs, " "), aN, foundM, bN, aN, aN, aN, aN,
+			strings.Join(disj, " ∨ "), strings.Join(pats, " | ")))
+	}
+	return CounterexampleResult{
+		Supported:     true,
+		Found:         true,
+		Assignments:   assign,
+		Order:         outerVars,
+		Summary:       strings.Join(parts, ", "),
+		CustomTactics: tacs,
 	}
 }

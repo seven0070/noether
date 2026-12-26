@@ -3,10 +3,13 @@ package vade
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +21,46 @@ import (
 	"noether/internal/drat"
 	"noether/internal/kernel"
 )
+
+const (
+	defaultLeanCheckTimeout   = 60 * time.Second
+	defaultLeanAuditTimeout   = 5 * time.Minute
+	defaultLeanCompileTimeout = 120 * time.Second
+	defaultDratTrimTimeout    = 60 * time.Second
+)
+
+// runSubprocessWithTimeout runs bin with a hard deadline, placing it in its own
+// process group on Unix and killing the group (or process) on timeout or cancellation.
+func runSubprocessWithTimeout(ctx context.Context, timeout time.Duration, bin string, args []string, stdin io.Reader, env []string) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if timeout <= 0 {
+		timeout = defaultLeanCheckTimeout
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(runCtx, bin, args...)
+	cmd.Stdin = stdin
+	if env != nil {
+		cmd.Env = env
+	}
+	configureSubprocessGroup(cmd)
+	cmd.WaitDelay = 3 * time.Second
+
+	out, err := cmd.CombinedOutput()
+	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return out, fmt.Errorf("subprocess %s timed out (caller deadline): %w", filepath.Base(bin), context.DeadlineExceeded)
+		}
+		return out, fmt.Errorf("subprocess %s timed out after %s: %w", filepath.Base(bin), timeout, context.DeadlineExceeded)
+	}
+	if errors.Is(runCtx.Err(), context.Canceled) {
+		return out, fmt.Errorf("subprocess %s canceled: %w", filepath.Base(bin), context.Canceled)
+	}
+	return out, err
+}
 
 const genesisHash = "0000000000000000000000000000000000000000000000000000000000000000"
 
@@ -283,7 +326,7 @@ func AuditLedger(path string, opts AuditOptions) (*AuditReport, error) {
 			if err := VerifyLeanPurity(leanPath); err != nil {
 				rep.Errors = append(rep.Errors, fmt.Sprintf("seq %d lean purity failed: %v", e.Seq, err))
 			} else if leanBin != "" {
-				if _, err := RunLeanCheck(leanBin, leanPath, ""); err != nil {
+				if _, err := runLeanCheckWithTimeout(context.Background(), defaultLeanAuditTimeout, leanBin, leanPath, ""); err != nil {
 					rep.Errors = append(rep.Errors, fmt.Sprintf("seq %d lean kernel check failed: %v", e.Seq, err))
 				} else {
 					rep.LeanChecked++
@@ -318,7 +361,7 @@ func verifyDRATPairTCB(cnfPath, dratPath, dratTrimBin string) error {
 		return fmt.Errorf("TCB internal/drat rejected proof: %v", err)
 	}
 	if dratTrimBin != "" {
-		out, err := exec.Command(dratTrimBin, cnfPath, dratPath).CombinedOutput()
+		out, err := runSubprocessWithTimeout(context.Background(), defaultDratTrimTimeout, dratTrimBin, []string{cnfPath, dratPath}, nil, nil)
 		if err != nil || !strings.Contains(string(out), "s VERIFIED") {
 			return fmt.Errorf("drat-trim rejected proof: %v (%s)", err, strings.TrimSpace(string(out)))
 		}
@@ -365,8 +408,18 @@ func VerifyLeanPurity(leanPath string) error {
 }
 
 // RunLeanCheck type-checks leanPath with leanBin and optionally audits `#print axioms <symbol>`.
-// Fails on any Lean error, warning, sorryAx, Lean.ofReduceBool, Lean.trustCompiler, or non-standard axiom.
+// Fails on any Lean error, warning, sorryAx, Lean.ofReduceBool, Lean.trustCompiler, non-standard axiom, or timeout.
 func RunLeanCheck(leanBin, leanPath, axiomSymbol string) (string, error) {
+	return RunLeanCheckContext(context.Background(), leanBin, leanPath, axiomSymbol)
+}
+
+// RunLeanCheckContext is like RunLeanCheck, additionally honoring ctx and
+// enforcing a hard per-call Lean timeout with process-group cleanup.
+func RunLeanCheckContext(ctx context.Context, leanBin, leanPath, axiomSymbol string) (string, error) {
+	return runLeanCheckWithTimeout(ctx, defaultLeanCheckTimeout, leanBin, leanPath, axiomSymbol)
+}
+
+func runLeanCheckWithTimeout(ctx context.Context, timeout time.Duration, leanBin, leanPath, axiomSymbol string) (string, error) {
 	if err := VerifyLeanPurity(leanPath); err != nil {
 		return "", err
 	}
@@ -384,9 +437,7 @@ func RunLeanCheck(leanBin, leanPath, axiomSymbol string) (string, error) {
 	if axiomSymbol != "" {
 		fmt.Fprintf(&input, "\n#print axioms %s\n", axiomSymbol)
 	}
-	cmd := exec.Command(leanBin, "--stdin")
-	cmd.Stdin = &input
-	outBytes, runErr := cmd.CombinedOutput()
+	outBytes, runErr := runSubprocessWithTimeout(ctx, timeout, leanBin, []string{"--stdin"}, &input, nil)
 	out := strings.TrimSpace(string(outBytes))
 	if runErr != nil {
 		return out, fmt.Errorf("lean failed: %w\n%s", runErr, out)

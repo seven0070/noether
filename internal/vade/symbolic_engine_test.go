@@ -18,6 +18,7 @@ func TestSymbolicEngineNamesOrderAndImmutability(t *testing.T) {
 		"prime_nt_field",
 		"rat_field",
 		"algebra_list",
+		"ho_quantifier",
 		"multi_step_composer",
 	}
 	if len(got) != len(want) {
@@ -245,6 +246,18 @@ func TestSymbolicEngineDispatchesAndProvesAllEightEnginesZeroAI(t *testing.T) {
 			domain:     "abstract_algebra_matrices",
 		},
 		{
+			name:       "sym_hoq_galois",
+			stmt:       "∀ (L R : Nat → Nat), (∀ (x y : Nat), L x ≤ y ↔ x ≤ R y) → ((∀ (a b : Nat), a ≤ b → L a ≤ L b) ∧ (∀ (x : Nat), x ≤ R (L x)))",
+			wantEngine: "ho_quantifier",
+			domain:     "quantifier_higher_order",
+		},
+		{
+			name:       "sym_hoq_cantor",
+			stmt:       "∀ (α : Type) (φ : α → (α → Prop)), ¬ (∀ (P : α → Prop), ∃ (a : α), ∀ (x : α), φ a x ↔ P x)",
+			wantEngine: "ho_quantifier",
+			domain:     "quantifier_higher_order",
+		},
+		{
 			name:       "sym_comp_conj_prime240_exp_cube",
 			stmt:       "∀ p n : Nat, NoetherPrime p → 7 ≤ p → 10 ≤ n → (p ^ 4) % 240 = 1 ∧ n ^ 3 < 2 ^ n",
 			wantEngine: "multi_step_composer",
@@ -322,6 +335,7 @@ func TestSymbolicEngineAtomicVsComposedRouting(t *testing.T) {
 		{"∀ p a : Nat, NoetherPrime p → (a ^ p) % p = a % p", SymbolicEnginePrimeNTField},
 		{"∀ (a b : Rat), 0 < a → 0 < b → 2 ≤ a / b + b / a", SymbolicEngineRatField},
 		{"∀ (α : Type) (xs : List α), List.reverse (List.reverse xs) = xs", SymbolicEngineAlgebraList},
+		{"∀ (L R : Nat → Nat), (∀ (x y : Nat), L x ≤ y ↔ x ≤ R y) → (∀ (x : Nat), x ≤ R (L x))", SymbolicEngineHOQuantifier},
 	}
 	for _, tc := range atomicCases {
 		atomHit, atomOK := SynthesizeAtomicSymbolicProof(tc.stmt)
@@ -384,6 +398,10 @@ func TestSymbolicEngineRejectsFalseAndLinearClaims(t *testing.T) {
 		"∀ n : Nat, ∃ p : Nat, n < p ∧ NoetherPrime p ∧ p % 4 = 2",
 		"∀ n : Nat, ∃ n : Nat, n < n ∧ NoetherPrime n ∧ n % 4 = 3",
 		"∀ p q : Nat, NoetherPrime p → NoetherPrime q → 3 ≤ p → 3 ≤ q → (24 : Int) ∣ ((p : Int) ^ 2 - (q : Int) ^ 2)",
+		"∀ (f : Bool → Bool) (b : Bool), f (f b) = b",
+		"∀ (f : Nat → Nat) (B : Nat), B ≥ 1 → (∀ (x : Nat), x ≤ B → f x ≤ B) → ∃ (z : Nat), z ≤ B ∧ f z = z",
+		"∀ (g : Nat → Int) (N : Nat), g 0 < 0 → 0 < g (N + 1) → ∃ (k : Nat), k ≤ N + 1 ∧ g k = 0",
+		"∀ (R : Nat → Nat → Prop), (∀ (x : Nat), ∃ (y : Nat), R x y) → ∃ (s : Nat), ∀ (x : Nat), R x (x + s) ∨ R x s",
 	}
 	for _, c := range Compose30Benchmark() {
 		if c.ExpectRefuted {
@@ -425,6 +443,7 @@ func TestSymbolicEngineTier15TelemetryInEscalatingProposer(t *testing.T) {
 		{Name: "t15_prime_nt", Statement: "∀ a b : Nat, ∃ x y : Int, (Nat.gcd a b : Int) = x * (a : Int) + y * (b : Int)", Domain: "deep_number_theory", MaxAttempts: 1, SkipCounterexample: true},
 		{Name: "t15_rat_field", Statement: "∀ (a b : Rat), 0 < a → 0 < b → 2 ≤ a / b + b / a", Domain: "rat_inequalities", MaxAttempts: 1, SkipCounterexample: true},
 		{Name: "t15_algebra_list", Statement: "∀ (α : Type) (xs : List α), List.reverse (List.reverse xs) = xs", Domain: "structural_lists", MaxAttempts: 1, SkipCounterexample: true},
+		{Name: "t15_ho_quantifier", Statement: "∀ (L R : Nat → Nat), (∀ (x y : Nat), L x ≤ y ↔ x ≤ R y) → (∀ (x : Nat), x ≤ R (L x))", Domain: "quantifier_higher_order", MaxAttempts: 1, SkipCounterexample: true},
 		{Name: "t15_composer", Statement: "∀ p n : Nat, NoetherPrime p → 7 ≤ p → 10 ≤ n → (p ^ 4) % 240 = 1 ∧ n ^ 3 < 2 ^ n", Domain: "cross_domain_conj", MaxAttempts: 1, SkipCounterexample: true},
 	}
 	for _, c := range conjs {
@@ -435,8 +454,8 @@ func TestSymbolicEngineTier15TelemetryInEscalatingProposer(t *testing.T) {
 	}
 
 	st := ep.Stats()
-	if st.OfflineHits != 10 || st.PrimaryCalls != 0 || st.EscalatedCalls != 0 {
-		t.Fatalf("expected OfflineHits=10 Primary=0 Escalated=0, got %+v", st)
+	if st.OfflineHits != 11 || st.PrimaryCalls != 0 || st.EscalatedCalls != 0 {
+		t.Fatalf("expected OfflineHits=11 Primary=0 Escalated=0, got %+v", st)
 	}
 	for _, eng := range SymbolicEngineNames() {
 		if st.SymbolicEngineHits[eng] != 1 {

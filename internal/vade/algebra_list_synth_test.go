@@ -489,3 +489,181 @@ func TestAlgebraListSynthesizerRejectsFalseAndLinearClaims(t *testing.T) {
 		})
 	}
 }
+
+func TestAlgebraListSynthesizerStair37GeneralUpgrades(t *testing.T) {
+	leanBin := findLeanBinary(t)
+	ctx := context.Background()
+
+	cases := []struct {
+		name   string
+		domain string
+		stmt   string
+	}{
+		// Abstract algebra equational upgrades (1-carrier + 2-carrier hom + Boolean ring + nilpotent ring)
+		{
+			name:   "s37_monoid_lr_inv_unique",
+			domain: "abstract_algebra",
+			stmt:   "∀ (M : Type) (op : M → M → M) (e l x r : M), (∀ a b c : M, op (op a b) c = op a (op b c)) → (∀ a : M, op e a = a ∧ op a e = a) → op l x = e → op x r = e → l = r",
+		},
+		{
+			name:   "s37_group_sock_shoe_conj_axioms",
+			domain: "abstract_algebra",
+			stmt:   "∀ (G : Type) (mul : G → G → G) (e : G) (inv : G → G), (∀ a b c : G, mul (mul a b) c = mul a (mul b c)) → (∀ a : G, mul e a = a ∧ mul a e = a) → (∀ a : G, mul (inv a) a = e ∧ mul a (inv a) = e) → ∀ (x y : G), inv (mul x y) = mul (inv y) (inv x)",
+		},
+		{
+			name:   "s37_group_involutive_conj_axioms",
+			domain: "abstract_algebra",
+			stmt:   "∀ (G : Type) (mul : G → G → G) (e : G), (∀ a b c : G, mul (mul a b) c = mul a (mul b c)) → (∀ a : G, mul e a = a ∧ mul a e = a) → (∀ g : G, mul g g = e) → ∀ (a b : G), mul a b = mul b a",
+		},
+		{
+			name:   "s37_group_square_distrib_abelian",
+			domain: "abstract_algebra",
+			stmt:   "∀ (G : Type) (mul : G → G → G) (e : G) (inv : G → G), (∀ a b c : G, mul (mul a b) c = mul a (mul b c)) → (∀ a : G, mul e a = a ∧ mul a e = a) → (∀ a : G, mul (inv a) a = e ∧ mul a (inv a) = e) → (∀ x y : G, mul (mul x y) (mul x y) = mul (mul x x) (mul y y)) → ∀ (a b : G), mul a b = mul b a",
+		},
+		{
+			name:   "s37_group_conj_auto_order2",
+			domain: "abstract_algebra",
+			stmt:   "∀ (G : Type) (mul : G → G → G) (e : G) (inv : G → G), (∀ a b c : G, mul (mul a b) c = mul a (mul b c)) → (∀ a : G, mul e a = a ∧ mul a e = a) → (∀ a : G, mul (inv a) a = e ∧ mul a (inv a) = e) → ∀ (g x y : G), mul g g = e → (mul (mul g (mul x y)) (inv g) = mul (mul (mul g x) (inv g)) (mul (mul g y) (inv g)) ∧ mul (mul g (mul (mul g x) (inv g))) (inv g) = x)",
+		},
+		{
+			name:   "s37_group_hom_id_and_inv",
+			domain: "abstract_algebra",
+			stmt:   "∀ (G H : Type) (mulG : G → G → G) (eG : G) (invG : G → G) (mulH : H → H → H) (eH : H) (invH : H → H) (φ : G → H), (∀ a b c : G, mulG (mulG a b) c = mulG a (mulG b c)) → (∀ a : G, mulG eG a = a ∧ mulG a eG = a) → (∀ a : G, mulG (invG a) a = eG ∧ mulG a (invG a) = eG) → (∀ a b c : H, mulH (mulH a b) c = mulH a (mulH b c)) → (∀ a : H, mulH eH a = a ∧ mulH a eH = a) → (∀ a : H, mulH (invH a) a = eH ∧ mulH a (invH a) = eH) → (∀ x y : G, φ (mulG x y) = mulH (φ x) (φ y)) → (φ eG = eH ∧ ∀ x : G, φ (invG x) = invH (φ x))",
+		},
+		{
+			name:   "s37_group_hom_left_axioms_renamed",
+			domain: "abstract_algebra",
+			stmt:   "∀ (A B : Type) (f : A → A → A) (idA : A) (ivA : A → A) (g : B → B → B) (idB : B) (ivB : B → B) (h : A → B), (∀ x y z : A, f (f x y) z = f x (f y z)) → (∀ x : A, f idA x = x) → (∀ x : A, f (ivA x) x = idA) → (∀ x y z : B, g (g x y) z = g x (g y z)) → (∀ x : B, g idB x = x) → (∀ x : B, g (ivB x) x = idB) → (∀ x y : A, h (f x y) = g (h x) (h y)) → (h idA = idB ∧ ∀ u : A, h (ivA u) = ivB (h u))",
+		},
+		{
+			name:   "s37_group_braid_order4",
+			domain: "abstract_algebra",
+			stmt:   "∀ (G : Type) (mul : G → G → G) (e : G) (inv : G → G), (∀ x y z : G, mul (mul x y) z = mul x (mul y z)) → (∀ x : G, mul e x = x ∧ mul x e = x) → (∀ x : G, mul (inv x) x = e ∧ mul x (inv x) = e) → ∀ (a b : G), mul a (mul b a) = b → mul b (mul a b) = a → (mul a a = mul b b ∧ mul (mul a a) (mul a a) = e)",
+		},
+		{
+			name:   "s37_boolean_ring_comm",
+			domain: "abstract_algebra",
+			stmt:   "∀ (R : Type) (add mul : R → R → R) (zero : R), (∀ x y : R, add x y = add y x) → (∀ x y z : R, add (add x y) z = add x (add y z)) → (∀ x : R, add x zero = x) → (∀ x z1 z2 : R, add x z1 = add x z2 → z1 = z2) → (∀ x y z : R, mul x (add y z) = add (mul x y) (mul x z)) → (∀ x y z : R, mul (add x y) z = add (mul x z) (mul y z)) → (∀ x : R, mul x x = x) → ∀ (a b : R), mul a b = mul b a",
+		},
+		{
+			name:   "s37_ring_nilpotent_cube_inv",
+			domain: "abstract_algebra",
+			stmt:   "∀ (R : Type) (add mul : R → R → R) (neg : R → R) (zero one : R), (∀ x y : R, add x y = add y x) → (∀ x y z : R, add (add x y) z = add x (add y z)) → (∀ x : R, add x zero = x ∧ add zero x = x) → (∀ x : R, add x (neg x) = zero ∧ add (neg x) x = zero) → (∀ x y z : R, mul (mul x y) z = mul x (mul y z)) → (∀ x : R, mul one x = x ∧ mul x one = x) → (∀ x y z : R, mul x (add y z) = add (mul x y) (mul x z)) → (∀ x y z : R, mul (add x y) z = add (mul x z) (mul y z)) → (∀ x : R, mul x zero = zero ∧ mul zero x = zero) → (∀ x y : R, mul x (neg y) = neg (mul x y) ∧ mul (neg x) y = neg (mul x y)) → ∀ (n : R), mul n (mul n n) = zero → mul (add one n) (add (add one (neg n)) (mul n n)) = one",
+		},
+		{
+			name:   "s37_ring_nilpotent_square_inv",
+			domain: "abstract_algebra",
+			stmt:   "∀ (R : Type) (add mul : R → R → R) (neg : R → R) (zero one : R), (∀ x y : R, add x y = add y x) → (∀ x y z : R, add (add x y) z = add x (add y z)) → (∀ x : R, add x zero = x ∧ add zero x = x) → (∀ x : R, add x (neg x) = zero ∧ add (neg x) x = zero) → (∀ x y z : R, mul (mul x y) z = mul x (mul y z)) → (∀ x : R, mul one x = x ∧ mul x one = x) → (∀ x y z : R, mul x (add y z) = add (mul x y) (mul x z)) → (∀ x y z : R, mul (add x y) z = add (mul x z) (mul y z)) → (∀ x : R, mul x zero = zero ∧ mul zero x = zero) → (∀ x y : R, mul x (neg y) = neg (mul x y) ∧ mul (neg x) y = neg (mul x y)) → ∀ (n : R), mul n n = zero → mul (add one n) (add one (neg n)) = one",
+		},
+		// Let-bound 2x2 and 3x3 matrix ring identities over Int and Rat
+		{
+			name:   "s37_mat2_det_mul_let_int",
+			domain: "matrix_algebra",
+			stmt:   normalizeBenchmarkStatement("∀ (a11 a12 a21 a22 b11 b12 b21 b22 : Int),\n  let c11 := a11 * b11 + a12 * b21\n  let c12 := a11 * b12 + a12 * b22\n  let c21 := a21 * b11 + a22 * b21\n  let c22 := a21 * b12 + a22 * b22\n  c11 * c22 - c12 * c21 = (a11 * a22 - a12 * a21) * (b11 * b22 - b12 * b21)"),
+		},
+		{
+			name:   "s37_mat2_cayley_hamilton_let_int",
+			domain: "matrix_algebra",
+			stmt:   normalizeBenchmarkStatement("∀ (a b c d : Int),\n  let tr := a + d\n  let det := a * d - b * c\n  (a * a + b * c) - tr * a + det = 0 ∧\n  (a * b + b * d) - tr * b = 0 ∧\n  (c * a + d * c) - tr * c = 0 ∧\n  (c * b + d * d) - tr * d + det = 0"),
+		},
+		{
+			name:   "s37_mat2_adjugate_inv_let_rat",
+			domain: "matrix_algebra",
+			stmt:   normalizeBenchmarkStatement("∀ (a11 a12 a21 a22 : Rat),\n  let det := a11 * a22 - a12 * a21\n  det ≠ 0 →\n  a11 * (a22 / det) + a12 * (-a21 / det) = 1 ∧\n  a11 * (-a12 / det) + a12 * (a11 / det) = 0 ∧\n  a21 * (a22 / det) + a22 * (-a21 / det) = 0 ∧\n  a21 * (-a12 / det) + a22 * (a11 / det) = 1"),
+		},
+		{
+			name:   "s37_mat3_det_mul_let_int",
+			domain: "matrix_algebra",
+			stmt:   normalizeBenchmarkStatement("∀ (a11 a12 a13 a21 a22 a23 a31 a32 a33 b11 b12 b13 b21 b22 b23 b31 b32 b33 : Int),\n  let det3 := fun m11 m12 m13 m21 m22 m23 m31 m32 m33 : Int =>\n    m11 * (m22 * m33 - m23 * m32) - m12 * (m21 * m33 - m23 * m31) + m13 * (m21 * m32 - m22 * m31)\n  let c11 := a11 * b11 + a12 * b21 + a13 * b31\n  let c12 := a11 * b12 + a12 * b22 + a13 * b32\n  let c13 := a11 * b13 + a12 * b23 + a13 * b33\n  let c21 := a21 * b11 + a22 * b21 + a23 * b31\n  let c22 := a21 * b12 + a22 * b22 + a23 * b32\n  let c23 := a21 * b13 + a22 * b23 + a23 * b33\n  let c31 := a31 * b11 + a32 * b21 + a33 * b31\n  let c32 := a31 * b12 + a32 * b22 + a33 * b32\n  let c33 := a31 * b13 + a32 * b23 + a33 * b33\n  det3 c11 c12 c13 c21 c22 c23 c31 c32 c33 =\n    det3 a11 a12 a13 a21 a22 a23 a31 a32 a33 * det3 b11 b12 b13 b21 b22 b23 b31 b32 b33"),
+		},
+		{
+			name:   "s37_mat3_cayley_hamilton_let_int",
+			domain: "matrix_algebra",
+			stmt:   normalizeBenchmarkStatement("∀ (a11 a12 a13 a21 a22 a23 a31 a32 a33 : Int),\n  let tr := a11 + a22 + a33\n  let c2 := (a11 * a22 - a12 * a21) + (a11 * a33 - a13 * a31) + (a22 * a33 - a23 * a32)\n  let det := a11 * (a22 * a33 - a23 * a32) - a12 * (a21 * a33 - a23 * a31) + a13 * (a21 * a32 - a22 * a31)\n  let s11 := a11 * a11 + a12 * a21 + a13 * a31\n  let s12 := a11 * a12 + a12 * a22 + a13 * a32\n  let s13 := a11 * a13 + a12 * a23 + a13 * a33\n  let t11 := s11 * a11 + s12 * a21 + s13 * a31\n  let t12 := s11 * a12 + s12 * a22 + s13 * a32\n  (t11 - tr * s11 + c2 * a11 - det = 0) ∧ (t12 - tr * s12 + c2 * a12 = 0)"),
+		},
+		{
+			name:   "s37_mat3_trace_cyclic_let_int",
+			domain: "matrix_algebra",
+			stmt:   normalizeBenchmarkStatement("∀ (a11 a12 a13 a21 a22 a23 a31 a32 a33 b11 b12 b13 b21 b22 b23 b31 b32 b33 c11 c12 c13 c21 c22 c23 c31 c32 c33 : Int),\n  let ab11 := a11 * b11 + a12 * b21 + a13 * b31\n  let ab12 := a11 * b12 + a12 * b22 + a13 * b32\n  let ab13 := a11 * b13 + a12 * b23 + a13 * b33\n  let ab21 := a21 * b11 + a22 * b21 + a23 * b31\n  let ab22 := a21 * b12 + a22 * b22 + a23 * b32\n  let ab23 := a21 * b13 + a22 * b23 + a23 * b33\n  let ab31 := a31 * b11 + a32 * b21 + a33 * b31\n  let ab32 := a31 * b12 + a32 * b22 + a33 * b32\n  let ab33 := a31 * b13 + a32 * b23 + a33 * b33\n  let bc11 := b11 * c11 + b12 * c21 + b13 * c31\n  let bc12 := b11 * c12 + b12 * c22 + b13 * c32\n  let bc13 := b11 * c13 + b12 * c23 + b13 * c33\n  let bc21 := b21 * c11 + b22 * c21 + b23 * c31\n  let bc22 := b21 * c12 + b22 * c22 + b23 * c32\n  let bc23 := b21 * c13 + b22 * c23 + b23 * c33\n  let bc31 := b31 * c11 + b32 * c21 + b33 * c31\n  let bc32 := b31 * c12 + b32 * c22 + b33 * c32\n  let bc33 := b31 * c13 + b32 * c23 + b33 * c33\n  (ab11 * c11 + ab12 * c21 + ab13 * c31) + (ab21 * c12 + ab22 * c22 + ab23 * c32) + (ab31 * c13 + ab32 * c23 + ab33 * c33) =\n  (bc11 * a11 + bc12 * a21 + bc13 * a31) + (bc21 * a12 + bc22 * a22 + bc23 * a32) + (bc31 * a13 + bc32 * a23 + bc33 * a33)"),
+		},
+		// Stacked/helper & accumulator-passing let rec List invariants
+		{
+			name:   "s37_list_isort_len_sum",
+			domain: "structural_lists",
+			stmt:   normalizeBenchmarkStatement("let rec ins : Int → List Int → List Int\n  | x, [] => [x]\n  | x, y :: ys => if x ≤ y then x :: y :: ys else y :: ins x ys\nlet rec isort : List Int → List Int\n  | [] => []\n  | x :: xs => ins x (isort xs)\n∀ (xs : List Int), (isort xs).length = xs.length ∧ (isort xs).sum = xs.sum"),
+		},
+		{
+			name:   "s37_list_kadane_prefix_inv",
+			domain: "structural_lists",
+			stmt:   normalizeBenchmarkStatement("let rec kadaneCur : List Int → Int → Int\n  | [], cur => cur\n  | x :: xs, cur => kadaneCur xs (if cur + x ≤ 0 then 0 else cur + x)\n∀ (xs : List Int) (cur : Int), 0 ≤ cur → (0 ≤ kadaneCur xs cur ∧ cur + xs.sum ≤ kadaneCur xs cur)"),
+		},
+		{
+			name:   "s37_list_nat_isort_renamed",
+			domain: "structural_lists",
+			stmt:   normalizeBenchmarkStatement("let rec place : Nat → List Nat → List Nat\n  | k, [] => [k]\n  | k, h :: t => if k ≤ h then k :: h :: t else h :: place k t\nlet rec ssort : List Nat → List Nat\n  | [] => []\n  | h :: t => place h (ssort t)\n∀ (l : List Nat), (ssort l).length = l.length ∧ (ssort l).sum = l.sum"),
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			synth, ok := SynthesizeAlgebraListProofForTheorem(tc.name, tc.stmt)
+			if !ok {
+				t.Fatalf("expected SynthesizeAlgebraListProofForTheorem to synthesize proof for %s:\n%s", tc.name, tc.stmt)
+			}
+			if err := VerifyCandidateProofBody(synth); err != nil {
+				t.Fatalf("synthesized proof failed anti-cheat guard for %s: %v\n%s", tc.name, err, synth)
+			}
+			out, err := ProveConjectureLoop(ctx, LeanConjecture{
+				Name:               tc.name,
+				Statement:          tc.stmt,
+				Domain:             tc.domain,
+				MaxAttempts:        1,
+				SkipCounterexample: true,
+			}, NewLemmaLibrary(), OfflineTacticProposer{}, leanBin, t.TempDir())
+			if err != nil {
+				t.Fatalf("ProveConjectureLoop(%s) errored: %v", tc.name, err)
+			}
+			if out.EpistemicStatus != "PROVED" || !out.VerifiedByLean || out.Attempts != 1 {
+				t.Fatalf("expected PROVED on attempt 1 for %s, got %+v\nsynthesized proof:\n%s", tc.name, out, synth)
+			}
+			if strings.Contains(out.Axioms, "sorryAx") || strings.Contains(out.Axioms, "ofReduceBool") || strings.Contains(out.Axioms, "trustCompiler") {
+				t.Fatalf("forbidden axioms for %s: %s", tc.name, out.Axioms)
+			}
+		})
+	}
+
+	// Negative rejection checks for new let-bound matrix / hom / let rec paths.
+	rejects := []struct {
+		name string
+		stmt string
+	}{
+		{
+			name: "reject_mat2_binomial_square_noncomm",
+			stmt: normalizeBenchmarkStatement("∀ (a11 a12 a21 a22 b11 b12 b21 b22 : Int),\n  let s11 := a11 + b11; let s12 := a12 + b12; let s21 := a21 + b21; let s22 := a22 + b22\n  (s11 * s11 + s12 * s21 = (a11 * a11 + a12 * a21) + 2 * (a11 * b11 + a12 * b21) + (b11 * b11 + b12 * b21)) ∧\n  (s21 * s12 + s22 * s22 = (a21 * a12 + a22 * a22) + 2 * (a21 * b12 + a22 * b22) + (b21 * b12 + b22 * b22))"),
+		},
+		{
+			name: "reject_mat3_trace_noncyclic",
+			stmt: normalizeBenchmarkStatement("∀ (a11 a12 a13 a21 a22 a23 a31 a32 a33 b11 b12 b13 b21 b22 b23 b31 b32 b33 c11 c12 c13 c21 c22 c23 c31 c32 c33 : Int),\n  let ab11 := a11 * b11 + a12 * b21 + a13 * b31\n  let ab12 := a11 * b12 + a12 * b22 + a13 * b32\n  let ab13 := a11 * b13 + a12 * b23 + a13 * b33\n  let ab21 := a21 * b11 + a22 * b21 + a23 * b31\n  let ab22 := a21 * b12 + a22 * b22 + a23 * b32\n  let ab23 := a21 * b13 + a22 * b23 + a23 * b33\n  let ab31 := a31 * b11 + a32 * b21 + a33 * b31\n  let ab32 := a31 * b12 + a32 * b22 + a33 * b32\n  let ab33 := a31 * b13 + a32 * b23 + a33 * b33\n  let ac11 := a11 * c11 + a12 * c21 + a13 * c31\n  let ac12 := a11 * c12 + a12 * c22 + a13 * c32\n  let ac13 := a11 * c13 + a12 * c23 + a13 * c33\n  let ac21 := a21 * c11 + a22 * c21 + a23 * c31\n  let ac22 := a21 * c12 + a22 * c22 + a23 * c32\n  let ac23 := a21 * c13 + a22 * c23 + a23 * c33\n  let ac31 := a31 * c11 + a32 * c21 + a33 * c31\n  let ac32 := a31 * c12 + a32 * c22 + a33 * c32\n  let ac33 := a31 * c13 + a32 * c23 + a33 * c33\n  (ab11 * c11 + ab12 * c21 + ab13 * c31) + (ab21 * c12 + ab22 * c22 + ab23 * c32) + (ab31 * c13 + ab32 * c23 + ab33 * c33) =\n  (ac11 * b11 + ac12 * b21 + ac13 * b31) + (ac21 * b12 + ac22 * b22 + ac23 * b32) + (ac31 * b13 + ac32 * b23 + ac33 * b33)"),
+		},
+		{
+			name: "reject_rat_adjugate_missing_det_nz",
+			stmt: normalizeBenchmarkStatement("∀ (a11 a12 a21 a22 : Rat),\n  let det := a11 * a22 - a12 * a21\n  a11 * (a22 / det) + a12 * (-a21 / det) = 1"),
+		},
+		{
+			name: "reject_false_letrec_kadane_neg_cur",
+			stmt: normalizeBenchmarkStatement("let rec kadaneCur : List Int → Int → Int\n  | [], cur => cur\n  | x :: xs, cur => kadaneCur xs (if cur + x ≤ 0 then 0 else cur + x)\n∀ (xs : List Int) (cur : Int), 0 ≤ kadaneCur xs cur"),
+		},
+		{
+			name: "reject_false_letrec_isort_drop",
+			stmt: normalizeBenchmarkStatement("let rec badIns : Int → List Int → List Int\n  | _, [] => []\n  | x, y :: ys => y :: badIns x ys\nlet rec badSort : List Int → List Int\n  | [] => []\n  | x :: xs => badIns x (badSort xs)\n∀ (xs : List Int), (badSort xs).length = xs.length"),
+		},
+	}
+	for _, tc := range rejects {
+		t.Run(tc.name, func(t *testing.T) {
+			if body, ok := SynthesizeAlgebraListProofForTheorem(tc.name, tc.stmt); ok {
+				t.Fatalf("SynthesizeAlgebraListProofForTheorem must NOT claim %s, got:\n%s", tc.name, body)
+			}
+		})
+	}
+}

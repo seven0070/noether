@@ -87,13 +87,12 @@ func SynthesizeOrderDivProof(stmt string) (string, bool) {
 		}
 	}
 
-	// Engine 5: Parametric Polynomial Factorization Witness (`∃ u v, ... ∧ u * v = P`).
+	// Engine 5: Parametric Polynomial Factorization Witness (`∃ u v, ... ∧ u * v = P [∧ Nat.gcd u v = 1]`).
 	if (strings.Contains(stmt, "∃") || strings.Contains(stmt, "exists")) &&
 		!strings.Contains(stmt, "∣") &&
 		!strings.Contains(stmt, "%") &&
 		!strings.Contains(stmt, "/") &&
 		!strings.Contains(stmt, "NoetherPrime") &&
-		!strings.Contains(stmt, "Nat.gcd") &&
 		!strings.Contains(stmt, "noether") &&
 		!strings.Contains(stmt, "Bool") {
 		if proof, ok := odSynthPolyFactorWitness(parsed); ok {
@@ -6591,6 +6590,19 @@ func odFactorPolyCandidates(P, pSum, pDiff *ratPoly) [][2]*ratPoly {
 				}
 			}
 		}
+		// 3d. Univariate Sophie-Germain: p^2*x^4 + C*x^2 + q^2 with 2*p*q - C = s^2 (s > 0).
+		if deg == 4 && coeffs[1].Sign() == 0 && coeffs[3].Sign() == 0 && coeffs[0].Sign() > 0 && coeffs[4].Sign() > 0 {
+			if pRoot, okP := odExactIntSqrt(coeffs[4]); okP {
+				if qRoot, okQ := odExactIntSqrt(coeffs[0]); okQ {
+					s2 := new(big.Int).Sub(new(big.Int).Mul(big.NewInt(2), new(big.Int).Mul(pRoot, qRoot)), coeffs[2])
+					if sRoot, okS := odExactIntSqrt(s2); okS && sRoot.Sign() > 0 {
+						fA := mkUni([]*big.Int{qRoot, new(big.Int).Neg(sRoot), pRoot})
+						fB := mkUni([]*big.Int{qRoot, sRoot, pRoot})
+						addPair(fA, fB)
+					}
+				}
+			}
+		}
 	} else if len(usedVars) == 2 && P.totalDegree() == 4 {
 		// 2c. Homogeneous bivariate Sophie-Germain: a*x^4 + b*x^2*y^2 + c*y^4.
 		v0, v1 := varIdx[usedVars[0]], varIdx[usedVars[1]]
@@ -6703,6 +6715,85 @@ func odSynthPolyFactorWitness(parsed odParsedStmt) (string, bool) {
 
 	allVars := append(append([]string(nil), outerVars...), uVar, vVar)
 
+	// Extract optional `Nat.gcd u v = 1` (or commuted / flipped) conjuncts.
+	isWitnessGCD1 := func(c odCmpProp) bool {
+		if isInt || c.Op != "=" {
+			return false
+		}
+		checkSide := func(callE, oneE odExpr) bool {
+			cl, okC := odStripAscribe(callE).(odCall)
+			if !okC || cl.Fn != "Nat.gcd" || len(cl.Args) != 2 {
+				return false
+			}
+			lit, okL := odStripAscribe(oneE).(odIntLit)
+			if !okL || lit.Val.Cmp(big.NewInt(1)) != 0 {
+				return false
+			}
+			return (odIsVar(cl.Args[0], uVar) && odIsVar(cl.Args[1], vVar)) ||
+				(odIsVar(cl.Args[0], vVar) && odIsVar(cl.Args[1], uVar))
+		}
+		return checkSide(c.Left, c.Right) || checkSide(c.Right, c.Left)
+	}
+
+	// Reject statements with Nat.gcd anywhere outside witness coprimality conjuncts.
+	var exprMentionsGCD func(e odExpr) bool
+	exprMentionsGCD = func(e odExpr) bool {
+		switch x := e.(type) {
+		case odCall:
+			if x.Fn == "Nat.gcd" {
+				return true
+			}
+			for _, a := range x.Args {
+				if exprMentionsGCD(a) {
+					return true
+				}
+			}
+		case odBin:
+			return exprMentionsGCD(x.Left) || exprMentionsGCD(x.Right)
+		case odNeg:
+			return exprMentionsGCD(x.Sub)
+		case odAscribe:
+			return exprMentionsGCD(x.Expr)
+		}
+		return false
+	}
+	var propMentionsGCD func(p odProp) bool
+	propMentionsGCD = func(p odProp) bool {
+		switch x := p.(type) {
+		case odCmpProp:
+			return exprMentionsGCD(x.Left) || exprMentionsGCD(x.Right)
+		case odAndProp:
+			return propMentionsGCD(x.Left) || propMentionsGCD(x.Right)
+		case odOrProp:
+			return propMentionsGCD(x.Left) || propMentionsGCD(x.Right)
+		case odImpProp:
+			return propMentionsGCD(x.Prem) || propMentionsGCD(x.Concl)
+		case odNotProp:
+			return propMentionsGCD(x.Sub)
+		case odForallProp:
+			return propMentionsGCD(x.Body)
+		case odExistsProp:
+			return propMentionsGCD(x.Body)
+		}
+		return false
+	}
+	hasGCD := false
+	for _, h := range pref.Hyps {
+		if propMentionsGCD(h.Prop) {
+			return "", false
+		}
+	}
+	gcdConj := make([]bool, len(conjuncts))
+	for i, c := range conjuncts {
+		if strings.Contains(odRenderExpr(c.Left), "Nat.gcd") || strings.Contains(odRenderExpr(c.Right), "Nat.gcd") {
+			if !isWitnessGCD1(c) {
+				return "", false
+			}
+			gcdConj[i] = true
+			hasGCD = true
+		}
+	}
+
 	// Extract product equation `u * v = P` (required) and optional sum/diff `u + v = S` / `v - u = D`.
 	isUVProd := func(e odExpr) bool {
 		b, ok := odStripAscribe(e).(odBin)
@@ -6735,8 +6826,8 @@ func odSynthPolyFactorWitness(parsed odParsedStmt) (string, bool) {
 	}
 
 	var pProd, pSum, pDiff *ratPoly
-	for _, c := range conjuncts {
-		if c.Op != "=" {
+	for i, c := range conjuncts {
+		if gcdConj[i] || c.Op != "=" {
 			continue
 		}
 		if isUVProd(c.Left) && !odExprMentionsVar(c.Right, uVar) && !odExprMentionsVar(c.Right, vVar) {
@@ -6772,6 +6863,9 @@ func odSynthPolyFactorWitness(parsed odParsedStmt) (string, bool) {
 		}
 	}
 	if pProd == nil || pProd.totalDegree() < 2 {
+		return "", false
+	}
+	if hasGCD && len(outerVars) != 1 {
 		return "", false
 	}
 
@@ -6821,14 +6915,19 @@ func odSynthPolyFactorWitness(parsed odParsedStmt) (string, bool) {
 		}
 	}
 
-	// Convert every conjunct in the existential body into polynomials over allVars.
+	// Convert every non-gcd conjunct in the existential body into polynomials over allVars.
 	type parsedConj struct {
-		cmp odCmpProp
-		pL  *ratPoly
-		pR  *ratPoly
+		cmp   odCmpProp
+		isGCD bool
+		pL    *ratPoly
+		pR    *ratPoly
 	}
 	pConjs := make([]parsedConj, len(conjuncts))
 	for i, c := range conjuncts {
+		if gcdConj[i] {
+			pConjs[i] = parsedConj{cmp: c, isGCD: true}
+			continue
+		}
 		pL, okL := odExprToRatPoly(c.Left, allVars, isInt, 8)
 		pR, okR := odExprToRatPoly(c.Right, allVars, isInt, 8)
 		if !okL || !okR {
@@ -6912,6 +7011,14 @@ func odSynthPolyFactorWitness(parsed odParsedStmt) (string, bool) {
 
 		type leafPlan struct {
 			isEq         bool
+			isGCD        bool
+			gcdFlipped   bool
+			gcdConstC    int64
+			gcdSwappedBA bool
+			gcdPrimes    []int
+			gcdAConst    int64
+			gcdPolyA     *ratPoly
+			gcdPolyB     *ratPoly
 			useOmega     bool
 			loStr        string
 			hiStr        string
@@ -6965,6 +7072,105 @@ func odSynthPolyFactorWitness(parsed odParsedStmt) (string, bool) {
 		}
 
 		for i, pc := range pConjs {
+			if pc.isGCD {
+				// Certify univariate Nat coprimality `Nat.gcd A(n) B(n) = 1` via:
+				//   B(n) - A(n) = c * n (with c > 0, or A - B = c * n),
+				//   A(0) = ±1, and for every prime p ∣ c, A(r) % p ≠ 0 for all r ∈ [0, p-1].
+				// Then any common divisor g divides c * n, is coprime to c, hence g ∣ n,
+				// hence g ∣ A(n) - A(0), hence g ∣ 1 => g = 1!
+				diffBA := B.sub(A)
+				swappedBA := false
+				if len(diffBA.terms) == 1 {
+					// ok
+				} else {
+					diffBA = A.sub(B)
+					swappedBA = true
+				}
+				if len(diffBA.terms) != 1 {
+					allOK = false
+					break
+				}
+				e1 := make([]int, 1)
+				e1[0] = 1
+				cRat := diffBA.terms[monoKey(e1)]
+				if cRat == nil || !cRat.IsInt() || cRat.Sign() <= 0 || !cRat.Num().IsInt64() {
+					allOK = false
+					break
+				}
+				cVal := cRat.Num().Int64()
+				if cVal > 30 {
+					allOK = false
+					break
+				}
+				// Check constant term A(0) == 1 (or -1).
+				e0 := make([]int, 1)
+				a0Rat := A.terms[monoKey(e0)]
+				if a0Rat == nil || !a0Rat.IsInt() || !a0Rat.Num().IsInt64() {
+					allOK = false
+					break
+				}
+				a0Val := a0Rat.Num().Int64()
+				if a0Val != 1 && a0Val != -1 {
+					allOK = false
+					break
+				}
+				// Verify every coefficient of A is integer and A(r) % p != 0 for every prime p | c.
+				aCoeffs := make([]int64, A.totalDegree()+1)
+				intOK := true
+				for d := 0; d < len(aCoeffs); d++ {
+					ed := make([]int, 1)
+					ed[0] = d
+					if cr := A.terms[monoKey(ed)]; cr != nil {
+						if !cr.IsInt() || !cr.Num().IsInt64() {
+							intOK = false
+							break
+						}
+						aCoeffs[d] = cr.Num().Int64()
+					}
+				}
+				if !intOK {
+					allOK = false
+					break
+				}
+				ppf := factorPrimePowers(int(cVal))
+				var primes []int
+				primOK := true
+				for _, f := range ppf {
+					primes = append(primes, f.prime)
+					pr := int64(f.prime)
+					for r := int64(0); r < pr; r++ {
+						acc := int64(0)
+						pw := int64(1)
+						for _, coeff := range aCoeffs {
+							acc = (acc + (coeff%pr+pr)%pr*pw) % pr
+							pw = (pw * r) % pr
+						}
+						if acc%pr == 0 {
+							primOK = false
+							break
+						}
+					}
+					if !primOK {
+						break
+					}
+				}
+				if !primOK {
+					allOK = false
+					break
+				}
+				needShiftObtain = true
+				leafPlans[i] = leafPlan{
+					isGCD:        true,
+					gcdConstC:    cVal,
+					gcdSwappedBA: swappedBA,
+					gcdPrimes:    primes,
+					gcdAConst:    a0Val,
+					gcdPolyA:     A,
+					gcdPolyB:     B,
+				}
+				continue
+			}
+
 			subL := substituteRatPoly(pc.pL, outerVars, uvSubs)
 			subR := substituteRatPoly(pc.pR, outerVars, uvSubs)
 			if pc.cmp.Op == "=" {
@@ -7143,6 +7349,139 @@ func odSynthPolyFactorWitness(parsed odParsedStmt) (string, bool) {
 		}
 
 		for _, lp := range leafPlans {
+			if lp.isGCD {
+				// Pure-core Int-lifted proof of `Nat.gcd (aNatStr) (bNatStr) = 1`.
+				nVar := outerVars[0]
+				varMapInt := map[string]string{nVar: fmt.Sprintf("(%s : Int)", nVar)}
+				aPolyIntStr := formatIntRatPoly(lp.gcdPolyA, varMapInt)
+				// Factor (A(n) - a0) = n * Q(n) in Z[n].
+				qPoly := newRatPoly(outerVars)
+				nv1 := 1
+				for k, c := range lp.gcdPolyA.terms {
+					exps := parseMonoKey(k, nv1)
+					if exps[0] >= 1 {
+						ne := []int{exps[0] - 1}
+						qPoly.addExp(ne, new(big.Rat).Set(c))
+					}
+				}
+				qIntStr := formatIntRatPoly(qPoly, varMapInt)
+				lines = append(lines,
+					fmt.Sprintf("· have _od_g1 : (Int.ofNat (Nat.gcd (%s) (%s))) ∣ ((%s) : Int) := Int.ofNat_dvd.mpr (Nat.gcd_dvd_left _ _)", aNatStr, bNatStr, aNatStr),
+					fmt.Sprintf("  have _od_g2 : (Int.ofNat (Nat.gcd (%s) (%s))) ∣ ((%s) : Int) := Int.ofNat_dvd.mpr (Nat.gcd_dvd_right _ _)", aNatStr, bNatStr, bNatStr),
+					fmt.Sprintf("  have _od_ha : ((%s : Nat) : Int) = %s := by grind", aNatStr, aPolyIntStr),
+				)
+				if lp.gcdSwappedBA {
+					lines = append(lines, fmt.Sprintf("  have _od_hdiff : ((%s : Nat) : Int) - ((%s : Nat) : Int) = %d * (%s : Int) := by grind", aNatStr, bNatStr, lp.gcdConstC, nVar))
+					lines = append(lines, fmt.Sprintf("  have _od_hdcn : (Int.ofNat (Nat.gcd (%s) (%s))) ∣ (%d * (%s : Int)) := by rw [← _od_hdiff]; exact Int.dvd_sub _od_g1 _od_g2", aNatStr, bNatStr, lp.gcdConstC, nVar))
+				} else {
+					lines = append(lines, fmt.Sprintf("  have _od_hdiff : ((%s : Nat) : Int) - ((%s : Nat) : Int) = %d * (%s : Int) := by grind", bNatStr, aNatStr, lp.gcdConstC, nVar))
+					lines = append(lines, fmt.Sprintf("  have _od_hdcn : (Int.ofNat (Nat.gcd (%s) (%s))) ∣ (%d * (%s : Int)) := by rw [← _od_hdiff]; exact Int.dvd_sub _od_g2 _od_g1", aNatStr, bNatStr, lp.gcdConstC, nVar))
+				}
+				// Show `¬ (p ∣ g)` for every prime p ∣ c via residue exhaustion of `n % p`.
+				lines = append(lines,
+					fmt.Sprintf("  have _od_gdn : Nat.gcd (%s) (%s) ∣ (%d * %s) := Int.ofNat_dvd.mp (by simpa using _od_hdcn)", aNatStr, bNatStr, lp.gcdConstC, nVar),
+					fmt.Sprintf("  have _od_copc : Nat.Coprime (Nat.gcd (%s) (%s)) %d := by", aNatStr, bNatStr, lp.gcdConstC),
+				)
+				// Prove `∀ r : Fin p, A(r) % p ≠ 0` by checking each residue in Lean without looping simp.
+				for pi, pr := range lp.gcdPrimes {
+					disj := make([]string, pr)
+					labs := make([]string, pr)
+					for r := 0; r < pr; r++ {
+						disj[r] = fmt.Sprintf("(%s : Int) %% %d = %d", nVar, pr, r)
+						labs[r] = fmt.Sprintf("_od_nr%d", pi)
+					}
+					// Use a clean helper lemma `∀ _a _b : Int, _a % p = _b % p → A(_a) % p = A(_b) % p`!
+					aPolyAt := func(xExpr string) string {
+						return formatIntRatPoly(lp.gcdPolyA, map[string]string{nVar: xExpr})
+					}
+					lines = append(lines, fmt.Sprintf("    have _od_np%d : ¬ ((%d : Int) ∣ %s) := by", pi, pr, aPolyIntStr))
+					lines = append(lines, fmt.Sprintf("      have _od_mod : ∀ _u _w : Int, _u %% %d = _w %% %d → (%s) %% %d = (%s) %% %d := by", pr, pr, aPolyAt("_u"), pr, aPolyAt("_w"), pr))
+					lines = append(lines, "        intro _u _w _huw")
+					lines = append(lines, "        have _hdiff_div : _u - _w = "+fmt.Sprintf("%d", pr)+" * ((_u - _w) / "+fmt.Sprintf("%d", pr)+") := by omega")
+					lines = append(lines, "        have _hd_sub : ("+fmt.Sprintf("%d", pr)+" : Int) ∣ ((_u - _w)) := ⟨(_u - _w) / "+fmt.Sprintf("%d", pr)+", _hdiff_div⟩")
+					lines = append(lines, "        obtain ⟨_kk, _hkk⟩ := _hd_sub")
+					lines = append(lines, fmt.Sprintf("        have _hd_p : (%s) - (%s) = (%d : Int) * (%s) := by", aPolyAt("_u"), aPolyAt("_w"), pr, func() string {
+						// Express (A(u) - A(w)) / (u - w) = Q(u, w) in Z[u, w]!
+						// Actually `grind` directly proves `(A(w + p*kk) - A(w)) = p * ...` -> wait, use `have : ∃ _q, A(u) - A(w) = p * _q` via `omega`? No, nonlinear!
+						// Factor A(u) - A(w) = (u - w) * (a2*(u+w) + a1) for degree <= 2!
+						a2, a1 := int64(0), int64(0)
+						if c := lp.gcdPolyA.terms[monoKey([]int{2})]; c != nil && c.IsInt() {
+							a2 = c.Num().Int64()
+						}
+						if c := lp.gcdPolyA.terms[monoKey([]int{1})]; c != nil && c.IsInt() {
+							a1 = c.Num().Int64()
+						}
+						return fmt.Sprintf("_kk * (%d * (_u + _w) + %d)", a2, a1)
+					}()))
+					lines = append(lines, "          have _hu_eq : _u = _w + "+fmt.Sprintf("%d", pr)+" * _kk := by omega")
+					lines = append(lines, "          rw [_hu_eq]; grind")
+					lines = append(lines, "        omega")
+					lines = append(lines, fmt.Sprintf("      have _od_sp : %s := by omega", strings.Join(disj, " ∨ ")))
+					lines = append(lines, fmt.Sprintf("      rcases _od_sp with %s", strings.Join(labs, " | ")))
+					for r := 0; r < pr; r++ {
+						lines = append(lines, fmt.Sprintf("      · have _od_ev : (%s) %% %d = (%s) %% %d := _od_mod (%s : Int) %d (_od_nr%d.trans (by decide : (%d : Int) = %d %% %d))", aPolyIntStr, pr, aPolyAt(fmt.Sprintf("%d", r)), pr, nVar, r, pi, r, r, pr))
+						lines = append(lines, fmt.Sprintf("        have _od_nz : (%s) %% %d ≠ 0 := by decide", aPolyAt(fmt.Sprintf("%d", r)), pr))
+						lines = append(lines, "        intro _hd; have _h0 := Int.emod_eq_zero_of_dvd _hd; rw [_od_ev] at _h0; exact _od_nz _h0")
+					}
+					lines = append(lines, fmt.Sprintf("    have _od_ng%d : ¬ (%d ∣ Nat.gcd (%s) (%s)) := by", pi, pr, aNatStr, bNatStr))
+					lines = append(lines, fmt.Sprintf("      intro _hd; exact _od_np%d (by rw [← _od_ha]; exact Int.dvd_trans (Int.ofNat_dvd.mpr _hd) (Int.ofNat_dvd.mpr (Nat.gcd_dvd_left (%s) (%s))))", pi, aNatStr, bNatStr))
+				}
+				// Prove `Nat.Coprime (Nat.gcd a b) c` from `∀ p ∈ primes, ¬ p ∣ gcd` via finite divisor check.
+				lines = append(lines,
+					fmt.Sprintf("    have _od_gd : Nat.gcd (Nat.gcd (%s) (%s)) %d ∣ %d := Nat.gcd_dvd_right (Nat.gcd (%s) (%s)) %d", aNatStr, bNatStr, lp.gcdConstC, lp.gcdConstC, aNatStr, bNatStr, lp.gcdConstC),
+					fmt.Sprintf("    have _od_gle : Nat.gcd (Nat.gcd (%s) (%s)) %d ≤ %d := Nat.le_of_dvd (by decide) _od_gd", aNatStr, bNatStr, lp.gcdConstC, lp.gcdConstC),
+					fmt.Sprintf("    have _od_gpos : 0 < Nat.gcd (Nat.gcd (%s) (%s)) %d := Nat.gcd_pos_of_pos_right (Nat.gcd (%s) (%s)) (by decide)", aNatStr, bNatStr, lp.gcdConstC, aNatStr, bNatStr),
+					fmt.Sprintf("    change Nat.gcd (Nat.gcd (%s) (%s)) %d = 1", aNatStr, bNatStr, lp.gcdConstC),
+				)
+				// Case-split over 1..cVal, eliminating non-divisors via _od_gd and divisors > 1 via _od_ng%d.
+				var dvDisj []string
+				for d := int64(1); d <= lp.gcdConstC; d++ {
+					dvDisj = append(dvDisj, fmt.Sprintf("Nat.gcd (Nat.gcd (%s) (%s)) %d = %d", aNatStr, bNatStr, lp.gcdConstC, d))
+				}
+				dvLabs := make([]string, len(dvDisj))
+				for k := range dvDisj {
+					dvLabs[k] = "_od_dv"
+				}
+				lines = append(lines,
+					fmt.Sprintf("    have _od_dvs : %s := by omega", strings.Join(dvDisj, " ∨ ")),
+					fmt.Sprintf("    rcases _od_dvs with %s", strings.Join(dvLabs, " | ")),
+				)
+				for d := int64(1); d <= lp.gcdConstC; d++ {
+					if d == 1 {
+						lines = append(lines, "    · exact _od_dv")
+						continue
+					}
+					if lp.gcdConstC%d != 0 {
+						lines = append(lines, fmt.Sprintf("    · exfalso; rw [_od_dv] at _od_gd; exact (by decide : ¬ (%d ∣ %d)) _od_gd", d, lp.gcdConstC))
+						continue
+					}
+					for pi, pr := range lp.gcdPrimes {
+						if d%int64(pr) == 0 {
+							lines = append(lines, fmt.Sprintf("    · exfalso; apply _od_ng%d; have _hd_g := Nat.gcd_dvd_left (Nat.gcd (%s) (%s)) %d; rw [_od_dv] at _hd_g; exact Nat.dvd_trans (by decide : %d ∣ %d) _hd_g", pi, aNatStr, bNatStr, lp.gcdConstC, pr, d))
+							break
+						}
+					}
+				}
+				lines = append(lines,
+					fmt.Sprintf("  have _od_gn : Nat.gcd (%s) (%s) ∣ %s := _od_copc.dvd_of_dvd_mul_left _od_gdn", aNatStr, bNatStr, nVar),
+					fmt.Sprintf("  have _od_gni : (Int.ofNat (Nat.gcd (%s) (%s))) ∣ (%s : Int) := Int.ofNat_dvd.mpr _od_gn", aNatStr, bNatStr, nVar),
+					fmt.Sprintf("  have _od_hqa : (%s) = (%s : Int) * (%s) + (%d) := by grind", aPolyIntStr, nVar, qIntStr, lp.gcdAConst),
+					fmt.Sprintf("  have _od_gnq : (Int.ofNat (Nat.gcd (%s) (%s))) ∣ (%s : Int) * (%s) := Int.dvd_trans _od_gni (Int.dvd_mul_right _ _)", aNatStr, bNatStr, nVar, qIntStr),
+					fmt.Sprintf("  have _od_g1p : (Int.ofNat (Nat.gcd (%s) (%s))) ∣ (%s) := by have _hd := Int.ofNat_dvd.mpr (Nat.gcd_dvd_left (%s) (%s)); rwa [_od_ha] at _hd", aNatStr, bNatStr, aPolyIntStr, aNatStr, bNatStr),
+					fmt.Sprintf("  have _od_g1i : (Int.ofNat (Nat.gcd (%s) (%s))) ∣ (%d : Int) := by", aNatStr, bNatStr, lp.gcdAConst),
+					"    have _h := Int.dvd_sub (by rwa [_od_hqa] at _od_g1p) _od_gnq",
+					fmt.Sprintf("    have _hs : ((%s : Int) * (%s) + (%d)) - ((%s : Int) * (%s)) = (%d : Int) := by grind", nVar, qIntStr, lp.gcdAConst, nVar, qIntStr, lp.gcdAConst),
+					"    rwa [_hs] at _h",
+					fmt.Sprintf("  have _od_g1n : Nat.gcd (%s) (%s) ∣ 1 := by", aNatStr, bNatStr),
+				)
+				if lp.gcdAConst == 1 {
+					lines = append(lines, "    exact Int.ofNat_dvd.mp _od_g1i")
+				} else {
+					lines = append(lines, "    exact Int.ofNat_dvd.mp (by simpa using Int.dvd_neg.mpr _od_g1i)")
+				}
+				lines = append(lines, "  exact Nat.eq_one_of_dvd_one _od_g1n")
+				continue
+			}
 			if lp.isEq {
 				if isInt {
 					lines = append(lines, "· grind")

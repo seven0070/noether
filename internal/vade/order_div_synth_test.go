@@ -485,3 +485,55 @@ func TestOrderDivSynthesizerStair35GeneralUpgradesZeroAI(t *testing.T) {
 		})
 	}
 }
+
+func TestOrderDivStair37CoprimeFactorWitnessZeroAI(t *testing.T) {
+	leanBin := findLeanBinary(t)
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		stmt string
+	}{
+		{"s37_aurifeuillean_cyclotomic", "∀ (n : Nat), n ≥ 2 → ∃ (a b : Nat), a > 1 ∧ b > a ∧ n ^ 4 + n ^ 2 + 1 = a * b ∧ Nat.gcd a b = 1"},
+		{"s37_unseen_sophie_germain_4n4_1", "∀ (n : Nat), n ≥ 2 → ∃ (a b : Nat), a > 1 ∧ b > a ∧ 4 * n ^ 4 + 1 = a * b ∧ Nat.gcd a b = 1"},
+		{"s37_unseen_cyclotomic_16n4_4n2_1", "∀ (n : Nat), n ≥ 1 → ∃ (a b : Nat), a > 1 ∧ b > a ∧ 16 * n ^ 4 + 4 * n ^ 2 + 1 = a * b ∧ Nat.gcd a b = 1"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synth, ok := SynthesizeOrderDivProof(tc.stmt)
+			if !ok {
+				t.Fatalf("expected SynthesizeOrderDivProof to prove %q", tc.stmt)
+			}
+			if err := VerifyCandidateProofBody(synth); err != nil {
+				t.Fatalf("anti-cheat failed: %v\n%s", err, synth)
+			}
+			out, err := ProveConjectureLoop(ctx, LeanConjecture{
+				Name:               tc.name,
+				Statement:          tc.stmt,
+				Domain:             "cross_domain_compose",
+				MaxAttempts:        1,
+				SkipCounterexample: true,
+			}, NewLemmaLibrary(), orderDivSynthTestProposer{}, leanBin, t.TempDir())
+			if err != nil {
+				t.Fatalf("ProveConjectureLoop errored: %v", err)
+			}
+			if out.EpistemicStatus != "PROVED" || !out.VerifiedByLean || out.Attempts != 1 {
+				t.Fatalf("expected PROVED, got %+v\nsynth:\n%s", out, synth)
+			}
+			if strings.Contains(out.Axioms, "sorryAx") || strings.Contains(out.Axioms, "ofReduceBool") || strings.Contains(out.Axioms, "trustCompiler") {
+				t.Fatalf("forbidden axioms: %s", out.Axioms)
+			}
+		})
+	}
+
+	traps := []string{
+		"∀ (n : Nat), n ≥ 1 → ∃ (a b : Nat), a > 1 ∧ b > 1 ∧ n ^ 4 + n ^ 2 + 1 = a * b",
+		"∀ (n : Nat), n ≥ 2 → ∃ (a b : Nat), a > 1 ∧ b > a ∧ n ^ 4 + 4 = a * b ∧ Nat.gcd a b = 1",
+	}
+	for _, stmt := range traps {
+		if synth, ok := SynthesizeOrderDivProof(stmt); ok {
+			t.Errorf("must reject false claim %q, got:\n%s", stmt, synth)
+		}
+	}
+}

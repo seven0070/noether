@@ -299,3 +299,90 @@ func TestRatFieldSynthesizerRejectsFalseAndUnsafeClaims(t *testing.T) {
 		})
 	}
 }
+
+func TestRatFieldSynthesizerStair37GeneralUpgradesZeroAI(t *testing.T) {
+	leanBin := findLeanBinary(t)
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		stmt string
+	}{
+		{
+			name: "s37_shapiro_four_var_cyclic",
+			stmt: "∀ (a b c d : Rat), 0 < a → 0 < b → 0 < c → 0 < d → a / (b + c) + b / (c + d) + c / (d + a) + d / (a + b) ≥ 2",
+		},
+		{
+			name: "s37_farey_mediant_strict_interval",
+			stmt: "∀ (a b c d : Rat), 0 < b → 0 < d → a / b < c / d → (a / b < (a + c) / (b + d) ∧ (a + c) / (b + d) < c / d)",
+		},
+		{
+			name: "s37_unseen_farey_mediant_nonstrict",
+			stmt: "∀ (a b c d : Rat), 0 < d → 0 < b → a / b ≤ c / d → (a / b ≤ (a + c) / (b + d) ∧ (a + c) / (b + d) ≤ c / d)",
+		},
+		{
+			name: "s37_imo1995_p2_unit_product",
+			stmt: "∀ (a b c : Rat), 0 < a → 0 < b → 0 < c → a * b * c = 1 → 1 / (a ^ 3 * (b + c)) + 1 / (b ^ 3 * (c + a)) + 1 / (c ^ 3 * (a + b)) ≥ (3 : Rat) / 2",
+		},
+		{
+			name: "s37_unseen_unit_product_direct_pos_deg",
+			stmt: "∀ (a b c : Rat), 0 < a → 0 < b → 0 < c → a * b * c = 1 → a ^ 2 / (b + c) + b ^ 2 / (c + a) + c ^ 2 / (a + b) ≥ (3 : Rat) / 2",
+		},
+		{
+			name: "s37_telescoping_harmonic_sum_rec",
+			stmt: "let rec rsum : Nat → Rat | 0 => 0 | n + 1 => rsum n + 1 / ((Rat.ofInt (Int.ofNat (n + 1))) * (Rat.ofInt (Int.ofNat (n + 2)))); ∀ (n : Nat), rsum n = (Rat.ofInt (Int.ofNat n)) / (Rat.ofInt (Int.ofNat (n + 1)))",
+		},
+		{
+			name: "s37_unseen_telescoping_product_rec",
+			stmt: "let rec rprod : Nat → Rat | 0 => 1 | n + 1 => rprod n * (1 + 1 / (Rat.ofInt (Int.ofNat (n + 1)))); ∀ (n : Nat), rprod n = Rat.ofInt (Int.ofNat (n + 1))",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synth, ok := SynthesizeRatFieldProof(tc.stmt)
+			if !ok {
+				t.Fatalf("expected SynthesizeRatFieldProof to synthesize proof for %q", tc.stmt)
+			}
+			if err := VerifyCandidateProofBody(synth); err != nil {
+				t.Fatalf("synthesized proof failed anti-cheat guard: %v\n%s", err, synth)
+			}
+
+			out, err := ProveConjectureLoop(ctx, LeanConjecture{
+				Name:               tc.name,
+				Statement:          tc.stmt,
+				Domain:             "rational_field",
+				MaxAttempts:        1,
+				SkipCounterexample: true,
+			}, NewLemmaLibrary(), ratFieldSynthTestProposer{}, leanBin, t.TempDir())
+			if err != nil {
+				t.Fatalf("ProveConjectureLoop errored: %v", err)
+			}
+			if out.EpistemicStatus != "PROVED" || !out.VerifiedByLean || out.Attempts != 1 {
+				t.Fatalf("expected PROVED on attempt 1 with 0 AI calls, got %+v\nsynthesized proof:\n%s", out, synth)
+			}
+			for _, bad := range []string{"sorryAx", "ofReduceBool", "trustCompiler"} {
+				if strings.Contains(out.Axioms, bad) {
+					t.Fatalf("proof depended on forbidden axiom %q: %s", bad, out.Axioms)
+				}
+			}
+		})
+	}
+
+	rejects := []struct {
+		name string
+		stmt string
+	}{
+		{"false_shapiro_bound_3", "∀ (a b c d : Rat), 0 < a → 0 < b → 0 < c → 0 < d → a / (b + c) + b / (c + d) + c / (d + a) + d / (a + b) ≥ 3"},
+		{"false_farey_conj_wrong_dir", "∀ (a b c d : Rat), 0 < b → 0 < d → a / b < c / d → (a / b < (a + c) / (b + d) ∧ c / d < (a + c) / (b + d))"},
+		{"false_unit_product_bound_2", "∀ (a b c : Rat), 0 < a → 0 < b → 0 < c → a * b * c = 1 → 1 / (a ^ 3 * (b + c)) + 1 / (b ^ 3 * (c + a)) + 1 / (c ^ 3 * (a + b)) ≥ 2"},
+		{"false_letrec_rat_wrong_denom", "let rec rsum : Nat → Rat | 0 => 0 | n + 1 => rsum n + 1 / ((Rat.ofInt (Int.ofNat (n + 1))) * (Rat.ofInt (Int.ofNat (n + 2)))); ∀ (n : Nat), rsum n = (Rat.ofInt (Int.ofNat n)) / (Rat.ofInt (Int.ofNat (n + 2)))"},
+	}
+	for _, tc := range rejects {
+		t.Run(tc.name, func(t *testing.T) {
+			if body, ok := SynthesizeRatFieldProof(tc.stmt); ok {
+				t.Fatalf("SynthesizeRatFieldProof MUST reject %q, but emitted:\n%s", tc.stmt, body)
+			}
+		})
+	}
+}

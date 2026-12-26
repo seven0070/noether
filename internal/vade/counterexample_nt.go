@@ -44,28 +44,50 @@ func evalArithModFast(node arithNode, env map[string]*big.Int, absMod *big.Int) 
 	switch n := node.(type) {
 	case binArith:
 		if n.op == tokCaret {
-			bv, err1 := n.left.eval(env)
+			// Flatten nested powers ((b ^ e1) ^ e2) without materializing b ^ e1.
+			baseNode := n.left
+			totalExp := big.NewInt(1)
 			ev, err2 := n.right.eval(env)
-			if err1 != nil || err2 != nil || ev.Sign() < 0 || ev.BitLen() > 64 {
+			if err2 != nil || ev.Sign() < 0 || ev.BitLen() > 64 {
 				return nil, false
 			}
-			return modExpEuclidean(bv, ev, absMod), true
+			totalExp.Set(ev)
+			for {
+				inner, isPow := baseNode.(binArith)
+				if !isPow || inner.op != tokCaret {
+					break
+				}
+				ie, errI := inner.right.eval(env)
+				if errI != nil || ie.Sign() < 0 || ie.BitLen() > 64 {
+					return nil, false
+				}
+				totalExp.Mul(totalExp, ie)
+				if totalExp.BitLen() > 64 {
+					return nil, false
+				}
+				baseNode = inner.left
+			}
+			bv, err1 := baseNode.eval(env)
+			if err1 != nil {
+				return nil, false
+			}
+			return modExpEuclidean(bv, totalExp, absMod), true
 		}
 		if n.op == tokPlus || n.op == tokMinus {
 			if pow, ok := n.left.(binArith); ok && pow.op == tokCaret {
-				bv, err1 := pow.left.eval(env)
-				ev, err2 := pow.right.eval(env)
+				pm, okP := evalArithModFast(pow, env, absMod)
 				cv, err3 := n.right.eval(env)
-				if err1 != nil || err2 != nil || err3 != nil || ev.Sign() < 0 || ev.BitLen() > 64 {
+				if !okP || err3 != nil {
 					return nil, false
 				}
 				if n.op == tokMinus && !n.signed {
+					bv, err1 := pow.left.eval(env)
+					ev, err2 := pow.right.eval(env)
 					// Ensure a^e >= c so Nat subtraction does not saturate.
-					if bv.Cmp(big.NewInt(2)) < 0 || ev.Cmp(big.NewInt(16)) < 0 || cv.Cmp(big.NewInt(65535)) > 0 {
+					if err1 != nil || err2 != nil || bv.Cmp(big.NewInt(2)) < 0 || ev.Cmp(big.NewInt(16)) < 0 || cv.Cmp(big.NewInt(65535)) > 0 {
 						return nil, false
 					}
 				}
-				pm := modExpEuclidean(bv, ev, absMod)
 				cm := euclideanMod(cv, absMod)
 				res := new(big.Int)
 				if n.op == tokPlus {
@@ -563,4 +585,305 @@ func buildModPowRefutationCandidates(refName, stmt, app string, cex Counterexamp
 	sb.WriteByte('\n')
 	sb.WriteString(renderLeanNegatedTheorem(refName, stmt, bodySb.String()))
 	return []string{sb.String()}
+}
+
+// flattenPowExpr extracts (base, totalExp, nested) for `b ^ e` or `((b ^ e1) ^ e2) ...`.
+func flattenPowExpr(node arithNode, env map[string]*big.Int) (base, totalExp *big.Int, nested bool, ok bool) {
+	pow, isPow := node.(binArith)
+	if !isPow || pow.op != tokCaret || pow.signed {
+		return nil, nil, false, false
+	}
+	ev, err := pow.right.eval(env)
+	if err != nil || ev.Sign() < 0 || ev.BitLen() > 30 {
+		return nil, nil, false, false
+	}
+	total := new(big.Int).Set(ev)
+	cur := pow.left
+	for {
+		inner, isIn := cur.(binArith)
+		if !isIn || inner.op != tokCaret || inner.signed {
+			break
+		}
+		ie, errI := inner.right.eval(env)
+		if errI != nil || ie.Sign() < 0 || ie.BitLen() > 30 {
+			return nil, nil, false, false
+		}
+		total.Mul(total, ie)
+		if total.BitLen() > 30 {
+			return nil, nil, false, false
+		}
+		nested = true
+		cur = inner.left
+	}
+	bv, errB := cur.eval(env)
+	if errB != nil || bv.Sign() < 0 {
+		return nil, nil, false, false
+	}
+	return bv, total, nested, true
+}
+
+// generateKorseltComposites returns odd composite integers m whose prime factors p
+// satisfy (p - 1) ∣ E for any extracted exponent E > 1 (general Carmichael/Fermat
+// pseudoprime construction, covering 561, 1105, 1729, 2465, 2821, 6601, ...).
+func generateKorseltComposites(exponents []*big.Int) []int64 {
+	seen := make(map[int64]bool)
+	var out []int64
+	add := func(m int64) {
+		if m < 9 || m%2 == 0 || seen[m] {
+			return
+		}
+		if !isBigPrime(big.NewInt(m)) {
+			seen[m] = true
+			out = append(out, m)
+		}
+	}
+
+	for _, eBig := range exponents {
+		if eBig == nil || eBig.Cmp(big.NewInt(4)) < 0 || eBig.Cmp(big.NewInt(1_000_000)) > 0 {
+			continue
+		}
+		e := eBig.Int64()
+		add(e + 1)
+		// Collect odd primes p with (p - 1) ∣ E.
+		var primes []int64
+		for p := int64(3); p <= 2000 && len(primes) < 24; p += 2 {
+			if e%(p-1) == 0 && isBigPrime(big.NewInt(p)) {
+				primes = append(primes, p)
+			}
+		}
+		// 2-factor and 3-factor squarefree products (smallest primes first).
+		for i := 0; i < len(primes); i++ {
+			for j := i + 1; j < len(primes); j++ {
+				if primes[i] <= 1_000_000/primes[j] {
+					add(primes[i] * primes[j])
+				}
+			}
+		}
+		for i := 0; i < len(primes) && i < 12; i++ {
+			for j := i + 1; j < len(primes) && j < 14; j++ {
+				pij := primes[i] * primes[j]
+				if pij > 1_000_000 {
+					continue
+				}
+				for k := j + 1; k < len(primes) && k < 16; k++ {
+					if pij <= 1_000_000/primes[k] {
+						add(pij * primes[k])
+					}
+				}
+			}
+		}
+	}
+
+	// Fallback: classic small Carmichael numbers up to 10000 via Korselt's criterion.
+	for _, m := range []int64{341, 561, 645, 1105, 1387, 1729, 2047, 2465, 2821, 6601, 8911} {
+		add(m)
+	}
+	return out
+}
+
+// huntModularPrimalityTrap disproves false multi-base Fermat/Carmichael primality
+// claims of the general form:
+//
+//	∀ (m : Nat), H1 → ... → Hk → ∀ (d : Nat), d ∣ m → (d = 1 ∨ d = m)
+//
+// by constructing composite pseudoprime candidates via Korselt's criterion (from the
+// exponents appearing in H1..Hk) and emitting a pure-core Lean 4 proof using
+// structural binary modular exponentiation (`_noether_modpow_eq` + `Nat.pow_mul`).
+func huntModularPrimalityTrap(stmt string) CounterexampleResult {
+	toks, err := lexCex(stmt)
+	if err != nil {
+		return CounterexampleResult{Supported: false}
+	}
+	p := &cexParser{toks: toks, vars: make(map[string]bool), varTypes: make(map[string]bool)}
+	outerVars, err := p.parseQuantifiersOfType("Nat")
+	if err != nil || len(outerVars) != 1 {
+		return CounterexampleResult{Supported: false}
+	}
+	mName := outerVars[0]
+	p.vars[mName] = true
+	p.varTypes[mName] = false
+
+	// Parse outer hypotheses until nested `∀ (d : Nat),`.
+	var hyps []propNode
+	for p.peek().kind != tokForall {
+		save := p.pos
+		h, herr := p.parseOr()
+		if herr != nil || p.peek().kind != tokArrow {
+			p.pos = save
+			return CounterexampleResult{Supported: false}
+		}
+		p.next() // →
+		hyps = append(hyps, h)
+	}
+	if len(hyps) == 0 {
+		return CounterexampleResult{Supported: false}
+	}
+
+	innerVars, err := p.parseQuantifiersOfType("Nat")
+	if err != nil || len(innerVars) != 1 {
+		return CounterexampleResult{Supported: false}
+	}
+	dName := innerVars[0]
+	if dName == mName {
+		return CounterexampleResult{Supported: false}
+	}
+	p.vars[dName] = true
+	p.varTypes[dName] = false
+
+	dvdH, err := p.parsePrimaryProp()
+	if err != nil || p.peek().kind != tokArrow {
+		return CounterexampleResult{Supported: false}
+	}
+	dp, okD := dvdH.(dvdProp)
+	if !okD {
+		return CounterexampleResult{Supported: false}
+	}
+	dl, okDL := dp.left.(varRef)
+	dr, okDR := dp.right.(varRef)
+	if !okDL || !okDR || dl.name != dName || dr.name != mName {
+		return CounterexampleResult{Supported: false}
+	}
+	p.next() // →
+
+	concl, err := p.parseIff()
+	if err != nil || p.peek().kind != tokEOF {
+		return CounterexampleResult{Supported: false}
+	}
+	// Verify conclusion is `d = 1 ∨ d = m` (in any order or equality orientation).
+	orNode, okOr := concl.(binProp)
+	if !okOr || orNode.op != tokOr {
+		return CounterexampleResult{Supported: false}
+	}
+	isDEq1 := func(n propNode) bool {
+		c, ok := n.(cmpProp)
+		if !ok || c.op != tokEq {
+			return false
+		}
+		l1, ok1 := c.left.(varRef)
+		r1, ok2 := c.right.(intLit)
+		if ok1 && ok2 && l1.name == dName && r1.val.Cmp(big.NewInt(1)) == 0 {
+			return true
+		}
+		l2, ok3 := c.left.(intLit)
+		r2, ok4 := c.right.(varRef)
+		return ok3 && ok4 && r2.name == dName && l2.val.Cmp(big.NewInt(1)) == 0
+	}
+	isDEqM := func(n propNode) bool {
+		c, ok := n.(cmpProp)
+		if !ok || c.op != tokEq {
+			return false
+		}
+		l1, ok1 := c.left.(varRef)
+		r1, ok2 := c.right.(varRef)
+		return ok1 && ok2 && ((l1.name == dName && r1.name == mName) || (l1.name == mName && r1.name == dName))
+	}
+	if !((isDEq1(orNode.left) && isDEqM(orNode.right)) || (isDEqM(orNode.left) && isDEq1(orNode.right))) {
+		return CounterexampleResult{Supported: false}
+	}
+
+	// Extract all constant exponents E from hypotheses of form `((b ^ e1) ^ e2) % m = 1`.
+	var exponents []*big.Int
+	emptyEnv := map[string]*big.Int{}
+	for _, h := range hyps {
+		cmp, ok := h.(cmpProp)
+		if !ok || cmp.op != tokEq {
+			continue
+		}
+		for _, side := range []arithNode{cmp.left, cmp.right} {
+			modNode, isMod := side.(binArith)
+			if !isMod || modNode.op != tokPercent || modNode.signed {
+				continue
+			}
+			if _, exp, _, okP := flattenPowExpr(modNode.left, emptyEnv); okP {
+				exponents = append(exponents, exp)
+			}
+		}
+	}
+
+	// Test Korselt/Carmichael composites plus small odd composites.
+	candidates := generateKorseltComposites(exponents)
+	for m := int64(4); m <= 200; m++ {
+		if !isBigPrime(big.NewInt(m)) {
+			candidates = append(candidates, m)
+		}
+	}
+
+	var foundM, foundD *big.Int
+	for _, m := range candidates {
+		mBig := big.NewInt(m)
+		env := map[string]*big.Int{mName: mBig}
+		allHold := true
+		for _, h := range hyps {
+			okH, errH := h.eval(env)
+			if errH != nil || !okH {
+				allHold = false
+				break
+			}
+		}
+		if !allHold {
+			continue
+		}
+		d, _, hasFac := smallestProperFactor(mBig)
+		if !hasFac {
+			continue
+		}
+		foundM = mBig
+		foundD = d
+		break
+	}
+	if foundM == nil || foundD == nil {
+		return CounterexampleResult{Supported: false}
+	}
+
+	// Build fast pure-core Lean 4 refutation preserving exact argument order:
+	// `h <m> <hp0> <hp1> ... <d> <hdvd>`.
+	mEnv := map[string]*big.Int{mName: foundM}
+	var hypArgs []string
+	for _, h := range hyps {
+		proofTerm := "(by decide)"
+		if cmp, ok := h.(cmpProp); ok && cmp.op == tokEq {
+			var modNode binArith
+			var rhsVal *big.Int
+			var matched bool
+			if mn, isM := cmp.left.(binArith); isM && mn.op == tokPercent && !mn.signed {
+				if rv, errR := cmp.right.eval(mEnv); errR == nil {
+					modNode, rhsVal, matched = mn, rv, true
+				}
+			} else if mn, isM := cmp.right.(binArith); isM && mn.op == tokPercent && !mn.signed {
+				if lv, errL := cmp.left.eval(mEnv); errL == nil {
+					modNode, rhsVal, matched = mn, lv, true
+				}
+			}
+			if matched {
+				if bv, exp, nested, okP := flattenPowExpr(modNode.left, mEnv); okP && exp.Cmp(big.NewInt(200)) > 0 {
+					fuel := exp.BitLen() + 2
+					if nested {
+						proofTerm = fmt.Sprintf("(by repeat rw [← Nat.pow_mul]; simp only [Nat.reduceMul]; rw [← _noether_modpow_eq %d %s %s %s]; decide)",
+							fuel, bv.String(), exp.String(), foundM.String())
+					} else {
+						proofTerm = fmt.Sprintf("(by rw [← _noether_modpow_eq %d %s %s %s]; decide)",
+							fuel, bv.String(), exp.String(), foundM.String())
+					}
+					_ = rhsVal
+				}
+			}
+		}
+		hypArgs = append(hypArgs, proofTerm)
+	}
+	q := new(big.Int).Quo(foundM, foundD)
+	var bodySb strings.Builder
+	bodySb.WriteString("intro h\n")
+	fmt.Fprintf(&bodySb, "have hcex := h %s %s %s ⟨%s, by decide⟩\n",
+		foundM.String(), strings.Join(hypArgs, " "), foundD.String(), q.String())
+	bodySb.WriteString("exact absurd hcex (by decide)\n")
+
+	return CounterexampleResult{
+		Supported:      true,
+		Found:          true,
+		Summary:        fmt.Sprintf("%s=%s, %s=%s", mName, foundM.String(), dName, foundD.String()),
+		HelperPreamble: cexModPowHelperLean,
+		CustomTactics: []string{
+			bodySb.String(),
+		},
+	}
 }
