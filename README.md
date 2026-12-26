@@ -1,10 +1,10 @@
-# Noether v14.0
+# Noether v15.0
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
 > *"Every mathematical answer should come with evidence of why it is correct."*
 
-**Noether** (`.noe`) is a statically typed, zero-dependency language for Mathematics, Physics, Certified Combinatorial Search, Lean 4 Theorem Compounding, Autonomous Multi-Domain Research Campaigns, and Trustworthy AI Verification. Implemented in pure **Go 1.27.5** (`CGO_ENABLED=0`, zero external modules in [`go.mod`](go.mod)), it compiles into two static `linux/amd64` binaries: the full language/solver runtime **`bin/noether`** (`~20M`) and the isolated minimal verifier **`bin/noether-verify`** (`~5.6M`), plus a browser WebAssembly build (`tools/noether-symbiote/wasm/noether.wasm`, `~8.7M`).
+**Noether** (`.noe`) is a statically typed, zero-dependency language for Mathematics, Physics, Certified Combinatorial Search, Lean 4 Theorem Compounding, Autonomous Multi-Domain Research Campaigns, and Trustworthy AI Verification. Implemented in pure **Go 1.27.5** (`CGO_ENABLED=0`, zero external modules in [`go.mod`](go.mod)), it compiles into two static `linux/amd64` binaries: the full language/solver runtime **`bin/noether`** (`~24M`) and the isolated minimal verifier **`bin/noether-verify`** (`~5.6M`), plus a browser WebAssembly build (`tools/noether-symbiote/wasm/noether.wasm`, `~8.7M`).
 
 Every proof, numerical enclosure, simulation, combinatorial search result, and AI-proposed conjecture carries an honest epistemic status from a strict lattice enforced by the trusted kernel ([`internal/kernel/status.go`](internal/kernel/status.go)):
 
@@ -21,34 +21,50 @@ When aggregating obligations into a `cert/v1` or `cert/v2` certificate's `overal
 
 ---
 
-## What's New in v14.0 (7-Engine Zero-AI Symbolic Prover Suite & 120/120 Offline Sweep, Stairs 28–33, PRs `#67–#72`)
+## What's New in v15.0 (7 Atomic Zero-AI Symbolic Engines + Stage-2 Multi-Step Composer, 150/150 Offline Sweep & Cross-Domain Discovery, Stairs 28–34, PRs `#67–#73`)
 
-All built with **zero external Go dependencies**, **zero Mathlib**, **zero `sorry`**, **zero custom axioms**, **zero `native_decide`/`Lean.ofReduceBool`**, and the **frozen TCB completely untouched** (`internal/kernel`, `internal/drat`, `internal/sat/rup`, `cmd/noether-verify`):
+All built with **zero external Go dependencies**, **zero Mathlib**, **zero `sorry`**, **zero custom axioms**, **zero `native_decide`/`Lean.ofReduceBool`/`trustCompiler`**, and the **frozen TCB completely untouched** (`internal/kernel`, `internal/drat`, `internal/sat/rup`, `cmd/noether-verify`):
 
-### 1. Seven-Engine Zero-AI Pure Core Lean 4 Symbolic Prover Suite ([`internal/vade/symbolic_engine.go`](internal/vade/symbolic_engine.go))
+### 1. Two-Stage Zero-AI Pure Core Lean 4 Symbolic Prover Architecture ([`internal/vade/symbolic_engine.go`](internal/vade/symbolic_engine.go))
 
-`SynthesizeSymbolicProof` dispatches conjectures in deterministic priority order across seven general symbolic proof engines (Tier 1.5 offline synthesis, with every emitted tactic independently anti-cheat checked, kernel-verified by Lean 4.37.1, and axiom-audited via `#print axioms`):
+`SynthesizeSymbolicProof` dispatches conjectures in two deterministic stages (Tier 1.5 offline synthesis, with every emitted tactic independently anti-cheat checked via `VerifyCandidateProofBody`, kernel-verified by Lean 4.37.1, and axiom-audited via `#print axioms`):
 
-| # | Engine ID | File | Core Mathematical Capabilities |
+- **Stage 1 — `SynthesizeAtomicSymbolicProof` (7 Atomic Zero-AI Symbolic Engines):** dispatches in deterministic priority order across seven specialized single-engine proof synthesizers.
+- **Stage 2 — `SynthesizeComposedProof` (`multi_step_composer`, [`internal/vade/compose_synth.go`](internal/vade/compose_synth.go)):** **New in Stair 34.** Invoked *only* when all 7 atomic engines return `false`. Decomposes multi-step cross-domain goals up to bounded depth (`composeMaxDepth = 2`) using general algebraic/symbolic combinators, proves synthesized sub-lemmas through an isolated recursion-free gateway (`composeAtomicProbe` → `SynthesizeAtomicSymbolicProof`), and emits a single self-contained core Lean 4 tactic body (`ComposedProof{Tactic, SubLemmas, Engines}`).
+
+| Stage / # | Engine ID | File | Core Mathematical Capabilities |
 |---:|---|---|---|
-| 1 | `quotient_ring` | [`quotient_synth.go`](internal/vade/quotient_synth.go) | Finite quotient-ring residue identities, Fermat/Euler modular theorems, CRT combinations, prime-power lifts, and Diophantine mod obstructions (`Nat` & `Int`). |
-| 2 | `gcd_descent` | [`gcd_descent_synth.go`](internal/vade/gcd_descent_synth.go) | Affine linear Bézout / Euclidean GCD, unimodular 2-var GCD shifts, homogeneous GCD-power divisibility, and arbitrary prime $k$-th root infinite descent. |
-| 3 | `algebraic_gap_cone_sos` | [`poly_ineq_synth.go`](internal/vade/poly_ineq_synth.go) | Linear GCD divisibility, conditional `Nat`-subtraction identities (Brahmagupta), symmetric ($S_2$–$S_5$ with multivariate Horner emission, e.g. 5-var AM–GM), asymmetric 2-var & cyclic Gap-Cone inequalities (weighted cubic AM–GM, deg-2 Schur), and sparse block-decomposed exact rational Gram-matrix SOS up to 8 variables (3D/4D Cauchy–Schwarz over `Int`/`Nat`). |
-| 4 | `threshold_induction` | [`induct_ineq_synth.go`](internal/vade/induct_ineq_synth.go) | Thresholded polynomial-vs-exponential, exponential-vs-factorial, and generalized Bernoulli induction inequalities. |
-| 5 | `comb_graph` | [`comb_graph_synth.go`](internal/vade/comb_graph_synth.go) | Automated telescoping `noetherSum` induction, Fibonacci addition, divisibility & **full Fibonacci GCD** (`Nat.gcd (noetherFib m) (noetherFib n) = noetherFib (Nat.gcd m n)`), signed `Int` **Cassini / d'Ocagne** recurrences, Pascal absorption, Vandermonde, Hockey-Stick & weighted binomial sums, **general Turán $K_{r+1}$-free** extremal graph bounds ($K_3$ Mantel, $K_4$-free, $K_5$-free), and **finite Ramsey $R(3, 3) = 6$**. |
-| 6 | `order_div_descent` | [`order_div_synth.go`](internal/vade/order_div_synth.go) | (1) Exact grevlex Buchberger polynomial-hypothesis ideal / Pell norm invariance over `Int`/`Nat`; (2) geometric `(a-b) ∣ (a^n-b^n)`, odd-power `(a+b) ∣ (a^(2n+1)+b^(2n+1))`, even-diff, `(a-1) ∣ (a^n-1)`, and Mersenne `(c^a-1) ∣ (c^(a*b)-1)` induction; (3) strict monotone injection, discrete IVT, sum & finite-function Dirichlet pigeonhole, above/below-average bounds (`noetherSum` & `noetherDegSum`), and bipartite edge cap; (4) generalized squarefree-composite, ternary, and 4-var quadratic infinite descent. |
-| 7 | `prime_nt_field` | [`prime_nt_synth.go`](internal/vade/prime_nt_synth.go) | **New in Stair 33:** (1) Extended Euclidean **Bézout identity over `Int`** (and coprime / `Nat.gcd a b ∣ c` Diophantine variants); (2) universal prime interior binomials `p ∣ noetherChoose p k`, **Freshman's Dream**, and **Fermat's Little Theorem** (both `a^p % p = a % p` and coprime `a^(p-1) % p = 1`); (3) **Wilson's Theorem** via constructive Fermat modular inverses and strong-induction pairing; (4) arbitrary prime $p \equiv 3 \pmod 4$ **sum-of-two-squares descent** (`p ∣ a^2 + b^2 → p ∣ a ∧ p ∣ b` and `p^2 ∣ a^2 + b^2`); (5) **infinitely many primes in residue classes** ($p \equiv 3 \pmod 4$, $p \equiv 5 \pmod 6$, $p \equiv 2 \pmod 3$, $p \equiv 1 \pmod 4$, and Euclid); (6) **multi-prime power difference CRT** (`(24 : Int) ∣ (p^2 - q^2)`, `240 ∣ (p^4 - q^4)`, `504 ∣ (p^6 - q^6)`, etc.). |
+| Stage 1 · #1 | `quotient_ring` | [`quotient_synth.go`](internal/vade/quotient_synth.go) | Finite quotient-ring residue identities, Fermat/Euler modular theorems, CRT combinations, prime-power lifts, and Diophantine mod obstructions (`Nat` & `Int`). |
+| Stage 1 · #2 | `gcd_descent` | [`gcd_descent_synth.go`](internal/vade/gcd_descent_synth.go) | Affine linear Bézout / Euclidean GCD, unimodular 2-var GCD shifts, homogeneous GCD-power divisibility, and arbitrary prime $k$-th root infinite descent. |
+| Stage 1 · #3 | `algebraic_gap_cone_sos` | [`poly_ineq_synth.go`](internal/vade/poly_ineq_synth.go) | Linear GCD divisibility, conditional `Nat`-subtraction identities (Brahmagupta), symmetric ($S_2$–$S_5$ with multivariate Horner emission, e.g. 5-var AM–GM), asymmetric 2-var & cyclic Gap-Cone inequalities (weighted cubic AM–GM, deg-2 Schur), and sparse block-decomposed exact rational Gram-matrix SOS up to 8 variables (3D/4D Cauchy–Schwarz over `Int`/`Nat`). |
+| Stage 1 · #4 | `threshold_induction` | [`induct_ineq_synth.go`](internal/vade/induct_ineq_synth.go) | Thresholded polynomial-vs-exponential, exponential-vs-factorial, and generalized Bernoulli induction inequalities. |
+| Stage 1 · #5 | `comb_graph` | [`comb_graph_synth.go`](internal/vade/comb_graph_synth.go) | Automated telescoping `noetherSum` induction, Fibonacci addition, divisibility & **full Fibonacci GCD** (`Nat.gcd (noetherFib m) (noetherFib n) = noetherFib (Nat.gcd m n)`), signed `Int` **Cassini / d'Ocagne** recurrences, Pascal absorption, Vandermonde, Hockey-Stick & weighted binomial sums, **general Turán $K_{r+1}$-free** extremal graph bounds ($K_3$ Mantel, $K_4$-free, $K_5$-free), and **finite Ramsey $R(3, 3) = 6$**. |
+| Stage 1 · #6 | `order_div_descent` | [`order_div_synth.go`](internal/vade/order_div_synth.go) | (1) Exact grevlex Buchberger polynomial-hypothesis ideal / Pell norm invariance over `Int`/`Nat`; (2) geometric `(a-b) ∣ (a^n-b^n)`, odd-power `(a+b) ∣ (a^(2n+1)+b^(2n+1))`, even-diff, `(a-1) ∣ (a^n-1)`, and Mersenne `(c^a-1) ∣ (c^(a*b)-1)` induction; (3) strict monotone injection, discrete IVT, sum & finite-function Dirichlet pigeonhole, above/below-average bounds (`noetherSum` & `noetherDegSum`), and bipartite edge cap; (4) generalized squarefree-composite, ternary, and 4-var quadratic infinite descent. |
+| Stage 1 · #7 | `prime_nt_field` | [`prime_nt_synth.go`](internal/vade/prime_nt_synth.go) | (1) Extended Euclidean **Bézout identity over `Int`** (and coprime / `Nat.gcd a b ∣ c` Diophantine variants); (2) universal prime interior binomials `p ∣ noetherChoose p k`, **Freshman's Dream**, and **Fermat's Little Theorem** (`a^p % p = a % p` and coprime `a^(p-1) % p = 1`); (3) **Wilson's Theorem** via constructive Fermat modular inverses and strong-induction pairing; (4) arbitrary prime $p \equiv 3 \pmod 4$ **sum-of-two-squares descent** (`p ∣ a^2 + b^2 → p ∣ a ∧ p ∣ b` and `p^2 ∣ a^2 + b^2`); (5) **infinitely many primes in residue classes** ($p \equiv 3 \pmod 4$, $p \equiv 5 \pmod 6$, $p \equiv 2 \pmod 3$, $p \equiv 1 \pmod 4$, and Euclid); (6) **multi-prime power difference CRT** (`(24 : Int) ∣ (p^2 - q^2)`, `240 ∣ (p^4 - q^4)`, `504 ∣ (p^6 - q^6)`, etc.). |
+| Stage 2 · #8 | `multi_step_composer` | [`compose_synth.go`](internal/vade/compose_synth.go) | **New in Stair 34:** Six general cross-engine composition combinators over a self-contained Lean 4 AST & 3-valued `Nat`/`Int` domain analyzer: (1) cross-domain conjunction decomposition (`cmSynthConjunction`); (2) zero-forcing infinite-descent consequence propagation (`cmSynthZeroDescent`); (3) divisibility sum/difference/product/even-power-factor & prime-divides-both quadratic lifting (`cmSynthDivisibility`); (4) Fibonacci-GCD & Mersenne/geometric recurrence bridge chaining (`cmSynthFibGCDBridge`); (5) linear combinatorial/Fibonacci sum-combination equalities (`cmSynthAdditiveEq`); and (6) cross-engine additive/transitive inequality chains (`cmSynthAdditiveIneq`). |
 
-*(Stair 33 also hardened `splitTopLevelConjunction` in [`decompose.go`](internal/vade/decompose.go) so depth-0 quantifiers `∃`/`exists`/`∀`/`forall` are never falsely split into invalid subgoals, and ensured `OfflineTacticProposer` in [`lean_prover.go`](internal/vade/lean_prover.go) always prioritizes verified symbolic hits ahead of conjunction heuristics.)*
+*(Stair 33 also hardened `splitTopLevelConjunction` in [`decompose.go`](internal/vade/decompose.go) so depth-0 quantifiers `∃`/`exists`/`∀`/`forall` are never falsely split into invalid subgoals, while `OfflineTacticProposer` in [`lean_prover.go`](internal/vade/lean_prover.go) prioritizes verified Stage 1 + Stage 2 symbolic hits ahead of conjunction heuristics.)*
 
 ### 2. Verified Live Offline Scorecards (`--proposer=offline --prelude=true --workers=4`, Lean 4.37.1, 0 AI Calls)
 
 | Suite | Problems | True Proved | False Traps Refuted (0-Call) | Combined Solved | `Unknown` | Axioms Audit | Wall Time |
 |---|---:|---:|---:|---:|---:|---|---:|
-| **`master50`** | 50 | **40 / 40 (100.00%)** | **10 / 10 (100.00%)** | **50 / 50 (100.0%)** | 0 | 50/50 standard only (`0 sorryAx`, `0 ofReduceBool`) | `52.87s` |
-| **`frontier30`** | 30 | **24 / 24 (100.00%)** | **6 / 6 (100.00%)** | **30 / 30 (100.0%)** | 0 | 30/30 standard only (`0 sorryAx`, `0 ofReduceBool`) | `34.78s` |
-| **`apex40`** | 40 | **32 / 32 (100.00%)** | **8 / 8 (100.00%)** | **40 / 40 (100.0%)** | 0 | 40/40 standard only (`0 sorryAx`, `0 ofReduceBool`) | `62.97s` |
-| **Combined** | **120** | **96 / 96 (100.00%)** | **24 / 24 (100.00%)** | **120 / 120 (100.0%)** | **0** | **120/120 standard only (`0 sorryAx`, `0 ofReduceBool`)** | **`150.61s`** |
+| **`master50`** | 50 | **40 / 40 (100.00%)** | **10 / 10 (100.00%)** | **50 / 50 (100.0%)** | 0 | 50/50 standard only (`0 sorryAx`, `0 ofReduceBool`, `0 trustCompiler`) | `48.34s` |
+| **`frontier30`** | 30 | **24 / 24 (100.00%)** | **6 / 6 (100.00%)** | **30 / 30 (100.0%)** | 0 | 30/30 standard only (`0 sorryAx`, `0 ofReduceBool`, `0 trustCompiler`) | `33.94s` |
+| **`apex40`** | 40 | **32 / 32 (100.00%)** | **8 / 8 (100.00%)** | **40 / 40 (100.0%)** | 0 | 40/40 standard only (`0 sorryAx`, `0 ofReduceBool`, `0 trustCompiler`) | `52.15s` |
+| **`compose30`** | 30 | **24 / 24 (100.00%)** | **6 / 6 (100.00%)** | **30 / 30 (100.0%)** | 0 | 30/30 standard only (`0 sorryAx`, `0 ofReduceBool`, `0 trustCompiler`) | `95.06s` |
+| **Combined** | **150** | **120 / 120 (100.00%)** | **30 / 30 (100.00%)** | **150 / 150 (100.0%)** | **0** | **150/150 standard only (`0 sorryAx`, `0 ofReduceBool`, `0 trustCompiler`)** | **`229.48s`** |
+
+*(Exact axiom breakdown across all 150 Lean 4.37.1 kernel-verified outcomes: 119 × `[propext, Classical.choice, Quot.sound]`, 22 × `[]` (no axioms), 9 × `[propext]`; 0 non-standard axioms, 0 AI calls, frozen TCB untouched.)*
+
+**`Compose30` Per-Domain Breakdown ([`internal/vade/benchmark_compose30.go`](internal/vade/benchmark_compose30.go), New in Stair 34):**
+- `cross_domain_conj`: **4/4** (`c30_conj_prime240_and_exp_cube`, `c30_conj_turan_and_maxdeg`, `c30_conj_pell_and_amgm3`, `c30_conj_imo1959_and_fermat42`)
+- `descent_consequence`: **4/4** (`c30_desc_sqrt6_cube_sum`, `c30_desc_ternary3_linear_zero`, `c30_desc_cbrt_prime_fib_zero`, `c30_desc_sqrt_prime_prod_zero`)
+- `prime_div_lifting`: **4/4** (`c30_lift_two_sq_quad_form`, `c30_lift_fermat_poly_mul`, `c30_lift_prime_pow4_diff_mul240`, `c30_lift_prime_sq_quartic_dvd24`)
+- `comb_sum_chaining`: **4/4** (`c30_sum_weighted_plus_row`, `c30_sum_fib_sq_plus_linear`, `c30_sum_two_row_sums`, `c30_sum_vandermonde_plus_row`)
+- `fib_gcd_div_bridge`: **4/4** (`c30_bridge_fib_sum_div`, `c30_bridge_fib_gcd_dvd_sum`, `c30_bridge_geom_div_prod`, `c30_bridge_mersenne_sum_div`)
+- `ineq_transitivity_chain`: **4/4** (`c30_trans_sq_bernoulli_sum`, `c30_trans_amgm3_sq_pow2`, `c30_trans_amgm4_cube_pow2`, `c30_trans_cyclic_bernoulli`)
+- `false_traps`: **6/6 refuted with 0 AI calls** (`p=7, n=9`, `a=0, b=0`, `p=5, a=1, b=2`, `n=4, x=0`, `m=3, n=3`, `a=2, b=0, c=1`)
 
 **`Apex40` Per-Domain Breakdown ([`internal/vade/benchmark_apex40.go`](internal/vade/benchmark_apex40.go)):**
 - `pell_diophantine`: **4/4** (`a40_pell_step_invariance`, `a40_pell_norm_doubling`, `a40_pell_brahmagupta_norm`, `a40_pell_neg_mod4_obstruction`)
@@ -61,27 +77,43 @@ All built with **zero external Go dependencies**, **zero Mathlib**, **zero `sorr
 - `deep_number_theory`: **4/4** (`a40_nt_prime_sq_diff_dvd24`, `a40_nt_inf_primes_mod4_eq3`, `a40_nt_bezout_int`, `a40_nt_sum_two_sq_prime3mod4`)
 - `false_traps`: **8/8 refuted with 0 AI calls** (`n=40`, `p=11`, `x=-1, y=0`, `n=16`, `n=6`, `a=0, b=0, c=-1`, `a=1, b=2, c=2`, `p=19`)
 
-### 3. Reproducing the Live Offline Benchmarks
+### 3. Upgraded Autonomous Offline Discovery Domains (`lean-discover` & `lean-campaign`, [`internal/vade/discover.go`](internal/vade/discover.go))
+
+Stair 34 adds **4 new cross-domain autonomous discovery domains** totaling **36 novel templates** (33 true theorems + 3 false traps, with zero statement/name overlap against `NoetherPrelude` or any benchmark suite), interleaved after the 16 legacy entries in `mixed` mode and directly selectable in both `noether vade lean-discover` and `noether vade lean-campaign` ([`cmd/noether/cmd_vade.go`](cmd/noether/cmd_vade.go)):
+
+| Domain | Templates | Focus |
+|---|---:|---|
+| `pell_diophantine` | 9 *(8 true, 1 trap)* | Pell norm-invariance steps ($D \in \{3,5,6,7\}$), negative-Pell modular obstructions ($D \in \{7,11\}$), squarefree $\sqrt{10}$ & ternary-7 infinite descent, plus a bad-step trap. |
+| `prime_field` | 9 *(8 true, 1 trap)* | Universal prime interior binomials, Freshman's Dream, Wilson's divisibility, primes $p \equiv 5 \pmod 6$ & $p \equiv 2 \pmod 3$, quartic CRT mod 240, coprime Bézout over `Int`, $p^2 \mid a^2+b^2$ descent, plus a composite Wilson trap. |
+| `extremal_graphs` | 6 *(6 true)* | Triangle-free edge-degree sum, irreflexive degree bound, min-degree averaging, finite Ramsey $R(3,3)$ on $K_7$, plus cross-engine Turán $K_4$-free + max-degree and bipartite + min-degree conjunctions. |
+| `composed_theorems` | 12 *(11 true, 1 trap)* | Multi-step cross-engine theorems exercising all Stage-2 composer combinators (Pell + prime mod 240, Wilson + factorial growth, $\sqrt{10}$ & ternary-7 descent consequences, $p \equiv 3 \pmod 4$ quadratic form lifting, Fermat polynomial lifting, weighted + row binomial sums, Fibonacci GCD bridges, base-3 Mersenne sum divisibility, 5-var AM–GM + factorial & weighted cubic + $2^n$ chains, plus a threshold trap). |
+
+### 4. Reproducing the Live Offline Benchmarks & Autonomous Discovery
 
 ```bash
 # Build static binary (zero external Go deps)
 CGO_ENABLED=0 go build -o bin/noether ./cmd/noether
 
-# Run Master50 (50/50), Frontier30 (30/30), and Apex40 (40/40) completely offline (120/120 total)
+# Run Master50 (50/50), Frontier30 (30/30), Apex40 (40/40), and Compose30 (30/30) completely offline (150/150 total)
 ./bin/noether vade lean-bench --suite=master50   --proposer=offline --prelude=true --workers=4 --out=/tmp/bench_m50
 ./bin/noether vade lean-bench --suite=frontier30 --proposer=offline --prelude=true --workers=4 --out=/tmp/bench_f30
 ./bin/noether vade lean-bench --suite=apex40     --proposer=offline --prelude=true --workers=4 --out=/tmp/bench_a40
+./bin/noether vade lean-bench --suite=compose30  --proposer=offline --prelude=true --workers=4 --out=/tmp/bench_c30
+
+# Run offline cross-domain autonomous discovery or persistent multi-domain research campaigns (0 AI calls)
+./bin/noether vade lean-discover --domain=composed_theorems --rounds=3 --per-round=4 --proposer=offline --prelude=true --workers=4 --out=/tmp/disc_comp
+./bin/noether vade lean-campaign --workspace=/tmp/camp_s34 --domains=pell_diophantine,prime_field,extremal_graphs,composed_theorems --per-domain=3 --proposer=offline --prelude=true --workers=4
 ```
 
-### 4. What Noether Can / Cannot Do Yet (Honest Scope)
+### 5. What Noether Can / Cannot Do Yet (Honest Scope)
 
-- **What it proves offline (0 AI calls, pure core Lean 4.37.1, 0 Mathlib):** **120/120 (100.0%)** across `Master50` (50/50), `Frontier30` (30/30), and `Apex40` (40/40) — covering arbitrary-prime Fermat's Little Theorem, Wilson's Theorem, Bézout's identity over `Int`, infinitely many primes $p \equiv 3 \pmod 4$ (and $p \equiv 5 \pmod 6$, $p \equiv 1 \pmod 4$), arbitrary prime $p \equiv 3 \pmod 4$ sum-of-two-squares descent, multi-prime power-difference CRT, Turán $K_{r+1}$-free extremal graphs ($K_3$ Mantel, $K_4$-free, $K_5$-free), Ramsey $R(3, 3) = 6$, full Fibonacci GCD, signed-`Int` Cassini/d'Ocagne identities, Pascal absorption & weighted binomial sums, 5-variable symmetric & weighted asymmetric Gap-Cone inequalities, sparse block-decomposed Gram-SOS up to 8 variables (3D/4D Cauchy–Schwarz), Pell/Buchberger polynomial-ideal invariance, geometric/Mersenne divisibility induction, discrete order theory/IVT/pigeonhole/average bounds, squarefree-composite & ternary/4-var quadratic infinite descent, and 24/24 zero-call false-trap refutations.
+- **What it proves offline (0 AI calls, pure core Lean 4.37.1, 0 Mathlib):** **150/150 (100.0%)** across `Master50` (50/50), `Frontier30` (30/30), `Apex40` (40/40), and `Compose30` (30/30) — combining 7 atomic symbolic engines (arbitrary-prime Fermat's Little Theorem, Wilson's Theorem, Bézout's identity over `Int`, infinitely many primes in residue classes, $p \equiv 3 \pmod 4$ sum-of-two-squares descent, multi-prime power-difference CRT, Turán $K_{r+1}$-free extremal graphs, Ramsey $R(3,3)=6$, full Fibonacci GCD, signed-`Int` Cassini/d'Ocagne identities, Pascal/Vandermonde/weighted binomial sums, 5-var symmetric & weighted asymmetric Gap-Cone inequalities, sparse Gram-SOS up to 8 vars, Pell/Buchberger polynomial-ideal invariance, geometric/Mersenne divisibility induction, discrete order theory/IVT/pigeonhole/average bounds, squarefree & ternary/4-var quadratic infinite descent) with Stage-2 multi-step cross-engine composition (`multi_step_composer`: cross-domain conjunctions, zero-forcing descent consequences, prime/divisibility lifting, combinatorial sum chaining, Fibonacci-GCD/Mersenne bridges, and additive/transitive inequality chains), plus **30/30** zero-call false-trap refutations.
 - **What Noether still cannot do yet:**
   - *Open unsolved research conjectures:* Open problems such as Goldbach's conjecture, the Collatz conjecture, Twin Primes, or the Riemann Hypothesis remain completely beyond Noether's offline engines (and any unbounded claim without a verified deductive proof stays strictly `BOUNDED` or `UNKNOWN`).
   - *Continuous real and complex analysis:* Limits, continuity, differentiation, integration, transcendental functions, analytic number theory, and real-analysis inequalities over $\mathbb{R}$ or $\mathbb{C}$ are not covered by the discrete `Nat`/`Int`/`Bool` symbolic Lean 4 engines.
-  - *Topology and measure theory:* Point-set/algebraic topology, $\sigma$-algebras, Lebesgue integration, and probability/measure theory are not modeled in Noether's zero-Mathlib Lean 4 core.
+  - *Measure theory and topology:* Point-set/algebraic topology, $\sigma$-algebras, Lebesgue integration, and probability/measure theory are not modeled in Noether's zero-Mathlib Lean 4 core.
   - *Abstract algebra & category theory at Mathlib scale:* General groups, rings, fields, modules, Galois theory, schemes, homological algebra, and category theory requiring Mathlib-scale typeclass hierarchies are outside the zero-Mathlib core.
-  - *Creative multi-lemma proofs outside the 7 symbolic families:* Novel olympiad or research theorems requiring auxiliary constructions, bespoke invariants, or cross-domain lemmas outside the 7 deterministic symbolic families return `UNKNOWN` offline and require AI-guided proof search (`--proposer=http --escalate-model=...`) or human proof authoring.
+  - *Creative multi-lemma invention beyond algebraic/symbolic composition:* Novel olympiad or research theorems requiring auxiliary constructions, bespoke invariants, deep conceptual leaps, or multi-lemma invention outside the 7 atomic symbolic families and Stage-2 bounded-depth algebraic/symbolic combinators return `UNKNOWN` offline and require AI-guided proof search (`--proposer=http --escalate-model=...`) or human proof authoring.
 
 ---
 
