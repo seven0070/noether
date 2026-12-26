@@ -586,9 +586,7 @@ func (OfflineTacticProposer) Propose(ctx context.Context, conj LeanConjecture, p
 		"intro a b; omega",
 	}
 
-	if hit, ok := SynthesizeSymbolicProof(conj.Statement); ok {
-		ladder = append([]string{hit.Tactic}, ladder...)
-	}
+	symHit, hasSymHit := SynthesizeSymbolicProof(conj.Statement)
 
 	var exactHit string
 	if len(prior) > 0 {
@@ -643,6 +641,9 @@ func (OfflineTacticProposer) Propose(ctx context.Context, conj LeanConjecture, p
 			)
 			ladder = append(ladder, conjTactics...)
 		}
+	}
+	if hasSymHit {
+		ladder = append([]string{symHit.Tactic}, ladder...)
 	}
 	if exactHit != "" {
 		ladder = append([]string{exactHit}, ladder...)

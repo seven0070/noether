@@ -153,15 +153,35 @@ func splitTopLevelConjunction(body string) (left, right string, ok bool) {
 					return l, r, true
 				}
 			}
-			// Do not split inside a top-level implication/biconditional.
+			// Do not split inside a top-level implication/biconditional or quantifier.
 			if strings.HasPrefix(body[i:], "→") || strings.HasPrefix(body[i:], "->") ||
-				strings.HasPrefix(body[i:], "↔") || strings.HasPrefix(body[i:], "<->") {
+				strings.HasPrefix(body[i:], "↔") || strings.HasPrefix(body[i:], "<->") ||
+				strings.HasPrefix(body[i:], "∃") || strings.HasPrefix(body[i:], "∀") ||
+				hasQuantifierKeywordAt(body, i, "exists") || hasQuantifierKeywordAt(body, i, "forall") {
 				return "", "", false
 			}
 		}
 		i++
 	}
 	return "", "", false
+}
+
+func hasQuantifierKeywordAt(s string, i int, kw string) bool {
+	if !strings.HasPrefix(s[i:], kw) {
+		return false
+	}
+	if i > 0 {
+		prev := s[i-1]
+		if (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') || prev == '_' || prev == '\'' {
+			return false
+		}
+	}
+	end := i + len(kw)
+	if end >= len(s) {
+		return false
+	}
+	next := s[end]
+	return next == ' ' || next == '\t' || next == '('
 }
 
 // HTTPChatLeanDecomposer queries an OpenAI-compatible chat completions endpoint

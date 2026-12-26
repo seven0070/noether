@@ -14,6 +14,7 @@ const (
 	SymbolicEngineThresholdInduction = "threshold_induction"
 	SymbolicEngineCombGraph          = "comb_graph"
 	SymbolicEngineOrderDivDescent    = "order_div_descent"
+	SymbolicEnginePrimeNTField       = "prime_nt_field"
 )
 
 // SymbolicEngineNames returns the ordered registry of Noether's zero-AI
@@ -26,6 +27,7 @@ func SymbolicEngineNames() []string {
 		SymbolicEngineThresholdInduction,
 		SymbolicEngineCombGraph,
 		SymbolicEngineOrderDivDescent,
+		SymbolicEnginePrimeNTField,
 	}
 }
 
@@ -37,6 +39,7 @@ func SymbolicEngineNames() []string {
 //  4. threshold_induction (`SynthesizeInductionProof`)
 //  5. comb_graph (`SynthesizeCombGraphProof`)
 //  6. order_div_descent (`SynthesizeOrderDivProof`)
+//  7. prime_nt_field (`SynthesizePrimeNTProof`)
 //
 // Every emitted tactic body is still independently anti-cheat checked,
 // kernel-verified by Lean 4, and axiom-audited via `#print axioms`.
@@ -58,6 +61,9 @@ func SynthesizeSymbolicProof(stmt string) (SymbolicEngineHit, bool) {
 	}
 	if tac, ok := SynthesizeOrderDivProof(stmt); ok {
 		return SymbolicEngineHit{Engine: SymbolicEngineOrderDivDescent, Tactic: tac}, true
+	}
+	if tac, ok := SynthesizePrimeNTProof(stmt); ok {
+		return SymbolicEngineHit{Engine: SymbolicEnginePrimeNTField, Tactic: tac}, true
 	}
 	return SymbolicEngineHit{}, false
 }

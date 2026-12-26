@@ -16,13 +16,16 @@ import (
 //   - Nonlinear polynomial identities over `Int` and `Nat` (including conditional
 //     absolute-difference identities like Brahmagupta-Fibonacci via `Int.ofNat_sub` + `grind`)
 //   - Direct nonnegative-cone polynomial inequalities over `Nat`
-//   - Symmetric 2-, 3-, and 4-variable Gap-Cone polynomial inequalities over `Nat`
-//     (Muirhead / AM-GM / Cubic / Schur / Quartic / Power-Mean cones)
+//   - Symmetric 2-, 3-, 4-, and 5-variable Gap-Cone polynomial inequalities over `Nat`
+//     (Muirhead / AM-GM / Cubic / Schur / Quartic / Quintic / Power-Mean cones)
+//   - Asymmetric 2-variable Gap-Cone polynomial inequalities over `Nat`
+//     (weighted AM-GM, discrete Young inequalities where both order branches are nonnegative)
 //   - Cyclic 3-variable Min-Anchor Cone polynomial inequalities over `Nat`
 //     (Nesbitt, asymmetric cyclic cubic/quartic inequalities)
 //   - Positive- and ordering-hypothesis guarded `Nat` polynomial inequalities
 //     (`0 < a → ...`, `1 ≤ a → ...`, `b ≤ a → ...`)
 //   - Exact rational Gram-matrix Sum-of-Squares (SOS) inequalities over `Int` and `Nat`
+//     up to 8 variables via connected-component Newton-diagonal sparse decomposition
 //     bridging `SynthesizeSOS` (`sos_synth.go`) directly into Lean 4 core `grind`
 //
 // Every synthesized proof is independently verified by Lean 4 + `#print axioms`
@@ -341,10 +344,10 @@ func isIntPolyAllNonneg(p *ratPoly) bool {
 
 func isPolySymmetric(p *ratPoly) bool {
 	nv := len(p.vars)
-	if nv < 2 || nv > 4 {
+	if nv < 2 || nv > 5 {
 		return false
 	}
-	// Check invariance under adjacent transpositions (0,1), (1,2), (2,3) — generates S_2, S_3, S_4.
+	// Check invariance under adjacent transpositions (0,1), (1,2), (2,3), (3,4) — generates S_2..S_5.
 	checkSwap := func(i, j int) bool {
 		for k, c := range p.terms {
 			exps := parseMonoKey(k, nv)
@@ -434,17 +437,18 @@ func indentBlock(s, prefix string) string {
 
 // emitNatCastPolyNonnegProof emits a clean-context Lean 4 tactic block proving
 // `loGap ≤ hiGap` from a nonnegative integer polynomial `p = hiGap - loGap` over
-// Nat variables `p.vars`. Running `grind only` BEFORE introducing nonnegativity
-// hypotheses keeps grind's local context minimal, and the sum nonnegativity is
-// assembled directly in term mode via `Int.add_nonneg` / `Int.mul_nonneg` /
-// `Int.natCast_nonneg` with zero `omega` atom blowup.
+// Nat variables `p.vars`. Using multivariate Horner factorization shrinks AST
+// size and elaboration cost (~4x on 5-var degree-5 polynomials), running
+// `grind only` BEFORE introducing nonnegativity hypotheses keeps grind's local
+// context minimal, and nonnegativity is assembled directly in term mode via
+// `Int.add_nonneg` / `Int.mul_nonneg` / `Int.natCast_nonneg` with zero `omega`
+// atom blowup.
 func emitNatCastPolyNonnegProof(p *ratPoly, loGap, hiGap, indent string) string {
-	used := make(map[string]bool, len(p.vars)+4)
+	used := make(map[string]bool, 3*len(p.vars)+4)
 	for _, v := range p.vars {
 		used[v] = true
 	}
 	hid := freshLocalName("_hid", used)
-	hsum := freshLocalName("_hsum", used)
 
 	keys := sortedMonoKeys(p)
 	if len(keys) == 0 {
@@ -456,66 +460,95 @@ func emitNatCastPolyNonnegProof(p *ratPoly, loGap, hiGap, indent string) string 
 
 	nv := len(p.vars)
 	varUsed := make([]bool, nv)
+	castNames := make([]string, nv)
 	hnNames := make([]string, nv)
 	for i := 0; i < nv; i++ {
+		castNames[i] = freshLocalName(fmt.Sprintf("_c%d", i), used)
 		hnNames[i] = freshLocalName(fmt.Sprintf("_hn%d", i), used)
 	}
 
-	terms := make([]string, 0, len(keys))
-	termProofs := make([]string, 0, len(keys))
+	type polyTerm struct {
+		exps  []int
+		coeff *big.Int
+	}
+	allTerms := make([]polyTerm, 0, len(keys))
 	for _, k := range keys {
 		c := p.terms[k]
-		coeffInt := new(big.Int).Set(c.Num())
-		exps := parseMonoKey(k, nv)
-
-		var factors []string
-		var proofTerms []string
-		for i, e := range exps {
-			if e > 0 {
-				varUsed[i] = true
-			}
-			for j := 0; j < e; j++ {
-				factors = append(factors, fmt.Sprintf("(%s : Int)", p.vars[i]))
-				proofTerms = append(proofTerms, hnNames[i])
-			}
-		}
-
-		if len(factors) == 0 {
-			terms = append(terms, fmt.Sprintf("(%s : Int)", coeffInt.String()))
-			termProofs = append(termProofs, fmt.Sprintf("(Int.natCast_nonneg %s)", coeffInt.String()))
-			continue
-		}
-
-		monomExpr := factors[0]
-		monomProof := proofTerms[0]
-		for j := 1; j < len(factors); j++ {
-			monomExpr = fmt.Sprintf("(%s * %s)", monomExpr, factors[j])
-			monomProof = fmt.Sprintf("(Int.mul_nonneg %s %s)", monomProof, proofTerms[j])
-		}
-		if coeffInt.Cmp(big.NewInt(1)) == 0 {
-			terms = append(terms, monomExpr)
-			termProofs = append(termProofs, monomProof)
-		} else {
-			terms = append(terms, fmt.Sprintf("((%s : Int) * %s)", coeffInt.String(), monomExpr))
-			termProofs = append(termProofs, fmt.Sprintf("(Int.mul_nonneg (Int.natCast_nonneg %s) %s)", coeffInt.String(), monomProof))
-		}
+		allTerms = append(allTerms, polyTerm{
+			exps:  parseMonoKey(k, nv),
+			coeff: new(big.Int).Set(c.Num()),
+		})
 	}
 
-	sumExpr := strings.Join(terms, " + ")
-	sumProof := termProofs[0]
-	for j := 1; j < len(termProofs); j++ {
-		sumProof = fmt.Sprintf("(Int.add_nonneg %s %s)", sumProof, termProofs[j])
+	var buildHorner func(ts []polyTerm, vi int) (expr string, proof string, isOne bool)
+	buildHorner = func(ts []polyTerm, vi int) (string, string, bool) {
+		if vi == nv {
+			c := ts[0].coeff
+			return fmt.Sprintf("(%s : Int)", c.String()), fmt.Sprintf("(Int.natCast_nonneg %s)", c.String()), c.Cmp(big.NewInt(1)) == 0
+		}
+		byExp := make(map[int][]polyTerm)
+		var expsList []int
+		for _, t := range ts {
+			e := t.exps[vi]
+			if _, ok := byExp[e]; !ok {
+				expsList = append(expsList, e)
+			}
+			byExp[e] = append(byExp[e], t)
+		}
+		sort.Ints(expsList)
+		if len(expsList) == 1 && expsList[0] == 0 {
+			return buildHorner(ts, vi+1)
+		}
+		varUsed[vi] = true
+		vExpr := castNames[vi]
+		vProof := hnNames[vi]
+
+		mulPow := func(e, pr string, one bool, k int) (string, string, bool) {
+			if k == 0 {
+				return e, pr, one
+			}
+			if one {
+				e, pr, one = vExpr, vProof, false
+				k--
+			}
+			for j := 0; j < k; j++ {
+				e = fmt.Sprintf("(%s * %s)", vExpr, e)
+				pr = fmt.Sprintf("(Int.mul_nonneg %s %s)", vProof, pr)
+			}
+			return e, pr, false
+		}
+
+		last := len(expsList) - 1
+		accE, accP, accOne := buildHorner(byExp[expsList[last]], vi+1)
+		for idx := last - 1; idx >= 0; idx-- {
+			delta := expsList[idx+1] - expsList[idx]
+			accE, accP, _ = mulPow(accE, accP, accOne, delta)
+			subE, subP, _ := buildHorner(byExp[expsList[idx]], vi+1)
+			accE = fmt.Sprintf("(%s + %s)", subE, accE)
+			accP = fmt.Sprintf("(Int.add_nonneg %s %s)", subP, accP)
+			accOne = false
+		}
+		if expsList[0] > 0 {
+			accE, accP, accOne = mulPow(accE, accP, accOne, expsList[0])
+		}
+		return accE, accP, accOne
 	}
+
+	sumExpr, sumProof, _ := buildHorner(allTerms, 0)
 
 	var sb strings.Builder
+	for i, v := range p.vars {
+		if varUsed[i] {
+			fmt.Fprintf(&sb, "%slet %s : Int := (%s : Int)\n", indent, castNames[i], v)
+		}
+	}
 	fmt.Fprintf(&sb, "%shave %s : ((%s : Nat) : Int) - ((%s : Nat) : Int) = %s := by grind only\n", indent, hid, hiGap, loGap, sumExpr)
 	for i, v := range p.vars {
 		if varUsed[i] {
-			fmt.Fprintf(&sb, "%shave %s : (0 : Int) ≤ (%s : Int) := Int.natCast_nonneg %s\n", indent, hnNames[i], v, v)
+			fmt.Fprintf(&sb, "%shave %s : (0 : Int) ≤ %s := Int.natCast_nonneg %s\n", indent, hnNames[i], castNames[i], v)
 		}
 	}
-	fmt.Fprintf(&sb, "%shave %s : (0 : Int) ≤ %s := %s\n", indent, hsum, sumExpr, sumProof)
-	fmt.Fprintf(&sb, "%sexact Int.ofNat_le.mp (Int.sub_nonneg.mp (%s.symm ▸ %s))", indent, hid, hsum)
+	fmt.Fprintf(&sb, "%sexact Int.ofNat_le.mp (Int.sub_nonneg.mp (%s.symm ▸ %s))", indent, hid, sumProof)
 	return sb.String()
 }
 
@@ -892,7 +925,7 @@ func synthPolyEqualityOrInequality(stmt string) (string, bool) {
 		wantType = "Nat"
 	}
 	order, err := p.parseQuantifiersOfType(wantType)
-	if err != nil || len(order) == 0 || len(order) > 6 {
+	if err != nil || len(order) == 0 || len(order) > 8 {
 		return "", false
 	}
 	for _, v := range order {
@@ -1098,9 +1131,16 @@ func synthPolyInequalityCore(order []string, loNode, hiNode arithNode, pLo, pHi 
 		return sb.String(), true
 	}
 
-	// Engine 4B: Symmetric Gap-Cone over `Nat` (2-var, 3-var, and 4-var with sorting-network dispatch).
-	if !isInt && len(order) >= 2 && len(order) <= 4 && isPolySymmetric(diff) {
+	// Engine 4B: Symmetric Gap-Cone over `Nat` (2-, 3-, 4-, and 5-var with sorting-network dispatch).
+	if !isInt && len(order) >= 2 && len(order) <= 5 && isPolySymmetric(diff) {
 		if proof, ok := synthNatSymmetricGapCone(order, loNode, hiNode, diff); ok {
+			return proof, true
+		}
+	}
+
+	// Engine 4B-Asym2: Asymmetric 2-Variable Gap-Cone over `Nat` (both order branches nonnegative).
+	if !isInt && len(order) == 2 {
+		if proof, ok := synthNatAsymmetric2GapCone(order, loNode, hiNode, diff); ok {
 			return proof, true
 		}
 	}
@@ -1113,7 +1153,7 @@ func synthPolyInequalityCore(order []string, loNode, hiNode arithNode, pLo, pHi 
 	}
 
 	// Engine 4C / Engine 5: Exact Rational Gram-SOS Bridge (`SynthesizeSOS` -> Lean 4 `grind`).
-	if deg >= 2 && deg <= 4 && deg%2 == 0 && len(order) <= 4 {
+	if deg >= 2 && deg <= 4 && deg%2 == 0 && len(order) <= 8 {
 		if proof, ok := synthSOSLeanProof(order, loNode, hiNode, diff, isInt); ok {
 			return proof, true
 		}
@@ -1308,7 +1348,191 @@ func synthNatSymmetricGapCone(order []string, loNode, hiNode arithNode, diff *ra
 		return sb.String(), true
 	}
 
+	if len(order) == 5 {
+		gapVars := []string{"_g0", "_u0", "_v0", "_w0", "_z0"}
+		g0 := newRatPoly(gapVars)
+		g0.setExp([]int{1, 0, 0, 0, 0}, big.NewRat(1, 1))
+		u0 := newRatPoly(gapVars)
+		u0.setExp([]int{0, 1, 0, 0, 0}, big.NewRat(1, 1))
+		v0 := newRatPoly(gapVars)
+		v0.setExp([]int{0, 0, 1, 0, 0}, big.NewRat(1, 1))
+		w0 := newRatPoly(gapVars)
+		w0.setExp([]int{0, 0, 0, 1, 0}, big.NewRat(1, 1))
+		z0 := newRatPoly(gapVars)
+		z0.setExp([]int{0, 0, 0, 0, 1}, big.NewRat(1, 1))
+		// Substitute order[0] = e+u+v+w+z, order[1] = e+u+v+w, order[2] = e+u+v, order[3] = e+u, order[4] = e.
+		dP := g0.add(u0)
+		cP := dP.add(v0)
+		bP := cP.add(w0)
+		aP := bP.add(z0)
+		gapDiff := substituteRatPoly(diff, gapVars, []*ratPoly{aP, bP, cP, dP, g0})
+		if !isIntPolyAllNonneg(gapDiff) {
+			return "", false
+		}
+
+		pVars := []string{"_x0", "_x1", "_x2", "_x3", "_x4"}
+		pMap := map[string]string{
+			order[0]: "_x0",
+			order[1]: "_x1",
+			order[2]: "_x2",
+			order[3]: "_x3",
+			order[4]: "_x4",
+		}
+		loP := renderQuotArith(loNode, pMap, false)
+		hiP := renderQuotArith(hiNode, pMap, false)
+
+		gapMap := map[string]string{
+			order[0]: "(_g0 + _u0 + _v0 + _w0 + _z0)",
+			order[1]: "(_g0 + _u0 + _v0 + _w0)",
+			order[2]: "(_g0 + _u0 + _v0)",
+			order[3]: "(_g0 + _u0)",
+			order[4]: "_g0",
+		}
+		loGap := renderQuotArith(loNode, gapMap, false)
+		hiGap := renderQuotArith(hiNode, gapMap, false)
+
+		a, b, c, d, e := order[0], order[1], order[2], order[3], order[4]
+		used := map[string]bool{a: true, b: true, c: true, d: true, e: true}
+		predName := freshLocalName("_P", used)
+		hordName := freshLocalName("_hord", used)
+		hsw01 := freshLocalName("_hsw01", used)
+		hrot5 := freshLocalName("_hrot5", used)
+		hsw12 := freshLocalName("_hsw12", used)
+		hsw23 := freshLocalName("_hsw23", used)
+		hsw34 := freshLocalName("_hsw34", used)
+		hsort := freshLocalName("_hsort", used)
+		hins5 := freshLocalName("_hins5", used)
+		hins4 := freshLocalName("_hins4", used)
+		hins3 := freshLocalName("_hins3", used)
+		hba := freshLocalName("_hba", used)
+		hab := freshLocalName("_hab", used)
+
+		// Dispatch all 120 S_5 permutations via a linear-depth 5-element insertion
+		// sorting network built from just 2 S_5 generators (`_hsw01` and `_hrot5`).
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "let %s : Nat → Nat → Nat → Nat → Nat → Prop := fun _x0 _x1 _x2 _x3 _x4 => %s ≤ %s\n", predName, loP, hiP)
+		fmt.Fprintf(&sb, "have %s : ∀ _g0 _u0 _v0 _w0 _z0 : Nat, %s (_g0 + _u0 + _v0 + _w0 + _z0) (_g0 + _u0 + _v0 + _w0) (_g0 + _u0 + _v0) (_g0 + _u0) _g0 := by\n", hordName, predName)
+		sb.WriteString("  intro _g0 _u0 _v0 _w0 _z0\n")
+		sb.WriteString(emitNatCastPolyNonnegProof(gapDiff, loGap, hiGap, "  "))
+		sb.WriteByte('\n')
+		sb.WriteString(emitNatPermInvariantLemma(hsw01, predName, pVars, []string{"_x1", "_x0", "_x2", "_x3", "_x4"}, loNode, hiNode, order, ""))
+		sb.WriteString(emitNatPermInvariantLemma(hrot5, predName, pVars, []string{"_x1", "_x2", "_x3", "_x4", "_x0"}, loNode, hiNode, order, ""))
+		fmt.Fprintf(&sb, "have %s : ∀ _x0 _x1 _x2 _x3 _x4 : Nat, %s _x0 _x2 _x1 _x3 _x4 → %s _x0 _x1 _x2 _x3 _x4 :=\n", hsw12, predName, predName)
+		fmt.Fprintf(&sb, "  fun _x0 _x1 _x2 _x3 _x4 _hs => %s _x0 _x1 _x2 _x3 _x4 (%s _x1 _x2 _x3 _x4 _x0 (%s _x2 _x1 _x3 _x4 _x0 (%s _x1 _x3 _x4 _x0 _x2 (%s _x3 _x4 _x0 _x2 _x1 (%s _x4 _x0 _x2 _x1 _x3 _hs)))))\n", hrot5, hsw01, hrot5, hrot5, hrot5, hrot5)
+		fmt.Fprintf(&sb, "have %s : ∀ _x0 _x1 _x2 _x3 _x4 : Nat, %s _x0 _x1 _x3 _x2 _x4 → %s _x0 _x1 _x2 _x3 _x4 :=\n", hsw23, predName, predName)
+		fmt.Fprintf(&sb, "  fun _x0 _x1 _x2 _x3 _x4 _hs => %s _x0 _x1 _x2 _x3 _x4 (%s _x1 _x2 _x3 _x4 _x0 (%s _x2 _x3 _x4 _x0 _x1 (%s _x3 _x2 _x4 _x0 _x1 (%s _x2 _x4 _x0 _x1 _x3 (%s _x4 _x0 _x1 _x3 _x2 _hs)))))\n", hrot5, hrot5, hsw01, hrot5, hrot5, hrot5)
+		fmt.Fprintf(&sb, "have %s : ∀ _x0 _x1 _x2 _x3 _x4 : Nat, %s _x0 _x1 _x2 _x4 _x3 → %s _x0 _x1 _x2 _x3 _x4 :=\n", hsw34, predName, predName)
+		fmt.Fprintf(&sb, "  fun _x0 _x1 _x2 _x3 _x4 _hs => %s _x0 _x1 _x2 _x3 _x4 (%s _x1 _x2 _x3 _x4 _x0 (%s _x2 _x3 _x4 _x0 _x1 (%s _x3 _x4 _x0 _x1 _x2 (%s _x4 _x3 _x0 _x1 _x2 (%s _x3 _x0 _x1 _x2 _x4 _hs)))))\n", hrot5, hrot5, hrot5, hsw01, hrot5, hrot5)
+		fmt.Fprintf(&sb, "have %s : ∀ _a _b _c _d _e : Nat, _e ≤ _d → _d ≤ _c → _c ≤ _b → _b ≤ _a → %s _a _b _c _d _e := by\n", hsort, predName)
+		sb.WriteString("  intro _a _b _c _d _e _hed _hdc _hcb _hba\n")
+		sb.WriteString("  obtain ⟨_u, rfl⟩ := Nat.exists_eq_add_of_le _hed\n")
+		sb.WriteString("  obtain ⟨_v, rfl⟩ := Nat.exists_eq_add_of_le _hdc\n")
+		sb.WriteString("  obtain ⟨_w, rfl⟩ := Nat.exists_eq_add_of_le _hcb\n")
+		sb.WriteString("  obtain ⟨_z, rfl⟩ := Nat.exists_eq_add_of_le _hba\n")
+		fmt.Fprintf(&sb, "  exact %s _e _u _v _w _z\n", hordName)
+		fmt.Fprintf(&sb, "have %s : ∀ _a _b _c _d _e : Nat, _d ≤ _c → _c ≤ _b → _b ≤ _a → %s _a _b _c _d _e := by\n", hins5, predName)
+		sb.WriteString("  intro _a _b _c _d _e _hdc _hcb _hba\n")
+		sb.WriteString("  rcases Nat.le_total _e _d with _hed | _hde\n")
+		fmt.Fprintf(&sb, "  · exact %s _a _b _c _d _e _hed _hdc _hcb _hba\n", hsort)
+		sb.WriteString("  · rcases Nat.le_total _e _c with _hec | _hce\n")
+		fmt.Fprintf(&sb, "    · exact %s _a _b _c _d _e (%s _a _b _c _e _d _hde _hec _hcb _hba)\n", hsw34, hsort)
+		sb.WriteString("    · rcases Nat.le_total _e _b with _heb | _hbe\n")
+		fmt.Fprintf(&sb, "      · exact %s _a _b _c _d _e (%s _a _b _c _e _d (%s _a _b _e _c _d _hdc _hce _heb _hba))\n", hsw34, hsw23, hsort)
+		sb.WriteString("      · rcases Nat.le_total _e _a with _hea | _hae\n")
+		fmt.Fprintf(&sb, "        · exact %s _a _b _c _d _e (%s _a _b _c _e _d (%s _a _b _e _c _d (%s _a _e _b _c _d _hdc _hcb _hbe _hea)))\n", hsw34, hsw23, hsw12, hsort)
+		fmt.Fprintf(&sb, "        · exact %s _a _b _c _d _e (%s _a _b _c _e _d (%s _a _b _e _c _d (%s _a _e _b _c _d (%s _e _a _b _c _d _hdc _hcb _hba _hae))))\n", hsw34, hsw23, hsw12, hsw01, hsort)
+		fmt.Fprintf(&sb, "have %s : ∀ _a _b _c _d _e : Nat, _c ≤ _b → _b ≤ _a → %s _a _b _c _d _e := by\n", hins4, predName)
+		sb.WriteString("  intro _a _b _c _d _e _hcb _hba\n")
+		sb.WriteString("  rcases Nat.le_total _d _c with _hdc | _hcd\n")
+		fmt.Fprintf(&sb, "  · exact %s _a _b _c _d _e _hdc _hcb _hba\n", hins5)
+		sb.WriteString("  · rcases Nat.le_total _d _b with _hdb | _hbd\n")
+		fmt.Fprintf(&sb, "    · exact %s _a _b _c _d _e (%s _a _b _d _c _e _hcd _hdb _hba)\n", hsw23, hins5)
+		sb.WriteString("    · rcases Nat.le_total _d _a with _hda | _had\n")
+		fmt.Fprintf(&sb, "      · exact %s _a _b _c _d _e (%s _a _b _d _c _e (%s _a _d _b _c _e _hcb _hbd _hda))\n", hsw23, hsw12, hins5)
+		fmt.Fprintf(&sb, "      · exact %s _a _b _c _d _e (%s _a _b _d _c _e (%s _a _d _b _c _e (%s _d _a _b _c _e _hcb _hba _had)))\n", hsw23, hsw12, hsw01, hins5)
+		fmt.Fprintf(&sb, "have %s : ∀ _a _b _c _d _e : Nat, _b ≤ _a → %s _a _b _c _d _e := by\n", hins3, predName)
+		sb.WriteString("  intro _a _b _c _d _e _hba\n")
+		sb.WriteString("  rcases Nat.le_total _c _b with _hcb | _hbc\n")
+		fmt.Fprintf(&sb, "  · exact %s _a _b _c _d _e _hcb _hba\n", hins4)
+		sb.WriteString("  · rcases Nat.le_total _c _a with _hca | _hac\n")
+		fmt.Fprintf(&sb, "    · exact %s _a _b _c _d _e (%s _a _c _b _d _e _hbc _hca)\n", hsw12, hins4)
+		fmt.Fprintf(&sb, "    · exact %s _a _b _c _d _e (%s _a _c _b _d _e (%s _c _a _b _d _e _hba _hac))\n", hsw12, hsw01, hins4)
+		fmt.Fprintf(&sb, "intro %s %s %s %s %s\n", a, b, c, d, e)
+		fmt.Fprintf(&sb, "rcases Nat.le_total %s %s with %s | %s\n", b, a, hba, hab)
+		fmt.Fprintf(&sb, "· exact %s %s %s %s %s %s %s\n", hins3, a, b, c, d, e, hba)
+		fmt.Fprintf(&sb, "· exact %s %s %s %s %s %s (%s %s %s %s %s %s %s)", hsw01, a, b, c, d, e, hins3, b, a, c, d, e, hab)
+		return sb.String(), true
+	}
+
 	return "", false
+}
+
+// synthNatAsymmetric2GapCone proves asymmetric 2-variable Nat polynomial
+// inequalities (such as weighted AM-GM and discrete Young inequalities) when
+// BOTH order substitutions `a = b + u` (`b ≤ a`) and `b = a + u` (`a ≤ b`)
+// yield polynomials with all nonnegative integer coefficients.
+func synthNatAsymmetric2GapCone(order []string, loNode, hiNode arithNode, diff *ratPoly) (string, bool) {
+	if len(order) != 2 {
+		return "", false
+	}
+
+	gapVars := []string{"_g0", "_u0"}
+	g0 := newRatPoly(gapVars)
+	g0.setExp([]int{1, 0}, big.NewRat(1, 1))
+	u0 := newRatPoly(gapVars)
+	u0.setExp([]int{0, 1}, big.NewRat(1, 1))
+
+	// Check BOTH order branches:
+	//   Branch 1 (order[1] ≤ order[0]): order[0] = _g0 + _u0, order[1] = _g0
+	//   Branch 2 (order[0] ≤ order[1]): order[0] = _g0,       order[1] = _g0 + _u0
+	gapAB := substituteRatPoly(diff, gapVars, []*ratPoly{g0.add(u0), g0})
+	if !isIntPolyAllNonneg(gapAB) {
+		return "", false
+	}
+	gapBA := substituteRatPoly(diff, gapVars, []*ratPoly{g0, g0.add(u0)})
+	if !isIntPolyAllNonneg(gapBA) {
+		return "", false
+	}
+
+	pMap := map[string]string{order[0]: "_x0", order[1]: "_x1"}
+	loP := renderQuotArith(loNode, pMap, false)
+	hiP := renderQuotArith(hiNode, pMap, false)
+
+	abMap := map[string]string{
+		order[0]: "(_g0 + _u0)",
+		order[1]: "_g0",
+	}
+	baMap := map[string]string{
+		order[0]: "_g0",
+		order[1]: "(_g0 + _u0)",
+	}
+	loAB := renderQuotArith(loNode, abMap, false)
+	hiAB := renderQuotArith(hiNode, abMap, false)
+	loBA := renderQuotArith(loNode, baMap, false)
+	hiBA := renderQuotArith(hiNode, baMap, false)
+
+	used := map[string]bool{order[0]: true, order[1]: true}
+	predName := freshLocalName("_P", used)
+	habName := freshLocalName("_hab", used)
+	hbaName := freshLocalName("_hba", used)
+	hVar := freshLocalName("_h", used)
+	uVar := freshLocalName("_u", used)
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "let %s : Nat → Nat → Prop := fun _x0 _x1 => %s ≤ %s\n", predName, loP, hiP)
+	fmt.Fprintf(&sb, "have %s : ∀ _g0 _u0 : Nat, %s (_g0 + _u0) _g0 := by\n", habName, predName)
+	sb.WriteString("  intro _g0 _u0\n")
+	sb.WriteString(emitNatCastPolyNonnegProof(gapAB, loAB, hiAB, "  "))
+	sb.WriteByte('\n')
+	fmt.Fprintf(&sb, "have %s : ∀ _g0 _u0 : Nat, %s _g0 (_g0 + _u0) := by\n", hbaName, predName)
+	sb.WriteString("  intro _g0 _u0\n")
+	sb.WriteString(emitNatCastPolyNonnegProof(gapBA, loBA, hiBA, "  "))
+	sb.WriteByte('\n')
+	fmt.Fprintf(&sb, "intro %s %s\n", order[0], order[1])
+	fmt.Fprintf(&sb, "rcases Nat.le_total %s %s with %s | %s\n", order[1], order[0], hVar, hVar)
+	fmt.Fprintf(&sb, "· obtain ⟨%s, rfl⟩ := Nat.exists_eq_add_of_le %s\n  exact %s %s %s\n", uVar, hVar, habName, order[1], uVar)
+	fmt.Fprintf(&sb, "· obtain ⟨%s, rfl⟩ := Nat.exists_eq_add_of_le %s\n  exact %s %s %s", uVar, hVar, hbaName, order[0], uVar)
+	return sb.String(), true
 }
 
 // synthNatCyclic3GapCone proves cyclic 3-variable Nat polynomial inequalities by
@@ -1501,7 +1725,7 @@ type intSOSTerm struct {
 }
 
 func clearSOSTermDenominators(terms []kernel.SOSTerm, vars []string) (scale *big.Int, cleared []intSOSTerm, ok bool) {
-	if len(terms) == 0 || len(terms) > 12 {
+	if len(terms) == 0 || len(terms) > 16 {
 		return nil, nil, false
 	}
 	type prep struct {
@@ -1555,6 +1779,23 @@ func clearSOSTermDenominators(terms []kernel.SOSTerm, vars []string) (scale *big
 	return globalDenom, out, true
 }
 
+func verifyClearedSOSIdentity(diff *ratPoly, scale *big.Int, cleared []intSOSTerm) bool {
+	if scale == nil || scale.Sign() <= 0 || len(cleared) == 0 {
+		return false
+	}
+	lhs := diff.mul(newRatPolyConst(diff.vars, new(big.Rat).SetInt(scale)))
+	rhs := newRatPoly(diff.vars)
+	for _, ct := range cleared {
+		if ct.weight == nil || ct.weight.Sign() <= 0 || ct.poly == nil {
+			return false
+		}
+		sq := ct.poly.mul(ct.poly)
+		scaledSq := sq.mul(newRatPolyConst(diff.vars, new(big.Rat).SetInt(ct.weight)))
+		rhs = rhs.add(scaledSq)
+	}
+	return len(lhs.sub(rhs).terms) == 0
+}
+
 func newtonDiagonalBasis(p *ratPoly) [][]int {
 	nv := len(p.vars)
 	var basis [][]int
@@ -1580,33 +1821,154 @@ func newtonDiagonalBasis(p *ratPoly) [][]int {
 	return basis
 }
 
+// synthSparseComponentSOS partitions the Newton-diagonal monomial basis of diff
+// into independent connected components induced by diff's nonzero terms and solves
+// each compact block via exact rational Cholesky/Gram SOS. For example, 3D
+// Cauchy-Schwarz decomposes into three 2x2 blocks and 4D Cauchy-Schwarz into
+// six 2x2 blocks.
+func synthSparseComponentSOS(diff *ratPoly, sparseBasis [][]int) ([]kernel.SOSTerm, bool) {
+	m := len(sparseBasis)
+	if m == 0 || m > 20 {
+		return nil, false
+	}
+
+	pairMap := make(map[string][]gramPair, m*(m+1)/2)
+	for i := 0; i < m; i++ {
+		for j := i; j < m; j++ {
+			k := monoKey(addExps(sparseBasis[i], sparseBasis[j]))
+			pairMap[k] = append(pairMap[k], gramPair{i: i, j: j})
+		}
+	}
+
+	parent := make([]int, m)
+	for i := range parent {
+		parent[i] = i
+	}
+	var find func(int) int
+	find = func(x int) int {
+		for parent[x] != x {
+			parent[x] = parent[parent[x]]
+			x = parent[x]
+		}
+		return x
+	}
+	union := func(a, b int) {
+		ra, rb := find(a), find(b)
+		if ra != rb {
+			if ra < rb {
+				parent[rb] = ra
+			} else {
+				parent[ra] = rb
+			}
+		}
+	}
+
+	diffKeys := sortedMonoKeys(diff)
+	for _, k := range diffKeys {
+		pairs := pairMap[k]
+		if len(pairs) == 0 {
+			return nil, false
+		}
+		anchor := pairs[0].i
+		for _, pr := range pairs {
+			union(anchor, pr.i)
+			union(anchor, pr.j)
+		}
+	}
+
+	compMembers := make(map[int][]int)
+	var roots []int
+	for i := 0; i < m; i++ {
+		r := find(i)
+		if _, exists := compMembers[r]; !exists {
+			roots = append(roots, r)
+		}
+		compMembers[r] = append(compMembers[r], i)
+	}
+	sort.Ints(roots)
+
+	maxComp := 10
+	if len(diff.vars) <= 4 {
+		maxComp = 12
+	}
+	compDiffs := make(map[int]*ratPoly, len(roots))
+	for _, r := range roots {
+		if len(compMembers[r]) > maxComp {
+			return nil, false
+		}
+		compDiffs[r] = newRatPoly(diff.vars)
+	}
+	for _, k := range diffKeys {
+		r := find(pairMap[k][0].i)
+		compDiffs[r].terms[k] = new(big.Rat).Set(diff.terms[k])
+	}
+
+	var allTerms []kernel.SOSTerm
+	for _, r := range roots {
+		cd := compDiffs[r]
+		if len(cd.terms) == 0 {
+			continue
+		}
+		members := compMembers[r]
+		compBasis := make([][]int, len(members))
+		for idx, bi := range members {
+			compBasis[idx] = sparseBasis[bi]
+		}
+		constraints := buildGramConstraints(compBasis)
+		freePairs := collectFreePairs(constraints)
+		terms, ok := trySynthesizeForBound(cd, big.NewRat(0, 1), compBasis, constraints, freePairs)
+		if !ok || len(terms) == 0 {
+			return nil, false
+		}
+		allTerms = append(allTerms, terms...)
+	}
+	if len(allTerms) == 0 {
+		return nil, false
+	}
+	return allTerms, true
+}
+
 func synthSOSLeanProof(order []string, loNode, hiNode arithNode, diff *ratPoly, isInt bool) (string, bool) {
 	var sosTerms []kernel.SOSTerm
 
-	// Fast Newton-polytope diagonal-support basis (solves sparse forms like 2D/3D Cauchy-Schwarz in <0.1ms).
-	if sparseBasis := newtonDiagonalBasis(diff); len(sparseBasis) > 0 && len(sparseBasis) <= 12 {
+	// Fast Newton-polytope diagonal-support basis: first partition into connected
+	// components (solves 2D/3D/4D Cauchy-Schwarz & high-dim sparse quadratics in <0.1ms),
+	// then fall back to single-block sparse Gram when compact.
+	maxSparse := 10
+	if len(order) <= 4 {
+		maxSparse = 12
+	}
+	sparseBasis := newtonDiagonalBasis(diff)
+	if terms, ok := synthSparseComponentSOS(diff, sparseBasis); ok && len(terms) > 0 {
+		sosTerms = terms
+	} else if len(sparseBasis) > 0 && len(sparseBasis) <= maxSparse {
 		constraints := buildGramConstraints(sparseBasis)
 		freePairs := collectFreePairs(constraints)
 		if terms, ok := trySynthesizeForBound(diff, big.NewRat(0, 1), sparseBasis, constraints, freePairs); ok && len(terms) > 0 {
 			sosTerms = terms
 		}
 	}
-	if len(sosTerms) == 0 {
+	if len(sosTerms) == 0 && len(order) <= 4 {
 		res := SynthesizeSOS(diff.format(), "0", order)
 		if !res.found || len(res.terms) == 0 {
 			return "", false
 		}
 		sosTerms = res.terms
 	}
+	if len(sosTerms) == 0 {
+		return "", false
+	}
 	scale, cleared, ok := clearSOSTermDenominators(sosTerms, order)
-	if !ok {
+	if !ok || !verifyClearedSOSIdentity(diff, scale, cleared) {
 		return "", false
 	}
 
 	idMap := make(map[string]string, len(order))
 	castMap := make(map[string]string, len(order))
+	used := make(map[string]bool, len(order)+len(cleared)+4)
 	for _, v := range order {
 		idMap[v] = v
+		used[v] = true
 		if isInt {
 			castMap[v] = v
 		} else {
@@ -1643,21 +2005,26 @@ func synthSOSLeanProof(order []string, loNode, hiNode arithNode, diff *ratPoly, 
 		lhsScaled = fmt.Sprintf("(%s * (%s - %s))", scale.String(), hiInt, loInt)
 	}
 
+	hidName := freshLocalName("_hid", used)
+	hsqName := freshLocalName("_hsq", used)
+	hcastName := freshLocalName("_hcast", used)
+
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "intro %s\n", strings.Join(order, " "))
-	sb.WriteString("have _hsq : ∀ _x : Int, (0 : Int) ≤ _x * _x := fun _x => by\n")
+	fmt.Fprintf(&sb, "have %s : %s = %s := by grind only\n", hidName, lhsScaled, strings.Join(sumParts, " + "))
+	fmt.Fprintf(&sb, "have %s : ∀ _x : Int, (0 : Int) ≤ _x * _x := fun _x => by\n", hsqName)
 	sb.WriteString("  rcases Int.le_total 0 _x with _h | _h\n")
 	sb.WriteString("  · exact Int.mul_nonneg _h _h\n")
 	sb.WriteString("  · exact Int.mul_nonneg_of_nonpos_of_nonpos _h _h\n")
-	fmt.Fprintf(&sb, "have _hid : %s = %s := by grind\n", lhsScaled, strings.Join(sumParts, " + "))
 	for i, qExpr := range qExprs {
-		fmt.Fprintf(&sb, "have _s%d := _hsq (%s)\n", i, qExpr)
+		sName := freshLocalName(fmt.Sprintf("_s%d", i), used)
+		fmt.Fprintf(&sb, "have %s := %s (%s)\n", sName, hsqName, qExpr)
 	}
 	if isInt {
 		sb.WriteString("omega")
 	} else {
-		fmt.Fprintf(&sb, "have _hcast : %s ≤ %s := by omega\n", loInt, hiInt)
-		sb.WriteString("exact Int.ofNat_le.mp _hcast")
+		fmt.Fprintf(&sb, "have %s : %s ≤ %s := by omega\n", hcastName, loInt, hiInt)
+		fmt.Fprintf(&sb, "exact Int.ofNat_le.mp %s", hcastName)
 	}
 	return sb.String(), true
 }

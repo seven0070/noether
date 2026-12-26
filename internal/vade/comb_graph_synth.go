@@ -11,33 +11,55 @@ import (
 )
 
 // SynthesizeCombGraphProof synthesizes a zero-AI, zero-Mathlib, pure core
-// Lean 4 tactic proof body (no leading `by`) across four general symbolic
-// combinatorics, recurrence, binomial, and extremal graph engines:
+// Lean 4 tactic proof body (no leading `by`) across five general symbolic
+// combinatorics, recurrence, binomial, extremal graph, and Ramsey engines:
 //  1. Automated inductive telescoping `noetherSum` synthesizer (polynomials,
 //     `noetherFib`, `noetherFact`, constant-base powers, optional thresholds
 //     and Nat subtraction).
-//  2. Fibonacci addition-law, d'Ocagne-type identities, and divisibility
-//     synthesizer (`noetherFib A ∣ noetherFib B`, `a ∣ b → noetherFib a ∣ noetherFib b`,
-//     and addition/doubling/shift recurrences).
-//  3. Binomial / Pascal / Vandermonde convolution, row-sum (`2 ^ n`), symmetry,
-//     and Hockey-Stick / diagonal Pascal sum synthesizer (`noetherChoose`).
-//  4. Extremal triangle-free and simple graph degree / degree-sum synthesizer
-//     (Mantel's theorem and valid scalings via the max-degree vertex proof,
-//     triangle-free edge-degree sum bounds, and simple-graph degree bounds).
+//  2. Fibonacci addition-law, d'Ocagne-type identities, divisibility
+//     (`noetherFib A ∣ noetherFib B`, `a ∣ b → noetherFib a ∣ noetherFib b`),
+//     full Fibonacci GCD (`Nat.gcd (noetherFib m) (noetherFib n) = noetherFib (Nat.gcd m n)`),
+//     and signed `Int` quadratic/Cassini/d'Ocagne recurrence identities.
+//  3. Binomial / Pascal / Vandermonde convolution, row-sum (`2 ^ n`), weighted
+//     binomial sums (`2 * ∑ k * C(n, k) = n * 2 ^ n`), Pascal absorption
+//     (`(k + 1) * C(n + 1, k + 1) = (n + 1) * C(n, k)` & threshold variants),
+//     symmetry, and Hockey-Stick / diagonal Pascal sum synthesizer (`noetherChoose`).
+//  4. Extremal K_{r+1}-free Turán (r ≥ 2 via Erdős's max-degree subset-restricted
+//     induction), Mantel, triangle-free edge-degree sum, and simple-graph bounds.
+//  5. Finite Ramsey R(3, 3) = 6 engine (`R(3, 3) ≤ N` for any `N ≥ 6`).
 //
 // Every candidate is numerically and/or algebraically checked for soundness in
 // Go before emitting tactics so false claims cleanly return ("", false).
 func SynthesizeCombGraphProof(stmt string) (string, bool) {
-	// Fast reject constructs outside pure Nat/Bool combinatorics & graphs.
-	if strings.Contains(stmt, ": Int") || strings.Contains(stmt, "∃") ||
-		strings.Contains(stmt, "NoetherPrime") || strings.Contains(stmt, "Nat.gcd") {
+	// Fast reject constructs outside combinatorics, recurrences, binomials, and extremal/Ramsey graphs.
+	if strings.Contains(stmt, "NoetherPrime") {
 		return "", false
 	}
+	hasInt := strings.Contains(stmt, ": Int")
+	hasExists := strings.Contains(stmt, "∃") || strings.Contains(stmt, "exists ")
+	hasGcd := strings.Contains(stmt, "Nat.gcd")
 	hasSum := strings.Contains(stmt, "noetherSum")
 	hasFib := strings.Contains(stmt, "noetherFib")
 	hasChoose := strings.Contains(stmt, "noetherChoose")
 	hasDeg := strings.Contains(stmt, "noetherDeg") // covers noetherDeg and noetherDegSum
-	if !hasSum && !hasFib && !hasChoose && !hasDeg {
+	hasBool := strings.Contains(stmt, "Bool")
+
+	if hasInt {
+		// Only signed Int Fibonacci identities (Cassini / d'Ocagne / quadratic recurrences).
+		if !hasFib || hasSum || hasExists || hasGcd || hasChoose || hasDeg {
+			return "", false
+		}
+	} else if hasExists {
+		// Only finite Ramsey R(3,3) on Bool adjacency graphs.
+		if !hasBool || hasDeg || hasSum || hasFib || hasChoose || hasGcd {
+			return "", false
+		}
+	} else if hasGcd {
+		// Only Fibonacci GCD / consecutive coprimality theorems.
+		if !hasFib || hasSum || hasChoose || hasDeg {
+			return "", false
+		}
+	} else if !hasSum && !hasFib && !hasChoose && !hasDeg {
 		return "", false
 	}
 
@@ -46,7 +68,31 @@ func SynthesizeCombGraphProof(stmt string) (string, bool) {
 		return "", false
 	}
 
-	// Engine 4: Extremal triangle-free / simple graph bounds.
+	// Engine 5: Finite Ramsey R(3,3) on Bool graphs.
+	if hasExists {
+		if proof, ok := cgSynthRamseyR33(parsed); ok {
+			return proof, true
+		}
+		return "", false
+	}
+
+	// Engine 2 (Int): Signed Int Fibonacci quadratic / Cassini / d'Ocagne identities.
+	if hasInt {
+		if proof, ok := cgSynthFibInt(parsed); ok {
+			return proof, true
+		}
+		return "", false
+	}
+
+	// Engine 2 (GCD): Full Fibonacci GCD theorem & consecutive coprimality.
+	if hasGcd {
+		if proof, ok := cgSynthFibGcd(parsed); ok {
+			return proof, true
+		}
+		return "", false
+	}
+
+	// Engine 4: Extremal K_{r+1}-free Turán / Mantel / simple graph bounds.
 	if hasDeg {
 		if proof, ok := cgSynthGraph(parsed); ok {
 			return proof, true
@@ -54,7 +100,7 @@ func SynthesizeCombGraphProof(stmt string) (string, bool) {
 		return "", false
 	}
 
-	// Engine 3: Binomial / Pascal / Vandermonde convolution & row/column sums.
+	// Engine 3: Binomial / Pascal / Vandermonde / Absorption / Weighted Sum.
 	if hasChoose {
 		if proof, ok := cgSynthBinomial(parsed); ok {
 			return proof, true
@@ -96,6 +142,7 @@ const (
 	cgTokColon
 	cgTokComma
 	cgTokForall
+	cgTokExists
 	cgTokFun
 	cgTokFatArrow // => or ↦
 	cgTokArrow    // → or ->
@@ -133,6 +180,10 @@ func cgLex(src string) ([]cgTok, bool) {
 		switch r {
 		case '∀':
 			toks = append(toks, cgTok{cgTokForall, "∀"})
+			i += w
+			continue
+		case '∃':
+			toks = append(toks, cgTok{cgTokExists, "∃"})
 			i += w
 			continue
 		case '→':
@@ -279,6 +330,13 @@ func cgLex(src string) ([]cgTok, bool) {
 				c := src[i]
 				if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '\'' {
 					i++
+				} else if c == '.' && i+1 < len(src) {
+					nxt := src[i+1]
+					if (nxt >= 'A' && nxt <= 'Z') || (nxt >= 'a' && nxt <= 'z') || nxt == '_' {
+						i++
+					} else {
+						break
+					}
 				} else {
 					break
 				}
@@ -287,6 +345,8 @@ func cgLex(src string) ([]cgTok, bool) {
 			switch word {
 			case "forall":
 				toks = append(toks, cgTok{cgTokForall, word})
+			case "exists":
+				toks = append(toks, cgTok{cgTokExists, word})
 			case "fun":
 				toks = append(toks, cgTok{cgTokFun, word})
 			default:
@@ -305,6 +365,7 @@ type cgTypeKind int
 
 const (
 	cgTypeNat   cgTypeKind = iota
+	cgTypeInt              // Int
 	cgTypeAdj              // Nat → Nat → Bool
 	cgTypeNatFn            // Nat → Nat
 )
@@ -323,9 +384,19 @@ type cgForallProp struct {
 	Body    cgProp
 }
 
+type cgExistsProp struct {
+	Binders []cgBinder
+	Body    cgProp
+}
+
 type cgImpProp struct {
 	Prem  cgProp
 	Concl cgProp
+}
+
+type cgOrProp struct {
+	Left  cgProp
+	Right cgProp
 }
 
 type cgAndProp struct {
@@ -344,7 +415,9 @@ type cgCmpProp struct {
 }
 
 func (cgForallProp) cgPropMarker() {}
+func (cgExistsProp) cgPropMarker() {}
 func (cgImpProp) cgPropMarker()    {}
+func (cgOrProp) cgPropMarker()     {}
 func (cgAndProp) cgPropMarker()    {}
 func (cgNotProp) cgPropMarker()    {}
 func (cgCmpProp) cgPropMarker()    {}
@@ -363,6 +436,14 @@ type cgBoolLit struct {
 
 type cgVar struct {
 	Name string
+}
+
+type cgNeg struct {
+	Sub cgExpr
+}
+
+type cgCastInt struct {
+	Sub cgExpr
 }
 
 type cgBin struct {
@@ -384,6 +465,8 @@ type cgLam struct {
 func (cgIntLit) cgExprMarker()  {}
 func (cgBoolLit) cgExprMarker() {}
 func (cgVar) cgExprMarker()     {}
+func (cgNeg) cgExprMarker()     {}
+func (cgCastInt) cgExprMarker() {}
 func (cgBin) cgExprMarker()     {}
 func (cgCall) cgExprMarker()    {}
 func (cgLam) cgExprMarker()     {}
@@ -436,7 +519,14 @@ func cgParseStatement(stmt string) (cgParsedStmt, bool) {
 }
 
 func (p *cgParser) parseType() (cgTypeKind, bool) {
-	if p.peek().kind != cgTokIdent || p.peek().text != "Nat" {
+	if p.peek().kind != cgTokIdent {
+		return cgTypeNat, false
+	}
+	if p.peek().text == "Int" {
+		p.next()
+		return cgTypeInt, true
+	}
+	if p.peek().text != "Nat" {
 		return cgTypeNat, false
 	}
 	p.next()
@@ -528,11 +618,23 @@ func (p *cgParser) parseProp() (cgProp, bool) {
 		}
 		return cgForallProp{Binders: binders, Body: body}, true
 	}
+	if p.peek().kind == cgTokExists {
+		p.next()
+		binders, ok := p.parseBinders()
+		if !ok {
+			return nil, false
+		}
+		body, ok := p.parseProp()
+		if !ok {
+			return nil, false
+		}
+		return cgExistsProp{Binders: binders, Body: body}, true
+	}
 	return p.parseImpProp()
 }
 
 func (p *cgParser) parseImpProp() (cgProp, bool) {
-	left, ok := p.parseAndProp()
+	left, ok := p.parseOrProp()
 	if !ok {
 		return nil, false
 	}
@@ -547,18 +649,34 @@ func (p *cgParser) parseImpProp() (cgProp, bool) {
 	return left, true
 }
 
+func (p *cgParser) parseOrProp() (cgProp, bool) {
+	left, ok := p.parseAndProp()
+	if !ok {
+		return nil, false
+	}
+	if p.peek().kind == cgTokOr {
+		p.next()
+		right, ok := p.parseOrProp()
+		if !ok {
+			return nil, false
+		}
+		return cgOrProp{Left: left, Right: right}, true
+	}
+	return left, true
+}
+
 func (p *cgParser) parseAndProp() (cgProp, bool) {
 	left, ok := p.parseUnaryProp()
 	if !ok {
 		return nil, false
 	}
-	for p.peek().kind == cgTokAnd {
+	if p.peek().kind == cgTokAnd {
 		p.next()
-		right, ok := p.parseUnaryProp()
+		right, ok := p.parseAndProp()
 		if !ok {
 			return nil, false
 		}
-		left = cgAndProp{Left: left, Right: right}
+		return cgAndProp{Left: left, Right: right}, true
 	}
 	return left, true
 }
@@ -695,7 +813,7 @@ func (p *cgParser) parseAdd() (cgExpr, bool) {
 }
 
 func (p *cgParser) parseMul() (cgExpr, bool) {
-	left, ok := p.parsePow()
+	left, ok := p.parseUnaryExpr()
 	if !ok {
 		return nil, false
 	}
@@ -709,13 +827,25 @@ func (p *cgParser) parseMul() (cgExpr, bool) {
 		case cgTokPercent:
 			op = "%"
 		}
-		right, ok := p.parsePow()
+		right, ok := p.parseUnaryExpr()
 		if !ok {
 			return nil, false
 		}
 		left = cgBin{Op: op, Left: left, Right: right}
 	}
 	return left, true
+}
+
+func (p *cgParser) parseUnaryExpr() (cgExpr, bool) {
+	if p.peek().kind == cgTokMinus {
+		p.next()
+		sub, ok := p.parseUnaryExpr()
+		if !ok {
+			return nil, false
+		}
+		return cgNeg{Sub: sub}, true
+	}
+	return p.parsePow()
 }
 
 func (p *cgParser) parsePow() (cgExpr, bool) {
@@ -794,17 +924,29 @@ func (p *cgParser) parseAtom() (cgExpr, bool) {
 		if !ok {
 			return nil, false
 		}
+		isCastInt := false
 		if p.peek().kind == cgTokColon {
 			p.next()
-			if p.peek().kind != cgTokIdent || p.peek().text != "Nat" {
+			if p.peek().kind != cgTokIdent {
 				return nil, false
 			}
-			p.next()
+			switch p.peek().text {
+			case "Nat":
+				p.next()
+			case "Int":
+				p.next()
+				isCastInt = true
+			default:
+				return nil, false
+			}
 		}
 		if p.peek().kind != cgTokRParen {
 			return nil, false
 		}
 		p.next()
+		if isCastInt {
+			return cgCastInt{Sub: e}, true
+		}
 		return e, true
 	default:
 		return nil, false
@@ -855,6 +997,48 @@ func cgRenderExpr(e cgExpr) string {
 	return cgRenderExprPrec(e, 0)
 }
 
+func cgRenderType(t cgTypeKind) string {
+	switch t {
+	case cgTypeInt:
+		return "Int"
+	case cgTypeAdj:
+		return "Nat → Nat → Bool"
+	case cgTypeNatFn:
+		return "Nat → Nat"
+	default:
+		return "Nat"
+	}
+}
+
+func cgRenderProp(p cgProp) string {
+	switch n := p.(type) {
+	case cgForallProp:
+		var bs []string
+		for _, b := range n.Binders {
+			bs = append(bs, fmt.Sprintf("(%s : %s)", b.Name, cgRenderType(b.Type)))
+		}
+		return fmt.Sprintf("(∀ %s, %s)", strings.Join(bs, " "), cgRenderProp(n.Body))
+	case cgExistsProp:
+		var bs []string
+		for _, b := range n.Binders {
+			bs = append(bs, fmt.Sprintf("(%s : %s)", b.Name, cgRenderType(b.Type)))
+		}
+		return fmt.Sprintf("∃ %s, %s", strings.Join(bs, " "), cgRenderProp(n.Body))
+	case cgImpProp:
+		return fmt.Sprintf("(%s → %s)", cgRenderProp(n.Prem), cgRenderProp(n.Concl))
+	case cgOrProp:
+		return fmt.Sprintf("(%s ∨ %s)", cgRenderProp(n.Left), cgRenderProp(n.Right))
+	case cgAndProp:
+		return fmt.Sprintf("(%s ∧ %s)", cgRenderProp(n.Left), cgRenderProp(n.Right))
+	case cgNotProp:
+		return fmt.Sprintf("(¬ (%s))", cgRenderProp(n.Sub))
+	case cgCmpProp:
+		return fmt.Sprintf("(%s %s %s)", cgRenderExpr(n.Left), n.Op, cgRenderExpr(n.Right))
+	default:
+		return "False"
+	}
+}
+
 func cgRenderAtom(e cgExpr) string {
 	switch n := e.(type) {
 	case cgIntLit:
@@ -866,6 +1050,8 @@ func cgRenderAtom(e cgExpr) string {
 		return "false"
 	case cgVar:
 		return n.Name
+	case cgCastInt:
+		return fmt.Sprintf("(%s : Int)", cgRenderExpr(n.Sub))
 	default:
 		return "(" + cgRenderExpr(e) + ")"
 	}
@@ -882,6 +1068,19 @@ func cgRenderExprPrec(e cgExpr, parentPrec int) string {
 		return "false"
 	case cgVar:
 		return n.Name
+	case cgCastInt:
+		return fmt.Sprintf("(%s : Int)", cgRenderExpr(n.Sub))
+	case cgNeg:
+		var s string
+		if lit, isLit := n.Sub.(cgIntLit); isLit {
+			s = "-" + lit.Val.String()
+		} else {
+			s = "-" + cgRenderExprPrec(n.Sub, 3)
+		}
+		if parentPrec >= 3 {
+			return "(" + s + ")"
+		}
+		return s
 	case cgLam:
 		s := fmt.Sprintf("fun %s => %s", n.Param, cgRenderExpr(n.Body))
 		if parentPrec > 0 {
@@ -927,6 +1126,10 @@ func cgSubstExpr(e cgExpr, varName string, repl cgExpr) cgExpr {
 			return repl
 		}
 		return n
+	case cgNeg:
+		return cgNeg{Sub: cgSubstExpr(n.Sub, varName, repl)}
+	case cgCastInt:
+		return cgCastInt{Sub: cgSubstExpr(n.Sub, varName, repl)}
 	case cgBin:
 		return cgBin{
 			Op:    n.Op,
@@ -955,6 +1158,10 @@ func cgFreeVarInExpr(e cgExpr, varName string) bool {
 		return false
 	case cgVar:
 		return n.Name == varName
+	case cgNeg:
+		return cgFreeVarInExpr(n.Sub, varName)
+	case cgCastInt:
+		return cgFreeVarInExpr(n.Sub, varName)
 	case cgBin:
 		return cgFreeVarInExpr(n.Left, varName) || cgFreeVarInExpr(n.Right, varName)
 	case cgCall:
@@ -976,6 +1183,10 @@ func cgFreeVarInExpr(e cgExpr, varName string) bool {
 
 func cgExprHasOp(e cgExpr, op string) bool {
 	switch n := e.(type) {
+	case cgNeg:
+		return cgExprHasOp(n.Sub, op)
+	case cgCastInt:
+		return cgExprHasOp(n.Sub, op)
 	case cgBin:
 		if n.Op == op {
 			return true
@@ -999,6 +1210,10 @@ func cgExprHasCall(e cgExpr, fn string) bool {
 	switch n := e.(type) {
 	case cgVar:
 		return n.Name == fn
+	case cgNeg:
+		return cgExprHasCall(n.Sub, fn)
+	case cgCastInt:
+		return cgExprHasCall(n.Sub, fn)
 	case cgBin:
 		return cgExprHasCall(n.Left, fn) || cgExprHasCall(n.Right, fn)
 	case cgCall:
@@ -1068,6 +1283,19 @@ func cgEvalExpr(e cgExpr, env map[string]*big.Int) (*big.Int, bool) {
 		}
 	case cgCall:
 		switch n.Fn {
+		case "Nat.gcd":
+			if len(n.Args) != 2 {
+				return nil, false
+			}
+			av, ok := cgEvalExpr(n.Args[0], env)
+			if !ok || av.Sign() < 0 {
+				return nil, false
+			}
+			bv, ok := cgEvalExpr(n.Args[1], env)
+			if !ok || bv.Sign() < 0 {
+				return nil, false
+			}
+			return new(big.Int).GCD(nil, nil, av, bv), true
 		case "noetherFib":
 			if len(n.Args) != 1 {
 				return nil, false
@@ -1153,6 +1381,70 @@ func cgEvalExpr(e cgExpr, env map[string]*big.Int) (*big.Int, bool) {
 		default:
 			return nil, false
 		}
+	default:
+		return nil, false
+	}
+}
+
+// cgEvalIntExpr evaluates an Int-typed expression with exact signed big.Int
+// arithmetic, switching to Nat semantics inside `(e : Int)` casts (unless the
+// cast directly wraps a negative integer literal like `(-1 : Int)`) and `^` exponents.
+func cgEvalIntExpr(e cgExpr, env map[string]*big.Int) (*big.Int, bool) {
+	switch n := e.(type) {
+	case cgIntLit:
+		return new(big.Int).Set(n.Val), true
+	case cgVar:
+		v, ok := env[n.Name]
+		if !ok {
+			return nil, false
+		}
+		return new(big.Int).Set(v), true
+	case cgNeg:
+		sv, ok := cgEvalIntExpr(n.Sub, env)
+		if !ok {
+			return nil, false
+		}
+		return new(big.Int).Neg(sv), true
+	case cgCastInt:
+		if neg, isNeg := n.Sub.(cgNeg); isNeg {
+			return cgEvalIntExpr(neg, env)
+		}
+		if lit, isLit := n.Sub.(cgIntLit); isLit {
+			return new(big.Int).Set(lit.Val), true
+		}
+		// Inside `(noetherFib (...) : Int)` or `(expr : Int)` cast from Nat, evaluate with Nat semantics.
+		return cgEvalExpr(n.Sub, env)
+	case cgBin:
+		switch n.Op {
+		case "+", "-", "*":
+			lv, ok := cgEvalIntExpr(n.Left, env)
+			if !ok {
+				return nil, false
+			}
+			rv, ok := cgEvalIntExpr(n.Right, env)
+			if !ok {
+				return nil, false
+			}
+			switch n.Op {
+			case "+":
+				return new(big.Int).Add(lv, rv), true
+			case "-":
+				return new(big.Int).Sub(lv, rv), true
+			case "*":
+				return new(big.Int).Mul(lv, rv), true
+			}
+		case "^":
+			lv, ok := cgEvalIntExpr(n.Left, env)
+			if !ok {
+				return nil, false
+			}
+			rv, ok := cgEvalExpr(n.Right, env)
+			if !ok || !rv.IsInt64() || rv.Sign() < 0 || rv.Int64() > 64 {
+				return nil, false
+			}
+			return new(big.Int).Exp(lv, rv, nil), true
+		}
+		return nil, false
 	default:
 		return nil, false
 	}
@@ -3029,6 +3321,694 @@ func cgSynthFibIdentity(items []cgIntroItem, natVars []string, hyps []cgIntroIte
 	return strings.Join(lines, "\n"), true
 }
 
+func cgFibCoprimeLemmaLines(used map[string]bool) (string, []string) {
+	name := cgFresh(used, "_cg_hfib_cop")
+	k := cgFresh(used, "_cg_fck")
+	r := cgFresh(used, "_cg_fcr")
+	ih := cgFresh(used, "_cg_fcih")
+	lines := []string{
+		fmt.Sprintf("have %s : ∀ %s : Nat, Nat.gcd (noetherFib %s) (noetherFib (%s + 1)) = 1 := by", name, k, k, k),
+		fmt.Sprintf("  intro %s", k),
+		fmt.Sprintf("  induction %s with", k),
+		"  | zero => rfl",
+		fmt.Sprintf("  | succ %s %s =>", r, ih),
+		fmt.Sprintf("    have _hf : noetherFib (%s + 2) = noetherFib (%s + 1) + noetherFib %s := rfl", r, r, r),
+		"    rw [_hf, Nat.gcd_comm, Nat.add_comm, Nat.gcd_add_self_left]",
+		fmt.Sprintf("    exact %s", ih),
+	}
+	return name, lines
+}
+
+// cgSynthFibGcd proves the full Fibonacci GCD theorem
+// `Nat.gcd (noetherFib A) (noetherFib B) = noetherFib (Nat.gcd A B)` (including
+// flipped/commuted/renamed/reordered/substituted forms) and consecutive
+// Fibonacci coprimality `Nat.gcd (noetherFib A) (noetherFib (A + 1)) = 1`.
+func cgSynthFibGcd(parsed cgParsedStmt) (string, bool) {
+	used := cgCloneUsed(parsed.Used)
+	items, concl := cgFlattenIntros(parsed.Root, used)
+	cmp, ok := concl.(cgCmpProp)
+	if !ok || cmp.Op != "=" {
+		return "", false
+	}
+	var natVars []string
+	var hyps []cgIntroItem
+	for _, it := range items {
+		if it.IsBinder {
+			if it.Binder.Type != cgTypeNat {
+				return "", false
+			}
+			natVars = append(natVars, it.Binder.Name)
+		} else {
+			hyps = append(hyps, it)
+		}
+	}
+	if len(natVars) == 0 || len(natVars) > 4 {
+		return "", false
+	}
+	if cgExprHasOp(cmp.Left, "/") || cgExprHasOp(cmp.Right, "/") ||
+		cgExprHasOp(cmp.Left, "%") || cgExprHasOp(cmp.Right, "%") {
+		return "", false
+	}
+
+	// Soundness check FIRST in Go over small inputs.
+	maxVal := int64(7)
+	if len(natVars) >= 3 {
+		maxVal = 5
+	}
+	if !cgCheckNumericNatProp(natVars, hyps, concl, maxVal) {
+		return "", false
+	}
+
+	exprPolyOrAffEqual := func(e1, e2 cgExpr) bool {
+		if a1, ok1 := cgParseMultiAffine(e1); ok1 {
+			if a2, ok2 := cgParseMultiAffine(e2); ok2 && a1.equal(a2) {
+				return true
+			}
+		}
+		if p1, ok1 := cgExprToPoly(e1); ok1 {
+			if p2, ok2 := cgExprToPoly(e2); ok2 {
+				diff := cgPolySub(p1, p2)
+				return len(diff.terms) == 0
+			}
+		}
+		return cgRenderExpr(e1) == cgRenderExpr(e2)
+	}
+
+	for _, flipped := range []bool{false, true} {
+		lhs, rhs := cmp.Left, cmp.Right
+		if flipped {
+			lhs, rhs = rhs, lhs
+		}
+		lGcd, okL := lhs.(cgCall)
+		if !okL || lGcd.Fn != "Nat.gcd" || len(lGcd.Args) != 2 {
+			continue
+		}
+		f1, ok1 := lGcd.Args[0].(cgCall)
+		f2, ok2 := lGcd.Args[1].(cgCall)
+		if !ok1 || !ok2 || f1.Fn != "noetherFib" || f2.Fn != "noetherFib" || len(f1.Args) != 1 || len(f2.Args) != 1 {
+			continue
+		}
+		argA, argB := f1.Args[0], f2.Args[0]
+
+		// Pattern 1: `Nat.gcd (noetherFib A) (noetherFib B) = noetherFib (Nat.gcd C D)`.
+		if rFib, okR := rhs.(cgCall); okR && rFib.Fn == "noetherFib" && len(rFib.Args) == 1 {
+			if rGcd, okRG := rFib.Args[0].(cgCall); okRG && rGcd.Fn == "Nat.gcd" && len(rGcd.Args) == 2 {
+				argC, argD := rGcd.Args[0], rGcd.Args[1]
+				sameOrder := exprPolyOrAffEqual(argA, argC) && exprPolyOrAffEqual(argB, argD)
+				swapOrder := exprPolyOrAffEqual(argA, argD) && exprPolyOrAffEqual(argB, argC)
+				if sameOrder || swapOrder {
+					var lines []string
+					if intro := cgIntroLine(items); intro != "" {
+						lines = append(lines, intro)
+					}
+					if flipped {
+						lines = append(lines, "symm")
+					}
+					copName, copLines := cgFibCoprimeLemmaLines(used)
+					lines = append(lines, copLines...)
+					addName, addLines := cgFibAddLemmaLines(used)
+					lines = append(lines, addLines...)
+					cancelName := cgFresh(used, "_cg_hcancel")
+					stepName := cgFresh(used, "_cg_hstep")
+					mainName := cgFresh(used, "_cg_hfib_gcd")
+					lines = append(lines,
+						fmt.Sprintf("have %s : ∀ _x _y _z : Nat, Nat.gcd _x _y = 1 → Nat.gcd _x (_y * _z) = Nat.gcd _x _z := by", cancelName),
+						"  intro _x _y _z _hxy",
+						"  apply Nat.dvd_antisymm",
+						"  · apply Nat.dvd_gcd (Nat.gcd_dvd_left _ _)",
+						"    have _h1 : Nat.gcd _x (_y * _z) ∣ _y * _z := Nat.gcd_dvd_right _ _",
+						"    have _hc : Nat.gcd (Nat.gcd _x (_y * _z)) _y = 1 := by",
+						"      apply Nat.eq_one_of_dvd_one",
+						"      rw [← _hxy]",
+						"      exact Nat.dvd_gcd (Nat.dvd_trans (Nat.gcd_dvd_left _ _) (Nat.gcd_dvd_left _ _)) (Nat.gcd_dvd_right _ _)",
+						"    exact Nat.Coprime.dvd_of_dvd_mul_left _hc _h1",
+						"  · exact Nat.dvd_gcd (Nat.gcd_dvd_left _ _) (Nat.dvd_mul_left_of_dvd (Nat.gcd_dvd_right _ _) _y)",
+						fmt.Sprintf("have %s : ∀ _a _b : Nat, Nat.gcd (noetherFib _a) (noetherFib (_a + _b)) = Nat.gcd (noetherFib _a) (noetherFib _b) := by", stepName),
+						"  intro _a _b",
+						"  cases _a with",
+						"  | zero => simp [noetherFib]",
+						"  | succ _ap =>",
+						"    have _harg : _ap + 1 + _b = _ap + _b + 1 := by omega",
+						fmt.Sprintf("    rw [_harg, %s _ap _b, Nat.mul_comm (noetherFib (_ap + 1)) (noetherFib (_b + 1)), Nat.gcd_add_mul_right_right]", addName),
+						fmt.Sprintf("    exact %s (noetherFib (_ap + 1)) (noetherFib _ap) (noetherFib _b) ((Nat.gcd_comm _ _).trans (%s _ap))", cancelName, copName),
+						fmt.Sprintf("have %s : ∀ _s _a _b : Nat, _a + _b ≤ _s → Nat.gcd (noetherFib _a) (noetherFib _b) = noetherFib (Nat.gcd _a _b) := by", mainName),
+						"  intro _s",
+						"  induction _s with",
+						"  | zero =>",
+						"    intro _a _b _hs",
+						"    have _ha : _a = 0 := by omega",
+						"    have _hb : _b = 0 := by omega",
+						"    subst _ha; subst _hb; rfl",
+						"  | succ _sp _ih =>",
+						"    intro _a _b _hs",
+						"    cases _a with",
+						"    | zero => simp [noetherFib]",
+						"    | succ _ap =>",
+						"      cases _b with",
+						"      | zero => simp [noetherFib]",
+						"      | succ _bp =>",
+						"        rcases Nat.le_total (_ap + 1) (_bp + 1) with _hle | _hle",
+						"        · have _heq : _bp + 1 = (_ap + 1) + (_bp - _ap) := by omega",
+						fmt.Sprintf("          rw [_heq, %s (_ap + 1) (_bp - _ap), Nat.gcd_self_add_right]", stepName),
+						"          exact _ih (_ap + 1) (_bp - _ap) (by omega)",
+						"        · have _heq : _ap + 1 = (_bp + 1) + (_ap - _bp) := by omega",
+						fmt.Sprintf("          rw [_heq, Nat.gcd_comm (noetherFib ((_bp + 1) + (_ap - _bp))), %s (_bp + 1) (_ap - _bp), Nat.gcd_comm (noetherFib (_bp + 1)), Nat.gcd_comm ((_bp + 1) + (_ap - _bp)), Nat.gcd_self_add_right, Nat.gcd_comm (_bp + 1)]", stepName),
+						"          exact _ih (_ap - _bp) (_bp + 1) (by omega)",
+					)
+					aStr := cgRenderExpr(argA)
+					bStr := cgRenderExpr(argB)
+					cStr := cgRenderExpr(argC)
+					dStr := cgRenderExpr(argD)
+					if !sameOrder && swapOrder {
+						lines = append(lines, fmt.Sprintf("rw [Nat.gcd_comm (%s) (%s)]", cStr, dStr))
+						cStr, dStr = dStr, cStr
+					}
+					if aStr != cStr || bStr != dStr {
+						lines = append(lines,
+							fmt.Sprintf("have _halign : Nat.gcd (%s) (%s) = Nat.gcd (%s) (%s) := by clear %s %s %s %s %s; congr 1 <;> grind",
+								cStr, dStr, aStr, bStr, copName, addName, cancelName, stepName, mainName),
+							"rw [_halign]",
+						)
+					}
+					lines = append(lines, fmt.Sprintf("exact %s ((%s) + (%s)) (%s) (%s) (Nat.le_refl _)", mainName, aStr, bStr, aStr, bStr))
+					return strings.Join(lines, "\n"), true
+				}
+			}
+		}
+
+		// Pattern 2: Consecutive Fibonacci coprimality `Nat.gcd (noetherFib A) (noetherFib B) = 1`.
+		if lit, okLit := rhs.(cgIntLit); okLit && lit.Val.IsInt64() && lit.Val.Int64() == 1 {
+			affA, okA := cgParseMultiAffine(argA)
+			affB, okB := cgParseMultiAffine(argB)
+			if okA && okB {
+				if affB.equal(affA.addConst(1)) || affA.equal(affB.addConst(1)) {
+					var lines []string
+					if intro := cgIntroLine(items); intro != "" {
+						lines = append(lines, intro)
+					}
+					if flipped {
+						lines = append(lines, "symm")
+					}
+					copName, copLines := cgFibCoprimeLemmaLines(used)
+					lines = append(lines, copLines...)
+					if affA.equal(affB.addConst(1)) {
+						lines = append(lines, "rw [Nat.gcd_comm]")
+						argA, argB = argB, argA
+					}
+					aStr := cgRenderExpr(argA)
+					bStr := cgRenderExpr(argB)
+					if bStr != fmt.Sprintf("%s + 1", aStr) {
+						lines = append(lines,
+							fmt.Sprintf("have _hb : (%s) = (%s) + 1 := by omega", bStr, aStr),
+							"rw [_hb]",
+						)
+					}
+					lines = append(lines, fmt.Sprintf("exact %s (%s)", copName, aStr))
+					return strings.Join(lines, "\n"), true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+// cgSynthFibInt synthesizes inductive proofs of signed `Int` Fibonacci
+// quadratic / Cassini / shifted-Cassini / d'Ocagne recurrence identities such as
+// `(noetherFib (n + 2) : Int) * (noetherFib n : Int) - (noetherFib (n + 1) : Int) ^ 2 = (-1 : Int) ^ (n + 1)`.
+func cgSynthFibInt(parsed cgParsedStmt) (string, bool) {
+	used := cgCloneUsed(parsed.Used)
+	items, concl := cgFlattenIntros(parsed.Root, used)
+	cmp, ok := concl.(cgCmpProp)
+	if !ok || cmp.Op != "=" {
+		return "", false
+	}
+
+	var natVars []string
+	var hyps []cgIntroItem
+	for _, it := range items {
+		if it.IsBinder {
+			if it.Binder.Type != cgTypeNat {
+				return "", false
+			}
+			natVars = append(natVars, it.Binder.Name)
+		} else {
+			hyps = append(hyps, it)
+		}
+	}
+	if len(natVars) == 0 || len(natVars) > 2 {
+		return "", false
+	}
+	if cgExprHasOp(cmp.Left, "/") || cgExprHasOp(cmp.Right, "/") ||
+		cgExprHasOp(cmp.Left, "%") || cgExprHasOp(cmp.Right, "%") {
+		return "", false
+	}
+
+	varLB := make(map[string]int64)
+	for _, h := range hyps {
+		vn, lb, ok := cgExtractNatLB(h.HypProp)
+		if !ok || lb < 0 || lb > 6 {
+			return "", false
+		}
+		if lb > varLB[vn] {
+			varLB[vn] = lb
+		}
+	}
+
+	// Validate expression grammar and verify at least one noetherFib call exists.
+	hasFib := false
+	var validIntExpr func(e cgExpr, depth int) bool
+	validIntExpr = func(e cgExpr, depth int) bool {
+		if depth > 40 {
+			return false
+		}
+		switch n := e.(type) {
+		case cgIntLit:
+			return n.Val.IsInt64()
+		case cgNeg:
+			return validIntExpr(n.Sub, depth+1)
+		case cgCastInt:
+			if lit, ok := n.Sub.(cgIntLit); ok {
+				return lit.Val.IsInt64()
+			}
+			if neg, ok := n.Sub.(cgNeg); ok {
+				if lit, ok2 := neg.Sub.(cgIntLit); ok2 {
+					return lit.Val.IsInt64()
+				}
+			}
+			if c, ok := n.Sub.(cgCall); ok && c.Fn == "noetherFib" && len(c.Args) == 1 {
+				ma, okA := cgParseMultiAffine(c.Args[0])
+				if !okA {
+					return false
+				}
+				for _, coef := range ma.Coeffs {
+					if coef < 0 || coef > 2 {
+						return false
+					}
+				}
+				hasFib = true
+				return true
+			}
+			if _, ok := cgParseMultiAffine(n.Sub); ok {
+				return true
+			}
+			return false
+		case cgBin:
+			switch n.Op {
+			case "+", "-", "*":
+				return validIntExpr(n.Left, depth+1) && validIntExpr(n.Right, depth+1)
+			case "^":
+				// Either constant Int base ^ affine Nat exponent, OR valid Int expr ^ small constant Nat exponent.
+				if baseVal, okB := cgExtractIntConst(n.Left); okB && baseVal >= -10 && baseVal <= 10 {
+					if ma, okE := cgParseMultiAffine(n.Right); okE {
+						for _, coef := range ma.Coeffs {
+							if coef < 0 || coef > 2 {
+								return false
+							}
+						}
+						return true
+					}
+				}
+				if expLit, okE := n.Right.(cgIntLit); okE && expLit.Val.IsInt64() && expLit.Val.Sign() >= 0 && expLit.Val.Int64() <= 4 {
+					return validIntExpr(n.Left, depth+1)
+				}
+				return false
+			default:
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	if !validIntExpr(cmp.Left, 0) || !validIntExpr(cmp.Right, 0) || !hasFib {
+		return "", false
+	}
+
+	// Soundness check FIRST in Go using exact signed big.Int arithmetic.
+	if len(natVars) == 1 {
+		v := natVars[0]
+		lb := varLB[v]
+		env := map[string]*big.Int{}
+		for n := lb; n <= lb+10; n++ {
+			env[v] = big.NewInt(n)
+			lv, ok1 := cgEvalIntExpr(cmp.Left, env)
+			rv, ok2 := cgEvalIntExpr(cmp.Right, env)
+			if !ok1 || !ok2 || lv.Cmp(rv) != 0 {
+				return "", false
+			}
+		}
+	} else {
+		v0, v1 := natVars[0], natVars[1]
+		lb0, lb1 := varLB[v0], varLB[v1]
+		env := map[string]*big.Int{}
+		for a := lb0; a <= lb0+6; a++ {
+			env[v0] = big.NewInt(a)
+			for b := lb1; b <= lb1+6; b++ {
+				env[v1] = big.NewInt(b)
+				lv, ok1 := cgEvalIntExpr(cmp.Left, env)
+				rv, ok2 := cgEvalIntExpr(cmp.Right, env)
+				if !ok1 || !ok2 || lv.Cmp(rv) != 0 {
+					return "", false
+				}
+			}
+		}
+	}
+
+	// Pick induction variable (prefer variable appearing in const^(exp) if 2 vars).
+	indVar := natVars[0]
+	if len(natVars) == 2 {
+		if len(hyps) > 0 {
+			return "", false
+		}
+		powVars := map[string]bool{}
+		var findPowVars func(e cgExpr)
+		findPowVars = func(e cgExpr) {
+			switch n := e.(type) {
+			case cgNeg:
+				findPowVars(n.Sub)
+			case cgCastInt:
+				findPowVars(n.Sub)
+			case cgBin:
+				if n.Op == "^" {
+					if _, okB := cgExtractIntConst(n.Left); okB {
+						if ma, okE := cgParseMultiAffine(n.Right); okE {
+							for v, c := range ma.Coeffs {
+								if c > 0 {
+									powVars[v] = true
+								}
+							}
+						}
+					}
+				}
+				findPowVars(n.Left)
+				findPowVars(n.Right)
+			}
+		}
+		findPowVars(cmp.Left)
+		findPowVars(cmp.Right)
+		if powVars[natVars[1]] && !powVars[natVars[0]] {
+			indVar = natVars[1]
+		}
+	}
+
+	c0 := varLB[indVar]
+	workLeft, workRight := cmp.Left, cmp.Right
+	indTargetVar := indVar
+	if c0 > 0 {
+		shiftVar := cgFresh(used, "_cg_m")
+		shiftExpr := cgBin{Op: "+", Left: cgVar{Name: shiftVar}, Right: cgIntLit{Val: big.NewInt(c0)}}
+		workLeft = cgSubstExpr(cmp.Left, indVar, shiftExpr)
+		workRight = cgSubstExpr(cmp.Right, indVar, shiftExpr)
+		indTargetVar = shiftVar
+	}
+
+	stepVar := cgFresh(used, "_cg_k")
+	ihName := cgFresh(used, "_cg_ih")
+	stepBase := cgVar{Name: stepVar}
+	stepSucc := cgBin{Op: "+", Left: cgVar{Name: stepVar}, Right: cgIntLit{Val: big.NewInt(1)}}
+
+	type fibGroupKey struct {
+		prefix string
+		slope  int64
+	}
+	type powGroupKey struct {
+		base   int64
+		prefix string
+		slope  int64
+	}
+	fibGroups := map[fibGroupKey]*cgRecRange{}
+	powGroups := map[powGroupKey]*cgRecRange{}
+	type normPair struct {
+		raw   string
+		canon string
+		base  int64 // used only for pow norms
+	}
+	var fibNorms []normPair
+	fibNormSeen := map[string]bool{}
+	var powNorms []normPair
+	powNormSeen := map[string]bool{}
+
+	splitAffineForStep := func(ma cgMultiAffine) (prefix string, slope int64, off int64, ok bool) {
+		if ma.Const < 0 {
+			return "", 0, 0, false
+		}
+		slope = ma.Coeffs[stepVar]
+		if slope < 0 || slope > 2 {
+			return "", 0, 0, false
+		}
+		rest := cgMultiAffine{Const: 0, Coeffs: map[string]int64{}}
+		for v, c := range ma.Coeffs {
+			if v == stepVar {
+				continue
+			}
+			if c < 0 {
+				return "", 0, 0, false
+			}
+			rest.Coeffs[v] = c
+		}
+		if len(rest.Coeffs) > 0 {
+			prefix = rest.render()
+			if prefix == "" {
+				return "", 0, 0, false
+			}
+		}
+		return prefix, slope, ma.Const, true
+	}
+
+	renderGroupExpr := func(prefix string, slope, off int64) string {
+		var parts []string
+		if prefix != "" {
+			parts = append(parts, prefix)
+		}
+		if slope == 1 {
+			parts = append(parts, stepVar)
+		} else if slope > 1 {
+			parts = append(parts, fmt.Sprintf("%d * %s", slope, stepVar))
+		}
+		if off > 0 || len(parts) == 0 {
+			parts = append(parts, strconv.FormatInt(off, 10))
+		}
+		return strings.Join(parts, " + ")
+	}
+
+	observeOk := true
+	var observe func(e cgExpr)
+	observe = func(e cgExpr) {
+		if !observeOk {
+			return
+		}
+		switch n := e.(type) {
+		case cgNeg:
+			observe(n.Sub)
+		case cgCastInt:
+			if c, isCall := n.Sub.(cgCall); isCall && c.Fn == "noetherFib" && len(c.Args) == 1 {
+				ma, okA := cgParseMultiAffine(c.Args[0])
+				if !okA {
+					observeOk = false
+					return
+				}
+				prefix, slope, off, okS := splitAffineForStep(ma)
+				if !okS {
+					observeOk = false
+					return
+				}
+				rawStr := cgRenderExpr(c.Args[0])
+				canonStr := renderGroupExpr(prefix, slope, off)
+				if rawStr != canonStr && !fibNormSeen[rawStr+"|"+canonStr] {
+					fibNormSeen[rawStr+"|"+canonStr] = true
+					fibNorms = append(fibNorms, normPair{raw: rawStr, canon: canonStr})
+				}
+				if slope > 0 {
+					gk := fibGroupKey{prefix: prefix, slope: slope}
+					r := fibGroups[gk]
+					if r == nil {
+						r = &cgRecRange{}
+						fibGroups[gk] = r
+					}
+					r.observe(off)
+				}
+			}
+		case cgBin:
+			if n.Op == "^" {
+				if baseVal, okB := cgExtractIntConst(n.Left); okB {
+					if _, isLit := n.Right.(cgIntLit); !isLit {
+						ma, okE := cgParseMultiAffine(n.Right)
+						if !okE {
+							observeOk = false
+							return
+						}
+						prefix, slope, off, okS := splitAffineForStep(ma)
+						if !okS {
+							observeOk = false
+							return
+						}
+						rawStr := cgRenderExpr(n.Right)
+						canonStr := renderGroupExpr(prefix, slope, off)
+						key := fmt.Sprintf("%d|%s|%s", baseVal, rawStr, canonStr)
+						if rawStr != canonStr && !powNormSeen[key] {
+							powNormSeen[key] = true
+							powNorms = append(powNorms, normPair{raw: rawStr, canon: canonStr, base: baseVal})
+						}
+						if slope > 0 {
+							pk := powGroupKey{base: baseVal, prefix: prefix, slope: slope}
+							r := powGroups[pk]
+							if r == nil {
+								r = &cgRecRange{}
+								powGroups[pk] = r
+							}
+							r.observe(off)
+						}
+						return
+					}
+				}
+			}
+			observe(n.Left)
+			observe(n.Right)
+		}
+	}
+
+	observe(cgSubstExpr(workLeft, indTargetVar, stepBase))
+	observe(cgSubstExpr(workRight, indTargetVar, stepBase))
+	observe(cgSubstExpr(workLeft, indTargetVar, stepSucc))
+	observe(cgSubstExpr(workRight, indTargetVar, stepSucc))
+	if !observeOk || len(fibGroups) == 0 {
+		return "", false
+	}
+
+	var lines []string
+	if intro := cgIntroLine(items); intro != "" {
+		lines = append(lines, intro)
+	}
+
+	indent := ""
+	mainHelperName := ""
+	if c0 > 0 {
+		mainHelperName = cgFresh(used, "_cg_hmain")
+		lines = append(lines,
+			fmt.Sprintf("have %s : ∀ %s : Nat, %s = %s := by", mainHelperName, indTargetVar, cgRenderExpr(workLeft), cgRenderExpr(workRight)),
+			fmt.Sprintf("  intro %s", indTargetVar),
+		)
+		indent = "  "
+	}
+
+	baseTactic := "decide"
+	if len(natVars) > 1 {
+		baseTactic = "simp [noetherFib] <;> grind"
+	}
+
+	lines = append(lines,
+		fmt.Sprintf("%sinduction %s with", indent, indTargetVar),
+		fmt.Sprintf("%s| zero => %s", indent, baseTactic),
+		fmt.Sprintf("%s| succ %s %s =>", indent, stepVar, ihName),
+	)
+	stepIndent := indent + "  "
+
+	for _, np := range fibNorms {
+		hn := cgFresh(used, "_cg_hfnorm")
+		lines = append(lines, fmt.Sprintf("%shave %s : noetherFib (%s) = noetherFib (%s) := congrArg noetherFib (by omega)", stepIndent, hn, np.raw, np.canon))
+	}
+	for _, np := range powNorms {
+		hn := cgFresh(used, "_cg_hpnorm")
+		lines = append(lines, fmt.Sprintf("%shave %s : (%d : Int) ^ (%s) = (%d : Int) ^ (%s) := congrArg ((%d : Int) ^ ·) (by omega)", stepIndent, hn, np.base, np.raw, np.base, np.canon, np.base))
+	}
+
+	// Deterministic sorted Fibonacci recurrence shifts in Int.
+	var fKeys []fibGroupKey
+	for gk := range fibGroups {
+		fKeys = append(fKeys, gk)
+	}
+	sort.Slice(fKeys, func(i, j int) bool {
+		if fKeys[i].prefix != fKeys[j].prefix {
+			return fKeys[i].prefix < fKeys[j].prefix
+		}
+		return fKeys[i].slope < fKeys[j].slope
+	})
+	for _, gk := range fKeys {
+		r := fibGroups[gk]
+		if !r.hasAny || r.minOff < 0 || r.maxOff-r.minOff > 12 {
+			return "", false
+		}
+		for d := r.minOff + 2; d <= r.maxOff; d++ {
+			hf := cgFresh(used, "_cg_hf")
+			hfi := cgFresh(used, "_cg_hfi")
+			hi := cgFresh(used, "_cg_hi")
+			cur := renderGroupExpr(gk.prefix, gk.slope, d)
+			p1 := renderGroupExpr(gk.prefix, gk.slope, d-1)
+			p2 := renderGroupExpr(gk.prefix, gk.slope, d-2)
+			lines = append(lines,
+				fmt.Sprintf("%shave %s : noetherFib (%s) = noetherFib (%s) + noetherFib (%s) := by", stepIndent, hf, cur, p1, p2),
+				fmt.Sprintf("%s  have %s : (%s) = (%s) + 2 := by omega", stepIndent, hi, cur, p2),
+				fmt.Sprintf("%s  rw [%s]; rfl", stepIndent, hi),
+				fmt.Sprintf("%shave %s : (noetherFib (%s) : Int) = (noetherFib (%s) : Int) + (noetherFib (%s) : Int) := by rw [%s, Int.natCast_add]", stepIndent, hfi, cur, p1, p2, hf),
+			)
+		}
+	}
+
+	// Deterministic sorted Int power shifts.
+	var pKeys []powGroupKey
+	for pk := range powGroups {
+		pKeys = append(pKeys, pk)
+	}
+	sort.Slice(pKeys, func(i, j int) bool {
+		if pKeys[i].base != pKeys[j].base {
+			return pKeys[i].base < pKeys[j].base
+		}
+		if pKeys[i].prefix != pKeys[j].prefix {
+			return pKeys[i].prefix < pKeys[j].prefix
+		}
+		return pKeys[i].slope < pKeys[j].slope
+	})
+	for _, pk := range pKeys {
+		r := powGroups[pk]
+		if !r.hasAny || r.minOff < 0 || r.maxOff-r.minOff > 12 {
+			return "", false
+		}
+		for d := r.minOff + 1; d <= r.maxOff; d++ {
+			hp := cgFresh(used, "_cg_hp")
+			hi := cgFresh(used, "_cg_hpi")
+			cur := renderGroupExpr(pk.prefix, pk.slope, d)
+			prev := renderGroupExpr(pk.prefix, pk.slope, d-1)
+			lines = append(lines,
+				fmt.Sprintf("%shave %s : (%d : Int) ^ (%s) = (%d : Int) ^ (%s) * (%d : Int) := by", stepIndent, hp, pk.base, cur, pk.base, prev, pk.base),
+				fmt.Sprintf("%s  have %s : (%s) = (%s) + 1 := by omega", stepIndent, hi, cur, prev),
+				fmt.Sprintf("%s  rw [%s, Int.pow_succ]", stepIndent, hi),
+			)
+		}
+	}
+
+	lines = append(lines, fmt.Sprintf("%sgrind", stepIndent))
+
+	if c0 > 0 {
+		heqName := cgFresh(used, "_cg_heq")
+		lines = append(lines,
+			fmt.Sprintf("have %s : %s = (%s - %d) + %d := by omega", heqName, indVar, indVar, c0, c0),
+			fmt.Sprintf("rw [%s]", heqName),
+			fmt.Sprintf("exact %s (%s - %d)", mainHelperName, indVar, c0),
+		)
+	}
+
+	return strings.Join(lines, "\n"), true
+}
+
+func cgExtractIntConst(e cgExpr) (int64, bool) {
+	switch n := e.(type) {
+	case cgIntLit:
+		if n.Val.IsInt64() {
+			return n.Val.Int64(), true
+		}
+		return 0, false
+	case cgNeg:
+		v, ok := cgExtractIntConst(n.Sub)
+		if !ok {
+			return 0, false
+		}
+		return -v, true
+	case cgCastInt:
+		return cgExtractIntConst(n.Sub)
+	default:
+		return 0, false
+	}
+}
+
 // ============================================================================
 // Engine 3: Binomial / Pascal / Vandermonde Convolution Synthesizer
 // ============================================================================
@@ -3208,6 +4188,40 @@ func cgRowSumLemmaLines(used map[string]bool, gtName, shiftName, addName string)
 	return name, lines
 }
 
+func cgChooseAbsorptionLemmaLines(used map[string]bool) (string, []string) {
+	name := cgFresh(used, "_cg_habs")
+	n := cgFresh(used, "_cg_an")
+	k := cgFresh(used, "_cg_ak")
+	m := cgFresh(used, "_cg_am")
+	j := cgFresh(used, "_cg_aj")
+	ih := cgFresh(used, "_cg_aih")
+	lines := []string{
+		fmt.Sprintf("have %s : ∀ %s %s : Nat, (%s + 1) * noetherChoose (%s + 1) (%s + 1) = (%s + 1) * noetherChoose %s %s := by", name, n, k, k, n, k, n, n, k),
+		fmt.Sprintf("  intro %s", n),
+		fmt.Sprintf("  induction %s with", n),
+		"  | zero =>",
+		fmt.Sprintf("    intro %s", k),
+		fmt.Sprintf("    cases %s with", k),
+		"    | zero => rfl",
+		"    | succ _ => simp [noetherChoose]",
+		fmt.Sprintf("  | succ %s %s =>", m, ih),
+		fmt.Sprintf("    intro %s", k),
+		fmt.Sprintf("    cases %s with", k),
+		"    | zero =>",
+		"      have _h1 : ∀ _x : Nat, noetherChoose _x 1 = _x := by",
+		"        intro _x; induction _x with | zero => rfl | succ _y _ihy => simp [noetherChoose, _ihy]; omega",
+		"      simp [noetherChoose, _h1]; omega",
+		fmt.Sprintf("    | succ %s =>", j),
+		fmt.Sprintf("      have _hp1 : noetherChoose (%s + 1 + 1) (%s + 1 + 1) = noetherChoose (%s + 1) (%s + 1) + noetherChoose (%s + 1) (%s + 2) := rfl", m, j, m, j, m, j),
+		fmt.Sprintf("      have _hp2 : noetherChoose (%s + 1) (%s + 1) = noetherChoose %s %s + noetherChoose %s (%s + 1) := rfl", m, j, m, j, m, j),
+		fmt.Sprintf("      have _ih1 := %s %s", ih, j),
+		fmt.Sprintf("      have _ih2 := %s (%s + 1)", ih, j),
+		"      rw [_hp1, _hp2]",
+		"      grind",
+	}
+	return name, lines
+}
+
 func cgSynthBinomial(parsed cgParsedStmt) (string, bool) {
 	used := cgCloneUsed(parsed.Used)
 	items, concl := cgFlattenIntros(parsed.Root, used)
@@ -3266,9 +4280,13 @@ func cgSynthBinomial(parsed cgParsedStmt) (string, bool) {
 				return proof, true
 			}
 		}
+		// Sub-engine 3B2: Weighted binomial sum (`2 * ∑ k * C(M, k) = M * 2 ^ M`, shifted/scaled/threshold).
+		if proof, ok := cgSynthWeightedBinomSum(items, hyps, lhs, rhs, flipped, cgCloneUsed(used)); ok {
+			return proof, true
+		}
 	}
 
-	// Sub-engine 3D: Direct non-sum binomial identities (Pascal, iterated Pascal, symmetry, edge cases).
+	// Sub-engine 3D: Direct non-sum binomial identities (Pascal absorption, iterated Pascal, symmetry).
 	if !cgExprHasCall(cmp.Left, "noetherSum") && !cgExprHasCall(cmp.Right, "noetherSum") {
 		if proof, ok := cgSynthDirectBinomial(items, natVars, hyps, cmp, cgCloneUsed(used)); ok {
 			return proof, true
@@ -3276,6 +4294,289 @@ func cgSynthBinomial(parsed cgParsedStmt) (string, bool) {
 	}
 
 	return "", false
+}
+
+func cgFlattenMulFactors(e cgExpr) []cgExpr {
+	var out []cgExpr
+	var walk func(x cgExpr)
+	walk = func(x cgExpr) {
+		if b, ok := x.(cgBin); ok && b.Op == "*" {
+			walk(b.Left)
+			walk(b.Right)
+			return
+		}
+		out = append(out, x)
+	}
+	walk(e)
+	return out
+}
+
+func cgSynthWeightedBinomSum(items, hyps []cgIntroItem, lhs, rhs cgExpr, flipped bool, used map[string]bool) (string, bool) {
+	// Only allow zero hypotheses or simple Nat lower-bound hypotheses.
+	for _, h := range hyps {
+		if _, _, ok := cgExtractNatLB(h.HypProp); !ok {
+			return "", false
+		}
+	}
+
+	// Parse LHS as `[scaleL *] noetherSum (fun k => [scaleIn *] k * noetherChoose M k) (M + 1 + extra)`.
+	lFactors := cgFlattenMulFactors(lhs)
+	scaleL := int64(1)
+	var sumCall cgCall
+	hasSum := false
+	for _, f := range lFactors {
+		if lit, ok := f.(cgIntLit); ok && lit.Val.IsInt64() && lit.Val.Sign() > 0 {
+			scaleL *= lit.Val.Int64()
+			continue
+		}
+		if c, ok := f.(cgCall); ok && c.Fn == "noetherSum" && len(c.Args) == 2 && !hasSum {
+			sumCall = c
+			hasSum = true
+			continue
+		}
+		return "", false
+	}
+	if !hasSum {
+		return "", false
+	}
+
+	lam, ok := sumCall.Args[0].(cgLam)
+	if !ok || lam.Param == "_" {
+		return "", false
+	}
+	kVar := lam.Param
+
+	// Parse integrand factors: exactly one `k`, one `noetherChoose M k`, and optional positive int constants.
+	bodyFactors := cgFlattenMulFactors(lam.Body)
+	scaleIn := int64(1)
+	hasK := false
+	var cCall cgCall
+	hasChoose := false
+	for _, f := range bodyFactors {
+		if lit, ok := f.(cgIntLit); ok && lit.Val.IsInt64() && lit.Val.Sign() > 0 {
+			scaleIn *= lit.Val.Int64()
+			continue
+		}
+		if v, ok := f.(cgVar); ok && v.Name == kVar && !hasK {
+			hasK = true
+			continue
+		}
+		if c, ok := f.(cgCall); ok && c.Fn == "noetherChoose" && len(c.Args) == 2 && !hasChoose {
+			if kv, okK := c.Args[1].(cgVar); okK && kv.Name == kVar {
+				cCall = c
+				hasChoose = true
+				continue
+			}
+		}
+		return "", false
+	}
+	if !hasK || !hasChoose {
+		return "", false
+	}
+
+	mExpr := cCall.Args[0]
+	if cgFreeVarInExpr(mExpr, kVar) {
+		return "", false
+	}
+	mAff, ok := cgParseMultiAffine(mExpr)
+	if !ok {
+		return "", false
+	}
+	limAff, ok := cgParseMultiAffine(sumCall.Args[1])
+	if !ok {
+		return "", false
+	}
+	extra := int64(-1)
+	for e := int64(0); e <= 4; e++ {
+		if limAff.equal(mAff.addConst(1 + e)) {
+			extra = e
+			break
+		}
+	}
+	if extra < 0 {
+		return "", false
+	}
+
+	// Parse RHS factors: `[scaleR *] M_rhs * 2 ^ expR` in any multiplication order.
+	rFactors := cgFlattenMulFactors(rhs)
+	scaleR := int64(1)
+	var powBin cgBin
+	hasPow := false
+	var mRhsExpr cgExpr
+	hasMRhs := false
+	for _, f := range rFactors {
+		if lit, ok := f.(cgIntLit); ok && lit.Val.IsInt64() && lit.Val.Sign() > 0 {
+			scaleR *= lit.Val.Int64()
+			continue
+		}
+		if pb, ok := f.(cgBin); ok && pb.Op == "^" && !hasPow {
+			if bl, okB := pb.Left.(cgIntLit); okB && bl.Val.IsInt64() && bl.Val.Int64() == 2 {
+				powBin = pb
+				hasPow = true
+				continue
+			}
+		}
+		if !hasMRhs {
+			mRhsExpr = f
+			hasMRhs = true
+			continue
+		}
+		return "", false
+	}
+	if !hasPow || !hasMRhs {
+		return "", false
+	}
+
+	mRhsAff, ok := cgParseMultiAffine(mRhsExpr)
+	if !ok {
+		return "", false
+	}
+	// Check mRhsAff = cM * mAff for some small positive integer cM in [1..8].
+	cM := int64(0)
+	for mult := int64(1); mult <= 8; mult++ {
+		scaled := cgMultiAffine{Const: mAff.Const * mult, Coeffs: map[string]int64{}}
+		for v, c := range mAff.Coeffs {
+			scaled.Coeffs[v] = c * mult
+		}
+		if mRhsAff.equal(scaled) {
+			cM = mult
+			break
+		}
+	}
+	if cM == 0 {
+		return "", false
+	}
+
+	expAff, ok := cgParseMultiAffine(powBin.Right)
+	if !ok {
+		return "", false
+	}
+
+	// Check expAff = mAff + diff with diff in [-1..4] and exact scaling identity:
+	//   - diff == -1 (`M * 2^(M-1)`): `scaleL * scaleIn == scaleR * cM`
+	//   - diff >= 0  (`M * 2^(M+diff)`): `scaleL * scaleIn == 2 * scaleR * cM * 2^diff`
+	diff := int64(-99)
+	for d := int64(-1); d <= 4; d++ {
+		if expAff.equal(mAff.addConst(d)) {
+			diff = d
+			break
+		}
+	}
+	if diff == -99 {
+		return "", false
+	}
+	if diff == -1 {
+		if scaleL*scaleIn != scaleR*cM {
+			return "", false
+		}
+	} else {
+		if scaleL*scaleIn != 2*scaleR*cM*(int64(1)<<uint(diff)) {
+			return "", false
+		}
+	}
+
+	var lines []string
+	if intro := cgIntroLine(items); intro != "" {
+		lines = append(lines, intro)
+	}
+	if flipped {
+		lines = append(lines, "symm")
+	}
+
+	gtName, gtLines := cgChooseGtZeroLines(used)
+	lines = append(lines, gtLines...)
+	shiftName, addName, _, congrName, sumLines := cgSumHelpersLines(used)
+	lines = append(lines, sumLines...)
+	rowName, rowLines := cgRowSumLemmaLines(used, gtName, shiftName, addName)
+	lines = append(lines, rowLines...)
+	absName, absLines := cgChooseAbsorptionLemmaLines(used)
+	lines = append(lines, absLines...)
+
+	hScale := cgFresh(used, "_cg_hscale")
+	hwsumName := cgFresh(used, "_cg_hwsum")
+	lines = append(lines,
+		fmt.Sprintf("have %s : ∀ (_c : Nat) (_f : Nat → Nat) (_q : Nat), noetherSum (fun _k => _c * _f _k) _q = _c * noetherSum _f _q := by", hScale),
+		"  intro _c _f _q; induction _q with | zero => simp [noetherSum] | succ _s _ih => simp only [noetherSum, _ih, Nat.mul_add]",
+		fmt.Sprintf("have %s : ∀ _m : Nat, noetherSum (fun _k => _k * noetherChoose (_m + 1) _k) (_m + 2) = (_m + 1) * 2 ^ _m := by", hwsumName),
+		"  intro _m",
+		fmt.Sprintf("  rw [%s]", shiftName),
+		"  have _h0 : 0 * noetherChoose (_m + 1) 0 = 0 := by simp",
+		"  rw [_h0, Nat.zero_add]",
+		"  have _hcong : noetherSum (fun _j => (_j + 1) * noetherChoose (_m + 1) (_j + 1)) (_m + 1) = noetherSum (fun _j => (_m + 1) * noetherChoose _m _j) (_m + 1) :=",
+		fmt.Sprintf("    %s _ _ (_m + 1) (fun _j _ => %s _m _j)", congrName, absName),
+		fmt.Sprintf("  rw [_hcong, %s, %s _m]", hScale, rowName),
+	)
+
+	mStr := cgRenderExpr(mExpr)
+	limStr := cgRenderExpr(sumCall.Args[1])
+	hLim := cgFresh(used, "_cg_hlim")
+	lines = append(lines,
+		fmt.Sprintf("have %s : (%s) = (%s) + %d := by omega", hLim, limStr, mStr, 1+extra),
+		fmt.Sprintf("rw [%s]", hLim),
+	)
+
+	// Normalize integrand to `scaleIn * noetherSum (fun _k => _k * noetherChoose M _k) (M + 1 + extra)`.
+	hNorm := cgFresh(used, "_cg_hnorm")
+	if scaleIn == 1 {
+		lines = append(lines,
+			fmt.Sprintf("have %s : noetherSum (%s) ((%s) + %d) = noetherSum (fun _k => _k * noetherChoose (%s) _k) ((%s) + %d) := %s _ _ ((%s) + %d) (fun _k _ => by clear %s %s %s %s %s %s %s %s; grind)",
+				hNorm, cgRenderExpr(lam), mStr, 1+extra, mStr, mStr, 1+extra, congrName, mStr, 1+extra,
+				gtName, shiftName, addName, congrName, rowName, absName, hScale, hwsumName),
+			fmt.Sprintf("rw [%s]", hNorm),
+		)
+	} else {
+		lines = append(lines,
+			fmt.Sprintf("have %s : noetherSum (%s) ((%s) + %d) = %d * noetherSum (fun _k => _k * noetherChoose (%s) _k) ((%s) + %d) := (%s _ (fun _k => %d * (_k * noetherChoose (%s) _k)) ((%s) + %d) (fun _k _ => by clear %s %s %s %s %s %s %s %s; grind)).trans (%s %d (fun _k => _k * noetherChoose (%s) _k) ((%s) + %d))",
+				hNorm, cgRenderExpr(lam), mStr, 1+extra, scaleIn, mStr, mStr, 1+extra, congrName, scaleIn, mStr, mStr, 1+extra,
+				gtName, shiftName, addName, congrName, rowName, absName, hScale, hwsumName, hScale, scaleIn, mStr, mStr, 1+extra),
+			fmt.Sprintf("rw [%s]", hNorm),
+		)
+	}
+
+	// Peel `extra` zero terms above `M + 1`.
+	for e := extra; e >= 1; e-- {
+		hPeel := cgFresh(used, "_cg_hpeel")
+		lines = append(lines,
+			fmt.Sprintf("have %s : noetherSum (fun _k => _k * noetherChoose (%s) _k) ((%s) + %d) = noetherSum (fun _k => _k * noetherChoose (%s) _k) ((%s) + %d) + ((%s) + %d) * noetherChoose (%s) ((%s) + %d) := rfl",
+				hPeel, mStr, mStr, 1+e, mStr, mStr, e, mStr, e, mStr, mStr, e),
+			fmt.Sprintf("rw [%s, %s (%s) ((%s) + %d) (by omega), Nat.mul_zero, Nat.add_zero]", hPeel, gtName, mStr, mStr, e),
+		)
+	}
+
+	clearHelpers := fmt.Sprintf("clear %s %s %s %s %s %s %s %s", gtName, shiftName, addName, congrName, rowName, absName, hScale, hwsumName)
+	hm0 := cgFresh(used, "_cg_hm0")
+	mRhsStr := cgRenderExpr(mRhsExpr)
+	expRStr := cgRenderExpr(powBin.Right)
+
+	lines = append(lines,
+		fmt.Sprintf("by_cases %s : (%s) = 0", hm0, mStr),
+		fmt.Sprintf("· have _hs0 : noetherSum (fun _k => _k * noetherChoose (%s) _k) ((%s) + 1) = 0 := by rw [%s]; rfl", mStr, mStr, hm0),
+		fmt.Sprintf("  have _hmr0 : (%s) = 0 := by omega", mRhsStr),
+		fmt.Sprintf("  %s; rw [_hs0, _hmr0] <;> grind", clearHelpers),
+		fmt.Sprintf("· have _hMeq : (%s) = ((%s) - 1) + 1 := by omega", mStr, mStr),
+		fmt.Sprintf("  have _hMeq2 : ((%s) - 1) + 2 = (%s) + 1 := by omega", mStr, mStr),
+		fmt.Sprintf("  have _hsval : noetherSum (fun _k => _k * noetherChoose (%s) _k) ((%s) + 1) = (%s) * 2 ^ ((%s) - 1) := by", mStr, mStr, mStr, mStr),
+		fmt.Sprintf("    have _h1 := %s ((%s) - 1)", hwsumName, mStr),
+		"    rw [_hMeq2, ← _hMeq] at _h1",
+		"    exact _h1",
+		fmt.Sprintf("  have _hmreq : (%s) = %d * (%s) := by omega", mRhsStr, cM, mStr),
+	)
+	if diff == -1 {
+		lines = append(lines,
+			fmt.Sprintf("  have _hpoweq : 2 ^ (%s) = 2 ^ ((%s) - 1) := congrArg (2 ^ ·) (by omega)", expRStr, mStr),
+		)
+	} else {
+		powMult := int64(1) << uint(diff+1)
+		lines = append(lines,
+			fmt.Sprintf("  have _hpoweq : 2 ^ (%s) = 2 ^ ((%s) - 1) * %d := by", expRStr, mStr, powMult),
+			fmt.Sprintf("    have _he : (%s) = ((%s) - 1) + %d := by omega", expRStr, mStr, diff+1),
+			"    rw [_he, Nat.pow_add] <;> rfl",
+		)
+	}
+	lines = append(lines,
+		fmt.Sprintf("  %s; rw [_hsval, _hpoweq] <;> grind", clearHelpers),
+	)
+	return strings.Join(lines, "\n"), true
 }
 
 func cgSynthVandermonde(items []cgIntroItem, lhs, rhs cgExpr, flipped bool, used map[string]bool) (string, bool) {
@@ -3963,11 +5264,158 @@ func cgSynthDirectBinomial(items []cgIntroItem, natVars []string, hyps []cgIntro
 		}
 	}
 
+	// 3. Pascal Absorption: `(k + 1) * C(n + 1, k + 1) = (n + 1) * C(n, k)`
+	// (commuted, scaled, shifted, 2-step, and threshold `1 ≤ k → [1 ≤ n →] k * C(n, k) = n * C(n - 1, k - 1)`).
+	if proof, ok := cgSynthPascalAbsorption(items, hyps, cmp, used); ok {
+		return proof, true
+	}
+
+	return "", false
+}
+
+func cgMultiAffineToPoly(a cgMultiAffine) cgPoly {
+	p := cgConstPoly(big.NewInt(a.Const))
+	for v, c := range a.Coeffs {
+		if c != 0 {
+			p = cgPolyAdd(p, cgPolyMul(cgConstPoly(big.NewInt(c)), cgVarPoly(v)))
+		}
+	}
+	return p
+}
+
+func cgSynthPascalAbsorption(items, hyps []cgIntroItem, cmp cgCmpProp, used map[string]bool) (string, bool) {
+	// Hypotheses (if any) must be simple Nat lower bounds (e.g. `1 ≤ k`, `1 ≤ n`).
+	for _, h := range hyps {
+		if _, _, ok := cgExtractNatLB(h.HypProp); !ok {
+			return "", false
+		}
+	}
+
+	extractChooseProd := func(e cgExpr) (ch cgCall, coeffPoly cgPoly, ok bool) {
+		factors := cgFlattenMulFactors(e)
+		coeffPoly = cgConstPoly(big.NewInt(1))
+		foundChoose := false
+		for _, f := range factors {
+			if c, isCall := f.(cgCall); isCall && c.Fn == "noetherChoose" && len(c.Args) == 2 {
+				if foundChoose {
+					return cgCall{}, cgZeroPoly(), false
+				}
+				ch = c
+				foundChoose = true
+				continue
+			}
+			ma, okA := cgParseMultiAffine(f)
+			if !okA {
+				return cgCall{}, cgZeroPoly(), false
+			}
+			coeffPoly = cgPolyMul(coeffPoly, cgMultiAffineToPoly(ma))
+		}
+		return ch, coeffPoly, foundChoose
+	}
+
+	for _, flipped := range []bool{false, true} {
+		lhs, rhs := cmp.Left, cmp.Right
+		if flipped {
+			lhs, rhs = rhs, lhs
+		}
+		c1, pL, ok1 := extractChooseProd(lhs)
+		c2, pR, ok2 := extractChooseProd(rhs)
+		if !ok1 || !ok2 {
+			continue
+		}
+		n1, okN1 := cgParseMultiAffine(c1.Args[0])
+		k1, okK1 := cgParseMultiAffine(c1.Args[1])
+		n2, okN2 := cgParseMultiAffine(c2.Args[0])
+		k2, okK2 := cgParseMultiAffine(c2.Args[1])
+		if !okN1 || !okK1 || !okN2 || !okK2 {
+			continue
+		}
+
+		// Check 1-step absorption: N1 = N2 + 1, K1 = K2 + 1, and pL * N1 == pR * K1.
+		step := 0
+		if n1.equal(n2.addConst(1)) && k1.equal(k2.addConst(1)) {
+			diff := cgPolySub(cgPolyMul(pL, cgMultiAffineToPoly(n1)), cgPolyMul(pR, cgMultiAffineToPoly(k1)))
+			if len(diff.terms) == 0 {
+				step = 1
+			}
+		} else if n1.equal(n2.addConst(2)) && k1.equal(k2.addConst(2)) {
+			// Check 2-step absorption: N1 = N2 + 2, K1 = K2 + 2, and pL * N1 * (N1 - 1) == pR * K1 * (K1 - 1).
+			nProd := cgPolyMul(cgMultiAffineToPoly(n1), cgMultiAffineToPoly(n1.addConst(-1)))
+			kProd := cgPolyMul(cgMultiAffineToPoly(k1), cgMultiAffineToPoly(k1.addConst(-1)))
+			diff := cgPolySub(cgPolyMul(pL, nProd), cgPolyMul(pR, kProd))
+			if len(diff.terms) == 0 {
+				step = 2
+			}
+		}
+		if step == 0 {
+			continue
+		}
+
+		hasSub := n2.Const < 0 || k2.Const < 0 ||
+			cgExprHasOp(c2.Args[0], "-") || cgExprHasOp(c2.Args[1], "-") ||
+			cgExprHasOp(c1.Args[0], "-") || cgExprHasOp(c1.Args[1], "-")
+
+		if hasSub && (len(hyps) == 0 || step != 1) {
+			continue
+		}
+
+		var lines []string
+		if intro := cgIntroLine(items); intro != "" {
+			lines = append(lines, intro)
+		}
+		if flipped {
+			lines = append(lines, "symm")
+		}
+
+		n1Str, k1Str := cgRenderExpr(c1.Args[0]), cgRenderExpr(c1.Args[1])
+		n2Str, k2Str := cgRenderExpr(c2.Args[0]), cgRenderExpr(c2.Args[1])
+
+		if hasSub {
+			gtName, gtLines := cgChooseGtZeroLines(used)
+			lines = append(lines, gtLines...)
+			absName, absLines := cgChooseAbsorptionLemmaLines(used)
+			lines = append(lines, absLines...)
+			hn0 := cgFresh(used, "_cg_hn0")
+			lines = append(lines,
+				fmt.Sprintf("by_cases %s : (%s) = 0", hn0, n1Str),
+				fmt.Sprintf("· have _hz : noetherChoose (%s) (%s) = 0 := %s (%s) (%s) (by omega)", n1Str, k1Str, gtName, n1Str, k1Str),
+				"  rw [_hz]",
+				fmt.Sprintf("  clear %s %s; grind", gtName, absName),
+				fmt.Sprintf("· have _hi := %s (%s) (%s)", absName, n2Str, k2Str),
+				fmt.Sprintf("  have _heq : noetherChoose (%s) (%s) = noetherChoose ((%s) + 1) ((%s) + 1) := congr (congrArg noetherChoose (by omega)) (by omega)", n1Str, k1Str, n2Str, k2Str),
+				fmt.Sprintf("  have _hne : (%s) = (%s) + 1 := by omega", n1Str, n2Str),
+				fmt.Sprintf("  have _hke : (%s) = (%s) + 1 := by omega", k1Str, k2Str),
+				"  rw [_heq]",
+				fmt.Sprintf("  clear %s %s; grind", gtName, absName),
+			)
+			return strings.Join(lines, "\n"), true
+		}
+
+		absName, absLines := cgChooseAbsorptionLemmaLines(used)
+		lines = append(lines, absLines...)
+		if step == 1 {
+			lines = append(lines,
+				fmt.Sprintf("have _hi := %s (%s) (%s)", absName, n2Str, k2Str),
+				fmt.Sprintf("have _heq : noetherChoose (%s) (%s) = noetherChoose ((%s) + 1) ((%s) + 1) := congr (congrArg noetherChoose (by omega)) (by omega)", n1Str, k1Str, n2Str, k2Str),
+				"rw [_heq]",
+				fmt.Sprintf("clear %s; grind", absName),
+			)
+		} else {
+			lines = append(lines,
+				fmt.Sprintf("have _hi1 := %s ((%s) + 1) ((%s) + 1)", absName, n2Str, k2Str),
+				fmt.Sprintf("have _hi2 := %s (%s) (%s)", absName, n2Str, k2Str),
+				fmt.Sprintf("have _heq : noetherChoose (%s) (%s) = noetherChoose (((%s) + 1) + 1) (((%s) + 1) + 1) := congr (congrArg noetherChoose (by omega)) (by omega)", n1Str, k1Str, n2Str, k2Str),
+				"rw [_heq]",
+				fmt.Sprintf("clear %s; grind", absName),
+			)
+		}
+		return strings.Join(lines, "\n"), true
+	}
 	return "", false
 }
 
 // ============================================================================
-// Engine 4: Extremal Triangle-Free / Simple Graph Synthesizer
+// Engine 4: Extremal K_{r+1}-Free (Turán / Mantel) & Simple Graph Synthesizer
 // ============================================================================
 
 type cgSymHyp struct {
@@ -4008,6 +5456,36 @@ type cgTriFreeHyp struct {
 	hasAndPrem  bool // true if premises had conjunctions (handled via split)
 }
 
+type cgKFreePremKind int
+
+const (
+	cgKFreePremLt cgKFreePremKind = iota
+	cgKFreePremEdgeTrue
+	cgKFreePremNeq
+	cgKFreePremAnd
+)
+
+type cgKFreePrem struct {
+	kind      cgKFreePremKind
+	varIdx    int // for Lt
+	uIdx      int // for EdgeTrue or Neq
+	vIdx      int
+	flippedEq bool         // true if `true = adj u v`
+	left      *cgKFreePrem // for And
+	right     *cgKFreePrem
+}
+
+type cgKFreeHyp struct {
+	hypName     string
+	cliqueSize  int // k = r + 1 >= 3 (so r = cliqueSize - 1 >= 2)
+	prems       []cgKFreePrem
+	conclUIdx   int
+	conclVIdx   int
+	conclFlipEq bool
+	hasNeq      bool
+	hasAnd      bool
+}
+
 type cgGraphCtx struct {
 	items    []cgIntroItem
 	adjName  string
@@ -4015,6 +5493,7 @@ type cgGraphCtx struct {
 	sym      *cgSymHyp
 	irrefl   *cgIrreflHyp
 	triFree  *cgTriFreeHyp
+	kFree    *cgKFreeHyp
 	ltHyps   map[string]string           // vertex var -> hypName proving `v < n`
 	edgeHyps map[[2]string]cgEdgeHypInfo // [u, v] -> hypName proving `adj u v = true`
 	used     map[string]bool
@@ -4086,7 +5565,7 @@ func cgParseGraphHyp(h cgIntroItem, ctx *cgGraphCtx) {
 		}
 	}
 
-	// Quantified graph hypotheses: symmetry, irreflexivity, triangle-freeness.
+	// Quantified graph hypotheses: symmetry, irreflexivity, K_{r+1}-freeness.
 	var qVars []string
 	var qPrems []cgProp
 	cur := h.HypProp
@@ -4162,9 +5641,13 @@ func cgParseGraphHyp(h cgIntroItem, ctx *cgGraphCtx) {
 		}
 	}
 
-	// 3. Triangle-freeness: `∀ u v w, [bounds] → adj p1 = true → adj p2 = true → adj p3 = false`
-	if len(qVars) == 3 {
-		varIdx := map[string]int{qVars[0]: 0, qVars[1]: 1, qVars[2]: 2}
+	// 3. General K_{r+1}-freeness (cliqueSize k = len(qVars) in [3..8]):
+	// `∀ v_0 ... v_r, [bounds] → [optional v_i ≠ v_j] → [C(k,2)-1 edges = true] → last_edge = false`
+	if k := len(qVars); k >= 3 && k <= 8 {
+		varIdx := make(map[string]int, k)
+		for i, v := range qVars {
+			varIdx[v] = i
+		}
 		cu, cv, cfl, ok := cgMatchAdjBool(cur, ctx.adjName, false)
 		if !ok {
 			return
@@ -4179,7 +5662,7 @@ func cgParseGraphHyp(h cgIntroItem, ctx *cgGraphCtx) {
 		if !okI || !okJ || ci == cj {
 			return
 		}
-		var prems []cgTriPrem
+
 		edgePairs := map[[2]int]bool{}
 		mkPair := func(a, b int) [2]int {
 			if a < b {
@@ -4187,42 +5670,107 @@ func cgParseGraphHyp(h cgIntroItem, ctx *cgGraphCtx) {
 			}
 			return [2]int{b, a}
 		}
-		edgePairs[mkPair(ci, cj)] = true
+		conclPair := mkPair(ci, cj)
+		edgePairs[conclPair] = true
 
-		for _, pr := range qPrems {
+		hasNeq := false
+		hasAnd := false
+		var parsePrem func(pr cgProp) (cgKFreePrem, bool)
+		parsePrem = func(pr cgProp) (cgKFreePrem, bool) {
+			if andP, isAnd := pr.(cgAndProp); isAnd {
+				hasAnd = true
+				lp, okL := parsePrem(andP.Left)
+				if !okL {
+					return cgKFreePrem{}, false
+				}
+				rp, okR := parsePrem(andP.Right)
+				if !okR {
+					return cgKFreePrem{}, false
+				}
+				return cgKFreePrem{kind: cgKFreePremAnd, left: &lp, right: &rp}, true
+			}
 			if vn, okLt := cgMatchVarLtN(pr, ctx.nName); okLt {
 				idx, okV := varIdx[vn]
 				if !okV {
-					return
+					return cgKFreePrem{}, false
 				}
-				prems = append(prems, cgTriPrem{kind: cgTriPremLt, varIdx: idx})
-				continue
+				return cgKFreePrem{kind: cgKFreePremLt, varIdx: idx}, true
 			}
-			eu, ev, efl, okE := cgMatchAdjBool(pr, ctx.adjName, true)
-			if !okE {
-				return
+			if eu, ev, efl, okE := cgMatchAdjBool(pr, ctx.adjName, true); okE {
+				euv, okU := eu.(cgVar)
+				evv, okV := ev.(cgVar)
+				if !okU || !okV {
+					return cgKFreePrem{}, false
+				}
+				ei, okEI := varIdx[euv.Name]
+				ej, okEJ := varIdx[evv.Name]
+				if !okEI || !okEJ || ei == ej {
+					return cgKFreePrem{}, false
+				}
+				pair := mkPair(ei, ej)
+				if pair == conclPair {
+					return cgKFreePrem{}, false
+				}
+				edgePairs[pair] = true
+				return cgKFreePrem{kind: cgKFreePremEdgeTrue, uIdx: ei, vIdx: ej, flippedEq: efl}, true
 			}
-			euv, okU := eu.(cgVar)
-			evv, okV := ev.(cgVar)
-			if !okU || !okV {
-				return
+			if cmp, isCmp := pr.(cgCmpProp); isCmp && cmp.Op == "≠" {
+				lv, okL := cmp.Left.(cgVar)
+				rv, okR := cmp.Right.(cgVar)
+				if okL && okR {
+					ei, okEI := varIdx[lv.Name]
+					ej, okEJ := varIdx[rv.Name]
+					if okEI && okEJ && ei != ej {
+						hasNeq = true
+						return cgKFreePrem{kind: cgKFreePremNeq, uIdx: ei, vIdx: ej}, true
+					}
+				}
 			}
-			ei, okEI := varIdx[euv.Name]
-			ej, okEJ := varIdx[evv.Name]
-			if !okEI || !okEJ || ei == ej {
-				return
-			}
-			prems = append(prems, cgTriPrem{kind: cgTriPremEdgeTrue, uIdx: ei, vIdx: ej, flippedEq: efl})
-			edgePairs[mkPair(ei, ej)] = true
+			return cgKFreePrem{}, false
 		}
-		// Must cover all 3 distinct pairs of the triangle {0,1}, {1,2}, {0,2}.
-		if len(edgePairs) == 3 {
-			ctx.triFree = &cgTriFreeHyp{
+
+		var prems []cgKFreePrem
+		for _, pr := range qPrems {
+			kp, okP := parsePrem(pr)
+			if !okP {
+				return
+			}
+			prems = append(prems, kp)
+		}
+
+		// Must cover ALL C(k, 2) distinct unordered pairs among the k vertices.
+		wantPairs := k * (k - 1) / 2
+		if len(edgePairs) == wantPairs {
+			kf := &cgKFreeHyp{
 				hypName:     h.HypName,
+				cliqueSize:  k,
 				prems:       prems,
 				conclUIdx:   ci,
 				conclVIdx:   cj,
 				conclFlipEq: cfl,
+				hasNeq:      hasNeq,
+				hasAnd:      hasAnd,
+			}
+			if ctx.kFree == nil || k < ctx.kFree.cliqueSize {
+				ctx.kFree = kf
+			}
+			// Preserve exact cgTriFreeHyp population for k == 3 without Neq/And.
+			if k == 3 && !hasNeq && !hasAnd {
+				triPrems := make([]cgTriPrem, 0, len(prems))
+				for _, kp := range prems {
+					if kp.kind == cgKFreePremLt {
+						triPrems = append(triPrems, cgTriPrem{kind: cgTriPremLt, varIdx: kp.varIdx})
+					} else if kp.kind == cgKFreePremEdgeTrue {
+						triPrems = append(triPrems, cgTriPrem{kind: cgTriPremEdgeTrue, uIdx: kp.uIdx, vIdx: kp.vIdx, flippedEq: kp.flippedEq})
+					}
+				}
+				ctx.triFree = &cgTriFreeHyp{
+					hypName:     h.HypName,
+					prems:       triPrems,
+					conclUIdx:   ci,
+					conclVIdx:   cj,
+					conclFlipEq: cfl,
+				}
 			}
 		}
 	}
@@ -4915,6 +6463,50 @@ func cgGraphExtremalCheck(g cgDegSumGoal, isTriFree, isIrrefl bool) bool {
 	return true
 }
 
+// cgGraphExtremalCheckKFree verifies a degree-sum inequality on the exact
+// Turán graphs T(n, r) (balanced complete r-partite graphs, which are K_{r+1}-free)
+// for n = 0..16, as well as the empty graph (degSum = 0).
+func cgGraphExtremalCheckKFree(g cgDegSumGoal, r int64) bool {
+	if r < 2 {
+		return false
+	}
+	checkPoint := func(n, degSum int64) bool {
+		lhs := g.degCoeff*degSum + g.addN*n + g.addConst
+		var rhs int64
+		switch g.rhsKind {
+		case "quad":
+			rhs = g.rhsD * n * n
+		case "quad_div":
+			rhs = (g.rhsD * n * n) / g.rhsDivK
+		case "simple_prod":
+			if n == 0 {
+				rhs = 0
+			} else {
+				rhs = g.rhsD * n * (n - 1)
+			}
+		case "simple_sub":
+			rhs = g.rhsD*n*n - g.rhsSubN*n
+			if rhs < 0 {
+				rhs = 0
+			}
+		default:
+			return false
+		}
+		return lhs <= rhs
+	}
+	for n := int64(0); n <= 16; n++ {
+		q := n / r
+		rem := n % r
+		// T(n, r) has `rem` parts of size (q + 1) and `(r - rem)` parts of size q.
+		// degSum = n^2 - sum(part_size^2).
+		degSum := n*n - rem*(q+1)*(q+1) - (r-rem)*q*q
+		if !checkPoint(n, degSum) || !checkPoint(n, 0) {
+			return false
+		}
+	}
+	return true
+}
+
 func cgGraphHypNames(ctx *cgGraphCtx) []string {
 	var out []string
 	for _, it := range ctx.items {
@@ -4931,8 +6523,8 @@ func cgSynthGraphDegSumBound(ctx *cgGraphCtx, lo, hi cgExpr) (string, bool) {
 		return "", false
 	}
 
-	// Path 1: Mantel's Theorem (`2 * degSum ≤ n * n` and valid scalings/floor-divs)
-	// when triangle-freeness is present.
+	// Path 1A: Mantel's Theorem (`2 * degSum ≤ n * n` and valid scalings/floor-divs)
+	// when plain triangle-freeness (k = 3) is present.
 	if ctx.triFree != nil && g.addN == 0 && (g.rhsKind == "quad" || g.rhsKind == "quad_div") {
 		validMantel := false
 		if g.rhsKind == "quad" && g.degCoeff <= 2*g.rhsD {
@@ -4946,6 +6538,27 @@ func cgSynthGraphDegSumBound(ctx *cgGraphCtx, lo, hi cgExpr) (string, bool) {
 			}
 		}
 		if !validMantel {
+			return "", false
+		}
+	}
+
+	// Path 1B: General Turán's K_{r+1}-Free Theorem (r = cliqueSize - 1 >= 2):
+	// `r * degSum ≤ (r - 1) * n * n`, so `c * degSum ≤ d * n * n` holds iff `(r - 1) * c ≤ r * d`
+	// (and for floor-div `c * degSum ≤ (d * n * n) / k`, iff `(r - 1) * c * k ≤ r * d`).
+	if ctx.kFree != nil && g.addN == 0 && (g.rhsKind == "quad" || g.rhsKind == "quad_div") {
+		r := int64(ctx.kFree.cliqueSize - 1)
+		validTuran := false
+		if g.rhsKind == "quad" && (r-1)*g.degCoeff <= r*g.rhsD {
+			validTuran = true
+		} else if g.rhsKind == "quad_div" && (r-1)*g.degCoeff*g.rhsDivK <= r*g.rhsD {
+			validTuran = true
+		}
+		if validTuran && cgGraphExtremalCheckKFree(g, r) {
+			if proof, ok := cgEmitTuranProof(ctx, g, lo, hi); ok {
+				return proof, true
+			}
+		}
+		if !validTuran {
 			return "", false
 		}
 	}
@@ -5194,4 +6807,1011 @@ func cgEmitUncondDegSumProof(ctx *cgGraphCtx, g cgDegSumGoal, lo, hi cgExpr) str
 		"omega",
 	)
 	return strings.Join(lines, "\n")
+}
+
+// cgEmitTuranProof emits Erdős's Max-Degree Subset-Restricted Induction Proof of
+// Turán's K_{r+1}-free extremal graph theorem (`r * noetherDegSum adj n ≤ (r - 1) * n * n`)
+// uniformly for any `r = cliqueSize - 1 >= 2` (K_3-free, K_4-free, K_5-free, etc.),
+// with zero vertex re-indexing and zero Mathlib.
+func cgEmitTuranProof(ctx *cgGraphCtx, g cgDegSumGoal, lo, hi cgExpr) (string, bool) {
+	kf := ctx.kFree
+	if kf == nil || kf.cliqueSize < 3 {
+		return "", false
+	}
+	k := kf.cliqueSize
+	t := k - 2 // r = t + 1 >= 2
+	r := t + 1
+	if kf.hasNeq && ctx.irrefl == nil {
+		return "", false
+	}
+
+	// Find a bijection perm : [0..k-1] -> [0..k-1] mapping kf's quantified vars
+	// onto our local vertices _v0.._v{k-1} such that {perm[conclUIdx], perm[conclVIdx]} = {k-2, k-1}.
+	// When ctx.sym == nil, require zero flipped edges.
+	symRewrite := func(a, b, ha, hb string) string {
+		if ctx.sym.bounded {
+			if ctx.sym.uBoundAt == 0 {
+				if ctx.sym.reversed {
+					return fmt.Sprintf("(%s %s %s %s %s).symm", ctx.sym.hypName, a, b, ha, hb)
+				}
+				return fmt.Sprintf("%s %s %s %s %s", ctx.sym.hypName, a, b, ha, hb)
+			}
+			if ctx.sym.reversed {
+				return fmt.Sprintf("(%s %s %s %s %s).symm", ctx.sym.hypName, a, b, hb, ha)
+			}
+			return fmt.Sprintf("%s %s %s %s %s", ctx.sym.hypName, a, b, hb, ha)
+		}
+		if ctx.sym.reversed {
+			return fmt.Sprintf("(%s %s %s).symm", ctx.sym.hypName, a, b)
+		}
+		return fmt.Sprintf("%s %s %s", ctx.sym.hypName, a, b)
+	}
+
+	irreflTerm := func(a, ha string) string {
+		var term string
+		if ctx.irrefl.bounded {
+			term = fmt.Sprintf("%s %s %s", ctx.irrefl.hypName, a, ha)
+		} else {
+			term = fmt.Sprintf("%s %s", ctx.irrefl.hypName, a)
+		}
+		if ctx.irrefl.reversed {
+			return fmt.Sprintf("(%s).symm", term)
+		}
+		return term
+	}
+
+	countFlips := func(perm []int) int {
+		flips := 0
+		if perm[kf.conclUIdx] == k-1 && perm[kf.conclVIdx] == k-2 {
+			flips++
+		}
+		var walkP func(p cgKFreePrem)
+		walkP = func(p cgKFreePrem) {
+			switch p.kind {
+			case cgKFreePremAnd:
+				walkP(*p.left)
+				walkP(*p.right)
+			case cgKFreePremEdgeTrue:
+				if perm[p.uIdx] > perm[p.vIdx] {
+					flips++
+				}
+			}
+		}
+		for _, pr := range kf.prems {
+			walkP(pr)
+		}
+		return flips
+	}
+
+	var restIdx []int
+	for i := 0; i < k; i++ {
+		if i != kf.conclUIdx && i != kf.conclVIdx {
+			restIdx = append(restIdx, i)
+		}
+	}
+
+	var bestPerm []int
+	bestFlips := 999999
+	if ctx.sym != nil {
+		// Direct canonical bijection: conclU -> k-2, conclV -> k-1, rest -> 0..k-3.
+		perm := make([]int, k)
+		perm[kf.conclUIdx] = k - 2
+		perm[kf.conclVIdx] = k - 1
+		for idx, q := range restIdx {
+			perm[q] = idx
+		}
+		bestPerm = perm
+		bestFlips = countFlips(perm)
+	} else {
+		// Without symmetry, search permutations of 0..k-3 (for k <= 7) for a zero-flip orientation.
+		if k > 7 {
+			return "", false
+		}
+		vals := make([]int, len(restIdx))
+		for i := range vals {
+			vals[i] = i
+		}
+		var genPerm func(pos int)
+		genPerm = func(pos int) {
+			if bestFlips == 0 {
+				return
+			}
+			if pos == len(vals) {
+				perm := make([]int, k)
+				perm[kf.conclUIdx] = k - 2
+				perm[kf.conclVIdx] = k - 1
+				for i, q := range restIdx {
+					perm[q] = vals[i]
+				}
+				fl := countFlips(perm)
+				if fl < bestFlips {
+					bestFlips = fl
+					bestPerm = perm
+				}
+				return
+			}
+			for i := pos; i < len(vals); i++ {
+				vals[pos], vals[i] = vals[i], vals[pos]
+				genPerm(pos + 1)
+				vals[pos], vals[i] = vals[i], vals[pos]
+			}
+		}
+		genPerm(0)
+		if bestFlips != 0 {
+			return "", false
+		}
+	}
+
+	adj := ctx.adjName
+	n := ctx.nName
+	var lines []string
+	if intro := cgIntroLine(ctx.items); intro != "" {
+		lines = append(lines, intro)
+	}
+
+	sumLe, sumAdd, sumConst, sumLines := cgGraphSumHelperLines(ctx.used)
+	lines = append(lines, sumLines...)
+
+	hturanRes := cgFresh(ctx.used, "_cg_hturan_res")
+	cntName := cgFresh(ctx.used, "_cg_cnt")
+	degSName := cgFresh(ctx.used, "_cg_degS")
+	degSumSName := cgFresh(ctx.used, "_cg_degSumS")
+	kfreeName := cgFresh(ctx.used, "_cg_KFree")
+
+	lines = append(lines,
+		fmt.Sprintf("have %s : %d * noetherDegSum %s %s ≤ %d * (%s * %s) := by", hturanRes, r, adj, n, t, n, n),
+		"  have _hsum_congr : ∀ (_f _g : Nat → Nat) (_q : Nat), (∀ _k : Nat, _k < _q → _f _k = _g _k) → noetherSum _f _q = noetherSum _g _q := by",
+		"    intro _f _g _q _hfg",
+		"    induction _q with",
+		"    | zero => rfl",
+		"    | succ _s _ihs => simp only [noetherSum, _ihs (fun _k _hk => _hfg _k (by omega)), _hfg _s (by omega)]",
+		"  have _hsum_if_const : ∀ (_P : Nat → Bool) (_c _q : Nat), noetherSum (fun _v => if _P _v then _c else 0) _q = noetherSum (fun _v => if _P _v then 1 else 0) _q * _c := by",
+		"    intro _P _c _q",
+		"    induction _q with",
+		"    | zero => simp [noetherSum]",
+		"    | succ _s _ihs => simp only [noetherSum, _ihs]; cases _P _s <;> simp [Nat.add_mul]",
+		"  have _hzero_cnt : ∀ (_P : Nat → Bool) (_q : Nat), noetherSum (fun _v => if _P _v then 1 else 0) _q = 0 → ∀ _v : Nat, _v < _q → _P _v = false := by",
+		"    intro _P _q",
+		"    induction _q with",
+		"    | zero => intro _ _v _hv; omega",
+		"    | succ _s _ihs =>",
+		"      intro _hz _v _hv",
+		"      simp only [noetherSum] at _hz",
+		"      by_cases _heq : _v = _s",
+		"      · subst _heq; cases _hp : _P _v with | false => rfl | true => simp [_hp] at _hz",
+		"      · exact _ihs (by omega) _v (by omega)",
+		"  have _hsum_zero : ∀ (_f : Nat → Nat) (_q : Nat), (∀ _k : Nat, _k < _q → _f _k = 0) → noetherSum _f _q = 0 := by",
+		"    intro _f _q _hf",
+		"    induction _q with",
+		"    | zero => rfl",
+		"    | succ _s _ihs => simp only [noetherSum, _ihs (fun _k _hk => _hf _k (by omega)), _hf _s (by omega)]",
+		fmt.Sprintf("  let %s : (Nat → Bool) → Nat := fun _S => noetherSum (fun _v => if _S _v then 1 else 0) %s", cntName, n),
+		fmt.Sprintf("  let %s : (Nat → Bool) → Nat → Nat := fun _S _v => noetherSum (fun _w => if _S _w && %s _v _w then 1 else 0) %s", degSName, adj, n),
+		fmt.Sprintf("  let %s : (Nat → Bool) → Nat := fun _S => noetherSum (fun _v => if _S _v then %s _S _v else 0) %s", degSumSName, degSName, n),
+		fmt.Sprintf("  let %s : Nat → (Nat → Bool) → Prop :=", kfreeName),
+		"    Nat.rec",
+		fmt.Sprintf("      (fun _S => ∀ _v _w : Nat, _v < %s → _w < %s → _S _v = true → _S _w = true → %s _v _w = false)", n, n, adj),
+		fmt.Sprintf("      (fun _ _prev _S => ∀ _u : Nat, _u < %s → _S _u = true → _prev (fun _v => _S _v && %s _u _v))", n, adj),
+		fmt.Sprintf("  have _hmaxS : ∀ (_S : Nat → Bool) (_q : Nat), 0 < noetherSum (fun _v => if _S _v then 1 else 0) _q → ∃ _u0 : Nat, _u0 < _q ∧ _S _u0 = true ∧ ∀ _v : Nat, _v < _q → _S _v = true → %s _S _v ≤ %s _S _u0 := by", degSName, degSName),
+		"    intro _S _q",
+		"    induction _q with",
+		"    | zero => intro _h; simp [noetherSum] at _h",
+		"    | succ _s _ihs =>",
+		"      intro _hpos",
+		"      simp only [noetherSum] at _hpos",
+		"      cases _hs : _S _s with",
+		"      | false =>",
+		"        simp only [_hs, Bool.false_eq_true, ↓reduceIte, Nat.add_zero] at _hpos",
+		"        rcases _ihs _hpos with ⟨_u0, _hu0, _hSu0, _hmax⟩",
+		"        refine ⟨_u0, by omega, _hSu0, fun _v _hv _hSv => ?_⟩",
+		"        by_cases _hveq : _v = _s",
+		"        · subst _hveq; rw [_hs] at _hSv; cases _hSv",
+		"        · exact _hmax _v (by omega) _hSv",
+		"      | true =>",
+		"        by_cases _hprev : noetherSum (fun _v => if _S _v then 1 else 0) _s = 0",
+		"        · refine ⟨_s, by omega, _hs, fun _v _hv _hSv => ?_⟩",
+		"          by_cases _hveq : _v = _s",
+		"          · subst _hveq; exact Nat.le_refl _",
+		"          · have _hf := _hzero_cnt _S _s _hprev _v (by omega); rw [_hf] at _hSv; cases _hSv",
+		"        · rcases _ihs (by omega) with ⟨_u1, _hu1, _hSu1, _hmax1⟩",
+		fmt.Sprintf("          by_cases _hcmp : %s _S _u1 ≤ %s _S _s", degSName, degSName),
+		"          · refine ⟨_s, by omega, _hs, fun _v _hv _hSv => ?_⟩",
+		"            by_cases _hveq : _v = _s",
+		"            · subst _hveq; exact Nat.le_refl _",
+		"            · exact Nat.le_trans (_hmax1 _v (by omega) _hSv) _hcmp",
+		"          · refine ⟨_u1, by omega, _hSu1, fun _v _hv _hSv => ?_⟩",
+		"            by_cases _hveq : _v = _s",
+		"            · subst _hveq; omega",
+		"            · exact _hmax1 _v (by omega) _hSv",
+		"  have _halg : ∀ (_t _d _e _ds _ds' : Nat), _ds ≤ _e * _d + (_d * _e + _ds') → (_t + 1) * _ds' ≤ _t * (_d * _d) → (_t + 2) * _ds ≤ (_t + 1) * ((_d + _e) * (_d + _e)) := by",
+		"    intro _t _d _e _ds _ds' _h1 _h2",
+		"    have _hamgm : ∀ _a _b : Nat, 2 * _a * _b ≤ _a * _a + _b * _b := by",
+		"      intro _a _b",
+		"      rcases Nat.le_total _a _b with _h | _h",
+		"      · obtain ⟨_q, rfl⟩ := Nat.exists_eq_add_of_le _h",
+		"        have _heq : _a * _a + (_a + _q) * (_a + _q) = 2 * _a * (_a + _q) + _q * _q := by grind",
+		"        omega",
+		"      · obtain ⟨_q, rfl⟩ := Nat.exists_eq_add_of_le _h",
+		"        have _heq : (_b + _q) * (_b + _q) + _b * _b = 2 * (_b + _q) * _b + _q * _q := by grind",
+		"        omega",
+		"    have _hq := _hamgm _d ((_t + 1) * _e)",
+		"    have _hmul1 : (_t + 1) * _ds ≤ (_t + 1) * (_e * _d + _d * _e) + _t * (_d * _d) := by",
+		"      have _ha : (_t + 1) * _ds ≤ (_t + 1) * (_e * _d + (_d * _e + _ds')) := Nat.mul_le_mul_left (_t + 1) _h1",
+		"      rw [Nat.mul_add, Nat.mul_add] at _ha; rw [Nat.mul_add]; omega",
+		"    have _hmul2 : (_t + 1) * ((_t + 2) * _ds) ≤ (_t + 2) * ((_t + 1) * (_e * _d + _d * _e) + _t * (_d * _d)) := by",
+		"      have _ha := Nat.mul_le_mul_left (_t + 2) _hmul1",
+		"      have _hcomm : (_t + 2) * ((_t + 1) * _ds) = (_t + 1) * ((_t + 2) * _ds) := Nat.mul_left_comm _ _ _",
+		"      rw [_hcomm] at _ha; exact _ha",
+		"    have _hpoly : (_t + 2) * ((_t + 1) * (_e * _d + _d * _e) + _t * (_d * _d)) + (_d * _d + ((_t + 1) * _e) * ((_t + 1) * _e)) = (_t + 1) * ((_t + 1) * ((_d + _e) * (_d + _e))) + 2 * _d * ((_t + 1) * _e) := by",
+		"      clear _hamgm _hq _hmul1 _hmul2 _h1 _h2; grind",
+		"    have _hmul3 : (_t + 1) * ((_t + 2) * _ds) ≤ (_t + 1) * ((_t + 1) * ((_d + _e) * (_d + _e))) := by omega",
+		"    exact Nat.le_of_mul_le_mul_left _hmul3 (Nat.succ_pos _t)",
+		fmt.Sprintf("  have _hturan : ∀ (_t : Nat) (_S : Nat → Bool), %s _t _S → (_t + 1) * %s _S ≤ _t * (%s _S * %s _S) := by", kfreeName, degSumSName, cntName, cntName),
+		"    intro _t",
+		"    induction _t with",
+		"    | zero =>",
+		"      intro _S _hkf",
+		fmt.Sprintf("      have _hz : %s _S = 0 := by", degSumSName),
+		"        apply _hsum_zero; intro _v _hv",
+		"        cases _hSv : _S _v with",
+		"        | false => rfl",
+		"        | true =>",
+		"          simp only [↓reduceIte]; apply _hsum_zero; intro _w _hw",
+		"          cases _hSw : _S _w with",
+		"          | false => rfl",
+		"          | true => have _hno := _hkf _v _w _hv _hw _hSv _hSw; simp [_hno]",
+		"      rw [_hz]; simp",
+		"    | succ _t _iht =>",
+		"      intro _S _hkf",
+		fmt.Sprintf("      by_cases _hm0 : %s _S = 0", cntName),
+		fmt.Sprintf("      · have _hz : %s _S = 0 := by", degSumSName),
+		"          apply _hsum_zero; intro _v _hv",
+		fmt.Sprintf("          have _hSv := _hzero_cnt _S %s _hm0 _v _hv; simp [_hSv]", n),
+		"        rw [_hz]; simp",
+		fmt.Sprintf("      · rcases _hmaxS _S %s (Nat.pos_of_ne_zero _hm0) with ⟨_u0, _hu0, _hSu0, _hmax⟩", n),
+		fmt.Sprintf("        let _S' : Nat → Bool := fun _v => _S _v && %s _u0 _v", adj),
+		fmt.Sprintf("        let _Sc : Nat → Bool := fun _v => _S _v && !%s _u0 _v", adj),
+		fmt.Sprintf("        have _hcomp : %s _Sc + %s _S' = %s _S := by", cntName, cntName, cntName),
+		fmt.Sprintf("          change noetherSum (fun _v => if _Sc _v then 1 else 0) %s + noetherSum (fun _v => if _S' _v then 1 else 0) %s = _", n, n),
+		fmt.Sprintf("          rw [← %s]; apply _hsum_congr; intro _v _", sumAdd),
+		fmt.Sprintf("          show (if _S _v && !%s _u0 _v then 1 else 0) + (if _S _v && %s _u0 _v then 1 else 0) = if _S _v then 1 else 0", adj, adj),
+		fmt.Sprintf("          cases _S _v <;> cases %s _u0 _v <;> rfl", adj),
+		fmt.Sprintf("        have _hdeg_split : ∀ _v : Nat, %s _S _v ≤ %s _Sc + %s _S' _v := by", degSName, cntName, degSName),
+		"          intro _v",
+		fmt.Sprintf("          have _h1 : %s _S _v = noetherSum (fun _w => if _Sc _w && %s _v _w then 1 else 0) %s + %s _S' _v := by", degSName, adj, n, degSName),
+		fmt.Sprintf("            change noetherSum (fun _w => if _S _w && %s _v _w then 1 else 0) %s = _", adj, n),
+		fmt.Sprintf("            rw [← %s]; apply _hsum_congr; intro _w _", sumAdd),
+		fmt.Sprintf("            show (if _S _w && %s _v _w then 1 else 0) = (if (_S _w && !%s _u0 _w) && %s _v _w then 1 else 0) + (if (_S _w && %s _u0 _w) && %s _v _w then 1 else 0)", adj, adj, adj, adj, adj),
+		fmt.Sprintf("            cases _S _w <;> cases %s _u0 _w <;> cases %s _v _w <;> rfl", adj, adj),
+		fmt.Sprintf("          have _h2 : noetherSum (fun _w => if _Sc _w && %s _v _w then 1 else 0) %s ≤ %s _Sc := by", adj, n, cntName),
+		fmt.Sprintf("            apply %s; intro _w _; cases _Sc _w <;> cases %s _v _w <;> decide", sumLe, adj),
+		"          omega",
+		fmt.Sprintf("        have _hsum_bound : %s _S ≤ %s _Sc * %s _S' + (%s _S' * %s _Sc + %s _S') := by", degSumSName, cntName, cntName, cntName, cntName, degSumSName),
+		fmt.Sprintf("          have _hpt : %s _S ≤ noetherSum (fun _v => (if _Sc _v then %s _S _u0 else 0) + (if _S' _v then %s _Sc + %s _S' _v else 0)) %s := by", degSumSName, degSName, cntName, degSName, n),
+		fmt.Sprintf("            apply %s; intro _v _hv", sumLe),
+		fmt.Sprintf("            show (if _S _v then %s _S _v else 0) ≤ (if _S _v && !%s _u0 _v then %s _S _u0 else 0) + (if _S _v && %s _u0 _v then %s _Sc + %s _S' _v else 0)", degSName, adj, degSName, adj, cntName, degSName),
+		"            cases _hSv : _S _v with",
+		"            | false => simp",
+		"            | true =>",
+		fmt.Sprintf("              cases _hadj : %s _u0 _v with", adj),
+		"              | false => simp only [Bool.true_and, Bool.not_false, ↓reduceIte, Bool.false_eq_true, Nat.add_zero]; exact _hmax _v _hv _hSv",
+		"              | true => simp only [Bool.true_and, Bool.not_true, Bool.false_eq_true, ↓reduceIte, Nat.zero_add]; exact _hdeg_split _v",
+		fmt.Sprintf("          have _hsplit2 : noetherSum (fun _v => if _S' _v then %s _Sc + %s _S' _v else 0) %s = noetherSum (fun _v => if _S' _v then %s _Sc else 0) %s + %s _S' := by", cntName, degSName, n, cntName, n, degSumSName),
+		fmt.Sprintf("            rw [← %s]; apply _hsum_congr; intro _v _; cases _S' _v <;> simp", sumAdd),
+		fmt.Sprintf("          rw [%s, _hsplit2, _hsum_if_const _Sc (%s _S _u0) %s, _hsum_if_const _S' (%s _Sc) %s] at _hpt", sumAdd, degSName, n, cntName, n),
+		"          exact _hpt",
+		fmt.Sprintf("        have _hih' : (_t + 1) * %s _S' ≤ _t * (%s _S' * %s _S') := _iht _S' (_hkf _u0 _hu0 _hSu0)", degSumSName, cntName, cntName),
+		fmt.Sprintf("        have _hres := _halg _t (%s _S') (%s _Sc) (%s _S) (%s _S') _hsum_bound _hih'", cntName, cntName, degSumSName, degSumSName),
+		fmt.Sprintf("        have _hm_eq : %s _S' + %s _Sc = %s _S := by omega", cntName, cntName, cntName),
+		"        rw [_hm_eq] at _hres; exact _hres",
+	)
+
+	// Prove `_cg_KFree t (fun _ => true)` from the user's K_{r+1}-free hypothesis `kf.hypName`.
+	vNames := make([]string, k)
+	hltNames := make([]string, k)
+	hsNames := make([]string, k)
+	for i := 0; i < k; i++ {
+		vNames[i] = fmt.Sprintf("_cg_v%d", i)
+		hltNames[i] = fmt.Sprintf("_cg_hlt%d", i)
+		hsNames[i] = fmt.Sprintf("_cg_hs%d", i)
+	}
+	var introParts []string
+	for i := 0; i < t; i++ {
+		if i == 0 {
+			introParts = append(introParts, vNames[0], hltNames[0], "_")
+		} else {
+			introParts = append(introParts, vNames[i], hltNames[i], hsNames[i])
+		}
+	}
+	introParts = append(introParts, vNames[k-2], vNames[k-1], hltNames[k-2], hltNames[k-1], hsNames[k-2], hsNames[k-1])
+
+	lines = append(lines,
+		fmt.Sprintf("  have _hkf_all : %s %d (fun _ => true) := by", kfreeName, t),
+		"    intro "+strings.Join(introParts, " "),
+		fmt.Sprintf("    simp only [Bool.and_eq_true, Bool.true_and] at %s", strings.Join(hsNames[1:], " ")),
+	)
+
+	// Map pair (i, j) with 0 <= i < j < k (except (k-2, k-1)) to exact projection of hsNames[j].
+	edgeTerm := func(i, j int) string {
+		m := j
+		if j == k-1 {
+			m = k - 2
+		}
+		term := hsNames[j]
+		for p := 0; p < m-1-i; p++ {
+			term += ".1"
+		}
+		if i > 0 {
+			term += ".2"
+		}
+		return term
+	}
+
+	// Check if any Neq premise involves the conclusion pair {k-2, k-1}.
+	needLastNeqSplit := false
+	var scanLastNeq func(p cgKFreePrem)
+	scanLastNeq = func(p cgKFreePrem) {
+		switch p.kind {
+		case cgKFreePremAnd:
+			scanLastNeq(*p.left)
+			scanLastNeq(*p.right)
+		case cgKFreePremNeq:
+			a, b := bestPerm[p.uIdx], bestPerm[p.vIdx]
+			if (a == k-2 && b == k-1) || (a == k-1 && b == k-2) {
+				needLastNeqSplit = true
+			}
+		}
+	}
+	for _, pr := range kf.prems {
+		scanLastNeq(pr)
+	}
+
+	kfIndent := "    "
+	if needLastNeqSplit {
+		lines = append(lines,
+			fmt.Sprintf("    by_cases _cg_heq_last : %s = %s", vNames[k-2], vNames[k-1]),
+			fmt.Sprintf("    · rw [_cg_heq_last]; exact %s", irreflTerm(vNames[k-1], hltNames[k-1])),
+			"    ·",
+		)
+		kfIndent = "      "
+	}
+
+	// Build call arguments for `kf.hypName`.
+	var callArgs []string
+	for i := 0; i < k; i++ {
+		callArgs = append(callArgs, vNames[bestPerm[i]])
+	}
+	tmpIdx := 0
+	var buildPremTerm func(p cgKFreePrem) string
+	buildPremTerm = func(p cgKFreePrem) string {
+		switch p.kind {
+		case cgKFreePremAnd:
+			lt := buildPremTerm(*p.left)
+			rt := buildPremTerm(*p.right)
+			return fmt.Sprintf("⟨%s, %s⟩", lt, rt)
+		case cgKFreePremLt:
+			return hltNames[bestPerm[p.varIdx]]
+		case cgKFreePremEdgeTrue:
+			a, b := bestPerm[p.uIdx], bestPerm[p.vIdx]
+			tmpIdx++
+			hTmp := fmt.Sprintf("_cg_ke%d", tmpIdx)
+			if a < b {
+				src := edgeTerm(a, b)
+				if p.flippedEq {
+					lines = append(lines, fmt.Sprintf("%shave %s : true = %s %s %s := (%s).symm", kfIndent, hTmp, adj, vNames[a], vNames[b], src))
+				} else {
+					lines = append(lines, fmt.Sprintf("%shave %s : %s %s %s = true := %s", kfIndent, hTmp, adj, vNames[a], vNames[b], src))
+				}
+			} else {
+				src := edgeTerm(b, a)
+				lines = append(lines, fmt.Sprintf("%shave %s : %s %s %s = true := by rw [%s]; exact %s", kfIndent, hTmp, adj, vNames[a], vNames[b], symRewrite(vNames[a], vNames[b], hltNames[a], hltNames[b]), src))
+				if p.flippedEq {
+					hTmp2 := hTmp + "f"
+					lines = append(lines, fmt.Sprintf("%shave %s := (%s).symm", kfIndent, hTmp2, hTmp))
+					hTmp = hTmp2
+				}
+			}
+			return hTmp
+		case cgKFreePremNeq:
+			a, b := bestPerm[p.uIdx], bestPerm[p.vIdx]
+			if a == k-2 && b == k-1 {
+				return "_cg_heq_last"
+			}
+			if a == k-1 && b == k-2 {
+				return "(Ne.symm _cg_heq_last)"
+			}
+			loIdx, hiIdx := a, b
+			if loIdx > hiIdx {
+				loIdx, hiIdx = b, a
+			}
+			tmpIdx++
+			hTmp := fmt.Sprintf("_cg_kne%d", tmpIdx)
+			src := edgeTerm(loIdx, hiIdx)
+			lines = append(lines,
+				fmt.Sprintf("%shave %s : %s ≠ %s := fun _heq => by have _he : %s %s %s = true := %s; rw [_heq] at _he; rw [%s] at _he; cases _he",
+					kfIndent, hTmp, vNames[a], vNames[b], adj, vNames[loIdx], vNames[hiIdx], src, irreflTerm(vNames[b], hltNames[b])),
+			)
+			return hTmp
+		default:
+			return "_"
+		}
+	}
+	for _, pr := range kf.prems {
+		callArgs = append(callArgs, buildPremTerm(pr))
+	}
+
+	rawCall := fmt.Sprintf("%s %s", kf.hypName, strings.Join(callArgs, " "))
+	if kf.conclFlipEq {
+		rawCall = fmt.Sprintf("(%s).symm", rawCall)
+	}
+	if bestPerm[kf.conclUIdx] == k-2 && bestPerm[kf.conclVIdx] == k-1 {
+		lines = append(lines, fmt.Sprintf("%sexact %s", kfIndent, rawCall))
+	} else {
+		lines = append(lines,
+			fmt.Sprintf("%srw [%s]", kfIndent, symRewrite(vNames[k-2], vNames[k-1], hltNames[k-2], hltNames[k-1])),
+			fmt.Sprintf("%sexact %s", kfIndent, rawCall),
+		)
+	}
+
+	lines = append(lines,
+		fmt.Sprintf("  have _hres := _hturan %d (fun _ => true) _hkf_all", t),
+		fmt.Sprintf("  have _hcnt_all : %s (fun _ => true) = %s := by change noetherSum (fun _ => 1) %s = %s; rw [%s]; omega", cntName, n, n, n, sumConst),
+		fmt.Sprintf("  have _hdsum_all : %s (fun _ => true) = noetherDegSum %s %s := by", degSumSName, adj, n),
+		"    unfold noetherDegSum noetherDeg",
+		"    apply _hsum_congr; intro _v _; simp only [↓reduceIte]; apply _hsum_congr; intro _w _; simp",
+		"  rw [_hcnt_all, _hdsum_all] at _hres",
+		"  exact _hres",
+	)
+
+	clearList := append(cgGraphHypNames(ctx), sumLe, sumAdd, sumConst, hturanRes)
+	clearCmd := "clear " + strings.Join(clearList, " ")
+	loCanon := fmt.Sprintf("%d * noetherDegSum %s %s", g.degCoeff, adj, n)
+	var hiCanon string
+	if g.rhsKind == "quad_div" {
+		hiCanon = fmt.Sprintf("(%d * (%s * %s)) / %d", g.rhsD, n, n, g.rhsDivK)
+	} else {
+		hiCanon = fmt.Sprintf("%d * (%s * %s)", g.rhsD, n, n)
+	}
+	lines = append(lines,
+		fmt.Sprintf("have _cg_hlo : (%s) = %s := by %s; grind", cgRenderExpr(lo), loCanon, clearCmd),
+		fmt.Sprintf("have _cg_hhi : (%s) = %s := by %s; grind", cgRenderExpr(hi), hiCanon, clearCmd),
+		"rw [_cg_hlo, _cg_hhi]",
+		"omega",
+	)
+	return strings.Join(lines, "\n"), true
+}
+
+// ============================================================================
+// Engine 5: Finite Ramsey R(3, 3) = 6 Synthesizer (`R(3, 3) ≤ N` for N ≥ 6)
+// ============================================================================
+
+func cgSynthRamseyR33(parsed cgParsedStmt) (string, bool) {
+	used := cgCloneUsed(parsed.Used)
+	items, concl := cgFlattenIntros(parsed.Root, used)
+
+	// Identify the graph adjacency binder `(adj : Nat → Nat → Bool)` and optional `n : Nat`.
+	adjName := ""
+	nName := ""
+	var hyps []cgIntroItem
+	for _, it := range items {
+		if it.IsBinder {
+			switch it.Binder.Type {
+			case cgTypeAdj:
+				if adjName != "" {
+					return "", false
+				}
+				adjName = it.Binder.Name
+			case cgTypeNat:
+				if nName != "" {
+					return "", false
+				}
+				nName = it.Binder.Name
+			default:
+				return "", false
+			}
+		} else {
+			hyps = append(hyps, it)
+		}
+	}
+	if adjName == "" {
+		return "", false
+	}
+
+	// Parse outer hypotheses: optional symmetry, optional irreflexivity, optional lower bound on nName.
+	var sym *cgSymHyp
+	nLB := int64(0)
+	matchBoundLt := func(p cgProp) (vName string, ok bool) {
+		if nName != "" {
+			if vn, okN := cgMatchVarLtN(p, nName); okN {
+				return vn, true
+			}
+		}
+		// Also accept constant bound `v < C` with C >= 6.
+		cmp, isCmp := p.(cgCmpProp)
+		if !isCmp {
+			return "", false
+		}
+		if cmp.Op == "<" {
+			if lv, ok1 := cmp.Left.(cgVar); ok1 {
+				if rl, ok2 := cmp.Right.(cgIntLit); ok2 && rl.Val.IsInt64() && rl.Val.Int64() >= 6 {
+					return lv.Name, true
+				}
+			}
+		}
+		if cmp.Op == ">" {
+			if ll, ok1 := cmp.Left.(cgIntLit); ok1 && ll.Val.IsInt64() && ll.Val.Int64() >= 6 {
+				if rv, ok2 := cmp.Right.(cgVar); ok2 {
+					return rv.Name, true
+				}
+			}
+		}
+		return "", false
+	}
+
+	for _, h := range hyps {
+		if nName != "" {
+			if vn, lb, ok := cgExtractNatLB(h.HypProp); ok && vn == nName {
+				if lb > nLB {
+					nLB = lb
+				}
+				continue
+			}
+		}
+		// Check quantified symmetry / irreflexivity.
+		var qVars []string
+		var qPrems []cgProp
+		cur := h.HypProp
+		for {
+			if fa, ok := cur.(cgForallProp); ok {
+				for _, b := range fa.Binders {
+					if b.Type != cgTypeNat {
+						return "", false
+					}
+					qVars = append(qVars, b.Name)
+				}
+				cur = fa.Body
+				continue
+			}
+			if imp, ok := cur.(cgImpProp); ok {
+				qPrems = append(qPrems, imp.Prem)
+				cur = imp.Concl
+				continue
+			}
+			break
+		}
+		// Symmetry?
+		if len(qVars) == 2 && (len(qPrems) == 0 || len(qPrems) == 2) {
+			if cmp, ok := cur.(cgCmpProp); ok && cmp.Op == "=" {
+				l1, l2, ok1 := cgIsAdjCall(cmp.Left, adjName)
+				r1, r2, ok2 := cgIsAdjCall(cmp.Right, adjName)
+				if ok1 && ok2 {
+					lv1, okL1 := l1.(cgVar)
+					lv2, okL2 := l2.(cgVar)
+					rv1, okR1 := r1.(cgVar)
+					rv2, okR2 := r2.(cgVar)
+					if okL1 && okL2 && okR1 && okR2 {
+						dir1 := lv1.Name == qVars[0] && lv2.Name == qVars[1] && rv1.Name == qVars[1] && rv2.Name == qVars[0]
+						dir2 := lv1.Name == qVars[1] && lv2.Name == qVars[0] && rv1.Name == qVars[0] && rv2.Name == qVars[1]
+						if dir1 || dir2 {
+							if len(qPrems) == 0 {
+								sym = &cgSymHyp{hypName: h.HypName, bounded: false, reversed: dir2}
+								continue
+							}
+							v0, okA := matchBoundLt(qPrems[0])
+							v1, okB := matchBoundLt(qPrems[1])
+							if okA && okB && ((v0 == qVars[0] && v1 == qVars[1]) || (v0 == qVars[1] && v1 == qVars[0])) {
+								uAt, vAt := 0, 1
+								if v0 == qVars[1] {
+									uAt, vAt = 1, 0
+								}
+								sym = &cgSymHyp{hypName: h.HypName, bounded: true, uBoundAt: uAt, vBoundAt: vAt, reversed: dir2}
+								continue
+							}
+						}
+					}
+				}
+			}
+		}
+		// Irreflexivity? (Valid & benign, not needed since witnesses are strictly ordered.)
+		if len(qVars) == 1 && len(qPrems) <= 1 {
+			if u, v, _, ok := cgMatchAdjBool(cur, adjName, false); ok {
+				if uv, ok1 := u.(cgVar); ok1 {
+					if vv, ok2 := v.(cgVar); ok2 && uv.Name == qVars[0] && vv.Name == qVars[0] {
+						if len(qPrems) == 0 {
+							continue
+						}
+						if vn, okLt := matchBoundLt(qPrems[0]); okLt && vn == qVars[0] {
+							continue
+						}
+					}
+				}
+			}
+		}
+		return "", false
+	}
+
+	if nName != "" && nLB < 6 {
+		return "", false
+	}
+
+	// Unwrap nested existential quantifiers into exactly 3 Nat witness variables.
+	var exVars []string
+	body := concl
+	for {
+		ex, isEx := body.(cgExistsProp)
+		if !isEx {
+			break
+		}
+		for _, b := range ex.Binders {
+			if b.Type != cgTypeNat {
+				return "", false
+			}
+			exVars = append(exVars, b.Name)
+		}
+		body = ex.Body
+	}
+	if len(exVars) != 3 {
+		return "", false
+	}
+	vIdx := map[string]int{exVars[0]: 0, exVars[1]: 1, exVars[2]: 2}
+	if len(vIdx) != 3 {
+		return "", false
+	}
+	if _, shadowAdj := vIdx[adjName]; shadowAdj {
+		return "", false
+	}
+	if nName != "" {
+		if _, shadowN := vIdx[nName]; shadowN {
+			return "", false
+		}
+	}
+
+	// Walk the top-level ∧ tree of `body`: collect order/bound leaves and require
+	// exactly ONE `cgOrProp` monochromatic-triangle clause.
+	var orderLeaves []cgCmpProp
+	var orNode *cgOrProp
+	validTree := true
+	var walkBody func(p cgProp)
+	walkBody = func(p cgProp) {
+		if !validTree {
+			return
+		}
+		switch n := p.(type) {
+		case cgAndProp:
+			walkBody(n.Left)
+			walkBody(n.Right)
+		case cgOrProp:
+			if orNode != nil {
+				validTree = false
+				return
+			}
+			cp := n
+			orNode = &cp
+		case cgCmpProp:
+			if cgExprHasCall(n.Left, adjName) || cgExprHasCall(n.Right, adjName) {
+				validTree = false
+				return
+			}
+			orderLeaves = append(orderLeaves, n)
+		default:
+			validTree = false
+		}
+	}
+	walkBody(body)
+	if !validTree || orNode == nil {
+		return "", false
+	}
+
+	// Structural & universal soundness validation on ALL order/bound leaves across all
+	// ordered triples 0 <= a < b < c < 6 and ALL n >= nLB (when parametric n is present).
+	// For affine comparisons L(a,b,c,n) op R(a,b,c,n) with no Nat subtraction underflow:
+	//   - `<` / `≤` holds for all n >= nLB iff coeff_n(L) <= coeff_n(R) and holds at n = nLB
+	//   - `>` / `≥` holds for all n >= nLB iff coeff_n(L) >= coeff_n(R) and holds at n = nLB
+	//   - `=`       holds for all n >= nLB iff coeff_n(L) == coeff_n(R) and holds at n = nLB
+	//   - `≠`       holds for all n >= nLB iff either coeff_n(L) == coeff_n(R) and L != R at nLB,
+	//               or coeff_n(L) < coeff_n(R) and L < R at nLB, or coeff_n(L) > coeff_n(R) and L > R at nLB.
+	evalAffineExact := func(ma cgMultiAffine, env map[string]int64) int64 {
+		sum := ma.Const
+		for v, c := range ma.Coeffs {
+			sum += c * env[v]
+		}
+		return sum
+	}
+	var checkNoSubUnderflow func(e cgExpr) bool
+	checkNoSubUnderflow = func(e cgExpr) bool {
+		b, isBin := e.(cgBin)
+		if !isBin {
+			return true
+		}
+		if !checkNoSubUnderflow(b.Left) || !checkNoSubUnderflow(b.Right) {
+			return false
+		}
+		if b.Op == "-" {
+			la, okL := cgParseMultiAffine(b.Left)
+			ra, okR := cgParseMultiAffine(b.Right)
+			if !okL || !okR {
+				return false
+			}
+			if nName != "" && la.Coeffs[nName] < ra.Coeffs[nName] {
+				return false
+			}
+			env := map[string]int64{}
+			if nName != "" {
+				env[nName] = nLB
+			}
+			for a := int64(0); a < 6; a++ {
+				env[exVars[0]] = a
+				for bVal := a + 1; bVal < 6; bVal++ {
+					env[exVars[1]] = bVal
+					for c := bVal + 1; c < 6; c++ {
+						env[exVars[2]] = c
+						if evalAffineExact(la, env) < evalAffineExact(ra, env) {
+							return false
+						}
+					}
+				}
+			}
+		}
+		return true
+	}
+
+	for _, lf := range orderLeaves {
+		switch lf.Op {
+		case "<", "≤", ">", "≥", "=", "≠":
+		default:
+			return "", false
+		}
+		la, okL := cgParseMultiAffine(lf.Left)
+		ra, okR := cgParseMultiAffine(lf.Right)
+		if !okL || !okR {
+			return "", false
+		}
+		for v := range la.Coeffs {
+			if _, ok := vIdx[v]; !ok && v != nName {
+				return "", false
+			}
+		}
+		for v := range ra.Coeffs {
+			if _, ok := vIdx[v]; !ok && v != nName {
+				return "", false
+			}
+		}
+		if !checkNoSubUnderflow(lf.Left) || !checkNoSubUnderflow(lf.Right) {
+			return "", false
+		}
+		if nName != "" {
+			bN := la.Coeffs[nName]
+			dN := ra.Coeffs[nName]
+			switch lf.Op {
+			case "<", "≤":
+				if bN > dN {
+					return "", false
+				}
+			case ">", "≥":
+				if bN < dN {
+					return "", false
+				}
+			case "=":
+				if bN != dN {
+					return "", false
+				}
+			case "≠":
+				if bN != dN {
+					env := map[string]int64{nName: nLB}
+					for a := int64(0); a < 6; a++ {
+						env[exVars[0]] = a
+						for bVal := a + 1; bVal < 6; bVal++ {
+							env[exVars[1]] = bVal
+							for c := bVal + 1; c < 6; c++ {
+								env[exVars[2]] = c
+								lv := evalAffineExact(la, env)
+								rv := evalAffineExact(ra, env)
+								if bN < dN && lv >= rv {
+									return "", false
+								}
+								if bN > dN && lv <= rv {
+									return "", false
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	checkTriples := func(env map[string]*big.Int) bool {
+		for a := int64(0); a < 6; a++ {
+			env[exVars[0]] = big.NewInt(a)
+			for b := a + 1; b < 6; b++ {
+				env[exVars[1]] = big.NewInt(b)
+				for c := b + 1; c < 6; c++ {
+					env[exVars[2]] = big.NewInt(c)
+					for _, lf := range orderLeaves {
+						v, ok := cgEvalProp(lf, env)
+						if !ok || !v {
+							return false
+						}
+					}
+				}
+			}
+		}
+		return true
+	}
+	if nName == "" {
+		if !checkTriples(map[string]*big.Int{}) {
+			return "", false
+		}
+	} else {
+		for _, nv := range []int64{nLB, nLB + 1, nLB + 5, nLB + 1000000} {
+			if !checkTriples(map[string]*big.Int{nName: big.NewInt(nv)}) {
+				return "", false
+			}
+		}
+	}
+
+	// Validate the `cgOrProp` has one all-true triangle branch and one all-false triangle branch
+	// covering all 3 distinct pairs {{0,1}, {1,2}, {0,2}}.
+	flattenAnd := func(p cgProp) []cgProp {
+		var out []cgProp
+		var w func(x cgProp)
+		w = func(x cgProp) {
+			if a, ok := x.(cgAndProp); ok {
+				w(a.Left)
+				w(a.Right)
+				return
+			}
+			out = append(out, x)
+		}
+		w(p)
+		return out
+	}
+	checkMonoTri := func(branch cgProp, wantVal bool) (needsSym bool, ok bool) {
+		conjs := flattenAnd(branch)
+		if len(conjs) != 3 {
+			return false, false
+		}
+		pairs := map[[2]int]bool{}
+		for _, c := range conjs {
+			u, v, _, okM := cgMatchAdjBool(c, adjName, wantVal)
+			if !okM {
+				return false, false
+			}
+			uv, okU := u.(cgVar)
+			vv, okV := v.(cgVar)
+			if !okU || !okV {
+				return false, false
+			}
+			i, okI := vIdx[uv.Name]
+			j, okJ := vIdx[vv.Name]
+			if !okI || !okJ || i == j {
+				return false, false
+			}
+			if i > j {
+				needsSym = true
+				pairs[[2]int{j, i}] = true
+			} else {
+				pairs[[2]int{i, j}] = true
+			}
+		}
+		return needsSym, len(pairs) == 3
+	}
+
+	ns1T, ok1T := checkMonoTri(orNode.Left, true)
+	ns2F, ok2F := checkMonoTri(orNode.Right, false)
+	ns1F, ok1F := checkMonoTri(orNode.Left, false)
+	ns2T, ok2T := checkMonoTri(orNode.Right, true)
+
+	var needsSym bool
+	if ok1T && ok2F {
+		needsSym = ns1T || ns2F
+	} else if ok1F && ok2T {
+		needsSym = ns1F || ns2T
+	} else {
+		return "", false
+	}
+	if needsSym && sym == nil {
+		return "", false
+	}
+
+	// Build exact `refine` witness pattern for `body` leaving only the `cgOrProp` as `?_`.
+	var buildBodyPat func(p cgProp) string
+	buildBodyPat = func(p cgProp) string {
+		switch n := p.(type) {
+		case cgAndProp:
+			return fmt.Sprintf("⟨%s, %s⟩", buildBodyPat(n.Left), buildBodyPat(n.Right))
+		case cgOrProp:
+			return "?_"
+		default:
+			return "by omega"
+		}
+	}
+	bodyPat := buildBodyPat(body)
+
+	symLine := func(hName, a, b string) string {
+		var rhs string
+		if sym.bounded {
+			rhs = fmt.Sprintf("%s %s %s (by omega) (by omega)", sym.hypName, a, b)
+		} else {
+			rhs = fmt.Sprintf("%s %s %s", sym.hypName, a, b)
+		}
+		if sym.reversed {
+			rhs = fmt.Sprintf("(%s).symm", rhs)
+		}
+		return fmt.Sprintf("have %s : %s %s %s = %s %s %s := %s", hName, adjName, a, b, adjName, b, a, rhs)
+	}
+
+	emitWitness := func(firstIndent, contIndent, a, b, c string) []string {
+		var stmts []string
+		if needsSym {
+			stmts = append(stmts,
+				symLine("_hs1", b, a),
+				symLine("_hs2", c, a),
+				symLine("_hs3", c, b),
+			)
+		}
+		stmts = append(stmts,
+			fmt.Sprintf("refine ⟨%s, %s, %s, %s⟩", a, b, c, bodyPat),
+			"cases _c <;> simp_all",
+		)
+		out := make([]string, len(stmts))
+		for idx, st := range stmts {
+			if idx == 0 {
+				out[idx] = firstIndent + st
+			} else {
+				out[idx] = contIndent + st
+			}
+		}
+		return out
+	}
+
+	htriName := cgFresh(used, "_cg_htri")
+	hphName := cgFresh(used, "_cg_hph")
+	goalStr := cgRenderProp(concl)
+
+	var lines []string
+	if intro := cgIntroLine(items); intro != "" {
+		lines = append(lines, intro)
+	}
+	lines = append(lines,
+		fmt.Sprintf("have %s : ∀ (_c : Bool) (_i _j _k : Nat), 0 < _i → _i < _j → _j < _k → _k < 6 → %s 0 _i = _c → %s 0 _j = _c → %s 0 _k = _c → %s := by",
+			htriName, adjName, adjName, adjName, goalStr),
+		"  intro _c _i _j _k _hi _hij _hjk _hk _h0i _h0j _h0k",
+		fmt.Sprintf("  by_cases _e1 : %s _i _j = _c", adjName),
+	)
+	lines = append(lines, emitWitness("  · ", "    ", "0", "_i", "_j")...)
+	lines = append(lines,
+		fmt.Sprintf("  · by_cases _e2 : %s _i _k = _c", adjName),
+	)
+	lines = append(lines, emitWitness("    · ", "      ", "0", "_i", "_k")...)
+	lines = append(lines,
+		fmt.Sprintf("    · by_cases _e3 : %s _j _k = _c", adjName),
+	)
+	lines = append(lines, emitWitness("      · ", "        ", "0", "_j", "_k")...)
+	lines = append(lines, emitWitness("      · ", "        ", "_i", "_j", "_k")...)
+
+	lines = append(lines,
+		fmt.Sprintf("have %s : ∀ _b1 _b2 _b3 _b4 _b5 : Bool, ∃ _c : Bool,", hphName),
+		"    (_b1 = _c ∧ _b2 = _c ∧ _b3 = _c) ∨ (_b1 = _c ∧ _b2 = _c ∧ _b4 = _c) ∨ (_b1 = _c ∧ _b2 = _c ∧ _b5 = _c) ∨",
+		"    (_b1 = _c ∧ _b3 = _c ∧ _b4 = _c) ∨ (_b1 = _c ∧ _b3 = _c ∧ _b5 = _c) ∨ (_b1 = _c ∧ _b4 = _c ∧ _b5 = _c) ∨",
+		"    (_b2 = _c ∧ _b3 = _c ∧ _b4 = _c) ∨ (_b2 = _c ∧ _b3 = _c ∧ _b5 = _c) ∨ (_b2 = _c ∧ _b4 = _c ∧ _b5 = _c) ∨",
+		"    (_b3 = _c ∧ _b4 = _c ∧ _b5 = _c) := by",
+		"  intro _b1 _b2 _b3 _b4 _b5",
+		"  cases _b1 <;> cases _b2 <;> cases _b3 <;> cases _b4 <;> cases _b5 <;>",
+		"    first | exact ⟨true, by decide⟩ | exact ⟨false, by decide⟩",
+		fmt.Sprintf("rcases %s (%s 0 1) (%s 0 2) (%s 0 3) (%s 0 4) (%s 0 5) with ⟨_c,", hphName, adjName, adjName, adjName, adjName, adjName),
+		"  ⟨_h1, _h2, _h3⟩ | ⟨_h1, _h2, _h3⟩ | ⟨_h1, _h2, _h3⟩ | ⟨_h1, _h2, _h3⟩ | ⟨_h1, _h2, _h3⟩ |",
+		"  ⟨_h1, _h2, _h3⟩ | ⟨_h1, _h2, _h3⟩ | ⟨_h1, _h2, _h3⟩ | ⟨_h1, _h2, _h3⟩ | ⟨_h1, _h2, _h3⟩⟩",
+		fmt.Sprintf("· exact %s _c 1 2 3 (by omega) (by omega) (by omega) (by omega) _h1 _h2 _h3", htriName),
+		fmt.Sprintf("· exact %s _c 1 2 4 (by omega) (by omega) (by omega) (by omega) _h1 _h2 _h3", htriName),
+		fmt.Sprintf("· exact %s _c 1 2 5 (by omega) (by omega) (by omega) (by omega) _h1 _h2 _h3", htriName),
+		fmt.Sprintf("· exact %s _c 1 3 4 (by omega) (by omega) (by omega) (by omega) _h1 _h2 _h3", htriName),
+		fmt.Sprintf("· exact %s _c 1 3 5 (by omega) (by omega) (by omega) (by omega) _h1 _h2 _h3", htriName),
+		fmt.Sprintf("· exact %s _c 1 4 5 (by omega) (by omega) (by omega) (by omega) _h1 _h2 _h3", htriName),
+		fmt.Sprintf("· exact %s _c 2 3 4 (by omega) (by omega) (by omega) (by omega) _h1 _h2 _h3", htriName),
+		fmt.Sprintf("· exact %s _c 2 3 5 (by omega) (by omega) (by omega) (by omega) _h1 _h2 _h3", htriName),
+		fmt.Sprintf("· exact %s _c 2 4 5 (by omega) (by omega) (by omega) (by omega) _h1 _h2 _h3", htriName),
+		fmt.Sprintf("· exact %s _c 3 4 5 (by omega) (by omega) (by omega) (by omega) _h1 _h2 _h3", htriName),
+	)
+	return strings.Join(lines, "\n"), true
 }
