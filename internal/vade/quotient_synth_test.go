@@ -170,10 +170,72 @@ func TestQuotientSynthesizerRejectsFalseClaimsCleanly(t *testing.T) {
 		"∀ p : Nat, NoetherPrime p → 7 ≤ p → (p ^ 4) % 480 = 1",
 		"∀ p : Nat, NoetherPrime p → 7 ≤ p → (p ^ 6) % 504 = 1",
 		"∀ p : Nat, NoetherPrime p → 5 ≤ p → 24 ∣ p ^ 2 - 26",
+
+		// Stair 35 Int direct Z/MZ & multi-hyp CRT false claims
+		"∀ (a : Int), (a * a) % 3 = 0 ∨ (a * a) % 3 = 2",
+		"∀ (a : Int), (a * a) % 4 = 0 ∨ (a * a) % 4 = 2",
+		"∀ (a : Int), (a * a * a) % 9 = 0 ∨ (a * a * a) % 9 = 1",
+		"∀ (a : Int), a ≥ 2 → 5 ∣ (a ^ 4 - 1)",
+		"∀ (a : Int), ¬ (5 ∣ a) → 25 ∣ (a ^ 4 - 1)",
+		"∀ (a : Int), ¬ (4 ∣ a) → 4 ∣ (a ^ 2 - 1)",
+		"∀ (x y : Int), 5 ∣ (x * x + y * y) → (5 ∣ x ∧ 5 ∣ y)",
+		"∀ (a b : Int), a = b → a + 1 = b + 1",
 	}
 	for _, stmt := range falseStmts {
 		if body, ok := SynthesizeQuotientProof(stmt); ok {
 			t.Fatalf("synthesizer must NOT emit proof for false statement %q, got:\n%s", stmt, body)
 		}
+	}
+}
+
+func TestQuotientSynthesizerStair35IntDirectModZeroAI(t *testing.T) {
+	leanBin := findLeanBinary(t)
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		stmt string
+	}{
+		{"s35_sqmod3_int", "∀ (a : Int), (a * a) % 3 = 0 ∨ (a * a) % 3 = 1"},
+		{"s35_sqmod4_int", "∀ (a : Int), (a * a) % 4 = 0 ∨ (a * a) % 4 = 1"},
+		{"s35_cubemod9_int", "∀ (a : Int), (a * a * a) % 9 = 0 ∨ (a * a * a) % 9 = 1 ∨ (a * a * a) % 9 = 8"},
+		{"s35_cubemod9_left_paren", "∀ (a : Int), ((a * a * a) % 9 = 0 ∨ (a * a * a) % 9 = 1) ∨ (a * a * a) % 9 = 8"},
+		{"s35_pow4mod16_int", "∀ (a : Int), (a ^ 4) % 16 = 0 ∨ (a ^ 4) % 16 = 1"},
+		{"s35_odd_sq_mod8", "∀ (a : Int), a % 2 = 1 → (a * a) % 8 = 1"},
+		{"s35_fermat_p5_ndvd_thresh", "∀ (a : Int), ¬ (5 ∣ a) → a ≥ 2 → 5 ∣ (a ^ 4 - 1)"},
+		{"s35_fermat_p7_mod_neq_thresh", "∀ (a : Int), a % 7 ≠ 0 → a ≥ 3 → 7 ∣ (a ^ 6 - 1)"},
+		{"s35_crt_multi_ndvd_35", "∀ (a : Int), ¬ (5 ∣ a) → ¬ (7 ∣ a) → a ≥ 10 → 35 ∣ (a ^ 12 - 1)"},
+		{"s35_int_conj_div2_div3", "∀ (a : Int), 2 ∣ (a * a - a) ∧ 3 ∣ (a * a * a - a)"},
+		{"s35_sum_sq_div3_both", "∀ (x y : Int), 3 ∣ (x * x + y * y) → (3 ∣ x ∧ 3 ∣ y)"},
+		{"s35_pell_step_parity", "∀ (x y x1 : Int), x ≥ 1 → y ≥ 1 → x * x - 2 * y * y = 1 → x1 = 3 * x + 4 * y → x1 % 2 = 1"},
+		{"s35_var_hygiene_k0", "∀ (_k0 : Int), (_k0 * _k0) % 3 = 0 ∨ (_k0 * _k0) % 3 = 1"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synth, ok := SynthesizeQuotientProof(tc.stmt)
+			if !ok {
+				t.Fatalf("expected SynthesizeQuotientProof to synthesize proof for %q", tc.stmt)
+			}
+			if err := VerifyCandidateProofBody(synth); err != nil {
+				t.Fatalf("synthesized proof failed anti-cheat guard: %v\n%s", err, synth)
+			}
+			out, err := ProveConjectureLoop(ctx, LeanConjecture{
+				Name:               tc.name,
+				Statement:          tc.stmt,
+				Domain:             "number_theory",
+				MaxAttempts:        1,
+				SkipCounterexample: true,
+			}, NewLemmaLibrary(), OfflineTacticProposer{}, leanBin, t.TempDir())
+			if err != nil {
+				t.Fatalf("ProveConjectureLoop errored: %v", err)
+			}
+			if out.EpistemicStatus != "PROVED" || !out.VerifiedByLean || out.Attempts != 1 {
+				t.Fatalf("expected PROVED on attempt 1 with 0 AI calls, got %+v\nsynth:\n%s", out, synth)
+			}
+			if strings.Contains(out.Axioms, "sorryAx") || strings.Contains(out.Axioms, "ofReduceBool") || strings.Contains(out.Axioms, "trustCompiler") {
+				t.Fatalf("forbidden axioms: %s", out.Axioms)
+			}
+		})
 	}
 }

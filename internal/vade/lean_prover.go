@@ -396,26 +396,36 @@ func StripLeanComments(src string) (string, error) {
 	return out.String(), nil
 }
 
-// ValidateLeanStatement validates a locked single-line Lean theorem proposition.
+var reLetRecKeyword = regexp.MustCompile(`\blet\s+rec\b`)
+
+// statementContainsLetRec reports whether stmt contains an inline `let rec`
+// recursive definition, which Lean 4 requires to be elaborated in an `abbrev`
+// before a `theorem` header so `elabLetRecsToLift` resolves all metavariables.
+func statementContainsLetRec(stmt string) bool {
+	return reLetRecKeyword.MatchString(stmt)
+}
+
+// ValidateLeanStatement validates a locked single- or multi-line Lean theorem proposition.
 func ValidateLeanStatement(stmt string) error {
-	if strings.TrimSpace(stmt) == "" {
+	norm := strings.ReplaceAll(stmt, "\r\n", "\n")
+	if strings.TrimSpace(norm) == "" {
 		return errors.New("empty Lean statement")
 	}
-	for i := 0; i < len(stmt); i++ {
-		b := stmt[i]
-		if b == '\n' || b == '\r' || b == '\v' || b == '\f' || b == 0 {
-			return fmt.Errorf("forbidden control or newline character 0x%02x in statement", b)
+	for i := 0; i < len(norm); i++ {
+		b := norm[i]
+		if b == '\r' || b == '\v' || b == '\f' || b == 0 {
+			return fmt.Errorf("forbidden control character 0x%02x in statement", b)
 		}
-		if b < 0x20 && b != '\t' {
+		if b < 0x20 && b != '\t' && b != '\n' {
 			return fmt.Errorf("forbidden control character 0x%02x in statement", b)
 		}
 	}
 
-	stripped, err := StripLeanComments(stmt)
+	stripped, err := StripLeanComments(norm)
 	if err != nil {
 		return fmt.Errorf("statement lexical check failed: %w", err)
 	}
-	if hasCommentMarkerOutsideStrings(stmt) {
+	if hasCommentMarkerOutsideStrings(norm) {
 		return errors.New("comments are forbidden in theorem statements")
 	}
 	if err := checkBalancedDelimiters(stripped); err != nil {
@@ -577,13 +587,32 @@ func (OfflineTacticProposer) Propose(ctx context.Context, conj LeanConjecture, p
 		return "", err
 	}
 
-	ladder := []string{
-		"omega",
-		"decide",
-		"rfl",
-		"simp",
-		"intro n; omega",
-		"intro a b; omega",
+	_, stmtBody := splitLeadingForallPrefix(conj.Statement)
+	_, _, isTopConj := splitTopLevelConjunction(stmtBody)
+
+	var ladder []string
+	if isTopConj && len(prior) == 0 {
+		// Keep top-level bare conjunctions decomposable within DirectAttempts=2
+		// while still trying arity-agnostic core tactics on later attempts.
+		ladder = []string{
+			"intros; omega",
+			"decide",
+			"intros; first | grind | grind [Nat.div_add_mod, Nat.mul_add_div, Nat.mul_add_mod, Nat.div_eq_of_lt, Nat.mod_eq_of_lt] | simp_all | decide | rfl",
+			"intros; (try simp only [Int.ofNat_eq_natCast]); omega",
+			"intros; simp",
+			"rfl",
+			"simp",
+		}
+	} else {
+		ladder = []string{
+			"intros; omega",
+			"intros; first | grind | grind [Nat.div_add_mod, Nat.mul_add_div, Nat.mul_add_mod, Nat.div_eq_of_lt, Nat.mod_eq_of_lt] | simp_all | decide | rfl",
+			"intros; (try simp only [Int.ofNat_eq_natCast]); omega",
+			"intros; simp_all",
+			"decide",
+			"rfl",
+			"simp",
+		}
 	}
 
 	symHit, hasSymHit := SynthesizeSymbolicProof(conj.Statement)
@@ -630,8 +659,6 @@ func (OfflineTacticProposer) Propose(ctx context.Context, conj LeanConjecture, p
 				fmt.Sprintf("exact ⟨%s, %s⟩", l1, l2),
 			)
 		}
-		_, stmtBody := splitLeadingForallPrefix(conj.Statement)
-		_, _, isTopConj := splitTopLevelConjunction(stmtBody)
 		if isTopConj {
 			ladder = append(conjTactics, ladder...)
 		} else {
@@ -650,9 +677,9 @@ func (OfflineTacticProposer) Propose(ctx context.Context, conj LeanConjecture, p
 	}
 
 	ladder = append(ladder,
-		"intro n m; omega",
-		"intro x y z; omega",
-		"simp_all",
+		"intros; grind",
+		"intros; simp_all",
+		"omega",
 	)
 
 	idx := attempt - 1
@@ -793,12 +820,35 @@ func stripMarkdownFences(s string) string {
 	return strings.TrimSpace(strings.Join(lines, "\n"))
 }
 
-func renderLeanTheorem(name, statement, body string) string {
-	normBody := strings.ReplaceAll(body, "\r\n", "\n")
-	lines := strings.Split(normBody, "\n")
+func indentLeanBlock(src, indent string) string {
+	norm := strings.ReplaceAll(src, "\r\n", "\n")
+	rawLines := strings.Split(norm, "\n")
+	// Trim leading and trailing blank lines while preserving internal relative indentation.
+	start := 0
+	for start < len(rawLines) && strings.TrimSpace(rawLines[start]) == "" {
+		start++
+	}
+	end := len(rawLines)
+	for end > start && strings.TrimSpace(rawLines[end-1]) == "" {
+		end--
+	}
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "theorem %s : %s := by\n", name, statement)
-	for _, line := range lines {
+	for i := start; i < end; i++ {
+		line := strings.TrimRight(rawLines[i], " \t")
+		if strings.TrimSpace(line) == "" {
+			sb.WriteByte('\n')
+			continue
+		}
+		sb.WriteString(indent)
+		sb.WriteString(line)
+		sb.WriteByte('\n')
+	}
+	return sb.String()
+}
+
+func writeIndentedBody(sb *strings.Builder, body string) {
+	normBody := strings.ReplaceAll(body, "\r\n", "\n")
+	for _, line := range strings.Split(normBody, "\n") {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
@@ -806,6 +856,45 @@ func renderLeanTheorem(name, statement, body string) string {
 		sb.WriteString(strings.TrimRight(line, " \t"))
 		sb.WriteByte('\n')
 	}
+}
+
+func renderLeanTheorem(name, statement, body string) string {
+	normStmt := strings.ReplaceAll(statement, "\r\n", "\n")
+	var sb strings.Builder
+	switch {
+	case statementContainsLetRec(normStmt):
+		stmtName := name + "__stmt"
+		fmt.Fprintf(&sb, "abbrev %s : Prop :=\n", stmtName)
+		sb.WriteString(indentLeanBlock(normStmt, "  "))
+		fmt.Fprintf(&sb, "\ntheorem %s : %s := by\n", name, stmtName)
+	case strings.ContainsRune(normStmt, '\n'):
+		fmt.Fprintf(&sb, "theorem %s :\n", name)
+		sb.WriteString(indentLeanBlock(normStmt, "  "))
+		sb.WriteString("  := by\n")
+	default:
+		fmt.Fprintf(&sb, "theorem %s : %s := by\n", name, normStmt)
+	}
+	writeIndentedBody(&sb, body)
+	return sb.String()
+}
+
+func renderLeanNegatedTheorem(refName, statement, body string) string {
+	normStmt := strings.ReplaceAll(statement, "\r\n", "\n")
+	var sb strings.Builder
+	switch {
+	case statementContainsLetRec(normStmt):
+		stmtName := refName + "__stmt"
+		fmt.Fprintf(&sb, "abbrev %s : Prop :=\n", stmtName)
+		sb.WriteString(indentLeanBlock(normStmt, "  "))
+		fmt.Fprintf(&sb, "\ntheorem %s : ¬ (%s) := by\n", refName, stmtName)
+	case strings.ContainsRune(normStmt, '\n'):
+		fmt.Fprintf(&sb, "theorem %s :\n  ¬ (\n", refName)
+		sb.WriteString(indentLeanBlock(normStmt, "    "))
+		sb.WriteString("  )\n  := by\n")
+	default:
+		fmt.Fprintf(&sb, "theorem %s : ¬ (%s) := by\n", refName, normStmt)
+	}
+	writeIndentedBody(&sb, body)
 	return sb.String()
 }
 

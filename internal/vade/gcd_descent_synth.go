@@ -31,6 +31,15 @@ func SynthesizeGCDDescentProof(stmt string) (string, bool) {
 	if body, ok := synthPrimeRootDescent(stmt); ok {
 		return body, true
 	}
+	if body, ok := synthCoprimeInvariance(stmt); ok {
+		return body, true
+	}
+	if body, ok := synthGCDFactorBound(stmt); ok {
+		return body, true
+	}
+	if body, ok := synthExponentAlignmentDiv(stmt); ok {
+		return body, true
+	}
 	return "", false
 }
 
@@ -2162,4 +2171,1526 @@ func emitPrimeRootDescentProof(prenex gcdDescentPrenex, m primeDescentMatch, eqH
 		sb.WriteString("omega")
 	}
 	return sb.String()
+}
+
+// ============================================================================
+// Shared cmExpr -> Polynomial & Substitution Helpers (for Engines 4, 5, 6)
+// ============================================================================
+
+func gcdFlattenCMHyps(hyps []cmProp, used map[string]bool) (introNames []string, rcasesLines []string, flat []gcdCMHyp) {
+	var rec func(name string, p cmProp)
+	rec = func(name string, p cmProp) {
+		if a, ok := p.(cmAnd); ok {
+			ln := freshLocalName(name+"_l", used)
+			rn := freshLocalName(name+"_r", used)
+			rcasesLines = append(rcasesLines, fmt.Sprintf("rcases %s with ⟨%s, %s⟩", name, ln, rn))
+			rec(ln, a.Left)
+			rec(rn, a.Right)
+			return
+		}
+		flat = append(flat, gcdCMHyp{name: name, prop: p})
+	}
+	for i, h := range hyps {
+		hn := freshLocalName(fmt.Sprintf("_gh%d", i), used)
+		introNames = append(introNames, hn)
+		rec(hn, h)
+	}
+	return introNames, rcasesLines, flat
+}
+
+type gcdCMHyp struct {
+	name string
+	prop cmProp
+}
+
+func gcdAllBindersNat(binders []cmBinder) ([]string, bool) {
+	if len(binders) == 0 || len(binders) > 6 {
+		return nil, false
+	}
+	names := make([]string, len(binders))
+	for i, b := range binders {
+		if cmStripOuterParens(b.Type) != "Nat" {
+			return nil, false
+		}
+		names[i] = b.Name
+	}
+	return names, true
+}
+
+func gcdCMExprToRatPoly(e cmExpr, vars []string, maxExp int) (*ratPoly, bool) {
+	vIdx := make(map[string]int, len(vars))
+	for i, v := range vars {
+		vIdx[v] = i
+	}
+	var conv func(x cmExpr) (*ratPoly, bool)
+	conv = func(x cmExpr) (*ratPoly, bool) {
+		switch n := x.(type) {
+		case cmIntLit:
+			if n.Val.Sign() < 0 {
+				return nil, false
+			}
+			return newRatPolyConst(vars, new(big.Rat).SetInt(n.Val)), true
+		case cmVar:
+			idx, ok := vIdx[n.Name]
+			if !ok {
+				return nil, false
+			}
+			out := newRatPoly(vars)
+			exps := make([]int, len(vars))
+			exps[idx] = 1
+			out.setExp(exps, big.NewRat(1, 1))
+			return out, true
+		case cmBin:
+			switch n.Op {
+			case "+":
+				l, ok1 := conv(n.Left)
+				r, ok2 := conv(n.Right)
+				if !ok1 || !ok2 {
+					return nil, false
+				}
+				return l.add(r), true
+			case "*":
+				l, ok1 := conv(n.Left)
+				r, ok2 := conv(n.Right)
+				if !ok1 || !ok2 {
+					return nil, false
+				}
+				return l.mul(r), true
+			case "^":
+				el, okE := n.Right.(cmIntLit)
+				if !okE || !el.valIntOK(maxExp) {
+					return nil, false
+				}
+				exp := int(el.Val.Int64())
+				b, okB := conv(n.Left)
+				if !okB {
+					return nil, false
+				}
+				res := newRatPolyConst(vars, big.NewRat(1, 1))
+				for i := 0; i < exp; i++ {
+					res = res.mul(b)
+				}
+				return res, true
+			}
+		}
+		return nil, false
+	}
+	return conv(e)
+}
+
+func (l cmIntLit) valIntOK(maxVal int) bool {
+	return l.Val != nil && l.Val.IsInt64() && l.Val.Sign() >= 0 && l.Val.Int64() <= int64(maxVal)
+}
+
+func gcdCMExprToCMPolyWithGCD(e cmExpr, vars []string, gcdA, gcdB, gcdVar string, swapped *bool) (*cmPoly, bool) {
+	vIdx := make(map[string]int, len(vars))
+	for i, v := range vars {
+		vIdx[v] = i
+	}
+	var conv func(x cmExpr) (*cmPoly, bool)
+	conv = func(x cmExpr) (*cmPoly, bool) {
+		switch n := x.(type) {
+		case cmIntLit:
+			if n.Val.Sign() < 0 {
+				return nil, false
+			}
+			out := newCMPoly(vars)
+			out.addTerm(make([]int, len(vars)), n.Val)
+			return out, true
+		case cmVar:
+			idx, ok := vIdx[n.Name]
+			if !ok {
+				return nil, false
+			}
+			out := newCMPoly(vars)
+			exps := make([]int, len(vars))
+			exps[idx] = 1
+			out.addTerm(exps, big.NewInt(1))
+			return out, true
+		case cmCall:
+			if gcdVar == "" || n.Fn != "Nat.gcd" || len(n.Args) != 2 {
+				return nil, false
+			}
+			v0, ok0 := n.Args[0].(cmVar)
+			v1, ok1 := n.Args[1].(cmVar)
+			if !ok0 || !ok1 {
+				return nil, false
+			}
+			if v0.Name == gcdA && v1.Name == gcdB {
+				idx := vIdx[gcdVar]
+				out := newCMPoly(vars)
+				exps := make([]int, len(vars))
+				exps[idx] = 1
+				out.addTerm(exps, big.NewInt(1))
+				return out, true
+			}
+			if v0.Name == gcdB && v1.Name == gcdA {
+				if swapped != nil {
+					*swapped = true
+				}
+				idx := vIdx[gcdVar]
+				out := newCMPoly(vars)
+				exps := make([]int, len(vars))
+				exps[idx] = 1
+				out.addTerm(exps, big.NewInt(1))
+				return out, true
+			}
+			return nil, false
+		case cmBin:
+			switch n.Op {
+			case "+":
+				l, ok1 := conv(n.Left)
+				r, ok2 := conv(n.Right)
+				if !ok1 || !ok2 {
+					return nil, false
+				}
+				return l.add(r), true
+			case "*":
+				l, ok1 := conv(n.Left)
+				r, ok2 := conv(n.Right)
+				if !ok1 || !ok2 {
+					return nil, false
+				}
+				res := l.mul(r)
+				if len(res.terms) > 256 {
+					return nil, false
+				}
+				return res, true
+			case "^":
+				el, okE := n.Right.(cmIntLit)
+				if !okE || !el.valIntOK(gcdDescentMaxPow) {
+					return nil, false
+				}
+				b, okB := conv(n.Left)
+				if !okB {
+					return nil, false
+				}
+				return b.pow(int(el.Val.Int64()))
+			}
+		}
+		return nil, false
+	}
+	return conv(e)
+}
+
+func gcdCMPolySubst(p *cmPoly, targetVars []string, subst map[string]*cmPoly) (*cmPoly, bool) {
+	out := newCMPoly(targetVars)
+	n := len(p.vars)
+	for k, c := range p.terms {
+		exps := cmParsePolyKey(k, n)
+		term := newCMPoly(targetVars)
+		term.addTerm(make([]int, len(targetVars)), c)
+		for i, e := range exps {
+			if e == 0 {
+				continue
+			}
+			rep, ok := subst[p.vars[i]]
+			if !ok {
+				return nil, false
+			}
+			pw, okP := rep.pow(e)
+			if !okP {
+				return nil, false
+			}
+			term = term.mul(pw)
+			if len(term.terms) > 256 {
+				return nil, false
+			}
+		}
+		out = out.add(term)
+		if len(out.terms) > 256 {
+			return nil, false
+		}
+	}
+	return out, true
+}
+
+func gcdPolyToCMExpr(p *cmPoly) (cmExpr, bool) {
+	if p.isZero() {
+		return cmIntLit{Val: big.NewInt(0)}, true
+	}
+	keys := make([]string, 0, len(p.terms))
+	for k := range p.terms {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var sumExpr cmExpr
+	for _, k := range keys {
+		c := p.terms[k]
+		if c.Sign() <= 0 {
+			return nil, false
+		}
+		exps := cmParsePolyKey(k, len(p.vars))
+		var factors []cmExpr
+		if c.Cmp(big.NewInt(1)) != 0 {
+			factors = append(factors, cmIntLit{Val: new(big.Int).Set(c)})
+		}
+		for i, e := range exps {
+			if e <= 0 {
+				continue
+			}
+			if e == 1 {
+				factors = append(factors, cmVar{Name: p.vars[i]})
+			} else {
+				factors = append(factors, cmBin{Op: "^", Left: cmVar{Name: p.vars[i]}, Right: cmIntLit{Val: big.NewInt(int64(e))}})
+			}
+		}
+		var term cmExpr
+		if len(factors) == 0 {
+			term = cmIntLit{Val: new(big.Int).Set(c)}
+		} else {
+			term = factors[0]
+			for _, f := range factors[1:] {
+				term = cmBin{Op: "*", Left: term, Right: f}
+			}
+		}
+		if sumExpr == nil {
+			sumExpr = term
+		} else {
+			sumExpr = cmBin{Op: "+", Left: sumExpr, Right: term}
+		}
+	}
+	return sumExpr, true
+}
+
+func gcdCMExprHasCaret(e cmExpr) bool {
+	switch n := e.(type) {
+	case cmBin:
+		if n.Op == "^" {
+			return true
+		}
+		return gcdCMExprHasCaret(n.Left) || gcdCMExprHasCaret(n.Right)
+	case cmCall:
+		for _, a := range n.Args {
+			if gcdCMExprHasCaret(a) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ============================================================================
+// Engine 4: General Coprime Invariance (`Nat.gcd a b = 1 → Nat.gcd A B = 1`)
+// ============================================================================
+
+type coprimeBaseHyp struct {
+	x    cmExpr
+	y    cmExpr
+	term string // Lean proof term of type `Nat.Coprime x y`
+}
+
+func extractCoprimeProp(p cmProp) (a, b cmExpr, isPred bool, flipped bool, ok bool) {
+	if pred, isP := p.(cmPred); isP && pred.Name == "Nat.Coprime" && len(pred.Args) == 2 {
+		return pred.Args[0], pred.Args[1], true, false, true
+	}
+	if cmp, isC := p.(cmCmp); isC && cmp.Op == "=" {
+		if call, okL := cmp.Left.(cmCall); okL && call.Fn == "Nat.gcd" && len(call.Args) == 2 {
+			if lit, okR := cmp.Right.(cmIntLit); okR && lit.Val.Cmp(big.NewInt(1)) == 0 {
+				return call.Args[0], call.Args[1], false, false, true
+			}
+		}
+		if call, okR := cmp.Right.(cmCall); okR && call.Fn == "Nat.gcd" && len(call.Args) == 2 {
+			if lit, okL := cmp.Left.(cmIntLit); okL && lit.Val.Cmp(big.NewInt(1)) == 0 {
+				return call.Args[0], call.Args[1], false, true, true
+			}
+		}
+	}
+	return nil, nil, false, false, false
+}
+
+func synthCoprimeInvariance(stmt string) (string, bool) {
+	if !strings.Contains(stmt, "Nat.gcd") && !strings.Contains(stmt, "Nat.Coprime") {
+		return "", false
+	}
+	if strings.Contains(stmt, ": Int") || strings.Contains(stmt, "∃") ||
+		strings.Contains(stmt, "NoetherPrime") || strings.Contains(stmt, "noether") {
+		return "", false
+	}
+	parsed, ok := cmParseStatement(stmt)
+	if !ok {
+		return "", false
+	}
+	flat := cmFlatten(parsed)
+	natVars, okNat := gcdAllBindersNat(flat.Binders)
+	if !okNat || len(flat.Hyps) == 0 {
+		return "", false
+	}
+	goalA, goalB, goalIsPred, goalFlipped, okGoal := extractCoprimeProp(flat.Goal)
+	if !okGoal {
+		return "", false
+	}
+
+	used := make(map[string]bool, len(natVars)+32)
+	for _, v := range natVars {
+		used[v] = true
+	}
+	introHyps, rcasesLines, flatHyps := gcdFlattenCMHyps(flat.Hyps, used)
+
+	var baseHyps []coprimeBaseHyp
+	for _, h := range flatHyps {
+		hx, hy, isPred, flipped, okC := extractCoprimeProp(h.prop)
+		if !okC {
+			continue
+		}
+		term := h.name
+		if !isPred {
+			if flipped {
+				term = fmt.Sprintf("(%s.symm : Nat.Coprime (%s) (%s))", h.name, cmRenderExpr(hx, nil), cmRenderExpr(hy, nil))
+			} else {
+				term = fmt.Sprintf("(%s : Nat.Coprime (%s) (%s))", h.name, cmRenderExpr(hx, nil), cmRenderExpr(hy, nil))
+			}
+		}
+		baseHyps = append(baseHyps, coprimeBaseHyp{x: hx, y: hy, term: term})
+	}
+	if len(baseHyps) == 0 {
+		return "", false
+	}
+
+	varIdx := make(map[string]int, len(natVars))
+	for i, v := range natVars {
+		varIdx[v] = i
+	}
+
+	// Recursive prover emitting a Lean tactic block proving `Nat.Coprime A B`.
+	var proveCoprime func(A, B cmExpr, depth int) (string, bool)
+	proveCoprime = func(A, B cmExpr, depth int) (string, bool) {
+		if depth > 5 {
+			return "", false
+		}
+		// 1. Direct match or symmetry against known coprime hypotheses.
+		for _, bh := range baseHyps {
+			if cmExprEqual(A, bh.x) && cmExprEqual(B, bh.y) {
+				return "exact " + bh.term, true
+			}
+			if cmExprEqual(A, bh.y) && cmExprEqual(B, bh.x) {
+				return fmt.Sprintf("exact Nat.Coprime.symm %s", bh.term), true
+			}
+		}
+		// 2. Coprime with 1.
+		if lit, ok := A.(cmIntLit); ok && lit.Val.Cmp(big.NewInt(1)) == 0 {
+			return "change Nat.gcd 1 _ = 1\nexact Nat.gcd_one_left _", true
+		}
+		if lit, ok := B.(cmIntLit); ok && lit.Val.Cmp(big.NewInt(1)) == 0 {
+			return "change Nat.gcd _ 1 = 1\nexact Nat.gcd_one_right _", true
+		}
+		// 3. Multiplicative split on right: `Coprime A (B1 * B2)`.
+		if bin, ok := B.(cmBin); ok && bin.Op == "*" {
+			p1, ok1 := proveCoprime(A, bin.Left, depth+1)
+			if ok1 {
+				p2, ok2 := proveCoprime(A, bin.Right, depth+1)
+				if ok2 {
+					h1 := freshLocalName("_hc1", used)
+					h2 := freshLocalName("_hc2", used)
+					var sb strings.Builder
+					fmt.Fprintf(&sb, "have %s : Nat.Coprime (%s) (%s) := by\n%s\n", h1, cmRenderExpr(A, nil), cmRenderExpr(bin.Left, nil), indentBlock(p1, "  "))
+					fmt.Fprintf(&sb, "have %s : Nat.Coprime (%s) (%s) := by\n%s\n", h2, cmRenderExpr(A, nil), cmRenderExpr(bin.Right, nil), indentBlock(p2, "  "))
+					fmt.Fprintf(&sb, "exact Nat.Coprime.mul_right %s %s", h1, h2)
+					return sb.String(), true
+				}
+			}
+		}
+		// 4. Multiplicative split on left: `Coprime (A1 * A2) B`.
+		if bin, ok := A.(cmBin); ok && bin.Op == "*" {
+			p1, ok1 := proveCoprime(bin.Left, B, depth+1)
+			if ok1 {
+				p2, ok2 := proveCoprime(bin.Right, B, depth+1)
+				if ok2 {
+					h1 := freshLocalName("_hc1", used)
+					h2 := freshLocalName("_hc2", used)
+					var sb strings.Builder
+					fmt.Fprintf(&sb, "have %s : Nat.Coprime (%s) (%s) := by\n%s\n", h1, cmRenderExpr(bin.Left, nil), cmRenderExpr(B, nil), indentBlock(p1, "  "))
+					fmt.Fprintf(&sb, "have %s : Nat.Coprime (%s) (%s) := by\n%s\n", h2, cmRenderExpr(bin.Right, nil), cmRenderExpr(B, nil), indentBlock(p2, "  "))
+					fmt.Fprintf(&sb, "exact Nat.Coprime.mul_left %s %s", h1, h2)
+					return sb.String(), true
+				}
+			}
+		}
+		// 5. Power lifting: `Coprime (A0 ^ m) (B0 ^ n)` / `Coprime (A0 ^ m) B` / `Coprime A (B0 ^ n)`.
+		aBase, aExp, aIsPow := A, 1, false
+		if bin, ok := A.(cmBin); ok && bin.Op == "^" {
+			if el, okE := bin.Right.(cmIntLit); okE && el.valIntOK(gcdDescentMaxPow) && el.Val.Sign() > 0 {
+				aBase, aExp, aIsPow = bin.Left, int(el.Val.Int64()), true
+			}
+		}
+		bBase, bExp, bIsPow := B, 1, false
+		if bin, ok := B.(cmBin); ok && bin.Op == "^" {
+			if el, okE := bin.Right.(cmIntLit); okE && el.valIntOK(gcdDescentMaxPow) && el.Val.Sign() > 0 {
+				bBase, bExp, bIsPow = bin.Left, int(el.Val.Int64()), true
+			}
+		}
+		if aIsPow || bIsPow {
+			pBase, okB := proveCoprime(aBase, bBase, depth+1)
+			if okB {
+				hb := freshLocalName("_hcb", used)
+				hp := freshLocalName("_hcp", used)
+				var sb strings.Builder
+				fmt.Fprintf(&sb, "have %s : Nat.Coprime (%s) (%s) := by\n%s\n", hb, cmRenderExpr(aBase, nil), cmRenderExpr(bBase, nil), indentBlock(pBase, "  "))
+				fmt.Fprintf(&sb, "have %s := Nat.Coprime.pow %d %d %s\n", hp, aExp, bExp, hb)
+				if aExp == 1 || bExp == 1 {
+					sb.WriteString("simpa only [Nat.pow_one] using " + hp)
+				} else {
+					sb.WriteString("exact " + hp)
+				}
+				return sb.String(), true
+			}
+		}
+
+		// 6. Unimodular 2x2 linear invariance against any coprime variable pair `(x, y)`.
+		pA, okA := gcdCMExprToRatPoly(A, natVars, gcdDescentMaxPow)
+		pB, okB := gcdCMExprToRatPoly(B, natVars, gcdDescentMaxPow)
+		if okA && okB {
+			atomA := gcdDescentWrapAtom(cmRenderExpr(A, nil))
+			atomB := gcdDescentWrapAtom(cmRenderExpr(B, nil))
+			if !gcdCMExprHasCaret(A) && !gcdCMExprHasCaret(B) {
+				for _, bh := range baseHyps {
+					vx, okX := bh.x.(cmVar)
+					vy, okY := bh.y.(cmVar)
+					if !okX || !okY || vx.Name == vy.Name {
+						continue
+					}
+					ix, okIX := varIdx[vx.Name]
+					iy, okIY := varIdx[vy.Name]
+					if !okIX || !okIY {
+						continue
+					}
+					if uniBlock, okU := buildUnimodularBlock(pA, pB, ix, iy, vx.Name, vy.Name, atomA, atomB, used); okU {
+						hg := freshLocalName("_hgu", used)
+						var sb strings.Builder
+						sb.WriteString("change Nat.gcd " + atomA + " " + atomB + " = 1\n")
+						fmt.Fprintf(&sb, "have %s : Nat.gcd %s %s = Nat.gcd %s %s := by\n%s\n", hg, atomA, atomB, vx.Name, vy.Name, indentBlock(uniBlock, "  "))
+						fmt.Fprintf(&sb, "exact %s.trans (Nat.Coprime.gcd_eq_one %s)", hg, bh.term)
+						return sb.String(), true
+					}
+				}
+			}
+
+			// 7. Polynomial shift modulo a single variable: `A = Q * v + R` (when B = v) or symmetric.
+			tryPolyModVar := func(polyExpr cmExpr, vName string, polyOnLeft bool) (string, bool) {
+				cmP, okP := gcdCMExprToCMPolyWithGCD(polyExpr, natVars, "", "", "", nil)
+				if !okP || cmP.isZero() || !cmP.allNonNeg() {
+					return "", false
+				}
+				vI, okV := varIdx[vName]
+				if !okV {
+					return "", false
+				}
+				qPoly := newCMPoly(natVars)
+				rPoly := newCMPoly(natVars)
+				nv := len(natVars)
+				for k, c := range cmP.terms {
+					exps := cmParsePolyKey(k, nv)
+					if exps[vI] >= 1 {
+						ne := make([]int, nv)
+						copy(ne, exps)
+						ne[vI]--
+						qPoly.addTerm(ne, c)
+					} else {
+						rPoly.addTerm(exps, c)
+					}
+				}
+				if qPoly.isZero() || rPoly.isZero() {
+					return "", false
+				}
+				rExpr, okRE := gcdPolyToCMExpr(rPoly)
+				qExpr, okQE := gcdPolyToCMExpr(qPoly)
+				if !okRE || !okQE {
+					return "", false
+				}
+				var subProof string
+				var okSub bool
+				if polyOnLeft {
+					subProof, okSub = proveCoprime(rExpr, cmVar{Name: vName}, depth+1)
+				} else {
+					subProof, okSub = proveCoprime(cmVar{Name: vName}, rExpr, depth+1)
+				}
+				if !okSub {
+					return "", false
+				}
+				pAtom := gcdDescentWrapAtom(cmRenderExpr(polyExpr, nil))
+				qAtom := gcdDescentWrapAtom(cmRenderExpr(qExpr, nil))
+				rAtom := gcdDescentWrapAtom(cmRenderExpr(rExpr, nil))
+
+				heq := freshLocalName("_heq_sh", used)
+				hsub := freshLocalName("_hsub_c", used)
+				hL := freshLocalName("_hdL", used)
+				hR := freshLocalName("_hdR", used)
+				h1 := freshLocalName("_hd1", used)
+				h2 := freshLocalName("_hd2", used)
+				h3 := freshLocalName("_hd3", used)
+				h4 := freshLocalName("_hd4", used)
+				h5 := freshLocalName("_hd5", used)
+
+				var sb strings.Builder
+				if polyOnLeft {
+					fmt.Fprintf(&sb, "have %s : Nat.Coprime (%s) %s := by\n%s\n", hsub, rAtom, vName, indentBlock(subProof, "  "))
+					fmt.Fprintf(&sb, "change Nat.gcd %s %s = 1\n", pAtom, vName)
+					fmt.Fprintf(&sb, "have %s : %s = %s * %s + %s := by apply Int.ofNat.inj; grind\n", heq, pAtom, qAtom, vName, rAtom)
+					// Nat.gcd P v ∣ Nat.gcd R v
+					fmt.Fprintf(&sb, "have %s : Nat.gcd %s %s ∣ %s * %s := Nat.dvd_trans (Nat.gcd_dvd_right %s %s) (Nat.dvd_mul_left %s %s)\n",
+						h1, pAtom, vName, qAtom, vName, pAtom, vName, vName, qAtom)
+					fmt.Fprintf(&sb, "have %s : Nat.gcd %s %s ∣ %s * %s + %s := Eq.mp (congrArg (Nat.gcd %s %s ∣ ·) %s) (Nat.gcd_dvd_left %s %s)\n",
+						h2, pAtom, vName, qAtom, vName, rAtom, pAtom, vName, heq, pAtom, vName)
+					fmt.Fprintf(&sb, "have %s : Nat.gcd %s %s ∣ %s := (Nat.dvd_add_right %s).mp %s\n", h3, pAtom, vName, rAtom, h1, h2)
+					fmt.Fprintf(&sb, "have %s : Nat.gcd %s %s ∣ Nat.gcd %s %s := Nat.dvd_gcd %s (Nat.gcd_dvd_right %s %s)\n",
+						hL, pAtom, vName, rAtom, vName, h3, pAtom, vName)
+					// Nat.gcd R v ∣ Nat.gcd P v
+					fmt.Fprintf(&sb, "have %s : Nat.gcd %s %s ∣ %s * %s + %s := Nat.dvd_add (Nat.dvd_trans (Nat.gcd_dvd_right %s %s) (Nat.dvd_mul_left %s %s)) (Nat.gcd_dvd_left %s %s)\n",
+						h4, rAtom, vName, qAtom, vName, rAtom, rAtom, vName, vName, qAtom, rAtom, vName)
+					fmt.Fprintf(&sb, "have %s : Nat.gcd %s %s ∣ %s := Eq.mp (congrArg (Nat.gcd %s %s ∣ ·) %s.symm) %s\n",
+						h5, rAtom, vName, pAtom, rAtom, vName, heq, h4)
+					fmt.Fprintf(&sb, "have %s : Nat.gcd %s %s ∣ Nat.gcd %s %s := Nat.dvd_gcd %s (Nat.gcd_dvd_right %s %s)\n",
+						hR, rAtom, vName, pAtom, vName, h5, rAtom, vName)
+					fmt.Fprintf(&sb, "exact (Nat.dvd_antisymm %s %s).trans %s.gcd_eq_one", hL, hR, hsub)
+				} else {
+					fmt.Fprintf(&sb, "have %s : Nat.Coprime %s (%s) := by\n%s\n", hsub, vName, rAtom, indentBlock(subProof, "  "))
+					fmt.Fprintf(&sb, "change Nat.gcd %s %s = 1\n", vName, pAtom)
+					fmt.Fprintf(&sb, "have %s : %s = %s * %s + %s := by apply Int.ofNat.inj; grind\n", heq, pAtom, qAtom, vName, rAtom)
+					// Nat.gcd v P ∣ Nat.gcd v R
+					fmt.Fprintf(&sb, "have %s : Nat.gcd %s %s ∣ %s * %s := Nat.dvd_trans (Nat.gcd_dvd_left %s %s) (Nat.dvd_mul_left %s %s)\n",
+						h1, vName, pAtom, qAtom, vName, vName, pAtom, vName, qAtom)
+					fmt.Fprintf(&sb, "have %s : Nat.gcd %s %s ∣ %s * %s + %s := Eq.mp (congrArg (Nat.gcd %s %s ∣ ·) %s) (Nat.gcd_dvd_right %s %s)\n",
+						h2, vName, pAtom, qAtom, vName, rAtom, vName, pAtom, heq, vName, pAtom)
+					fmt.Fprintf(&sb, "have %s : Nat.gcd %s %s ∣ %s := (Nat.dvd_add_right %s).mp %s\n", h3, vName, pAtom, rAtom, h1, h2)
+					fmt.Fprintf(&sb, "have %s : Nat.gcd %s %s ∣ Nat.gcd %s %s := Nat.dvd_gcd (Nat.gcd_dvd_left %s %s) %s\n",
+						hL, vName, pAtom, vName, rAtom, vName, pAtom, h3)
+					// Nat.gcd v R ∣ Nat.gcd v P
+					fmt.Fprintf(&sb, "have %s : Nat.gcd %s %s ∣ %s * %s + %s := Nat.dvd_add (Nat.dvd_trans (Nat.gcd_dvd_left %s %s) (Nat.dvd_mul_left %s %s)) (Nat.gcd_dvd_right %s %s)\n",
+						h4, vName, rAtom, qAtom, vName, rAtom, vName, rAtom, vName, qAtom, vName, rAtom)
+					fmt.Fprintf(&sb, "have %s : Nat.gcd %s %s ∣ %s := Eq.mp (congrArg (Nat.gcd %s %s ∣ ·) %s.symm) %s\n",
+						h5, vName, rAtom, pAtom, vName, rAtom, heq, h4)
+					fmt.Fprintf(&sb, "have %s : Nat.gcd %s %s ∣ Nat.gcd %s %s := Nat.dvd_gcd (Nat.gcd_dvd_left %s %s) %s\n",
+						hR, vName, rAtom, vName, pAtom, vName, rAtom, h5)
+					fmt.Fprintf(&sb, "exact (Nat.dvd_antisymm %s %s).trans %s.gcd_eq_one", hL, hR, hsub)
+				}
+				return sb.String(), true
+			}
+
+			if vb, ok := B.(cmVar); ok {
+				if out, ok := tryPolyModVar(A, vb.Name, true); ok {
+					return out, true
+				}
+			}
+			if va, ok := A.(cmVar); ok {
+				if out, ok := tryPolyModVar(B, va.Name, false); ok {
+					return out, true
+				}
+			}
+		}
+
+		return "", false
+	}
+
+	proofBody, okP := proveCoprime(goalA, goalB, 0)
+	if !okP {
+		return "", false
+	}
+
+	var sb strings.Builder
+	allIntros := append(append([]string{}, natVars...), introHyps...)
+	fmt.Fprintf(&sb, "intro %s\n", strings.Join(allIntros, " "))
+	for _, rc := range rcasesLines {
+		sb.WriteString(rc + "\n")
+	}
+	if goalIsPred {
+		sb.WriteString(proofBody)
+	} else {
+		hcMain := freshLocalName("_hcop_main", used)
+		fmt.Fprintf(&sb, "have %s : Nat.Coprime (%s) (%s) := by\n%s\n", hcMain, cmRenderExpr(goalA, nil), cmRenderExpr(goalB, nil), indentBlock(proofBody, "  "))
+		if goalFlipped {
+			fmt.Fprintf(&sb, "exact %s.gcd_eq_one.symm", hcMain)
+		} else {
+			fmt.Fprintf(&sb, "exact %s.gcd_eq_one", hcMain)
+		}
+	}
+	return sb.String(), true
+}
+
+// ============================================================================
+// Engine 5: General `d = Nat.gcd a b` Factoring for Homogeneous Inequalities
+// ============================================================================
+
+func collectGCDPairsInCMExpr(e cmExpr, pairs map[[2]string]bool) bool {
+	switch n := e.(type) {
+	case cmIntLit, cmVar:
+		return true
+	case cmBin:
+		if n.Op != "+" && n.Op != "*" && n.Op != "^" {
+			return false
+		}
+		return collectGCDPairsInCMExpr(n.Left, pairs) && collectGCDPairsInCMExpr(n.Right, pairs)
+	case cmCall:
+		if n.Fn != "Nat.gcd" || len(n.Args) != 2 {
+			return false
+		}
+		v0, ok0 := n.Args[0].(cmVar)
+		v1, ok1 := n.Args[1].(cmVar)
+		if !ok0 || !ok1 || v0.Name == v1.Name {
+			return false
+		}
+		a, b := v0.Name, v1.Name
+		if b < a {
+			a, b = b, a
+		}
+		pairs[[2]string{a, b}] = true
+		return true
+	default:
+		return false
+	}
+}
+
+func cmReplaceGCDWithVar(e cmExpr, gcdA, gcdB, dVar string) cmExpr {
+	switch n := e.(type) {
+	case cmCall:
+		if n.Fn == "Nat.gcd" && len(n.Args) == 2 {
+			v0, ok0 := n.Args[0].(cmVar)
+			v1, ok1 := n.Args[1].(cmVar)
+			if ok0 && ok1 && ((v0.Name == gcdA && v1.Name == gcdB) || (v0.Name == gcdB && v1.Name == gcdA)) {
+				return cmVar{Name: dVar}
+			}
+		}
+		return n
+	case cmBin:
+		return cmBin{Op: n.Op, Left: cmReplaceGCDWithVar(n.Left, gcdA, gcdB, dVar), Right: cmReplaceGCDWithVar(n.Right, gcdA, gcdB, dVar)}
+	default:
+		return e
+	}
+}
+
+func synthGCDFactorBound(stmt string) (string, bool) {
+	if !strings.Contains(stmt, "Nat.gcd") {
+		return "", false
+	}
+	if strings.Contains(stmt, ": Int") || strings.Contains(stmt, "∃") ||
+		strings.Contains(stmt, "NoetherPrime") || strings.Contains(stmt, "noether") {
+		return "", false
+	}
+	parsed, ok := cmParseStatement(stmt)
+	if !ok {
+		return "", false
+	}
+	flat := cmFlatten(parsed)
+	natVars, okNat := gcdAllBindersNat(flat.Binders)
+	if !okNat || len(natVars) < 2 {
+		return "", false
+	}
+	cmp, isCmp := flat.Goal.(cmCmp)
+	if !isCmp {
+		return "", false
+	}
+	var loExpr, hiExpr cmExpr
+	strict := false
+	switch cmp.Op {
+	case "≤":
+		loExpr, hiExpr = cmp.Left, cmp.Right
+	case "≥":
+		loExpr, hiExpr = cmp.Right, cmp.Left
+	case "<":
+		loExpr, hiExpr, strict = cmp.Left, cmp.Right, true
+	case ">":
+		loExpr, hiExpr, strict = cmp.Right, cmp.Left, true
+	default:
+		return "", false
+	}
+
+	pairs := make(map[[2]string]bool)
+	if !collectGCDPairsInCMExpr(loExpr, pairs) || !collectGCDPairsInCMExpr(hiExpr, pairs) || len(pairs) != 1 {
+		return "", false
+	}
+	var aVar, bVar string
+	for pr := range pairs {
+		aVar, bVar = pr[0], pr[1]
+	}
+
+	used := make(map[string]bool, len(natVars)+32)
+	for _, v := range natVars {
+		used[v] = true
+	}
+	introHyps, rcasesLines, flatHyps := gcdFlattenCMHyps(flat.Hyps, used)
+
+	// Extract positivity and order constraints on (aVar, bVar).
+	aPos, bPos := false, false
+	rel := "none" // "ne", "lt", "gt", "le", "ge"
+	var neHypName string
+	for _, h := range flatHyps {
+		if hc, ok := h.prop.(cmCmp); ok {
+			if pv, okP := cmPositiveBoundedVar(hc); okP {
+				if pv == aVar {
+					aPos = true
+				} else if pv == bVar {
+					bPos = true
+				}
+			}
+			va, okL := hc.Left.(cmVar)
+			vb, okR := hc.Right.(cmVar)
+			if okL && okR {
+				if va.Name == aVar && vb.Name == bVar {
+					switch hc.Op {
+					case "≠":
+						if rel == "none" {
+							rel, neHypName = "ne", h.name
+						}
+					case "<":
+						rel = "lt"
+					case ">":
+						rel = "gt"
+					case "≤":
+						if rel == "none" {
+							rel = "le"
+						}
+					case "≥":
+						if rel == "none" {
+							rel = "ge"
+						}
+					}
+				} else if va.Name == bVar && vb.Name == aVar {
+					switch hc.Op {
+					case "≠":
+						if rel == "none" {
+							rel, neHypName = "ne", h.name
+						}
+					case "<":
+						rel = "gt"
+					case ">":
+						rel = "lt"
+					case "≤":
+						if rel == "none" {
+							rel = "ge"
+						}
+					case "≥":
+						if rel == "none" {
+							rel = "le"
+						}
+					}
+				}
+			}
+		} else if np, isNot := h.prop.(cmNot); isNot {
+			if hc, ok := np.Sub.(cmCmp); ok && hc.Op == "=" {
+				va, okL := hc.Left.(cmVar)
+				vb, okR := hc.Right.(cmVar)
+				if okL && okR && ((va.Name == aVar && vb.Name == bVar) || (va.Name == bVar && vb.Name == aVar)) {
+					if rel == "none" {
+						rel, neHypName = "ne", h.name
+					}
+				}
+			}
+		}
+	}
+	if rel == "lt" {
+		bPos = true
+	} else if rel == "gt" {
+		aPos = true
+	}
+	dPos := aPos || bPos || rel == "ne" || rel == "lt" || rel == "gt"
+
+	dVar := freshLocalName("_d", used)
+	xVar := freshLocalName("_x", used)
+	yVar := freshLocalName("_y", used)
+	hxName := freshLocalName("_hx", used)
+	hyName := freshLocalName("_hy", used)
+
+	extVars := append(append([]string{}, natVars...), dVar)
+	swapped := false
+	loPoly, okL := gcdCMExprToCMPolyWithGCD(loExpr, extVars, aVar, bVar, dVar, &swapped)
+	hiPoly, okH := gcdCMExprToCMPolyWithGCD(hiExpr, extVars, aVar, bVar, dVar, &swapped)
+	if !okL || !okH {
+		return "", false
+	}
+
+	gapPoly := hiPoly.sub(loPoly)
+	if strict {
+		oneP := newCMPoly(extVars)
+		oneP.addTerm(make([]int, len(extVars)), big.NewInt(1))
+		gapPoly = gapPoly.sub(oneP)
+	}
+
+	// Substitute a = d * x, b = d * y into gapPoly over [otherVars..., d, x, y].
+	var otherVars []string
+	for _, v := range natVars {
+		if v != aVar && v != bVar {
+			otherVars = append(otherVars, v)
+		}
+	}
+	factVars := append(append([]string{}, otherVars...), dVar, xVar, yVar)
+	makeVarPoly := func(vars []string, name string) *cmPoly {
+		p := newCMPoly(vars)
+		exps := make([]int, len(vars))
+		for i, v := range vars {
+			if v == name {
+				exps[i] = 1
+			}
+		}
+		p.addTerm(exps, big.NewInt(1))
+		return p
+	}
+	makeConstPoly := func(vars []string, val int64) *cmPoly {
+		p := newCMPoly(vars)
+		p.addTerm(make([]int, len(vars)), big.NewInt(val))
+		return p
+	}
+
+	sub1 := make(map[string]*cmPoly, len(extVars))
+	for _, v := range otherVars {
+		sub1[v] = makeVarPoly(factVars, v)
+	}
+	sub1[dVar] = makeVarPoly(factVars, dVar)
+	sub1[aVar] = makeVarPoly(factVars, dVar).mul(makeVarPoly(factVars, xVar))
+	sub1[bVar] = makeVarPoly(factVars, dVar).mul(makeVarPoly(factVars, yVar))
+	factGap, okS1 := gcdCMPolySubst(gapPoly, factVars, sub1)
+	if !okS1 {
+		return "", false
+	}
+
+	xMin := int64(0)
+	if aPos {
+		xMin = 1
+	}
+	yMin := int64(0)
+	if bPos {
+		yMin = 1
+	}
+
+	type branchSpec struct {
+		mode    string // "indep", "x_lt_y", "y_lt_x", "x_le_y", "y_le_x"
+		shiftD  bool
+		remPoly *cmPoly
+		remVars []string
+		tVar    string
+		uVar    string
+		sVar    string
+	}
+
+	evalBranch := func(mode string, shiftD bool) (branchSpec, bool) {
+		tV := "_t_chk"
+		uV := "_u_chk"
+		sV := "_s_chk"
+		var bVars []string
+		bVars = append(bVars, otherVars...)
+		if shiftD {
+			bVars = append(bVars, sV)
+		} else {
+			bVars = append(bVars, dVar)
+		}
+		bVars = append(bVars, tV, uV)
+
+		sub := make(map[string]*cmPoly, len(factVars))
+		for _, v := range otherVars {
+			sub[v] = makeVarPoly(bVars, v)
+		}
+		if shiftD {
+			sub[dVar] = makeConstPoly(bVars, 1).add(makeVarPoly(bVars, sV))
+		} else {
+			sub[dVar] = makeVarPoly(bVars, dVar)
+		}
+		switch mode {
+		case "indep":
+			sub[xVar] = makeConstPoly(bVars, xMin).add(makeVarPoly(bVars, tV))
+			sub[yVar] = makeConstPoly(bVars, yMin).add(makeVarPoly(bVars, uV))
+		case "x_lt_y":
+			px := makeConstPoly(bVars, xMin).add(makeVarPoly(bVars, tV))
+			sub[xVar] = px
+			sub[yVar] = px.add(makeConstPoly(bVars, 1)).add(makeVarPoly(bVars, uV))
+		case "y_lt_x":
+			py := makeConstPoly(bVars, yMin).add(makeVarPoly(bVars, tV))
+			sub[yVar] = py
+			sub[xVar] = py.add(makeConstPoly(bVars, 1)).add(makeVarPoly(bVars, uV))
+		case "x_le_y":
+			px := makeConstPoly(bVars, xMin).add(makeVarPoly(bVars, tV))
+			sub[xVar] = px
+			sub[yVar] = px.add(makeVarPoly(bVars, uV))
+		case "y_le_x":
+			py := makeConstPoly(bVars, yMin).add(makeVarPoly(bVars, tV))
+			sub[yVar] = py
+			sub[xVar] = py.add(makeVarPoly(bVars, uV))
+		default:
+			return branchSpec{}, false
+		}
+		res, ok := gcdCMPolySubst(factGap, bVars, sub)
+		if !ok || !res.allNonNeg() {
+			return branchSpec{}, false
+		}
+		return branchSpec{mode: mode, shiftD: shiftD, remPoly: res, remVars: bVars}, true
+	}
+
+	var plans []branchSpec
+	splitKind := "" // "", "ne", "le_ge"
+	tryShiftOpts := []bool{false}
+	if dPos {
+		tryShiftOpts = append(tryShiftOpts, true)
+	}
+
+	foundPlan := false
+	for _, shiftD := range tryShiftOpts {
+		switch rel {
+		case "lt":
+			if b, ok := evalBranch("x_lt_y", shiftD); ok {
+				plans = []branchSpec{b}
+				foundPlan = true
+			}
+		case "gt":
+			if b, ok := evalBranch("y_lt_x", shiftD); ok {
+				plans = []branchSpec{b}
+				foundPlan = true
+			}
+		case "ne":
+			b1, ok1 := evalBranch("x_lt_y", shiftD)
+			b2, ok2 := evalBranch("y_lt_x", shiftD)
+			if ok1 && ok2 {
+				plans = []branchSpec{b1, b2}
+				splitKind = "ne"
+				foundPlan = true
+			}
+		case "le":
+			if dPos {
+				if b, ok := evalBranch("x_le_y", shiftD); ok {
+					plans = []branchSpec{b}
+					foundPlan = true
+				}
+			}
+		case "ge":
+			if dPos {
+				if b, ok := evalBranch("y_le_x", shiftD); ok {
+					plans = []branchSpec{b}
+					foundPlan = true
+				}
+			}
+		default:
+			if b, ok := evalBranch("indep", shiftD); ok {
+				plans = []branchSpec{b}
+				foundPlan = true
+			} else {
+				b1, ok1 := evalBranch("x_le_y", shiftD)
+				b2, ok2 := evalBranch("y_le_x", shiftD)
+				if ok1 && ok2 {
+					plans = []branchSpec{b1, b2}
+					splitKind = "le_ge"
+					foundPlan = true
+				}
+			}
+		}
+		if foundPlan {
+			break
+		}
+	}
+	if !foundPlan {
+		return "", false
+	}
+
+	loStr := cmRenderExpr(cmReplaceGCDWithVar(loExpr, aVar, bVar, dVar), nil)
+	hiStr := cmRenderExpr(cmReplaceGCDWithVar(hiExpr, aVar, bVar, dVar), nil)
+
+	var sb strings.Builder
+	allIntros := append(append([]string{}, natVars...), introHyps...)
+	fmt.Fprintf(&sb, "intro %s\n", strings.Join(allIntros, " "))
+	for _, rc := range rcasesLines {
+		sb.WriteString(rc + "\n")
+	}
+	if swapped {
+		fmt.Fprintf(&sb, "simp only [Nat.gcd_comm %s %s]\n", bVar, aVar)
+	}
+	fmt.Fprintf(&sb, "obtain ⟨%s, %s⟩ := Nat.gcd_dvd_left %s %s\n", xVar, hxName, aVar, bVar)
+	fmt.Fprintf(&sb, "obtain ⟨%s, %s⟩ := Nat.gcd_dvd_right %s %s\n", yVar, hyName, aVar, bVar)
+	fmt.Fprintf(&sb, "generalize Nat.gcd %s %s = %s at %s %s ⊢\n", aVar, bVar, dVar, hxName, hyName)
+
+	if aPos {
+		hxp := freshLocalName("_hx_pos", used)
+		fmt.Fprintf(&sb, "have %s : 0 < %s := Nat.pos_of_mul_pos_left (by rw [← %s]; omega)\n", hxp, xVar, hxName)
+	}
+	if bPos {
+		hyp := freshLocalName("_hy_pos", used)
+		fmt.Fprintf(&sb, "have %s : 0 < %s := Nat.pos_of_mul_pos_left (by rw [← %s]; omega)\n", hyp, yVar, hyName)
+	}
+	if dPos {
+		hdp := freshLocalName("_hd_pos", used)
+		if aPos {
+			fmt.Fprintf(&sb, "have %s : 0 < %s := Nat.pos_of_mul_pos_right (by rw [← %s]; omega)\n", hdp, dVar, hxName)
+		} else if bPos {
+			fmt.Fprintf(&sb, "have %s : 0 < %s := Nat.pos_of_mul_pos_right (by rw [← %s]; omega)\n", hdp, dVar, hyName)
+		} else {
+			fmt.Fprintf(&sb, "have %s : 0 < %s := by rcases Nat.eq_zero_or_pos %s with _h0 | _hp; · simp only [_h0, Nat.zero_mul] at %s %s; omega; · exact _hp\n",
+				hdp, dVar, dVar, hxName, hyName)
+		}
+	}
+
+	var hRelName string
+	switch rel {
+	case "ne":
+		hRelName = freshLocalName("_hxy_ne", used)
+		fmt.Fprintf(&sb, "have %s : %s ≠ %s := by intro _h; apply %s; rw [%s, %s, _h]\n", hRelName, xVar, yVar, neHypName, hxName, hyName)
+	case "lt":
+		hRelName = freshLocalName("_hxy_lt", used)
+		fmt.Fprintf(&sb, "have %s : %s < %s := Nat.lt_of_mul_lt_mul_left (by rw [← %s, ← %s]; omega)\n", hRelName, xVar, yVar, hxName, hyName)
+	case "gt":
+		hRelName = freshLocalName("_hxy_gt", used)
+		fmt.Fprintf(&sb, "have %s : %s < %s := Nat.lt_of_mul_lt_mul_left (by rw [← %s, ← %s]; omega)\n", hRelName, yVar, xVar, hxName, hyName)
+	case "le":
+		if dPos {
+			hRelName = freshLocalName("_hxy_le", used)
+			fmt.Fprintf(&sb, "have %s : %s ≤ %s := Nat.le_of_mul_le_mul_left (by rw [← %s, ← %s]; omega) (by omega)\n", hRelName, xVar, yVar, hxName, hyName)
+		}
+	case "ge":
+		if dPos {
+			hRelName = freshLocalName("_hxy_ge", used)
+			fmt.Fprintf(&sb, "have %s : %s ≤ %s := Nat.le_of_mul_le_mul_left (by rw [← %s, ← %s]; omega) (by omega)\n", hRelName, yVar, xVar, hxName, hyName)
+		}
+	}
+
+	emitBranch := func(br branchSpec, indent string) {
+		tV := freshLocalName("_t", used)
+		uV := freshLocalName("_u", used)
+		ht := freshLocalName("_ht", used)
+		hu := freshLocalName("_hu", used)
+		var sV, hs string
+		var rws []string
+		rws = append(rws, hxName, hyName)
+		if br.shiftD {
+			sV = freshLocalName("_s", used)
+			hs = freshLocalName("_hs", used)
+			fmt.Fprintf(&sb, "%sobtain ⟨%s, %s⟩ : ∃ %s : Nat, %s = 1 + %s := ⟨%s - 1, by omega⟩\n", indent, sV, hs, sV, dVar, sV, dVar)
+			rws = append(rws, hs)
+		}
+		switch br.mode {
+		case "indep":
+			fmt.Fprintf(&sb, "%sobtain ⟨%s, %s⟩ : ∃ %s : Nat, %s = %d + %s := ⟨%s - %d, by omega⟩\n", indent, tV, ht, tV, xVar, xMin, tV, xVar, xMin)
+			fmt.Fprintf(&sb, "%sobtain ⟨%s, %s⟩ : ∃ %s : Nat, %s = %d + %s := ⟨%s - %d, by omega⟩\n", indent, uV, hu, uV, yVar, yMin, uV, yVar, yMin)
+			rws = append(rws, ht, hu)
+		case "x_lt_y":
+			fmt.Fprintf(&sb, "%sobtain ⟨%s, %s⟩ : ∃ %s : Nat, %s = %d + %s := ⟨%s - %d, by omega⟩\n", indent, tV, ht, tV, xVar, xMin, tV, xVar, xMin)
+			fmt.Fprintf(&sb, "%sobtain ⟨%s, %s⟩ : ∃ %s : Nat, %s = %s + 1 + %s := ⟨%s - %s - 1, by omega⟩\n", indent, uV, hu, uV, yVar, xVar, uV, yVar, xVar)
+			rws = append(rws, hu, ht)
+		case "y_lt_x":
+			fmt.Fprintf(&sb, "%sobtain ⟨%s, %s⟩ : ∃ %s : Nat, %s = %d + %s := ⟨%s - %d, by omega⟩\n", indent, tV, ht, tV, yVar, yMin, tV, yVar, yMin)
+			fmt.Fprintf(&sb, "%sobtain ⟨%s, %s⟩ : ∃ %s : Nat, %s = %s + 1 + %s := ⟨%s - %s - 1, by omega⟩\n", indent, uV, hu, uV, xVar, yVar, uV, xVar, yVar)
+			rws = append(rws, hu, ht)
+		case "x_le_y":
+			fmt.Fprintf(&sb, "%sobtain ⟨%s, %s⟩ : ∃ %s : Nat, %s = %d + %s := ⟨%s - %d, by omega⟩\n", indent, tV, ht, tV, xVar, xMin, tV, xVar, xMin)
+			fmt.Fprintf(&sb, "%sobtain ⟨%s, %s⟩ : ∃ %s : Nat, %s = %s + %s := ⟨%s - %s, by omega⟩\n", indent, uV, hu, uV, yVar, xVar, uV, yVar, xVar)
+			rws = append(rws, hu, ht)
+		case "y_le_x":
+			fmt.Fprintf(&sb, "%sobtain ⟨%s, %s⟩ : ∃ %s : Nat, %s = %d + %s := ⟨%s - %d, by omega⟩\n", indent, tV, ht, tV, yVar, yMin, tV, yVar, yMin)
+			fmt.Fprintf(&sb, "%sobtain ⟨%s, %s⟩ : ∃ %s : Nat, %s = %s + %s := ⟨%s - %s, by omega⟩\n", indent, uV, hu, uV, xVar, yVar, uV, xVar, yVar)
+			rws = append(rws, hu, ht)
+		}
+
+		// Map remVars ("_s_chk", "_t_chk", "_u_chk") to fresh local names.
+		renderVars := make([]string, len(br.remVars))
+		for i, rv := range br.remVars {
+			switch rv {
+			case "_s_chk":
+				renderVars[i] = sV
+			case "_t_chk":
+				renderVars[i] = tV
+			case "_u_chk":
+				renderVars[i] = uV
+			default:
+				renderVars[i] = rv
+			}
+		}
+		remStr := cmRenderPolyExpr(br.remPoly, renderVars, false)
+		hgap := freshLocalName("_hgap", used)
+		if strict {
+			fmt.Fprintf(&sb, "%shave %s : %s = (%s) + 1 + (%s) := by rw [%s]; apply Int.ofNat.inj; grind\n",
+				indent, hgap, hiStr, loStr, remStr, strings.Join(rws, ", "))
+		} else {
+			fmt.Fprintf(&sb, "%shave %s : %s = (%s) + (%s) := by rw [%s]; apply Int.ofNat.inj; grind\n",
+				indent, hgap, hiStr, loStr, remStr, strings.Join(rws, ", "))
+		}
+		fmt.Fprintf(&sb, "%somega\n", indent)
+	}
+
+	switch splitKind {
+	case "ne":
+		hlt := freshLocalName("_hlt", used)
+		hgt := freshLocalName("_hgt", used)
+		fmt.Fprintf(&sb, "rcases Nat.lt_or_gt_of_ne %s with %s | %s\n", hRelName, hlt, hgt)
+		sb.WriteString("·\n")
+		emitBranch(plans[0], "  ")
+		sb.WriteString("·\n")
+		emitBranch(plans[1], "  ")
+	case "le_ge":
+		hle := freshLocalName("_hle", used)
+		hge := freshLocalName("_hge", used)
+		fmt.Fprintf(&sb, "rcases Nat.le_total %s %s with %s | %s\n", xVar, yVar, hle, hge)
+		sb.WriteString("·\n")
+		emitBranch(plans[0], "  ")
+		sb.WriteString("·\n")
+		emitBranch(plans[1], "  ")
+	default:
+		emitBranch(plans[0], "")
+	}
+	return strings.TrimRight(sb.String(), "\n"), true
+}
+
+// ============================================================================
+// Engine 6: Abstract Exponent-Alignment Linear-Combination Divisibility
+// (IMO SL 2005 N1 & general Egyptian-fraction / aligned-exponent forms)
+// ============================================================================
+
+type expAlignHyp struct {
+	hypName string
+	base    int64
+	shiftM  int64
+	isModEq bool
+}
+
+type expAlignTerm struct {
+	base   int64
+	shiftK int64
+	coeff  *big.Int
+}
+
+// parseVarSubConst parses `pVar - c` for a concrete positive integer `c`.
+func parseVarSubConst(e cmExpr, pVar string) (int64, bool) {
+	bin, ok := e.(cmBin)
+	if !ok || bin.Op != "-" {
+		return 0, false
+	}
+	v, okV := bin.Left.(cmVar)
+	lit, okL := bin.Right.(cmIntLit)
+	if !okV || !okL || v.Name != pVar || !lit.Val.IsInt64() || lit.Val.Int64() < 1 || lit.Val.Int64() > 12 {
+		return 0, false
+	}
+	return lit.Val.Int64(), true
+}
+
+// parseBasePowSub parses `b ^ (pVar - shift)` for a concrete base `b >= 2`.
+func parseBasePowSub(e cmExpr, pVar string) (base int64, shift int64, ok bool) {
+	bin, okB := e.(cmBin)
+	if !okB || bin.Op != "^" {
+		return 0, 0, false
+	}
+	bl, okBL := bin.Left.(cmIntLit)
+	if !okBL || !bl.Val.IsInt64() || bl.Val.Int64() < 2 || bl.Val.Int64() > 100000 {
+		return 0, 0, false
+	}
+	sh, okS := parseVarSubConst(bin.Right, pVar)
+	if !okS {
+		return 0, 0, false
+	}
+	return bl.Val.Int64(), sh, true
+}
+
+func extractExpAlignLinear(e cmExpr, pVar string, scale *big.Int, terms *[]expAlignTerm, constTerm *big.Int) bool {
+	if lit, ok := e.(cmIntLit); ok && lit.Val.Sign() >= 0 {
+		constTerm.Add(constTerm, new(big.Int).Mul(scale, lit.Val))
+		return true
+	}
+	if b, k, ok := parseBasePowSub(e, pVar); ok {
+		*terms = append(*terms, expAlignTerm{base: b, shiftK: k, coeff: new(big.Int).Set(scale)})
+		return true
+	}
+	if bin, ok := e.(cmBin); ok {
+		switch bin.Op {
+		case "+":
+			return extractExpAlignLinear(bin.Left, pVar, scale, terms, constTerm) &&
+				extractExpAlignLinear(bin.Right, pVar, scale, terms, constTerm)
+		case "*":
+			if lv, okL := cmEvalGroundExpr(bin.Left, "Nat", nil, nil, nil); okL && lv.Sign() >= 0 {
+				return extractExpAlignLinear(bin.Right, pVar, new(big.Int).Mul(scale, lv), terms, constTerm)
+			}
+			if rv, okR := cmEvalGroundExpr(bin.Right, "Nat", nil, nil, nil); okR && rv.Sign() >= 0 {
+				return extractExpAlignLinear(bin.Left, pVar, new(big.Int).Mul(scale, rv), terms, constTerm)
+			}
+		}
+	}
+	return false
+}
+
+func synthExponentAlignmentDiv(stmt string) (string, bool) {
+	if !strings.Contains(stmt, "^") || !strings.Contains(stmt, "-") {
+		return "", false
+	}
+	if !strings.Contains(stmt, "∣") && !strings.Contains(stmt, "%") {
+		return "", false
+	}
+	if strings.Contains(stmt, ": Int") || strings.Contains(stmt, "∃") {
+		return "", false
+	}
+	parsed, ok := cmParseStatement(stmt)
+	if !ok {
+		return "", false
+	}
+	flat := cmFlatten(parsed)
+	natVars, okNat := gcdAllBindersNat(flat.Binders)
+	if !okNat || len(flat.Hyps) == 0 {
+		return "", false
+	}
+
+	// Parse goal `p ∣ (E - C)` or `(E - C) % p = 0`.
+	var pVar string
+	var goalSub cmBin
+	goalIsModEq := false
+	goalFlipped := false
+	cmpGoal, isCmp := flat.Goal.(cmCmp)
+	if !isCmp {
+		return "", false
+	}
+	switch cmpGoal.Op {
+	case "∣":
+		pv, okP := cmpGoal.Left.(cmVar)
+		sb, okS := cmpGoal.Right.(cmBin)
+		if !okP || !okS || sb.Op != "-" {
+			return "", false
+		}
+		pVar, goalSub = pv.Name, sb
+	case "=":
+		tryMod := func(modSide, zeroSide cmExpr, flipped bool) bool {
+			zl, okZ := zeroSide.(cmIntLit)
+			if !okZ || zl.Val.Sign() != 0 {
+				return false
+			}
+			mb, okM := modSide.(cmBin)
+			if !okM || mb.Op != "%" {
+				return false
+			}
+			pv, okP := mb.Right.(cmVar)
+			sb, okS := mb.Left.(cmBin)
+			if !okP || !okS || sb.Op != "-" {
+				return false
+			}
+			pVar, goalSub, goalIsModEq, goalFlipped = pv.Name, sb, true, flipped
+			return true
+		}
+		if !tryMod(cmpGoal.Left, cmpGoal.Right, false) && !tryMod(cmpGoal.Right, cmpGoal.Left, true) {
+			return "", false
+		}
+	default:
+		return "", false
+	}
+
+	subConst, okC := cmEvalGroundExpr(goalSub.Right, "Nat", nil, nil, nil)
+	if !okC || subConst.Sign() <= 0 {
+		return "", false
+	}
+
+	used := make(map[string]bool, len(natVars)+32)
+	for _, v := range natVars {
+		used[v] = true
+	}
+	introHyps, rcasesLines, flatHyps := gcdFlattenCMHyps(flat.Hyps, used)
+
+	// Extract lower bound `pMin` on `pVar` and exponent-divisibility hypotheses `p ∣ (b ^ (p - m) - 1)`.
+	pMin := int64(0)
+	hypMap := make(map[int64][]expAlignHyp)
+	for _, h := range flatHyps {
+		if pred, ok := h.prop.(cmPred); ok && pred.Name == "NoetherPrime" && len(pred.Args) == 1 {
+			if v, okV := pred.Args[0].(cmVar); okV && v.Name == pVar && pMin < 2 {
+				pMin = 2
+			}
+			continue
+		}
+		hc, ok := h.prop.(cmCmp)
+		if !ok {
+			continue
+		}
+		switch hc.Op {
+		case "≥":
+			if v, okV := hc.Left.(cmVar); okV && v.Name == pVar {
+				if l, okL := hc.Right.(cmIntLit); okL && l.Val.IsInt64() && l.Val.Int64() > pMin {
+					pMin = l.Val.Int64()
+				}
+			}
+		case "≤":
+			if v, okV := hc.Right.(cmVar); okV && v.Name == pVar {
+				if l, okL := hc.Left.(cmIntLit); okL && l.Val.IsInt64() && l.Val.Int64() > pMin {
+					pMin = l.Val.Int64()
+				}
+			}
+		case ">":
+			if v, okV := hc.Left.(cmVar); okV && v.Name == pVar {
+				if l, okL := hc.Right.(cmIntLit); okL && l.Val.IsInt64() && l.Val.Int64()+1 > pMin {
+					pMin = l.Val.Int64() + 1
+				}
+			}
+		case "<":
+			if v, okV := hc.Right.(cmVar); okV && v.Name == pVar {
+				if l, okL := hc.Left.(cmIntLit); okL && l.Val.IsInt64() && l.Val.Int64()+1 > pMin {
+					pMin = l.Val.Int64() + 1
+				}
+			}
+		case "∣":
+			pv, okP := hc.Left.(cmVar)
+			sb, okS := hc.Right.(cmBin)
+			if !okP || pv.Name != pVar || !okS || sb.Op != "-" {
+				continue
+			}
+			one, ok1 := sb.Right.(cmIntLit)
+			if !ok1 || one.Val.Cmp(big.NewInt(1)) != 0 {
+				continue
+			}
+			b, m, okBP := parseBasePowSub(sb.Left, pVar)
+			if okBP {
+				hypMap[b] = append(hypMap[b], expAlignHyp{hypName: h.name, base: b, shiftM: m, isModEq: false})
+			}
+		case "=":
+			checkModHyp := func(modSide, zeroSide cmExpr) {
+				zl, okZ := zeroSide.(cmIntLit)
+				if !okZ || zl.Val.Sign() != 0 {
+					return
+				}
+				mb, okM := modSide.(cmBin)
+				if !okM || mb.Op != "%" {
+					return
+				}
+				pv, okP := mb.Right.(cmVar)
+				sb, okS := mb.Left.(cmBin)
+				if !okP || pv.Name != pVar || !okS || sb.Op != "-" {
+					return
+				}
+				one, ok1 := sb.Right.(cmIntLit)
+				if !ok1 || one.Val.Cmp(big.NewInt(1)) != 0 {
+					return
+				}
+				b, m, okBP := parseBasePowSub(sb.Left, pVar)
+				if okBP {
+					hypMap[b] = append(hypMap[b], expAlignHyp{hypName: h.name, base: b, shiftM: m, isModEq: true})
+				}
+			}
+			checkModHyp(hc.Left, hc.Right)
+			checkModHyp(hc.Right, hc.Left)
+		}
+	}
+
+	var rawTerms []expAlignTerm
+	constTerm := big.NewInt(0)
+	if !extractExpAlignLinear(goalSub.Left, pVar, big.NewInt(1), &rawTerms, constTerm) || len(rawTerms) == 0 {
+		return "", false
+	}
+
+	// Merge like `(base, shiftK)` terms deterministically.
+	type bkKey struct {
+		base   int64
+		shiftK int64
+	}
+	merged := make(map[bkKey]*big.Int)
+	var orderKeys []bkKey
+	for _, rt := range rawTerms {
+		k := bkKey{rt.base, rt.shiftK}
+		if cur, exists := merged[k]; exists {
+			cur.Add(cur, rt.coeff)
+		} else {
+			merged[k] = new(big.Int).Set(rt.coeff)
+			orderKeys = append(orderKeys, k)
+		}
+	}
+
+	type alignedPlan struct {
+		base    int64
+		shiftK  int64
+		shiftM  int64
+		delta   int64
+		basePow *big.Int
+		qCoeff  *big.Int
+		hyp     expAlignHyp
+	}
+	var plans []alignedPlan
+	sumQ := new(big.Int).Set(constTerm)
+
+	for _, bk := range orderKeys {
+		coeff := merged[bk]
+		if coeff.Sign() <= 0 || bk.shiftK > pMin {
+			return "", false
+		}
+		cands := hypMap[bk.base]
+		matched := false
+		for _, ch := range cands {
+			if ch.shiftM >= bk.shiftK {
+				continue
+			}
+			delta := bk.shiftK - ch.shiftM
+			if delta < 1 || delta > 6 {
+				continue
+			}
+			bPow := new(big.Int).Exp(big.NewInt(bk.base), big.NewInt(delta), nil)
+			q, rem := new(big.Int).QuoRem(coeff, bPow, new(big.Int))
+			if rem.Sign() != 0 || q.Sign() <= 0 {
+				continue
+			}
+			plans = append(plans, alignedPlan{
+				base:    bk.base,
+				shiftK:  bk.shiftK,
+				shiftM:  ch.shiftM,
+				delta:   delta,
+				basePow: bPow,
+				qCoeff:  q,
+				hyp:     ch,
+			})
+			sumQ.Add(sumQ, q)
+			matched = true
+			break
+		}
+		if !matched {
+			return "", false
+		}
+	}
+
+	// Exact algebraic identity guard: `constTerm + ∑ q_i == C`!
+	if sumQ.Cmp(subConst) != 0 {
+		return "", false
+	}
+
+	var sb strings.Builder
+	allIntros := append(append([]string{}, natVars...), introHyps...)
+	fmt.Fprintf(&sb, "intro %s\n", strings.Join(allIntros, " "))
+	for _, rc := range rcasesLines {
+		sb.WriteString(rc + "\n")
+	}
+
+	// Emit exponent alignment equalities and `1 ≤ b ^ (p - m)` positivity bounds.
+	var dvdSumExprs []string
+	var dvdSumTerms []string
+	for i, pl := range plans {
+		hpow := freshLocalName(fmt.Sprintf("_hpow%d", i), used)
+		he := freshLocalName(fmt.Sprintf("_he%d", i), used)
+		hge := freshLocalName(fmt.Sprintf("_hge%d", i), used)
+		if pl.delta == 1 {
+			fmt.Fprintf(&sb, "have %s : %d ^ (%s - %d) = %d * %d ^ (%s - %d) := by\n",
+				hpow, pl.base, pVar, pl.shiftM, pl.base, pl.base, pVar, pl.shiftK)
+			fmt.Fprintf(&sb, "  have %s : %s - %d = (%s - %d) + 1 := by omega\n", he, pVar, pl.shiftM, pVar, pl.shiftK)
+			fmt.Fprintf(&sb, "  rw [%s, Nat.pow_succ']\n", he)
+		} else {
+			hb := freshLocalName(fmt.Sprintf("_hb%d", i), used)
+			fmt.Fprintf(&sb, "have %s : %d ^ (%s - %d) = %s * %d ^ (%s - %d) := by\n",
+				hpow, pl.base, pVar, pl.shiftM, pl.basePow.String(), pl.base, pVar, pl.shiftK)
+			fmt.Fprintf(&sb, "  have %s : %s - %d = (%s - %d) + %d := by omega\n", he, pVar, pl.shiftM, pVar, pl.shiftK, pl.delta)
+			fmt.Fprintf(&sb, "  have %s : %d ^ %d = %s := by decide\n", hb, pl.base, pl.delta, pl.basePow.String())
+			fmt.Fprintf(&sb, "  rw [%s, Nat.pow_add, %s, Nat.mul_comm]\n", he, hb)
+		}
+		fmt.Fprintf(&sb, "have %s : 1 ≤ %d ^ (%s - %d) := Nat.one_le_pow _ _ (by decide)\n", hge, pl.base, pVar, pl.shiftM)
+
+		hypDvd := pl.hyp.hypName
+		if pl.hyp.isModEq {
+			hdv := freshLocalName(fmt.Sprintf("_hdv%d", i), used)
+			fmt.Fprintf(&sb, "have %s : %s ∣ (%d ^ (%s - %d) - 1) := Nat.dvd_of_mod_eq_zero (by omega)\n",
+				hdv, pVar, pl.base, pVar, pl.shiftM)
+			hypDvd = hdv
+		}
+		termExpr := fmt.Sprintf("%s * (%d ^ (%s - %d) - 1)", pl.qCoeff.String(), pl.base, pVar, pl.shiftM)
+		termProof := fmt.Sprintf("(Nat.dvd_mul_left_of_dvd %s %s)", hypDvd, pl.qCoeff.String())
+		dvdSumExprs = append(dvdSumExprs, termExpr)
+		dvdSumTerms = append(dvdSumTerms, termProof)
+	}
+
+	combExpr := dvdSumExprs[0]
+	combProof := dvdSumTerms[0]
+	for i := 1; i < len(dvdSumExprs); i++ {
+		combExpr = fmt.Sprintf("(%s + %s)", combExpr, dvdSumExprs[i])
+		combProof = fmt.Sprintf("(Nat.dvd_add %s %s)", combProof, dvdSumTerms[i])
+	}
+
+	hdvd := freshLocalName("_hdvd_all", used)
+	heq := freshLocalName("_heq_align", used)
+	goalSubStr := cmRenderExpr(goalSub, nil)
+	fmt.Fprintf(&sb, "have %s : %s ∣ %s := %s\n", hdvd, pVar, combExpr, combProof)
+	fmt.Fprintf(&sb, "have %s : %s = %s := by omega\n", heq, goalSubStr, combExpr)
+	if goalIsModEq {
+		if goalFlipped {
+			fmt.Fprintf(&sb, "rw [%s]\nexact (Nat.mod_eq_zero_of_dvd %s).symm", heq, hdvd)
+		} else {
+			fmt.Fprintf(&sb, "rw [%s]\nexact Nat.mod_eq_zero_of_dvd %s", heq, hdvd)
+		}
+	} else {
+		fmt.Fprintf(&sb, "rw [%s]\nexact %s", heq, hdvd)
+	}
+	return sb.String(), true
 }

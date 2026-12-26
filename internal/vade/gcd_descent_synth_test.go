@@ -128,12 +128,86 @@ func TestGCDDescentSynthesizerRejectsFalseClaims(t *testing.T) {
 		{"false_prime_contrapositive_no_pos", "∀ p a b : Nat, NoetherPrime p → a ^ 3 ≠ p * b ^ 3"},
 		{"false_concrete_sq_4", "∀ a b : Nat, a ^ 2 = 4 * b ^ 2 → a = 0 ∧ b = 0"},
 		{"false_concrete_cube_8", "∀ a b : Nat, a ^ 3 = 8 * b ^ 3 → a = 0 ∧ b = 0"},
+
+		// Stair 35 false claims for Engines 4, 5, 6
+		{"false_coprime_2a_plus_b_prod", "∀ a b : Nat, Nat.gcd a b = 1 → Nat.gcd (2 * a + b) (a * b) = 1"},
+		{"false_coprime_2a_2b_prod", "∀ a b : Nat, Nat.gcd a b = 1 → Nat.gcd (2 * a + 2 * b) (a * b) = 1"},
+		{"false_coprime_missing_hyp", "∀ a b : Nat, Nat.gcd (a + b) (a * b) = 1"},
+		{"false_gcd_factor_6d2", "∀ (a b : Nat), a > 0 → b > 0 → a ≠ b → a * a + b * b ≥ 6 * (Nat.gcd a b) * (Nat.gcd a b)"},
+		{"false_gcd_factor_missing_ne", "∀ (a b : Nat), a > 0 → b > 0 → a * a + b * b ≥ 5 * (Nat.gcd a b) * (Nat.gcd a b)"},
+		{"false_gcd_factor_missing_pos", "∀ (a b : Nat), a ≠ b → a * a + b * b ≥ 5 * (Nat.gcd a b) * (Nat.gcd a b)"},
+		{"false_exp_align_bad_const", "∀ (p : Nat), p ≥ 2 → p ∣ (2 ^ (p - 1) - 1) → p ∣ (3 ^ (p - 1) - 1) → p ∣ (6 ^ (p - 1) - 1) → p ∣ (6 * (2 ^ (p - 2) + 3 ^ (p - 2) + 6 ^ (p - 2)) - 7)"},
+		{"false_exp_align_missing_ge2", "∀ (p : Nat), p ∣ (2 ^ (p - 1) - 1) → p ∣ (3 ^ (p - 1) - 1) → p ∣ (6 ^ (p - 1) - 1) → p ∣ (6 * (2 ^ (p - 2) + 3 ^ (p - 2) + 6 ^ (p - 2)) - 6)"},
+		{"false_exp_align_bad_lcm", "∀ (p : Nat), p ≥ 2 → p ∣ (2 ^ (p - 1) - 1) → p ∣ (5 ^ (p - 1) - 1) → p ∣ (6 * (2 ^ (p - 2) + 5 ^ (p - 2)) - 6)"},
 	}
 
 	for _, tc := range rejects {
 		t.Run(tc.name, func(t *testing.T) {
 			if body, ok := SynthesizeGCDDescentProof(tc.stmt); ok {
 				t.Fatalf("SynthesizeGCDDescentProof must NOT emit proof for %q, got:\n%s", tc.stmt, body)
+			}
+		})
+	}
+}
+
+func TestGCDDescentSynthesizerStair35EnginesZeroAI(t *testing.T) {
+	leanBin := findLeanBinary(t)
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		stmt string
+	}{
+		// Engine 4: Coprime Invariance
+		{"s35_coprime_sum_prod", "∀ (a b : Nat), Nat.gcd a b = 1 → Nat.gcd (a + b) (a * b) = 1"},
+		{"s35_coprime_sum_prod_extra_hyps", "∀ (a b : Nat), Nat.gcd a b = 1 → a > 0 → b > 0 → a ≠ b → Nat.gcd (a + b) (a * b) = 1"},
+		{"s35_coprime_sum_left", "∀ (a b : Nat), Nat.gcd a b = 1 → Nat.gcd (a + b) a = 1"},
+		{"s35_coprime_sum_right", "∀ (a b : Nat), Nat.gcd a b = 1 → Nat.gcd (a + b) b = 1"},
+		{"s35_coprime_pred_form", "∀ (a b : Nat), Nat.Coprime a b → Nat.Coprime (a + b) (a * b)"},
+		{"s35_coprime_powers_sum_prod", "∀ (a b : Nat), Nat.gcd a b = 1 → Nat.gcd ((a + b) ^ 2) (a ^ 3 * b ^ 2) = 1"},
+		{"s35_coprime_sum_sq_prod", "∀ (a b : Nat), Nat.gcd a b = 1 → Nat.gcd (a ^ 2 + b ^ 2) (a * b) = 1"},
+		{"s35_coprime_quad_trinomial_prod", "∀ (a b : Nat), Nat.gcd a b = 1 → Nat.gcd (a ^ 2 + a * b + b ^ 2) (a * b) = 1"},
+		{"s35_coprime_unimodular", "∀ (a b : Nat), Nat.gcd a b = 1 → Nat.gcd (2 * a + b) (a + b) = 1"},
+
+		// Engine 5: General d = Nat.gcd a b Factoring
+		{"s35_gcd_distinct_pos_5d2", "∀ (a b : Nat), a > 0 → b > 0 → a ≠ b → a * a + b * b ≥ 5 * (Nat.gcd a b) * (Nat.gcd a b)"},
+		{"s35_gcd_distinct_pos_trinomial_7d2", "∀ (a b : Nat), a > 0 → b > 0 → a ≠ b → a ^ 2 + a * b + b ^ 2 ≥ 7 * (Nat.gcd a b) ^ 2"},
+		{"s35_gcd_distinct_pos_cubes_9d3", "∀ (a b : Nat), a > 0 → b > 0 → a ≠ b → a ^ 3 + b ^ 3 ≥ 9 * (Nat.gcd a b) ^ 3"},
+		{"s35_gcd_distinct_pos_prod_2d2", "∀ (a b : Nat), a > 0 → b > 0 → a ≠ b → a * b ≥ 2 * (Nat.gcd a b) ^ 2"},
+		{"s35_gcd_pos_sum_sq_2d2", "∀ (a b : Nat), a > 0 → b > 0 → a ^ 2 + b ^ 2 ≥ 2 * (Nat.gcd a b) ^ 2"},
+		{"s35_gcd_swapped_order", "∀ (x y : Nat), x > 0 → y > 0 → y ≠ x → 5 * (Nat.gcd y x) ^ 2 ≤ x ^ 2 + y ^ 2"},
+
+		// Engine 6: Abstract Exponent-Alignment Linear-Combination Divisibility
+		{"s35_imosl_2005_n1_six", "∀ (p : Nat), p ≥ 2 → p ∣ (2 ^ (p - 1) - 1) → p ∣ (3 ^ (p - 1) - 1) → p ∣ (6 ^ (p - 1) - 1) → p ∣ (6 * (2 ^ (p - 2) + 3 ^ (p - 2) + 6 ^ (p - 2)) - 6)"},
+		{"s35_exp_align_egypt_2_5_10", "∀ (p : Nat), p ≥ 2 → p ∣ (2 ^ (p - 1) - 1) → p ∣ (5 ^ (p - 1) - 1) → p ∣ (10 ^ (p - 1) - 1) → p ∣ (10 * (2 ^ (p - 2) + 5 ^ (p - 2) + 10 ^ (p - 2)) - 8)"},
+		{"s35_exp_align_egypt_2_3_7_42", "∀ (p : Nat), p ≥ 2 → p ∣ (2 ^ (p - 1) - 1) → p ∣ (3 ^ (p - 1) - 1) → p ∣ (7 ^ (p - 1) - 1) → p ∣ (42 ^ (p - 1) - 1) → p ∣ (42 * (2 ^ (p - 2) + 3 ^ (p - 2) + 7 ^ (p - 2) + 42 ^ (p - 2)) - 42)"},
+		{"s35_exp_align_delta2_shift3", "∀ (p : Nat), p ≥ 3 → p ∣ (2 ^ (p - 1) - 1) → p ∣ (3 ^ (p - 1) - 1) → p ∣ (6 ^ (p - 1) - 1) → p ∣ (36 * (2 ^ (p - 3) + 3 ^ (p - 3) + 6 ^ (p - 3)) - 14)"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synth, ok := SynthesizeGCDDescentProof(tc.stmt)
+			if !ok {
+				t.Fatalf("expected SynthesizeGCDDescentProof to synthesize proof for %q", tc.stmt)
+			}
+			if err := VerifyCandidateProofBody(synth); err != nil {
+				t.Fatalf("synthesized proof failed anti-cheat guard: %v\n%s", err, synth)
+			}
+			out, err := ProveConjectureLoop(ctx, LeanConjecture{
+				Name:               tc.name,
+				Statement:          tc.stmt,
+				Domain:             "hard_primes_gcd",
+				MaxAttempts:        1,
+				SkipCounterexample: true,
+			}, NewLemmaLibrary(), gcdDescentSynthTestProposer{}, leanBin, t.TempDir())
+			if err != nil {
+				t.Fatalf("ProveConjectureLoop errored: %v", err)
+			}
+			if out.EpistemicStatus != "PROVED" || !out.VerifiedByLean || out.Attempts != 1 {
+				t.Fatalf("expected PROVED on attempt 1 with 0 AI calls, got %+v\nsynth:\n%s", out, synth)
+			}
+			if strings.Contains(out.Axioms, "sorryAx") || strings.Contains(out.Axioms, "ofReduceBool") || strings.Contains(out.Axioms, "trustCompiler") {
+				t.Fatalf("forbidden axioms: %s", out.Axioms)
 			}
 		})
 	}

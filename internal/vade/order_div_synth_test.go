@@ -329,12 +329,158 @@ func TestOrderDivSynthesizerRejectsFalseAndLinearClaims(t *testing.T) {
 		{"false_ternary_5", "∀ a b c : Nat, a ^ 2 + b ^ 2 = 5 * c ^ 2 → a = 0 ∧ b = 0 ∧ c = 0"},
 		{"false_ternary_10", "∀ a b c : Nat, a ^ 2 + b ^ 2 = 10 * c ^ 2 → a = 0 ∧ b = 0 ∧ c = 0"},
 		{"false_ternary_9_even_exp", "∀ a b c : Nat, a ^ 2 + b ^ 2 = 9 * c ^ 2 → a = 0 ∧ b = 0 ∧ c = 0"},
+		{"false_ternary_2_1_3_soluble", "∀ (a b c : Nat), a > 0 → b > 0 → c > 0 → 2 * a ^ 2 + b ^ 2 ≠ 3 * c ^ 2"},
+
+		// Stair 35 false poly-div, saturation, and factorization claims
+		{"false_poly_div_nondiv", "∀ (a b c : Int), (a - b) ∣ (a ^ 2 + b ^ 2 + c)"},
+		{"false_poly_div_nonint_quot", "∀ (x : Int), (2 * x - 2) ∣ (x ^ 2 - 1)"},
+		{"false_poly_ideal_missing_neq", "∀ (a b c u v : Int), u = a * v * v + b * v + c → v = a * u * u + b * u + c → a * (u + v) + b + 1 = 0"},
+		{"false_sophie_germain_n_ge_1", "∀ (n : Int), n ≥ 1 → ∃ (u v : Int), u > 1 ∧ v > u ∧ n ^ 4 + 4 = u * v ∧ u + v = 2 * n * n + 4"},
+		{"false_irreducible_factor_witness", "∀ (n : Int), n ≥ 2 → ∃ (u v : Int), u ≥ 2 ∧ v ≥ 2 ∧ u * v = n ^ 2 + 1"},
 	}
 
 	for _, tc := range rejects {
 		t.Run(tc.name, func(t *testing.T) {
 			if body, ok := SynthesizeOrderDivProof(tc.stmt); ok {
 				t.Fatalf("SynthesizeOrderDivProof must NOT emit proof for %q, got:\n%s", tc.stmt, body)
+			}
+		})
+	}
+}
+
+func TestOrderDivSynthesizerStair35GeneralUpgradesZeroAI(t *testing.T) {
+	leanBin := findLeanBinary(t)
+	ctx := context.Background()
+
+	cases := []struct {
+		name   string
+		domain string
+		stmt   string
+	}{
+		// 3(a) Exact Multivariate Polynomial Division (up to 12 vars)
+		{
+			name:   "s35_poly_diff_dvd_quartic_7var",
+			domain: "algebra",
+			stmt:   "∀ (a b c4 c3 c2 c1 c0 : Int), (a - b) ∣ ((c4 * a ^ 4 + c3 * a ^ 3 + c2 * a ^ 2 + c1 * a + c0) - (c4 * b ^ 4 + c3 * b ^ 3 + c2 * b ^ 2 + c1 * b + c0))",
+		},
+		{
+			name:   "s35_consecutive_odd_cubes_div",
+			domain: "number_theory",
+			stmt:   "∀ (k : Int), k ≥ 1 → 4 * k ∣ ((2 * k - 1) ^ 3 + (2 * k + 1) ^ 3)",
+		},
+		{
+			name:   "s35_unseen_poly_diff_dvd_quintic_8var",
+			domain: "algebra",
+			stmt:   "∀ (x y a5 a4 a3 a2 a1 a0 : Int), (x - y) ∣ ((a5 * x ^ 5 + a4 * x ^ 4 + a3 * x ^ 3 + a2 * x ^ 2 + a1 * x + a0) - (a5 * y ^ 5 + a4 * y ^ 4 + a3 * y ^ 3 + a2 * y ^ 2 + a1 * y + a0))",
+		},
+		{
+			name:   "s35_unseen_bivariate_cubic_sum_div",
+			domain: "algebra",
+			stmt:   "∀ (x y : Int), (x + 2 * y) ∣ (x ^ 3 + 8 * y ^ 3)",
+		},
+		{
+			name:   "s35_unseen_nat_poly_div_nonneg_quot",
+			domain: "algebra",
+			stmt:   "∀ (x y : Nat), (x + y) ∣ (x ^ 2 + 2 * x * y + y ^ 2)",
+		},
+
+		// 3(b) Integral-Domain Saturation (`u ≠ v` cancellation)
+		{
+			name:   "s35_putnam_quadratic_iter_2cycle_diff",
+			domain: "recurrences",
+			stmt:   "∀ (a b c u v : Int), u = a * v * v + b * v + c → v = a * u * u + b * u + c → u ≠ v → a * (u + v) + b + 1 = 0",
+		},
+		{
+			name:   "s35_unseen_vieta_distinct_roots_int",
+			domain: "algebra",
+			stmt:   "∀ (a b u v : Int), u ^ 2 + a * u + b = 0 → v ^ 2 + a * v + b = 0 → u ≠ v → u + v + a = 0",
+		},
+		{
+			name:   "s35_unseen_strict_order_saturation_nat",
+			domain: "algebra",
+			stmt:   "∀ (u v s : Nat), u * u + s = 5 * u → v * v + s = 5 * v → u < v → u + v = 5",
+		},
+
+		// 3(c) General 3-Coefficient Ternary Quadratic Infinite Descent
+		{
+			name:   "s35_putnam_2024_a1_n2_impossibility",
+			domain: "number_theory",
+			stmt:   "∀ (a b c : Nat), a > 0 → b > 0 → c > 0 → 2 * a * a + 3 * b * b ≠ 4 * c * c",
+		},
+		{
+			name:   "s35_unseen_ternary_c1_prime3_int",
+			domain: "number_theory",
+			stmt:   "∀ (a b c : Int), 3 * a ^ 2 + 2 * b ^ 2 = 4 * c ^ 2 → a = 0 ∧ b = 0 ∧ c = 0",
+		},
+		{
+			name:   "s35_unseen_ternary_c2_prime5_nat",
+			domain: "number_theory",
+			stmt:   "∀ (a b c : Nat), a > 0 → b > 0 → c > 0 → 2 * a ^ 2 + 5 * b ^ 2 ≠ c ^ 2",
+		},
+		{
+			name:   "s35_unseen_ternary_two_odd_lhs_3_3_1",
+			domain: "number_theory",
+			stmt:   "∀ (a b c : Nat), 3 * a ^ 2 + 3 * b ^ 2 = c ^ 2 → a = 0 ∧ b = 0 ∧ c = 0",
+		},
+		{
+			name:   "s35_unseen_ternary_two_odd_mixed_1_3_6",
+			domain: "number_theory",
+			stmt:   "∀ (a b c : Int), a ≠ 0 → a ^ 2 + 3 * b ^ 2 ≠ 6 * c ^ 2",
+		},
+
+		// 3(d) Parametric Factorization Witness
+		{
+			name:   "s35_sophie_germain_factor_witness_int",
+			domain: "cross_domain_compose",
+			stmt:   "∀ (n : Int), n ≥ 2 → ∃ (u v : Int), u > 1 ∧ v > u ∧ n ^ 4 + 4 = u * v ∧ u + v = 2 * n * n + 4",
+		},
+		{
+			name:   "s35_unseen_sophie_germain_4n4_plus_1_nat",
+			domain: "number_theory",
+			stmt:   "∀ (n : Nat), n ≥ 2 → ∃ (u v : Nat), u ≥ 2 ∧ v ≥ 2 ∧ u * v = 4 * n ^ 4 + 1",
+		},
+		{
+			name:   "s35_unseen_cyclotomic_n4_n2_1_int",
+			domain: "number_theory",
+			stmt:   "∀ (n : Int), n ≥ 2 → ∃ (u v : Int), u ≥ 2 ∧ v ≥ 2 ∧ u * v = n ^ 4 + n ^ 2 + 1",
+		},
+		{
+			name:   "s35_unseen_bivariate_sophie_germain_int",
+			domain: "number_theory",
+			stmt:   "∀ (a b : Int), a ≥ 2 → b ≥ 2 → ∃ (u v : Int), u ≥ 2 ∧ v ≥ 2 ∧ u * v = a ^ 4 + 4 * b ^ 4",
+		},
+		{
+			name:   "s35_unseen_quadratic_factor_witness_nat",
+			domain: "algebra",
+			stmt:   "∀ (n : Nat), ∃ (u v : Nat), u ≥ 2 ∧ v ≥ 2 ∧ u * v = n ^ 2 + 5 * n + 6",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synth, ok := SynthesizeOrderDivProof(tc.stmt)
+			if !ok {
+				t.Fatalf("expected SynthesizeOrderDivProof to synthesize proof for %q", tc.stmt)
+			}
+			if err := VerifyCandidateProofBody(synth); err != nil {
+				t.Fatalf("synthesized proof failed anti-cheat guard: %v\n%s", err, synth)
+			}
+
+			out, err := ProveConjectureLoop(ctx, LeanConjecture{
+				Name:               tc.name,
+				Statement:          tc.stmt,
+				Domain:             tc.domain,
+				MaxAttempts:        1,
+				SkipCounterexample: true,
+			}, NewLemmaLibrary(), orderDivSynthTestProposer{}, leanBin, t.TempDir())
+			if err != nil {
+				t.Fatalf("ProveConjectureLoop errored: %v", err)
+			}
+			if out.EpistemicStatus != "PROVED" || !out.VerifiedByLean || out.Attempts != 1 {
+				t.Fatalf("expected PROVED on attempt 1 with 0 AI calls, got %+v\nsynthesized proof:\n%s", out, synth)
+			}
+			if strings.Contains(out.Axioms, "sorryAx") {
+				t.Fatalf("proof used sorryAx: %s", out.Axioms)
 			}
 		})
 	}

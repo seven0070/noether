@@ -3046,6 +3046,18 @@ func synthIntQuotient(stmt string) (string, bool) {
 		}
 	}
 
+	// Sub-engine 2C-ext: Multi-hypothesis / negated-divisibility / threshold-guarded Int CRT Divisibility.
+	if proof, ok := synthIntCRTMultiHyp(order, body); ok {
+		return proof, true
+	}
+
+	// Sub-engine 2D: General Signed Int Direct Z/MZ Finite-Quotient Solver
+	// (disjunctions, conjunctions, implications, ¬(M ∣ e), e % M ≠ 0, poly-eq
+	// hypotheses, and extra threshold hypotheses).
+	if proof, ok := synthIntDirectMod(order, body); ok {
+		return proof, true
+	}
+
 	return "", false
 }
 
@@ -3317,6 +3329,1086 @@ func synthIntCRTDivisibilityBody(order []string, body propNode) (string, bool) {
 		fmt.Fprintf(&sb, "exact (Int.dvd_iff_emod_eq_zero.mp %s).symm", finalHyp)
 	} else {
 		fmt.Fprintf(&sb, "exact Int.dvd_iff_emod_eq_zero.mp %s", finalHyp)
+	}
+	return sb.String(), true
+}
+
+// ---------------------------------------------------------------------------
+// Sub-engine 2C-ext & 2D: General Int Direct Z/MZ Finite-Quotient Solver &
+// Multi-Hypothesis / Negated-Divisibility / Threshold-Guarded Int CRT
+// ---------------------------------------------------------------------------
+
+type intModAtom struct {
+	expr arithNode
+	mod  int
+	key  string
+}
+
+type intArrowHyp struct {
+	name string
+	prop propNode
+}
+
+func flattenIntArrowsAndConj(body propNode, used map[string]bool) (introNames []string, rcasesLines []string, flatHyps []intArrowHyp, goal propNode) {
+	var rawHyps []propNode
+	cur := body
+	for {
+		imp, ok := cur.(binProp)
+		if !ok || imp.op != tokArrow {
+			break
+		}
+		rawHyps = append(rawHyps, imp.left)
+		cur = imp.right
+	}
+	goal = cur
+
+	var flattenConj func(name string, node propNode)
+	flattenConj = func(name string, node propNode) {
+		if bp, ok := node.(binProp); ok && bp.op == tokAnd {
+			ln := freshLocalName(name+"_l", used)
+			rn := freshLocalName(name+"_r", used)
+			rcasesLines = append(rcasesLines, fmt.Sprintf("rcases %s with ⟨%s, %s⟩", name, ln, rn))
+			flattenConj(ln, bp.left)
+			flattenConj(rn, bp.right)
+			return
+		}
+		flatHyps = append(flatHyps, intArrowHyp{name: name, prop: node})
+	}
+	for i, h := range rawHyps {
+		hn := freshLocalName(fmt.Sprintf("_ih%d", i), used)
+		introNames = append(introNames, hn)
+		flattenConj(hn, h)
+	}
+	return introNames, rcasesLines, flatHyps, goal
+}
+
+func isPureIntModArith(node arithNode, underMod bool) bool {
+	switch n := node.(type) {
+	case intLit:
+		return true
+	case varRef:
+		return underMod
+	case negArith:
+		return isPureIntModArith(n.sub, underMod)
+	case binArith:
+		switch n.op {
+		case tokPercent:
+			if underMod {
+				return false
+			}
+			ml, ok := n.right.(intLit)
+			if !ok || !ml.val.IsInt64() {
+				return false
+			}
+			mv := int(ml.val.Int64())
+			if mv < 2 || mv > 64 {
+				return false
+			}
+			return isPureIntPolyArith(n.left)
+		case tokPlus, tokMinus, tokStar:
+			return isPureIntModArith(n.left, underMod) && isPureIntModArith(n.right, underMod)
+		case tokCaret:
+			el, ok := n.right.(intLit)
+			if !ok || el.val.Sign() < 0 || el.val.Cmp(big.NewInt(20)) > 0 {
+				return false
+			}
+			return isPureIntModArith(n.left, underMod)
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+}
+
+func isPureIntModProp(node propNode) bool {
+	switch n := node.(type) {
+	case constProp:
+		return true
+	case notProp:
+		return isPureIntModProp(n.sub)
+	case binProp:
+		return isPureIntModProp(n.left) && isPureIntModProp(n.right)
+	case cmpProp:
+		return isPureIntModArith(n.left, false) && isPureIntModArith(n.right, false)
+	case dvdProp:
+		ml, ok := n.left.(intLit)
+		if !ok || !ml.val.IsInt64() {
+			return false
+		}
+		mv := int(ml.val.Int64())
+		if mv < 2 || mv > 64 {
+			return false
+		}
+		return isPureIntPolyArith(n.right) && arithHasVars(n.right)
+	default:
+		return false
+	}
+}
+
+func collectIntModAtoms(node propNode, atoms *[]intModAtom, seen map[string]bool, moduli *[]int, hasDvd *bool) {
+	addAtom := func(expr arithNode, m int) {
+		*moduli = append(*moduli, m)
+		if !arithHasVars(expr) {
+			return
+		}
+		key := fmt.Sprintf("%s%%%d", renderQuotArithTyped(expr, nil, true), m)
+		if !seen[key] {
+			seen[key] = true
+			*atoms = append(*atoms, intModAtom{expr: expr, mod: m, key: key})
+		}
+	}
+	var visitArith func(a arithNode)
+	visitArith = func(a arithNode) {
+		switch x := a.(type) {
+		case negArith:
+			visitArith(x.sub)
+		case binArith:
+			if x.op == tokPercent {
+				if ml, ok := x.right.(intLit); ok && ml.val.IsInt64() {
+					addAtom(x.left, int(ml.val.Int64()))
+				}
+				return
+			}
+			visitArith(x.left)
+			visitArith(x.right)
+		}
+	}
+	switch n := node.(type) {
+	case notProp:
+		collectIntModAtoms(n.sub, atoms, seen, moduli, hasDvd)
+	case binProp:
+		collectIntModAtoms(n.left, atoms, seen, moduli, hasDvd)
+		collectIntModAtoms(n.right, atoms, seen, moduli, hasDvd)
+	case cmpProp:
+		visitArith(n.left)
+		visitArith(n.right)
+	case dvdProp:
+		if ml, ok := n.left.(intLit); ok && ml.val.IsInt64() {
+			*hasDvd = true
+			addAtom(n.right, int(ml.val.Int64()))
+		}
+	}
+}
+
+func collectPropVars(node propNode, out map[string]bool) {
+	switch n := node.(type) {
+	case notProp:
+		collectPropVars(n.sub, out)
+	case binProp:
+		collectPropVars(n.left, out)
+		collectPropVars(n.right, out)
+	case cmpProp:
+		collectArithVars(n.left, out)
+		collectArithVars(n.right, out)
+	case dvdProp:
+		collectArithVars(n.left, out)
+		collectArithVars(n.right, out)
+	}
+}
+
+func evalIntModArith(node arithNode, env map[string]*big.Int) (*big.Int, bool) {
+	switch n := node.(type) {
+	case intLit:
+		return new(big.Int).Set(n.val), true
+	case negArith:
+		v, ok := evalIntModArith(n.sub, env)
+		if !ok {
+			return nil, false
+		}
+		return new(big.Int).Neg(v), true
+	case binArith:
+		if n.op == tokPercent {
+			ml, ok := n.right.(intLit)
+			if !ok || ml.val.Sign() <= 0 {
+				return nil, false
+			}
+			return evalPolyMod(n.left, env, ml.val, true)
+		}
+		if n.op == tokCaret {
+			el, ok := n.right.(intLit)
+			if !ok || el.val.Sign() < 0 || el.val.Cmp(big.NewInt(20)) > 0 {
+				return nil, false
+			}
+			bv, okB := evalIntModArith(n.left, env)
+			if !okB {
+				return nil, false
+			}
+			if int64(new(big.Int).Abs(bv).BitLen())*el.val.Int64() > 256 {
+				return nil, false
+			}
+			return new(big.Int).Exp(bv, el.val, nil), true
+		}
+		lv, ok1 := evalIntModArith(n.left, env)
+		rv, ok2 := evalIntModArith(n.right, env)
+		if !ok1 || !ok2 {
+			return nil, false
+		}
+		out := new(big.Int)
+		switch n.op {
+		case tokPlus:
+			return out.Add(lv, rv), true
+		case tokMinus:
+			return out.Sub(lv, rv), true
+		case tokStar:
+			return out.Mul(lv, rv), true
+		default:
+			return nil, false
+		}
+	default:
+		return nil, false
+	}
+}
+
+func evalIntModProp(node propNode, env map[string]*big.Int) (bool, bool) {
+	switch n := node.(type) {
+	case constProp:
+		return bool(n), true
+	case notProp:
+		v, ok := evalIntModProp(n.sub, env)
+		return !v, ok
+	case binProp:
+		lv, ok1 := evalIntModProp(n.left, env)
+		if !ok1 {
+			return false, false
+		}
+		rv, ok2 := evalIntModProp(n.right, env)
+		if !ok2 {
+			return false, false
+		}
+		switch n.op {
+		case tokAnd:
+			return lv && rv, true
+		case tokOr:
+			return lv || rv, true
+		case tokArrow:
+			return (!lv) || rv, true
+		case tokIff:
+			return lv == rv, true
+		default:
+			return false, false
+		}
+	case cmpProp:
+		lv, ok1 := evalIntModArith(n.left, env)
+		rv, ok2 := evalIntModArith(n.right, env)
+		if !ok1 || !ok2 {
+			return false, false
+		}
+		c := lv.Cmp(rv)
+		switch n.op {
+		case tokEq:
+			return c == 0, true
+		case tokNeq:
+			return c != 0, true
+		case tokLt:
+			return c < 0, true
+		case tokLe:
+			return c <= 0, true
+		case tokGt:
+			return c > 0, true
+		case tokGe:
+			return c >= 0, true
+		default:
+			return false, false
+		}
+	case dvdProp:
+		ml, ok := n.left.(intLit)
+		if !ok || ml.val.Sign() <= 0 {
+			return false, false
+		}
+		v, okV := evalPolyMod(n.right, env, ml.val, true)
+		if !okV {
+			return false, false
+		}
+		return v.Sign() == 0, true
+	default:
+		return false, false
+	}
+}
+
+func renderQuotPropIntMod(node propNode, varMap map[string]string) string {
+	switch n := node.(type) {
+	case constProp:
+		if bool(n) {
+			return "True"
+		}
+		return "False"
+	case notProp:
+		return "(¬ " + renderQuotPropIntMod(n.sub, varMap) + ")"
+	case binProp:
+		// cexParser parses `∨` and `∧` left-associatively, whereas Lean 4 parses
+		// them right-associatively; flatten and render right-associatively to match Lean.
+		if n.op == tokOr || n.op == tokAnd {
+			opStr := "∨"
+			if n.op == tokAnd {
+				opStr = "∧"
+			}
+			var items []propNode
+			var collect func(p propNode)
+			collect = func(p propNode) {
+				if bp, ok := p.(binProp); ok && bp.op == n.op {
+					collect(bp.left)
+					collect(bp.right)
+					return
+				}
+				items = append(items, p)
+			}
+			collect(n)
+			cur := renderQuotPropIntMod(items[len(items)-1], varMap)
+			for i := len(items) - 2; i >= 0; i-- {
+				cur = fmt.Sprintf("(%s %s %s)", renderQuotPropIntMod(items[i], varMap), opStr, cur)
+			}
+			return cur
+		}
+		l := renderQuotPropIntMod(n.left, varMap)
+		r := renderQuotPropIntMod(n.right, varMap)
+		opStr := "→"
+		if n.op == tokIff {
+			opStr = "↔"
+		}
+		return fmt.Sprintf("(%s %s %s)", l, opStr, r)
+	case cmpProp:
+		l := renderQuotArithTyped(n.left, varMap, true)
+		r := renderQuotArithTyped(n.right, varMap, true)
+		var opStr string
+		switch n.op {
+		case tokEq:
+			opStr = "="
+		case tokNeq:
+			opStr = "≠"
+		case tokLt:
+			opStr = "<"
+		case tokLe:
+			opStr = "≤"
+		case tokGt:
+			opStr = ">"
+		case tokGe:
+			opStr = "≥"
+		}
+		return fmt.Sprintf("(%s %s %s)", l, opStr, r)
+	case dvdProp:
+		ml, ok := n.left.(intLit)
+		if !ok {
+			return ""
+		}
+		e := renderQuotArithTyped(n.right, varMap, true)
+		return fmt.Sprintf("((%s %% %s) = (0 : Int))", e, ml.val.String())
+	default:
+		return ""
+	}
+}
+
+func extractNonModZeroAtom(node propNode) (modZeroAtom, bool) {
+	switch n := node.(type) {
+	case notProp:
+		return extractModZeroAtom(n.sub, true)
+	case cmpProp:
+		if n.op != tokNeq {
+			return modZeroAtom{}, false
+		}
+		eqAtom, ok := extractModZeroAtom(cmpProp{op: tokEq, left: n.left, right: n.right}, true)
+		if !ok {
+			return modZeroAtom{}, false
+		}
+		return eqAtom, true
+	}
+	return modZeroAtom{}, false
+}
+
+// synthIntCRTMultiHyp handles multi-hypothesis Int CRT divisibility with
+// positive divisibilities (`D ∣ e`), negated divisibilities (`¬(D ∣ e)` /
+// `e % D ≠ 0`), polynomial equalities (`L = R`), and ignored threshold
+// hypotheses (e.g. `a ≥ 2`), for arbitrary composite moduli M ≤ 100000.
+func synthIntCRTMultiHyp(order []string, body propNode) (string, bool) {
+	used := make(map[string]bool, len(order)+32)
+	for _, v := range order {
+		used[v] = true
+	}
+	introNames, rcasesLines, flatHyps, goalNode := flattenIntArrowsAndConj(body, used)
+	if len(flatHyps) == 0 {
+		return "", false
+	}
+
+	goalAtom, okGoal := extractModZeroAtom(goalNode, true)
+	if !okGoal {
+		return "", false
+	}
+	M := goalAtom.mod
+	if M < 2 || M > 100000 {
+		return "", false
+	}
+
+	type crtHyp struct {
+		name    string
+		kind    string // "dvd", "ndvd", "eq"
+		atom    modZeroAtom
+		lhs     arithNode
+		rhs     arithNode
+		isNeq   bool // true for `e % D ≠ 0` / `0 ≠ e % D`
+		flipped bool
+	}
+	var usableHyps []crtHyp
+	for _, h := range flatHyps {
+		if a, ok := extractModZeroAtom(h.prop, true); ok && a.mod >= 2 && a.mod <= 64 {
+			usableHyps = append(usableHyps, crtHyp{name: h.name, kind: "dvd", atom: a, flipped: a.flipped})
+		} else if a, ok := extractNonModZeroAtom(h.prop); ok && a.mod >= 2 && a.mod <= 64 {
+			_, isNeq := h.prop.(cmpProp)
+			usableHyps = append(usableHyps, crtHyp{name: h.name, kind: "ndvd", atom: a, isNeq: isNeq, flipped: a.flipped})
+		} else if cmp, ok := h.prop.(cmpProp); ok && cmp.op == tokEq && isPureIntPolyArith(cmp.left) && isPureIntPolyArith(cmp.right) {
+			usableHyps = append(usableHyps, crtHyp{name: h.name, kind: "eq", lhs: cmp.left, rhs: cmp.right})
+		}
+	}
+	// Determine active variables starting from goal, adding connected usable hyps up to 3 vars.
+	activeSet := make(map[string]bool)
+	collectArithVars(goalAtom.expr, activeSet)
+	if len(activeSet) == 0 || len(activeSet) > 3 {
+		return "", false
+	}
+	var keptHyps []crtHyp
+	changed := true
+	usedHypIdx := make(map[int]bool)
+	for changed {
+		changed = false
+		for i, ch := range usableHyps {
+			if usedHypIdx[i] {
+				continue
+			}
+			hVars := make(map[string]bool)
+			if ch.kind == "eq" {
+				collectArithVars(ch.lhs, hVars)
+				collectArithVars(ch.rhs, hVars)
+			} else {
+				collectArithVars(ch.atom.expr, hVars)
+			}
+			shares := false
+			extra := 0
+			for v := range hVars {
+				if activeSet[v] {
+					shares = true
+				} else {
+					extra++
+				}
+			}
+			if shares && len(activeSet)+extra <= 3 {
+				usedHypIdx[i] = true
+				keptHyps = append(keptHyps, ch)
+				for v := range hVars {
+					if !activeSet[v] {
+						activeSet[v] = true
+						changed = true
+					}
+				}
+			}
+		}
+	}
+	var activeVars []string
+	for _, v := range order {
+		if activeSet[v] {
+			activeVars = append(activeVars, v)
+		}
+	}
+	if len(activeVars) == 0 || len(activeVars) > 3 {
+		return "", false
+	}
+
+	factors := factorPrimePowers(M)
+	if len(factors) == 0 {
+		return "", false
+	}
+
+	type factorPlan struct {
+		targetMod int
+		checkMod  int
+		hyps      []crtHyp
+	}
+	plans := make([]factorPlan, 0, len(factors))
+
+	for _, f := range factors {
+		q := f.power
+		var relHyps []crtHyp
+		baseQ := q
+		hasEq := false
+		for _, ch := range keptHyps {
+			if ch.kind == "eq" {
+				relHyps = append(relHyps, ch)
+				hasEq = true
+			} else if ch.atom.mod%f.prime == 0 {
+				l := lcmInt(baseQ, ch.atom.mod)
+				if l > 64 {
+					continue
+				}
+				baseQ = l
+				relHyps = append(relHyps, ch)
+			}
+		}
+
+		candQs := []int{baseQ}
+		if hasEq && baseQ*f.prime <= 32 {
+			candQs = append(candQs, baseQ*f.prime)
+		}
+
+		chosenQ := 0
+		bigQTarget := big.NewInt(int64(q))
+		for _, Q := range candQs {
+			limit := 512
+			if len(activeVars) == 1 && Q <= 64 {
+				limit = 64
+			}
+			if _, ok := powIntBound(Q, len(activeVars), limit); !ok {
+				continue
+			}
+			bigQ := big.NewInt(int64(Q))
+			holds := checkAllResidues(activeVars, Q, func(env map[string]*big.Int) bool {
+				for _, ch := range relHyps {
+					switch ch.kind {
+					case "eq":
+						lv, ok1 := evalPolyMod(ch.lhs, env, bigQ, true)
+						rv, ok2 := evalPolyMod(ch.rhs, env, bigQ, true)
+						if !ok1 || !ok2 {
+							return false
+						}
+						if lv.Cmp(rv) != 0 {
+							return true
+						}
+					case "dvd":
+						v, okV := evalPolyMod(ch.atom.expr, env, big.NewInt(int64(ch.atom.mod)), true)
+						if !okV {
+							return false
+						}
+						if v.Sign() != 0 {
+							return true
+						}
+					case "ndvd":
+						v, okV := evalPolyMod(ch.atom.expr, env, big.NewInt(int64(ch.atom.mod)), true)
+						if !okV {
+							return false
+						}
+						if v.Sign() == 0 {
+							return true
+						}
+					}
+				}
+				tv, okt := evalPolyMod(goalAtom.expr, env, bigQTarget, true)
+				return okt && tv.Sign() == 0
+			})
+			if holds {
+				chosenQ = Q
+				break
+			}
+		}
+		if chosenQ == 0 {
+			return "", false
+		}
+		plans = append(plans, factorPlan{targetMod: q, checkMod: chosenQ, hyps: relHyps})
+	}
+
+	var sb strings.Builder
+	allIntros := append(append([]string{}, order...), introNames...)
+	fmt.Fprintf(&sb, "intro %s\n", strings.Join(allIntros, " "))
+	for _, rl := range rcasesLines {
+		sb.WriteString(rl + "\n")
+	}
+
+	var needs congNeeds
+	scanCongNeeds(goalAtom.expr, &needs)
+	for _, pl := range plans {
+		for _, ch := range pl.hyps {
+			if ch.kind == "eq" {
+				scanCongNeeds(ch.lhs, &needs)
+				scanCongNeeds(ch.rhs, &needs)
+			} else {
+				scanCongNeeds(ch.atom.expr, &needs)
+			}
+		}
+	}
+	emitIntCongHelpers(&sb, needs)
+
+	if len(plans) > 1 {
+		sb.WriteString("have _hcrt : ∀ (_a _b _u _v _x : Int), _u * _a + _v * _b = 1 → _a ∣ _x → _b ∣ _x → (_a * _b) ∣ _x := by\n")
+		sb.WriteString("  intro _a _b _u _v _x _huv ⟨_ca, _hca⟩ ⟨_cb, _hcb⟩\n")
+		sb.WriteString("  refine ⟨_u * _cb + _v * _ca, ?_⟩\n")
+		sb.WriteString("  grind\n")
+	}
+
+	idMap := make(map[string]string, len(activeVars))
+	for _, v := range activeVars {
+		idMap[v] = v
+	}
+	targetOrig := renderQuotArithTyped(goalAtom.expr, idMap, true)
+
+	for idx, pl := range plans {
+		q := pl.targetMod
+		Q := pl.checkMod
+		fmt.Fprintf(&sb, "have _hd%d : (%d : Int) ∣ %s := by\n", idx, q, targetOrig)
+		sb.WriteString("  rw [Int.dvd_iff_emod_eq_zero]\n")
+
+		// Collect all distinct moduli needed for activeVars inside this factor block.
+		modSet := map[int]bool{Q: true, q: true}
+		for _, ch := range pl.hyps {
+			if ch.kind == "dvd" || ch.kind == "ndvd" {
+				modSet[ch.atom.mod] = true
+			}
+		}
+		var mods []int
+		for m := range modSet {
+			mods = append(mods, m)
+		}
+		sort.Ints(mods)
+
+		finMap := make(map[string]string, len(activeVars))
+		kMap := make(map[string]string, len(activeVars))
+		binders := make([]string, len(activeVars))
+		args := make([]string, len(activeVars))
+		varProofsByMod := make(map[int]map[string]string, len(mods))
+		for _, m := range mods {
+			varProofsByMod[m] = make(map[string]string, len(activeVars))
+		}
+
+		for i, v := range activeVars {
+			rn := fmt.Sprintf("_r%d", i)
+			kn := fmt.Sprintf("_k%d", i)
+			finMap[v] = fmt.Sprintf("(%s.val : Int)", rn)
+			kMap[v] = fmt.Sprintf("(%s : Int)", kn)
+			binders[i] = rn
+			args[i] = fmt.Sprintf("⟨%s, _hn%d⟩", kn, i)
+			fmt.Fprintf(&sb, "  obtain ⟨%s, _hk%d⟩ : ∃ %s : Nat, %s = (%s %% %d).toNat := ⟨_, rfl⟩\n", kn, i, kn, kn, v, Q)
+			fmt.Fprintf(&sb, "  have _hn%d : %s < %d := by rw [_hk%d]; omega\n", i, kn, Q, i)
+			for _, m := range mods {
+				vn := fmt.Sprintf("_hv%d_%d", i, m)
+				varProofsByMod[m][v] = vn
+				fmt.Fprintf(&sb, "  have %s : %s %% %d = (%s : Int) %% %d := by rw [_hk%d]; omega\n", vn, v, m, kn, m, i)
+			}
+		}
+
+		targetFin := renderQuotArithTyped(goalAtom.expr, finMap, true)
+		targetCong, okTC := buildCongTerm(goalAtom.expr, varProofsByMod[q], true)
+		if !okTC {
+			return "", false
+		}
+
+		var finHypTypes []string
+		var finHypArgs []string
+		for hi, ch := range pl.hyps {
+			switch ch.kind {
+			case "eq":
+				lOrig := renderQuotArithTyped(ch.lhs, idMap, true)
+				rOrig := renderQuotArithTyped(ch.rhs, idMap, true)
+				lFin := renderQuotArithTyped(ch.lhs, finMap, true)
+				rFin := renderQuotArithTyped(ch.rhs, finMap, true)
+				lCong, okL := buildCongTerm(ch.lhs, varProofsByMod[Q], true)
+				rCong, okR := buildCongTerm(ch.rhs, varProofsByMod[Q], true)
+				if !okL || !okR {
+					return "", false
+				}
+				fmt.Fprintf(&sb, "  have _hm%d : %s %% %d = %s %% %d := congrArg (· %% %d) %s\n", hi, lOrig, Q, rOrig, Q, Q, ch.name)
+				finHypTypes = append(finHypTypes, fmt.Sprintf("(%s %% %d = %s %% %d)", lFin, Q, rFin, Q))
+				finHypArgs = append(finHypArgs, fmt.Sprintf("((%s).symm.trans (_hm%d.trans (%s)))", lCong, hi, rCong))
+			case "dvd":
+				D := ch.atom.mod
+				hOrig := renderQuotArithTyped(ch.atom.expr, idMap, true)
+				hFin := renderQuotArithTyped(ch.atom.expr, finMap, true)
+				hCong, okH := buildCongTerm(ch.atom.expr, varProofsByMod[D], true)
+				if !okH {
+					return "", false
+				}
+				if ch.atom.isDvd {
+					fmt.Fprintf(&sb, "  have _hm%d : %s %% %d = 0 := Int.dvd_iff_emod_eq_zero.mp %s\n", hi, hOrig, D, ch.name)
+				} else if ch.flipped {
+					fmt.Fprintf(&sb, "  have _hm%d : %s %% %d = 0 := %s.symm\n", hi, hOrig, D, ch.name)
+				} else {
+					fmt.Fprintf(&sb, "  have _hm%d : %s %% %d = 0 := %s\n", hi, hOrig, D, ch.name)
+				}
+				finHypTypes = append(finHypTypes, fmt.Sprintf("(%s %% %d = 0)", hFin, D))
+				finHypArgs = append(finHypArgs, fmt.Sprintf("((%s).symm.trans _hm%d)", hCong, hi))
+			case "ndvd":
+				D := ch.atom.mod
+				hOrig := renderQuotArithTyped(ch.atom.expr, idMap, true)
+				hFin := renderQuotArithTyped(ch.atom.expr, finMap, true)
+				hK := renderQuotArithTyped(ch.atom.expr, kMap, true)
+				hCong, okH := buildCongTerm(ch.atom.expr, varProofsByMod[D], true)
+				if !okH {
+					return "", false
+				}
+				if ch.atom.isDvd {
+					fmt.Fprintf(&sb, "  have _hm%d : %s %% %d ≠ 0 := fun _hz => %s (Int.dvd_iff_emod_eq_zero.mpr _hz)\n", hi, hOrig, D, ch.name)
+				} else if ch.flipped {
+					fmt.Fprintf(&sb, "  have _hm%d : %s %% %d ≠ 0 := fun _hz => %s _hz.symm\n", hi, hOrig, D, ch.name)
+				} else {
+					fmt.Fprintf(&sb, "  have _hm%d : %s %% %d ≠ 0 := %s\n", hi, hOrig, D, ch.name)
+				}
+				fmt.Fprintf(&sb, "  have _hmk%d : %s %% %d ≠ 0 := fun _hz => _hm%d ((%s).trans _hz)\n", hi, hK, D, hi, hCong)
+				finHypTypes = append(finHypTypes, fmt.Sprintf("(%s %% %d ≠ 0)", hFin, D))
+				finHypArgs = append(finHypArgs, fmt.Sprintf("_hmk%d", hi))
+			}
+		}
+
+		if len(finHypTypes) == 0 {
+			fmt.Fprintf(&sb, "  have _hfin : ∀ %s : Fin %d, %s %% %d = 0 := by decide\n",
+				strings.Join(binders, " "), Q, targetFin, q)
+			fmt.Fprintf(&sb, "  have _h := _hfin %s\n", strings.Join(args, " "))
+		} else {
+			fmt.Fprintf(&sb, "  have _hfin : ∀ %s : Fin %d, %s → %s %% %d = 0 := by decide\n",
+				strings.Join(binders, " "), Q, strings.Join(finHypTypes, " → "), targetFin, q)
+			fmt.Fprintf(&sb, "  have _h := _hfin %s %s\n", strings.Join(args, " "), strings.Join(finHypArgs, " "))
+		}
+		sb.WriteString("  dsimp only at _h\n")
+		fmt.Fprintf(&sb, "  exact (%s).trans _h\n", targetCong)
+	}
+
+	finalHyp := "_hd0"
+	if len(plans) > 1 {
+		curMod := int64(plans[0].targetMod)
+		prevName := "_hd0"
+		for idx := 1; idx < len(plans); idx++ {
+			q := int64(plans[idx].targetMod)
+			g, u, v := egcdInt64(curMod, q)
+			if g != 1 || u*curMod+v*q != 1 {
+				return "", false
+			}
+			nextMod := curMod * q
+			accName := fmt.Sprintf("_hc%d", idx)
+			fmt.Fprintf(&sb, "have %s : (%d : Int) ∣ %s := _hcrt %d %d %s %s _ (by decide) %s _hd%d\n",
+				accName, nextMod, targetOrig, curMod, q, formatSignedIntLit(u), formatSignedIntLit(v), prevName, idx)
+			curMod = nextMod
+			prevName = accName
+		}
+		finalHyp = prevName
+	}
+
+	if goalAtom.isDvd {
+		fmt.Fprintf(&sb, "exact %s", finalHyp)
+	} else if goalAtom.flipped {
+		fmt.Fprintf(&sb, "exact (Int.dvd_iff_emod_eq_zero.mp %s).symm", finalHyp)
+	} else {
+		fmt.Fprintf(&sb, "exact Int.dvd_iff_emod_eq_zero.mp %s", finalHyp)
+	}
+	return sb.String(), true
+}
+
+// synthIntDirectMod is Sub-engine 2D: a general signed-Int finite-quotient
+// ring Z/MZ solver for arbitrary Boolean combinations (`∨`, `∧`, `→`, `↔`, `¬`)
+// of modular comparisons (`% m`) and divisibilities (`m ∣ e`), optionally with
+// modular hypotheses, polynomial-equality hypotheses, and extra threshold
+// hypotheses. Verifies residue coverage over ALL tuples in (Z/MZ)^k in Go
+// before emitting an atomic-witness `Fin M` congruence proof.
+func synthIntDirectMod(order []string, body propNode) (string, bool) {
+	used := make(map[string]bool, len(order)+32)
+	for _, v := range order {
+		used[v] = true
+	}
+	introNames, rcasesLines, flatHyps, goal := flattenIntArrowsAndConj(body, used)
+
+	if !isPureIntModProp(goal) {
+		return "", false
+	}
+
+	var goalAtoms []intModAtom
+	atomSeen := make(map[string]bool)
+	var allModuli []int
+	hasDvd := false
+	collectIntModAtoms(goal, &goalAtoms, atomSeen, &allModuli, &hasDvd)
+	if len(allModuli) == 0 {
+		return "", false
+	}
+
+	activeSet := make(map[string]bool)
+	collectPropVars(goal, activeSet)
+	if len(activeSet) == 0 || len(activeSet) > 3 {
+		return "", false
+	}
+
+	type polyEqHyp struct {
+		name string
+		lhs  arithNode
+		rhs  arithNode
+	}
+	var candModHyps []intArrowHyp
+	var candEqHyps []polyEqHyp
+	for _, h := range flatHyps {
+		if isPureIntModProp(h.prop) {
+			candModHyps = append(candModHyps, h)
+		} else if cmp, ok := h.prop.(cmpProp); ok && cmp.op == tokEq && isPureIntPolyArith(cmp.left) && isPureIntPolyArith(cmp.right) {
+			candEqHyps = append(candEqHyps, polyEqHyp{name: h.name, lhs: cmp.left, rhs: cmp.right})
+		}
+	}
+
+	// Include connected modular and poly-eq hypotheses without exceeding 3 active variables.
+	var modHyps []intArrowHyp
+	var eqHyps []polyEqHyp
+	usedModIdx := make(map[int]bool)
+	usedEqIdx := make(map[int]bool)
+	changed := true
+	for changed {
+		changed = false
+		for i, mh := range candModHyps {
+			if usedModIdx[i] {
+				continue
+			}
+			hVars := make(map[string]bool)
+			collectPropVars(mh.prop, hVars)
+			shares := false
+			extra := 0
+			for v := range hVars {
+				if activeSet[v] {
+					shares = true
+				} else {
+					extra++
+				}
+			}
+			if (shares || len(hVars) == 0) && len(activeSet)+extra <= 3 {
+				usedModIdx[i] = true
+				modHyps = append(modHyps, mh)
+				for v := range hVars {
+					if !activeSet[v] {
+						activeSet[v] = true
+						changed = true
+					}
+				}
+			}
+		}
+		for i, eh := range candEqHyps {
+			if usedEqIdx[i] {
+				continue
+			}
+			hVars := make(map[string]bool)
+			collectArithVars(eh.lhs, hVars)
+			collectArithVars(eh.rhs, hVars)
+			shares := false
+			extra := 0
+			for v := range hVars {
+				if activeSet[v] {
+					shares = true
+				} else {
+					extra++
+				}
+			}
+			if shares && len(activeSet)+extra <= 3 {
+				usedEqIdx[i] = true
+				eqHyps = append(eqHyps, eh)
+				for v := range hVars {
+					if !activeSet[v] {
+						activeSet[v] = true
+						changed = true
+					}
+				}
+			}
+		}
+	}
+
+	var activeVars []string
+	for _, v := range order {
+		if activeSet[v] {
+			activeVars = append(activeVars, v)
+		}
+	}
+	if len(activeVars) == 0 || len(activeVars) > 3 {
+		return "", false
+	}
+
+	// Collect all modular atoms and moduli from goal and kept modHyps.
+	allAtoms := append([]intModAtom{}, goalAtoms...)
+	for _, mh := range modHyps {
+		collectIntModAtoms(mh.prop, &allAtoms, atomSeen, &allModuli, &hasDvd)
+	}
+
+	M := 1
+	modSet := make(map[int]bool)
+	for _, m := range allModuli {
+		M = lcmInt(M, m)
+		if M > 64 {
+			return "", false
+		}
+		modSet[m] = true
+	}
+	if len(eqHyps) > 0 {
+		modSet[M] = true
+	}
+	if M < 2 {
+		return "", false
+	}
+	if _, ok := powIntBound(M, len(activeVars), 1024); !ok {
+		return "", false
+	}
+
+	// Exhaustive exact verification over (Z/MZ)^k in Go before emitting Lean!
+	bigM := big.NewInt(int64(M))
+	holds := checkAllResidues(activeVars, M, func(env map[string]*big.Int) bool {
+		for _, mh := range modHyps {
+			mv, ok := evalIntModProp(mh.prop, env)
+			if !ok {
+				return false
+			}
+			if !mv {
+				return true
+			}
+		}
+		for _, eh := range eqHyps {
+			lv, ok1 := evalPolyMod(eh.lhs, env, bigM, true)
+			rv, ok2 := evalPolyMod(eh.rhs, env, bigM, true)
+			if !ok1 || !ok2 {
+				return false
+			}
+			if lv.Cmp(rv) != 0 {
+				return true
+			}
+		}
+		gv, okG := evalIntModProp(goal, env)
+		return okG && gv
+	})
+	if !holds {
+		return "", false
+	}
+
+	// Build collision-free Lean 4 proof using atomic _k{i} variables so `simp only` never loops.
+	var sb strings.Builder
+	allIntros := append(append([]string{}, order...), introNames...)
+	fmt.Fprintf(&sb, "intro %s\n", strings.Join(allIntros, " "))
+	for _, rl := range rcasesLines {
+		sb.WriteString(rl + "\n")
+	}
+
+	var needs congNeeds
+	for _, at := range allAtoms {
+		scanCongNeeds(at.expr, &needs)
+	}
+	for _, eh := range eqHyps {
+		scanCongNeeds(eh.lhs, &needs)
+		scanCongNeeds(eh.rhs, &needs)
+	}
+	emitIntCongHelpers(&sb, needs)
+
+	var uniqMods []int
+	for m := range modSet {
+		uniqMods = append(uniqMods, m)
+	}
+	sort.Ints(uniqMods)
+
+	idMap := make(map[string]string, len(activeVars))
+	finMap := make(map[string]string, len(activeVars))
+	kMap := make(map[string]string, len(activeVars))
+	binders := make([]string, len(activeVars))
+	args := make([]string, len(activeVars))
+	varProofsByMod := make(map[int]map[string]string, len(uniqMods))
+	for _, m := range uniqMods {
+		varProofsByMod[m] = make(map[string]string, len(activeVars))
+	}
+
+	for i, v := range activeVars {
+		idMap[v] = v
+		rn := freshLocalName(fmt.Sprintf("_r%d", i), used)
+		kn := freshLocalName(fmt.Sprintf("_k%d", i), used)
+		hkn := freshLocalName(fmt.Sprintf("_hk%d", i), used)
+		hnn := freshLocalName(fmt.Sprintf("_hn%d", i), used)
+		finMap[v] = fmt.Sprintf("(%s.val : Int)", rn)
+		kMap[v] = fmt.Sprintf("(%s : Int)", kn)
+		binders[i] = rn
+		args[i] = fmt.Sprintf("⟨%s, %s⟩", kn, hnn)
+		fmt.Fprintf(&sb, "obtain ⟨%s, %s⟩ : ∃ %s : Nat, %s = (%s %% %d).toNat := ⟨_, rfl⟩\n", kn, hkn, kn, kn, v, M)
+		fmt.Fprintf(&sb, "have %s : %s < %d := by rw [%s]; omega\n", hnn, kn, M, hkn)
+		for _, m := range uniqMods {
+			vn := freshLocalName(fmt.Sprintf("_hv%d_%d", i, m), used)
+			varProofsByMod[m][v] = vn
+			fmt.Fprintf(&sb, "have %s : %s %% %d = (%s : Int) %% %d := by rw [%s]; omega\n", vn, v, m, kn, m, hkn)
+		}
+	}
+
+	atomKeyToName := make(map[string]string, len(allAtoms))
+	for j, at := range allAtoms {
+		cn := freshLocalName(fmt.Sprintf("_hc%d", j), used)
+		ct, okC := buildCongTerm(at.expr, varProofsByMod[at.mod], true)
+		if !okC {
+			return "", false
+		}
+		origExpr := renderQuotArithTyped(at.expr, idMap, true)
+		kExpr := renderQuotArithTyped(at.expr, kMap, true)
+		fmt.Fprintf(&sb, "have %s : %s %% %d = %s %% %d := %s\n", cn, origExpr, at.mod, kExpr, at.mod, ct)
+		atomKeyToName[at.key] = cn
+	}
+
+	collectPropCongNames := func(p propNode) ([]string, bool) {
+		var pAtoms []intModAtom
+		pSeen := make(map[string]bool)
+		var pMods []int
+		pHasDvd := false
+		collectIntModAtoms(p, &pAtoms, pSeen, &pMods, &pHasDvd)
+		var names []string
+		for _, pa := range pAtoms {
+			if cn, ok := atomKeyToName[pa.key]; ok {
+				names = append(names, cn)
+			}
+		}
+		return names, pHasDvd
+	}
+
+	goalCongNames, goalHasDvd := collectPropCongNames(goal)
+	mhCongNames := make([][]string, len(modHyps))
+	var dvdTargets []string
+	for i, mh := range modHyps {
+		cns, mhDvd := collectPropCongNames(mh.prop)
+		mhCongNames[i] = cns
+		if mhDvd {
+			dvdTargets = append(dvdTargets, mh.name)
+		}
+	}
+	if goalHasDvd {
+		dvdTargets = append(dvdTargets, "⊢")
+	}
+	if len(dvdTargets) > 0 {
+		fmt.Fprintf(&sb, "simp only [Int.dvd_iff_emod_eq_zero] at %s\n", strings.Join(dvdTargets, " "))
+	}
+
+	var finHypTypes []string
+	var appArgs []string
+	for i, mh := range modHyps {
+		finHypTypes = append(finHypTypes, renderQuotPropIntMod(mh.prop, finMap))
+		if len(mhCongNames[i]) > 0 {
+			fmt.Fprintf(&sb, "simp only [%s] at %s\n", strings.Join(mhCongNames[i], ", "), mh.name)
+		}
+		appArgs = append(appArgs, fmt.Sprintf("(by first | exact %s | grind)", mh.name))
+	}
+	for j, eh := range eqHyps {
+		lOrig := renderQuotArithTyped(eh.lhs, idMap, true)
+		rOrig := renderQuotArithTyped(eh.rhs, idMap, true)
+		lFin := renderQuotArithTyped(eh.lhs, finMap, true)
+		rFin := renderQuotArithTyped(eh.rhs, finMap, true)
+		lK := renderQuotArithTyped(eh.lhs, kMap, true)
+		rK := renderQuotArithTyped(eh.rhs, kMap, true)
+		lCong, okL := buildCongTerm(eh.lhs, varProofsByMod[M], true)
+		rCong, okR := buildCongTerm(eh.rhs, varProofsByMod[M], true)
+		if !okL || !okR {
+			return "", false
+		}
+		hm := freshLocalName(fmt.Sprintf("_hm%d", j), used)
+		heqk := freshLocalName(fmt.Sprintf("_heqk%d", j), used)
+		fmt.Fprintf(&sb, "have %s : %s %% %d = %s %% %d := congrArg (· %% %d) %s\n", hm, lOrig, M, rOrig, M, M, eh.name)
+		fmt.Fprintf(&sb, "have %s : %s %% %d = %s %% %d := (%s).symm.trans (%s.trans (%s))\n", heqk, lK, M, rK, M, lCong, hm, rCong)
+		finHypTypes = append(finHypTypes, fmt.Sprintf("(%s %% %d = %s %% %d)", lFin, M, rFin, M))
+		appArgs = append(appArgs, heqk)
+	}
+
+	finGoal := renderQuotPropIntMod(goal, finMap)
+	hfin := freshLocalName("_hfin", used)
+	hres := freshLocalName("_hres", used)
+	if len(finHypTypes) == 0 {
+		fmt.Fprintf(&sb, "have %s : ∀ %s : Fin %d, %s := by decide\n", hfin, strings.Join(binders, " "), M, finGoal)
+		fmt.Fprintf(&sb, "have %s := %s %s\n", hres, hfin, strings.Join(args, " "))
+	} else {
+		fmt.Fprintf(&sb, "have %s : ∀ %s : Fin %d, %s → %s := by decide\n",
+			hfin, strings.Join(binders, " "), M, strings.Join(finHypTypes, " → "), finGoal)
+		fmt.Fprintf(&sb, "have %s := %s %s\n", hres, hfin, strings.Join(args, " "))
+	}
+	fmt.Fprintf(&sb, "dsimp only at %s\n", hres)
+	finalTerm := hres
+	if len(appArgs) > 0 {
+		hg := freshLocalName("_hg", used)
+		fmt.Fprintf(&sb, "have %s := %s %s\n", hg, hres, strings.Join(appArgs, " "))
+		finalTerm = hg
+	}
+	if len(goalCongNames) > 0 {
+		cs := strings.Join(goalCongNames, ", ")
+		fmt.Fprintf(&sb, "first | (simpa only [%s] using %s) | (simp only [%s]; grind)", cs, finalTerm, cs)
+	} else {
+		fmt.Fprintf(&sb, "first | exact %s | grind", finalTerm)
 	}
 	return sb.String(), true
 }

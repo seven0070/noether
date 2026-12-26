@@ -69,7 +69,7 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  evolve             --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  lift               --name=<id> --a=1 --b=1 --colors=3 [--distinct=true|false] --slope=M --intercept=B --min-shift=C0 --out=<dir> [--backend=auto] [--use-lrat] [--lean-check] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-prove         (--conjectures=<file.json> | --name=<id> --statement=<prop>) [--domain=<d>] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--max-attempts=4] [--timeout=45] [--counterexample-first=true] [--decompose=true] [--max-sublemmas=3] [--max-context-lemmas=16] [--prelude=false] [--tree-search=false] [--workers=1] [--lean-bin=<path>] [--json]")
-	fmt.Fprintln(os.Stderr, "  lean-bench         [--suite=frontier|frontier30|apex40|compose30|olympiad30|master50|int|all] [--baseline=<prev.json>] [--fail-on-regression=false] [--passes=1] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--workers=2] [--max-attempts=4] [--decompose=true] [--max-sublemmas=3] [--max-context-lemmas=16] [--prelude=false] [--tree-search=false] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--lean-bin=<path>] [--json]")
+	fmt.Fprintln(os.Stderr, "  lean-bench         [--suite=frontier|frontier30|apex40|compose30|olympiad30|master50|int|all] [--file=<bench.json|jsonl>] [--baseline=<prev.json>] [--fail-on-regression=false] [--passes=1] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--workers=2] [--max-attempts=4] [--decompose=true] [--max-sublemmas=3] [--max-context-lemmas=16] [--prelude=false] [--tree-search=false] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--lean-bin=<path>] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-discover      [--domain=mixed|number_theory|algebra|int|divisibility|primes|sums|combinatorics|recurrences|graph_theory|pell_diophantine|prime_field|extremal_graphs|composed_theorems] [--rounds=3] [--per-round=4] [--proposer=offline|http] [--api-base=<url>] [--api-key-env=<ENV>] [--model=<id>] [--escalate-model=<id>] [--workers=2] [--max-attempts=4] [--decompose=true] [--tree-search=false] [--prelude=true] [--library=<lemmas.jsonl>] [--strategy-memory=<strat.jsonl>] [--out=<dir>] [--lean-bin=<path>] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-export        [--library=<lemmas.jsonl>] [--prelude=true] [--bundle=false] --out=<Theory.lean> [--lean-bin=<path>] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-verify-bundle --manifest=<Theory.lean.bundle.json> [--lean-bin=<path>] [--json]")
@@ -800,6 +800,7 @@ func cmdVADELeanBench(args []string) int {
 	fs := flag.NewFlagSet("vade lean-bench", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	suiteName := fs.String("suite", "frontier", "benchmark suite: frontier|frontier30|apex40|compose30|olympiad30|master50|int|all")
+	filePath := fs.String("file", "", "load external JSON/JSONL benchmark suite instead of built-in --suite")
 	baselinePath := fs.String("baseline", "", "optional previous benchmark JSON report for regression diffing")
 	failOnRegression := fs.Bool("fail-on-regression", false, "exit non-zero if any previously verified theorem regressed")
 	proposerKind := fs.String("proposer", "offline", "proposer backend: offline|http")
@@ -824,6 +825,12 @@ func cmdVADELeanBench(args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	suiteExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "suite" {
+			suiteExplicit = true
+		}
+	})
 
 	if *workers < 1 || *workers > 8 || *passes < 1 || *passes > 4 || *maxAttempts <= 0 || *timeoutSec <= 0 || *maxSubLemmas < 1 || *maxSubLemmas > 5 || *maxContextLemmas < 0 {
 		fmt.Fprintln(os.Stderr, "error: invalid numeric flag bounds for vade lean-bench")
@@ -916,10 +923,23 @@ func cmdVADELeanBench(args []string) int {
 		vade.LoadPreludeInto(lib)
 	}
 
-	suite, err := vade.ResolveBenchmarkSuite(*suiteName)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		return 2
+	var suite []vade.BenchmarkCase
+	reportSuite := strings.ToLower(strings.TrimSpace(*suiteName))
+	if fp := strings.TrimSpace(*filePath); fp != "" {
+		suite, err = vade.LoadBenchmarkCasesFromFile(fp)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error loading benchmark file %q: %v\n", fp, err)
+			return 2
+		}
+		if !suiteExplicit || reportSuite == "" {
+			reportSuite = filepath.Base(fp)
+		}
+	} else {
+		suite, err = vade.ResolveBenchmarkSuite(*suiteName)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 2
+		}
 	}
 	for i := range suite {
 		suite[i].Conjecture.MaxAttempts = *maxAttempts
@@ -940,7 +960,7 @@ func cmdVADELeanBench(args []string) int {
 		fmt.Fprintf(os.Stderr, "error running benchmark: %v\n", err)
 		return 1
 	}
-	rep.Suite = strings.ToLower(strings.TrimSpace(*suiteName))
+	rep.Suite = reportSuite
 
 	if *baselinePath != "" {
 		rawBase, rerr := os.ReadFile(*baselinePath)

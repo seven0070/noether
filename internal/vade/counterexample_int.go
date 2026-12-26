@@ -33,7 +33,10 @@ func HuntIntCounterexample(stmt string) CounterexampleResult {
 	if err != nil {
 		return CounterexampleResult{Supported: false}
 	}
-	p := &cexParser{toks: toks, vars: make(map[string]bool), signed: true}
+	p := &cexParser{toks: toks, vars: make(map[string]bool), varTypes: make(map[string]bool), signed: true}
+	if err := p.parseLeadingLetRecs(); err != nil {
+		return CounterexampleResult{Supported: false}
+	}
 	order, err := p.parseQuantifiersOfType("Int")
 	if err != nil || len(order) == 0 {
 		return CounterexampleResult{Supported: false}
@@ -44,6 +47,7 @@ func HuntIntCounterexample(stmt string) CounterexampleResult {
 	}
 	for _, v := range order {
 		p.vars[v] = true
+		p.varTypes[v] = true
 	}
 	body, err := p.parseIff()
 	if err != nil || p.peek().kind != tokEOF {
@@ -150,11 +154,23 @@ func HuntIntCounterexample(stmt string) CounterexampleResult {
 	}
 }
 
-// HuntCounterexample runs bounded Nat counterexample hunting first, then falls
-// back to signed Int counterexample hunting for `∀ ... : Int, ...` propositions.
+// HuntCounterexample runs bounded Nat counterexample hunting, then signed Int
+// counterexample hunting, then mixed-quantifier / quantifier-alternation /
+// inner linear Diophantine / higher-order counterexample hunting.
 func HuntCounterexample(stmt string) CounterexampleResult {
-	if res := HuntNatCounterexample(stmt); res.Supported {
-		return res
+	natRes := HuntNatCounterexample(stmt)
+	if natRes.Found {
+		return natRes
 	}
-	return HuntIntCounterexample(stmt)
+	if natRes.Supported {
+		return natRes
+	}
+	intRes := HuntIntCounterexample(stmt)
+	if intRes.Found {
+		return intRes
+	}
+	if intRes.Supported {
+		return intRes
+	}
+	return HuntQuantifierAndHOCounterexample(stmt)
 }

@@ -37,6 +37,9 @@ func SynthesizeAlgebraicProof(stmt string) (string, bool) {
 	if body, ok := synthConditionalNatSubIdentity(stmt); ok {
 		return body, true
 	}
+	if body, ok := synthCauchySchwarzDegreeSum(stmt); ok {
+		return body, true
+	}
 	if body, ok := synthPolyEqualityOrInequality(stmt); ok {
 		return body, true
 	}
@@ -900,6 +903,1561 @@ func applyNatBoundHyps(order []string, bounds []natBoundHyp, baseUsed map[string
 	}
 }
 
+// ============================================================================
+// General Hypothesis Peeling, Int->Nat Cone Lifting & Equality/Ineq Chaining
+// ============================================================================
+
+type peeledCmpHyp struct {
+	hypName string
+	cmp     cmpProp
+}
+
+// peelAllCmpHyps peels all leading implications `H_0 → ... → H_{m-1} → conc`
+// (flattening nested conjunctions via `rcases`) and returns the flattened
+// comparison hypotheses plus the conclusion comparison. If any non-comparison
+// hypothesis (e.g. disjunction) is encountered, allCmp is false, though
+// topHypNames and conc are still returned when conc is a cmpProp so global SOS
+// can still run safely.
+func peelAllCmpHyps(body propNode, used map[string]bool) (topHypNames []string, rcasesLines []string, hyps []peeledCmpHyp, conc cmpProp, allCmp bool, ok bool) {
+	var rawHyps []propNode
+	cur := body
+	for {
+		bp, isImp := cur.(binProp)
+		if !isImp || bp.op != tokArrow {
+			break
+		}
+		rawHyps = append(rawHyps, bp.left)
+		cur = bp.right
+	}
+	c, isCmp := cur.(cmpProp)
+	if !isCmp {
+		return nil, nil, nil, cmpProp{}, false, false
+	}
+	if len(rawHyps) == 0 {
+		return nil, nil, nil, c, true, true
+	}
+
+	allCmp = true
+	for i, h := range rawHyps {
+		hName := freshLocalName(fmt.Sprintf("_h%d", i), used)
+		topHypNames = append(topHypNames, hName)
+		if _, isAnd := h.(binProp); isAnd && h.(binProp).op == tokAnd {
+			var leaves []propNode
+			var collect func(node propNode)
+			collect = func(node propNode) {
+				if bp, okB := node.(binProp); okB && bp.op == tokAnd {
+					collect(bp.left)
+					collect(bp.right)
+					return
+				}
+				leaves = append(leaves, node)
+			}
+			collect(h)
+			leafNames := make([]string, len(leaves))
+			for li, lf := range leaves {
+				ln := freshLocalName(fmt.Sprintf("%s_%d", hName, li), used)
+				leafNames[li] = ln
+				if hCmp, isHCmp := lf.(cmpProp); isHCmp {
+					hyps = append(hyps, peeledCmpHyp{hypName: ln, cmp: hCmp})
+				} else {
+					allCmp = false
+				}
+			}
+			if len(leafNames) > 2 {
+				rcasesLines = append(rcasesLines, fmt.Sprintf("try simp only [and_assoc] at %s", hName))
+			}
+			rcasesLines = append(rcasesLines, fmt.Sprintf("rcases %s with ⟨%s⟩", hName, strings.Join(leafNames, ", ")))
+		} else if hCmp, isHCmp := h.(cmpProp); isHCmp {
+			hyps = append(hyps, peeledCmpHyp{hypName: hName, cmp: hCmp})
+		} else {
+			allCmp = false
+		}
+	}
+	return topHypNames, rcasesLines, hyps, c, allCmp, true
+}
+
+func normalizeCmpToLe(cmp cmpProp, signed bool) (loNode, hiNode arithNode, ok bool) {
+	switch cmp.op {
+	case tokLe:
+		return cmp.left, cmp.right, true
+	case tokGe:
+		return cmp.right, cmp.left, true
+	case tokLt:
+		return binArith{op: tokPlus, left: cmp.left, right: intLit{val: big.NewInt(1)}, signed: signed}, cmp.right, true
+	case tokGt:
+		return binArith{op: tokPlus, left: cmp.right, right: intLit{val: big.NewInt(1)}, signed: signed}, cmp.left, true
+	default:
+		return nil, nil, false
+	}
+}
+
+// ratPolyToNatArithNode converts a polynomial with all nonnegative integer
+// coefficients into a pure Nat arithNode (no subtraction).
+func ratPolyToNatArithNode(p *ratPoly) arithNode {
+	keys := sortedMonoKeys(p)
+	if len(keys) == 0 {
+		return intLit{val: big.NewInt(0)}
+	}
+	nv := len(p.vars)
+	var acc arithNode
+	for _, k := range keys {
+		c := p.terms[k]
+		if c == nil || c.Sign() <= 0 || !c.IsInt() {
+			continue
+		}
+		coeff := new(big.Int).Set(c.Num())
+		exps := parseMonoKey(k, nv)
+
+		var mono arithNode
+		for i, e := range exps {
+			if e <= 0 {
+				continue
+			}
+			var fac arithNode
+			if e == 1 {
+				fac = varRef{name: p.vars[i]}
+			} else {
+				fac = binArith{op: tokCaret, left: varRef{name: p.vars[i]}, right: intLit{val: big.NewInt(int64(e))}, signed: false}
+			}
+			if mono == nil {
+				mono = fac
+			} else {
+				mono = binArith{op: tokStar, left: mono, right: fac, signed: false}
+			}
+		}
+
+		var term arithNode
+		if mono == nil {
+			term = intLit{val: coeff}
+		} else if coeff.Cmp(big.NewInt(1)) == 0 {
+			term = mono
+		} else {
+			term = binArith{op: tokStar, left: intLit{val: coeff}, right: mono, signed: false}
+		}
+
+		if acc == nil {
+			acc = term
+		} else {
+			acc = binArith{op: tokPlus, left: acc, right: term, signed: false}
+		}
+	}
+	if acc == nil {
+		return intLit{val: big.NewInt(0)}
+	}
+	return acc
+}
+
+// splitIntRatPoly splits an integer-coefficient ratPoly into pPos - pNeg where
+// both pPos and pNeg have exclusively positive integer coefficients.
+func splitIntRatPoly(p *ratPoly) (pPos, pNeg *ratPoly, ok bool) {
+	pPos = newRatPoly(p.vars)
+	pNeg = newRatPoly(p.vars)
+	for k, c := range p.terms {
+		if c == nil || c.Sign() == 0 {
+			continue
+		}
+		if !c.IsInt() {
+			return nil, nil, false
+		}
+		if c.Sign() > 0 {
+			pPos.terms[k] = new(big.Rat).Set(c)
+		} else {
+			pNeg.terms[k] = new(big.Rat).Neg(c)
+		}
+	}
+	return pPos, pNeg, true
+}
+
+func ratPolyUsedVars(p *ratPoly) []string {
+	nv := len(p.vars)
+	used := make([]bool, nv)
+	for k, c := range p.terms {
+		if c == nil || c.Sign() == 0 {
+			continue
+		}
+		exps := parseMonoKey(k, nv)
+		for i, e := range exps {
+			if e > 0 {
+				used[i] = true
+			}
+		}
+	}
+	var out []string
+	for i, v := range p.vars {
+		if used[i] {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// restrictRatPoly re-indexes p onto subVars (all nonzero terms of p must only
+// mention variables in subVars).
+func restrictRatPoly(p *ratPoly, subVars []string) (*ratPoly, bool) {
+	subIdx := make(map[string]int, len(subVars))
+	for i, v := range subVars {
+		subIdx[v] = i
+	}
+	nv := len(p.vars)
+	out := newRatPoly(subVars)
+	for k, c := range p.terms {
+		if c == nil || c.Sign() == 0 {
+			continue
+		}
+		exps := parseMonoKey(k, nv)
+		ne := make([]int, len(subVars))
+		for i, e := range exps {
+			if e == 0 {
+				continue
+			}
+			j, ok := subIdx[p.vars[i]]
+			if !ok {
+				return nil, false
+			}
+			ne[j] = e
+		}
+		out.setExp(ne, c)
+	}
+	return out, true
+}
+
+// extractIntVarConstLowerBounds extracts the strongest constant lower bound
+// `v ≥ c` implied by the peeled Int comparison hypotheses (including transitive
+// propagation through variable inequalities `u ≤ v` / `u < v`).
+func extractIntVarConstLowerBounds(order []string, hyps []peeledCmpHyp) (map[string]*big.Int, [][3]string) {
+	orderSet := make(map[string]bool, len(order))
+	for _, v := range order {
+		orderSet[v] = true
+	}
+	bounds := make(map[string]*big.Int)
+	setBound := func(v string, val *big.Int) {
+		if cur, ok := bounds[v]; !ok || val.Cmp(cur) > 0 {
+			bounds[v] = new(big.Int).Set(val)
+		}
+	}
+
+	type varEdge struct {
+		lo, hi string
+		delta  int64
+	}
+	var edges []varEdge
+	var orderPairs [][3]string // (loVar, hiVar, "0" or "1")
+
+	for _, h := range hyps {
+		lo, hi, ok := normalizeCmpToLe(h.cmp, true)
+		if !ok {
+			continue
+		}
+		// Pattern 1: const ≤ v
+		if vr, okV := hi.(varRef); okV && orderSet[vr.name] && !arithNodeHasAnyVar(lo) {
+			if val, err := lo.eval(map[string]*big.Int{}); err == nil {
+				setBound(vr.name, val)
+				continue
+			}
+		}
+		// Pattern 2: const ≤ v - k or v ≥ const via polynomial linear form `a * v + b ≥ 0` with `a > 0`.
+		pLo, okL := arithToRatPoly(lo, order)
+		pHi, okR := arithToRatPoly(hi, order)
+		if okL && okR {
+			d := pHi.sub(pLo) // d >= 0
+			uv := ratPolyUsedVars(d)
+			if len(uv) == 1 && d.totalDegree() == 1 {
+				vName := uv[0]
+				vIdx := -1
+				for i, o := range order {
+					if o == vName {
+						vIdx = i
+						break
+					}
+				}
+				if vIdx >= 0 {
+					eV := make([]int, len(order))
+					eV[vIdx] = 1
+					cV := d.terms[monoKey(eV)]
+					c0 := d.terms[monoKey(make([]int, len(order)))]
+					if cV != nil && cV.IsInt() && cV.Sign() > 0 && (c0 == nil || c0.IsInt()) {
+						// cV * v + c0 >= 0 => v >= ceil(-c0 / cV).
+						num := big.NewInt(0)
+						if c0 != nil {
+							num.Neg(c0.Num())
+						}
+						den := cV.Num()
+						q, r := new(big.Int).QuoRem(num, den, new(big.Int))
+						if r.Sign() > 0 {
+							q.Add(q, big.NewInt(1))
+						}
+						setBound(vName, q)
+						continue
+					}
+				}
+			}
+			// Pattern 3: variable ordering `u + delta ≤ v` (i.e. `v - u - delta >= 0`).
+			if len(uv) == 2 && d.totalDegree() == 1 {
+				idx0, idx1 := -1, -1
+				for i, o := range order {
+					if o == uv[0] {
+						idx0 = i
+					} else if o == uv[1] {
+						idx1 = i
+					}
+				}
+				e0 := make([]int, len(order))
+				e0[idx0] = 1
+				e1 := make([]int, len(order))
+				e1[idx1] = 1
+				c0 := d.terms[monoKey(e0)]
+				c1 := d.terms[monoKey(e1)]
+				cc := d.terms[monoKey(make([]int, len(order)))]
+				if c0 != nil && c1 != nil && c0.IsInt() && c1.IsInt() && (cc == nil || cc.IsInt()) {
+					var constVal int64
+					if cc != nil && cc.Num().IsInt64() {
+						constVal = cc.Num().Int64()
+					}
+					if c0.Cmp(big.NewRat(1, 1)) == 0 && c1.Cmp(big.NewRat(-1, 1)) == 0 && constVal <= 0 {
+						// uv[0] - uv[1] - (-constVal) >= 0 => uv[1] + (-constVal) <= uv[0]
+						edges = append(edges, varEdge{lo: uv[1], hi: uv[0], delta: -constVal})
+						orderPairs = append(orderPairs, [3]string{uv[1], uv[0], fmt.Sprintf("%d", -constVal)})
+					} else if c1.Cmp(big.NewRat(1, 1)) == 0 && c0.Cmp(big.NewRat(-1, 1)) == 0 && constVal <= 0 {
+						edges = append(edges, varEdge{lo: uv[0], hi: uv[1], delta: -constVal})
+						orderPairs = append(orderPairs, [3]string{uv[0], uv[1], fmt.Sprintf("%d", -constVal)})
+					}
+				}
+			}
+		}
+	}
+
+	// Propagate lower bounds across variable ordering edges (Bellman-Ford relaxation).
+	for round := 0; round < len(order); round++ {
+		changed := false
+		for _, ed := range edges {
+			if bLo, ok := bounds[ed.lo]; ok {
+				cand := new(big.Int).Add(bLo, big.NewInt(ed.delta))
+				if cur, okHi := bounds[ed.hi]; !okHi || cand.Cmp(cur) > 0 {
+					bounds[ed.hi] = cand
+					changed = true
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	return bounds, orderPairs
+}
+
+// synthIntLiftToNat proves a guarded signed Int polynomial inequality
+// `H_0 → ... → lo ≤ hi` by lifting every lower-bounded variable `v_i ≥ c_i`
+// into `Nat` via `Int.eq_ofNat_of_zero_le`, splitting `diffNat = P_pos - P_neg`
+// with zero Nat subtraction, and dispatching to the existing Nat Direct-Cone,
+// Symmetric Gap-Cone (S_2..S_5), Asymmetric 2-Var Cone, Cyclic 3-Var Cone, and
+// Gram-SOS engines.
+func synthIntLiftToNat(order []string, topHypNames, rcasesLines []string, hyps []peeledCmpHyp, loNode, hiNode arithNode, diff *ratPoly, baseUsed map[string]bool) (string, bool) {
+	if len(topHypNames) == 0 {
+		return "", false
+	}
+	activeVars := ratPolyUsedVars(diff)
+	if len(activeVars) == 0 || len(activeVars) > 8 {
+		return "", false
+	}
+
+	constBounds, _ := extractIntVarConstLowerBounds(order, hyps)
+	allNonneg := true
+	anyNonZero := false
+	for _, v := range activeVars {
+		b, ok := constBounds[v]
+		if !ok {
+			return "", false
+		}
+		if b.Sign() < 0 {
+			allNonneg = false
+		}
+		if b.Sign() != 0 {
+			anyNonZero = true
+		}
+	}
+
+	type shiftPlan struct {
+		shifts map[string]*big.Int
+	}
+	var plans []shiftPlan
+	// Plan A: unshifted c_i = 0 whenever every active variable satisfies v_i >= 0.
+	// Preserves homogeneity & symmetry (e.g. Nesbitt with a > 0, Schur with x >= 0).
+	if allNonneg {
+		z := make(map[string]*big.Int, len(activeVars))
+		for _, v := range activeVars {
+			z[v] = big.NewInt(0)
+		}
+		plans = append(plans, shiftPlan{shifts: z})
+	}
+	// Plan B: exact threshold shift v_i = n_i + c_i (handles strict thresholds like k >= 1 or negative lower bounds).
+	if !allNonneg || anyNonZero {
+		s := make(map[string]*big.Int, len(activeVars))
+		for _, v := range activeVars {
+			s[v] = new(big.Int).Set(constBounds[v])
+		}
+		plans = append(plans, shiftPlan{shifts: s})
+	}
+
+	idMap := make(map[string]string, len(order))
+	for _, v := range order {
+		idMap[v] = v
+	}
+	loIntStr := renderQuotArith(loNode, idMap, true)
+	hiIntStr := renderQuotArith(hiNode, idMap, true)
+
+	for _, plan := range plans {
+		used := make(map[string]bool, len(baseUsed)+3*len(activeVars)+8)
+		for k, v := range baseUsed {
+			used[k] = v
+		}
+		natVars := make([]string, len(activeVars))
+		heqNames := make([]string, len(activeVars))
+		for i := range activeVars {
+			natVars[i] = freshLocalName(fmt.Sprintf("_n%d", i), used)
+			heqNames[i] = freshLocalName(fmt.Sprintf("_heq%d", i), used)
+		}
+
+		// Substitute activeVars[i] = natVars[i] + shift_i (and 0 for unused binder vars).
+		activeIdx := make(map[string]int, len(activeVars))
+		for i, v := range activeVars {
+			activeIdx[v] = i
+		}
+		subs := make([]*ratPoly, len(order))
+		for i, v := range order {
+			if ai, ok := activeIdx[v]; ok {
+				sp := newRatPoly(natVars)
+				e := make([]int, len(natVars))
+				e[ai] = 1
+				sp.setExp(e, big.NewRat(1, 1))
+				if sh := plan.shifts[v]; sh.Sign() != 0 {
+					sp.addExp(make([]int, len(natVars)), new(big.Rat).SetInt(sh))
+				}
+				subs[i] = sp
+			} else {
+				subs[i] = newRatPoly(natVars)
+			}
+		}
+
+		diffNat := substituteRatPoly(diff, natVars, subs)
+		natIdMap := make(map[string]string, len(natVars))
+		for _, nv := range natVars {
+			natIdMap[nv] = nv
+		}
+
+		emitObtainLines := func(sb *strings.Builder) {
+			for i, v := range activeVars {
+				sh := plan.shifts[v]
+				var shiftedExpr string
+				if sh.Sign() == 0 {
+					shiftedExpr = v
+				} else if sh.Sign() > 0 {
+					shiftedExpr = fmt.Sprintf("%s - %s", v, sh.String())
+				} else {
+					absSh := new(big.Int).Neg(sh)
+					shiftedExpr = fmt.Sprintf("%s + %s", v, absSh.String())
+				}
+				fmt.Fprintf(sb, "obtain ⟨%s, %s⟩ := Int.eq_ofNat_of_zero_le (show (0 : Int) ≤ %s by omega)\n",
+					natVars[i], heqNames[i], shiftedExpr)
+			}
+		}
+
+		// Fast path: diffNat has all nonnegative integer coefficients directly!
+		if isIntPolyAllNonneg(diffNat) {
+			posNode := ratPolyToNatArithNode(diffNat)
+			posStr := renderQuotArith(posNode, natIdMap, false)
+			hnn := freshLocalName("_hnn", used)
+			hid := freshLocalName("_hid", used)
+
+			var sb strings.Builder
+			fmt.Fprintf(&sb, "intro %s %s\n", strings.Join(order, " "), strings.Join(topHypNames, " "))
+			for _, rc := range rcasesLines {
+				sb.WriteString(rc)
+				sb.WriteByte('\n')
+			}
+			emitObtainLines(&sb)
+			if len(diffNat.terms) == 0 {
+				fmt.Fprintf(&sb, "have %s : (%s) - (%s) = (0 : Int) := by grind\n", hid, hiIntStr, loIntStr)
+			} else {
+				fmt.Fprintf(&sb, "have %s : (0 : Int) ≤ ((%s : Nat) : Int) := Int.natCast_nonneg _\n", hnn, posStr)
+				fmt.Fprintf(&sb, "have %s : (%s) - (%s) = ((%s : Nat) : Int) := by grind\n", hid, hiIntStr, loIntStr, posStr)
+			}
+			sb.WriteString("omega")
+			return sb.String(), true
+		}
+
+		// General cone/SOS path: split diffNat = pPos - pNeg with zero Nat subtraction.
+		pPos, pNeg, okSplit := splitIntRatPoly(diffNat)
+		if !okSplit {
+			continue
+		}
+		posNode := ratPolyToNatArithNode(pPos)
+		negNode := ratPolyToNatArithNode(pNeg)
+		innerProof, okInner := synthPolyInequalityCore(natVars, negNode, posNode, pNeg, pPos, false)
+		if !okInner {
+			continue
+		}
+
+		posStr := renderQuotArith(posNode, natIdMap, false)
+		negStr := renderQuotArith(negNode, natIdMap, false)
+		hNat := freshLocalName("_hnat", used)
+		hLe := freshLocalName("_hle", used)
+		hId := freshLocalName("_hid", used)
+
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "have %s : ∀ %s : Nat, %s ≤ %s := by\n", hNat, strings.Join(natVars, " "), negStr, posStr)
+		sb.WriteString(indentBlock(innerProof, "  "))
+		sb.WriteByte('\n')
+		fmt.Fprintf(&sb, "intro %s %s\n", strings.Join(order, " "), strings.Join(topHypNames, " "))
+		for _, rc := range rcasesLines {
+			sb.WriteString(rc)
+			sb.WriteByte('\n')
+		}
+		emitObtainLines(&sb)
+		fmt.Fprintf(&sb, "have %s : ((%s : Nat) : Int) ≤ ((%s : Nat) : Int) := Int.ofNat_le.mpr (%s %s)\n",
+			hLe, negStr, posStr, hNat, strings.Join(natVars, " "))
+		fmt.Fprintf(&sb, "have %s : (%s) - (%s) = ((%s : Nat) : Int) - ((%s : Nat) : Int) := by grind\n",
+			hId, hiIntStr, loIntStr, posStr, negStr)
+		sb.WriteString("omega")
+		return sb.String(), true
+	}
+	return "", false
+}
+
+// extractPureLinearVarCoeff reports whether varName appears ONLY as a pure
+// degree-1 monomial `c * varName` (no higher powers and no cross-products with
+// other variables) inside p, returning its exact integer coefficient c.
+func extractPureLinearVarCoeff(p *ratPoly, varName string) (*big.Int, bool) {
+	vIdx := -1
+	for i, v := range p.vars {
+		if v == varName {
+			vIdx = i
+			break
+		}
+	}
+	if vIdx < 0 {
+		return nil, false
+	}
+	nv := len(p.vars)
+	var coeff *big.Int
+	for k, c := range p.terms {
+		if c == nil || c.Sign() == 0 {
+			continue
+		}
+		exps := parseMonoKey(k, nv)
+		ev := exps[vIdx]
+		if ev == 0 {
+			continue
+		}
+		if ev != 1 {
+			return nil, false
+		}
+		for i, e := range exps {
+			if i != vIdx && e != 0 {
+				return nil, false
+			}
+		}
+		if !c.IsInt() {
+			return nil, false
+		}
+		coeff = new(big.Int).Set(c.Num())
+	}
+	if coeff == nil || coeff.Sign() == 0 {
+		return nil, false
+	}
+	return coeff, true
+}
+
+// synthPolyEqChainInequality handles Nat and Int polynomial inequalities with
+// defining equality hypotheses (`n = a + b` or `a + b = n`) and/or linear-target
+// inequality chaining (`e ≤ a * b` -> `4 * e ≤ 4 * a * b ≤ (a + b)^2 = n^2`).
+func synthPolyEqChainInequality(order []string, body propNode, isInt bool, baseUsed map[string]bool) (string, bool) {
+	used := make(map[string]bool, len(baseUsed)+16)
+	for k, v := range baseUsed {
+		used[k] = v
+	}
+	topHypNames, rcasesLines, hyps, cmp, allCmp, ok := peelAllCmpHyps(body, used)
+	if !ok || !allCmp || len(topHypNames) == 0 {
+		return "", false
+	}
+	loNode, hiNode, okCmp := normalizeCmpToLe(cmp, isInt)
+	if !okCmp {
+		return "", false
+	}
+	pLo, okL := arithToRatPoly(loNode, order)
+	pHi, okR := arithToRatPoly(hiNode, order)
+	if !okL || !okR {
+		return "", false
+	}
+
+	orderSet := make(map[string]bool, len(order))
+	for _, v := range order {
+		orderSet[v] = true
+	}
+
+	// Step 1: Collect defining equalities `v = E` (or `E = v` with v not in E)
+	// and inequality hypotheses `L ≤ R`.
+	type defEq struct {
+		hypName string
+		target  string
+		rhs     *ratPoly
+	}
+	type ineqItem struct {
+		hypName string
+		loNode  arithNode
+		hiNode  arithNode
+		pLo     *ratPoly
+		pHi     *ratPoly
+		used    bool
+	}
+	var defEqs []defEq
+	var ineqs []ineqItem
+	maxDeg := pLo.totalDegree()
+	if pHi.totalDegree() > maxDeg {
+		maxDeg = pHi.totalDegree()
+	}
+
+	for _, h := range hyps {
+		if h.cmp.op == tokEq {
+			pHL, ok1 := arithToRatPoly(h.cmp.left, order)
+			pHR, ok2 := arithToRatPoly(h.cmp.right, order)
+			if !ok1 || !ok2 {
+				continue
+			}
+			if pHL.totalDegree() > maxDeg {
+				maxDeg = pHL.totalDegree()
+			}
+			if pHR.totalDegree() > maxDeg {
+				maxDeg = pHR.totalDegree()
+			}
+			if vr, okV := h.cmp.left.(varRef); okV && orderSet[vr.name] && !arithNodeContainsVar(h.cmp.right, vr.name) {
+				defEqs = append(defEqs, defEq{hypName: h.hypName, target: vr.name, rhs: pHR})
+			} else if vr, okV := h.cmp.right.(varRef); okV && orderSet[vr.name] && !arithNodeContainsVar(h.cmp.left, vr.name) {
+				defEqs = append(defEqs, defEq{hypName: h.hypName, target: vr.name, rhs: pHL})
+			}
+			continue
+		}
+		hLo, hHi, okI := normalizeCmpToLe(h.cmp, isInt)
+		if !okI {
+			continue
+		}
+		pHL, ok1 := arithToRatPoly(hLo, order)
+		pHR, ok2 := arithToRatPoly(hHi, order)
+		if !ok1 || !ok2 {
+			continue
+		}
+		if pHL.totalDegree() > maxDeg {
+			maxDeg = pHL.totalDegree()
+		}
+		if pHR.totalDegree() > maxDeg {
+			maxDeg = pHR.totalDegree()
+		}
+		ineqs = append(ineqs, ineqItem{hypName: h.hypName, loNode: hLo, hiNode: hHi, pLo: pHL, pHi: pHR})
+	}
+
+	// Never hijack linear-only claims (keep them for omega/escalation).
+	if maxDeg < 2 {
+		return "", false
+	}
+	if len(defEqs) == 0 && len(ineqs) == 0 {
+		return "", false
+	}
+
+	// Step 2: Apply acyclic defining equality substitutions into diff and ineqs.
+	substMap := make(map[string]*ratPoly, len(order))
+	for i, v := range order {
+		vp := newRatPoly(order)
+		e := make([]int, len(order))
+		e[i] = 1
+		vp.setExp(e, big.NewRat(1, 1))
+		substMap[v] = vp
+	}
+	var usedEqHyps []string
+	eliminated := make(map[string]bool)
+	applySubMap := func(p *ratPoly) *ratPoly {
+		subs := make([]*ratPoly, len(order))
+		for i, v := range order {
+			subs[i] = substMap[v]
+		}
+		return substituteRatPoly(p, order, subs)
+	}
+	for _, eq := range defEqs {
+		if eliminated[eq.target] {
+			continue
+		}
+		curRHS := applySubMap(eq.rhs)
+		// Ensure acyclicity: target must not occur in curRHS.
+		cyclic := false
+		for _, uv := range ratPolyUsedVars(curRHS) {
+			if uv == eq.target {
+				cyclic = true
+				break
+			}
+		}
+		if cyclic {
+			continue
+		}
+		substMap[eq.target] = curRHS
+		// Propagate into existing entries of substMap.
+		for k, mp := range substMap {
+			if k != eq.target {
+				substMap[k] = applySubMap(mp)
+			}
+		}
+		eliminated[eq.target] = true
+		usedEqHyps = append(usedEqHyps, eq.hypName)
+	}
+
+	diff := applySubMap(pHi.sub(pLo))
+	subIneqDiffs := make([]*ratPoly, len(ineqs))
+	for i, iq := range ineqs {
+		subIneqDiffs[i] = applySubMap(iq.pHi.sub(iq.pLo)) // >= 0
+	}
+
+	// Step 3: Iteratively eliminate variables that appear purely linearly in diff
+	// using a matching inequality hypothesis `A * v ≤ B` (when coeff(v) < 0) or
+	// `B ≤ A * v` (when coeff(v) > 0).
+	type elimStep struct {
+		ineqIdx int
+		mult    *big.Int // positive multiplier on (pHi - pLo) of this ineq
+	}
+	var elimSteps []elimStep
+	scale := big.NewInt(1)
+	didChange := len(usedEqHyps) > 0
+
+	for round := 0; round < len(order); round++ {
+		progressed := false
+		for _, v := range ratPolyUsedVars(diff) {
+			cDiff, okLin := extractPureLinearVarCoeff(diff, v)
+			if !okLin {
+				continue
+			}
+			// Look for an unused inequality where v appears purely linearly with opposite sign!
+			// Note: diff = cDiff * v + rest >= 0, ineq = cIneq * v + B >= 0.
+			// We want `a * diff - k * ineq` to cancel v with `a > 0, k > 0`, which
+			// requires cDiff and cIneq to have the SAME sign!
+			// Example: diff = (a+b)^2 - 4*e (cDiff = -4), ineq = a*b - e (cIneq = -1):
+			//   1 * diff - 4 * ineq = (a+b)^2 - 4*a*b >= 0!
+			//   So `1 * diff = 4 * ineq + ((a+b)^2 - 4*a*b)`!
+			bestIdx := -1
+			var bestA, bestK *big.Int
+			for idx, iq := range ineqs {
+				if iq.used {
+					continue
+				}
+				cIneq, okILin := extractPureLinearVarCoeff(subIneqDiffs[idx], v)
+				if !okILin {
+					continue
+				}
+				if cDiff.Sign() != cIneq.Sign() {
+					continue
+				}
+				absD := new(big.Int).Abs(cDiff)
+				absI := new(big.Int).Abs(cIneq)
+				g := new(big.Int).GCD(nil, nil, absD, absI)
+				aMul := new(big.Int).Quo(absI, g) // multiplier on diff
+				kMul := new(big.Int).Quo(absD, g) // multiplier on ineq
+				// Prefer hypotheses that actually eliminate a variable cleanly (especially nonlinear B).
+				if bestIdx == -1 || subIneqDiffs[idx].totalDegree() > subIneqDiffs[bestIdx].totalDegree() {
+					bestIdx = idx
+					bestA = aMul
+					bestK = kMul
+				}
+			}
+			if bestIdx < 0 {
+				continue
+			}
+
+			// Update: scale *= bestA; existing elimSteps mult *= bestA;
+			// add (bestIdx, bestK); diff = bestA * diff - bestK * subIneqDiffs[bestIdx].
+			scale.Mul(scale, bestA)
+			for j := range elimSteps {
+				elimSteps[j].mult.Mul(elimSteps[j].mult, bestA)
+			}
+			elimSteps = append(elimSteps, elimStep{ineqIdx: bestIdx, mult: bestK})
+			ineqs[bestIdx].used = true
+			diff = diff.mul(newRatPolyConst(order, new(big.Rat).SetInt(bestA))).sub(
+				subIneqDiffs[bestIdx].mul(newRatPolyConst(order, new(big.Rat).SetInt(bestK))),
+			)
+			didChange = true
+			progressed = true
+			break
+		}
+		if !progressed {
+			break
+		}
+	}
+
+	if !didChange {
+		return "", false
+	}
+
+	// Step 4: Prove the reduced polynomial inequality `diff >= 0` over its active vars.
+	activeVars := ratPolyUsedVars(diff)
+	if len(activeVars) > 8 {
+		return "", false
+	}
+
+	idMap := make(map[string]string, len(order))
+	for _, v := range order {
+		idMap[v] = v
+	}
+	renderAsInt := func(n arithNode) string {
+		s := renderQuotArith(n, idMap, isInt)
+		if isInt {
+			return s
+		}
+		return fmt.Sprintf("((%s : Nat) : Int)", s)
+	}
+
+	loInt := renderAsInt(loNode)
+	hiInt := renderAsInt(hiNode)
+
+	// Build residual proof for `redDiff >= 0`.
+	var preLemma string
+	var residualIntExpr string
+	var residualNonnegLines []string
+
+	if len(diff.terms) == 0 {
+		residualIntExpr = "(0 : Int)"
+	} else if !isInt {
+		redP, okRest := restrictRatPoly(diff, activeVars)
+		if !okRest {
+			return "", false
+		}
+		if isIntPolyAllNonneg(redP) {
+			posNode := ratPolyToNatArithNode(redP)
+			actId := make(map[string]string, len(activeVars))
+			for _, v := range activeVars {
+				actId[v] = v
+			}
+			posStr := renderQuotArith(posNode, actId, false)
+			residualIntExpr = fmt.Sprintf("((%s : Nat) : Int)", posStr)
+			hnn := freshLocalName("_hnn", used)
+			residualNonnegLines = append(residualNonnegLines,
+				fmt.Sprintf("have %s : (0 : Int) ≤ %s := Int.natCast_nonneg _", hnn, residualIntExpr))
+		} else {
+			pPos, pNeg, okSp := splitIntRatPoly(redP)
+			if !okSp {
+				return "", false
+			}
+			posNode := ratPolyToNatArithNode(pPos)
+			negNode := ratPolyToNatArithNode(pNeg)
+			innerProof, okInner := synthPolyInequalityCore(activeVars, negNode, posNode, pNeg, pPos, false)
+			if !okInner {
+				return "", false
+			}
+			actId := make(map[string]string, len(activeVars))
+			for _, v := range activeVars {
+				actId[v] = v
+			}
+			posStr := renderQuotArith(posNode, actId, false)
+			negStr := renderQuotArith(negNode, actId, false)
+			hRed := freshLocalName("_hred", used)
+			hLe := freshLocalName("_hle_r", used)
+			preLemma = fmt.Sprintf("have %s : ∀ %s : Nat, %s ≤ %s := by\n%s\n",
+				hRed, strings.Join(activeVars, " "), negStr, posStr, indentBlock(innerProof, "  "))
+			residualIntExpr = fmt.Sprintf("(((%s : Nat) : Int) - ((%s : Nat) : Int))", posStr, negStr)
+			residualNonnegLines = append(residualNonnegLines,
+				fmt.Sprintf("have %s : ((%s : Nat) : Int) ≤ ((%s : Nat) : Int) := Int.ofNat_le.mpr (%s %s)",
+					hLe, negStr, posStr, hRed, strings.Join(activeVars, " ")))
+		}
+	} else {
+		// Signed Int residual: try global SOS first, then lift remaining Int lower bounds to Nat.
+		redP, okRest := restrictRatPoly(diff, activeVars)
+		if !okRest {
+			return "", false
+		}
+		pPos, pNeg, okSp := splitIntRatPoly(redP)
+		if !okSp {
+			return "", false
+		}
+		posNode := ratPolyToNatArithNode(pPos)
+		negNode := ratPolyToNatArithNode(pNeg)
+		actId := make(map[string]string, len(activeVars))
+		for _, v := range activeVars {
+			actId[v] = v
+		}
+		posStr := renderQuotArith(posNode, actId, true)
+		negStr := renderQuotArith(negNode, actId, true)
+
+		if innerSOS, okSOS := synthSOSLeanProof(activeVars, negNode, posNode, redP, true); okSOS {
+			hRed := freshLocalName("_hred", used)
+			hLe := freshLocalName("_hle_r", used)
+			preLemma = fmt.Sprintf("have %s : ∀ %s : Int, (%s) ≤ (%s) := by\n%s\n",
+				hRed, strings.Join(activeVars, " "), negStr, posStr, indentBlock(innerSOS, "  "))
+			residualIntExpr = fmt.Sprintf("((%s) - (%s))", posStr, negStr)
+			residualNonnegLines = append(residualNonnegLines,
+				fmt.Sprintf("have %s : (%s) ≤ (%s) := %s %s", hLe, negStr, posStr, hRed, strings.Join(activeVars, " ")))
+		} else {
+			// Check if remaining Int lower bounds cover activeVars.
+			constBounds, _ := extractIntVarConstLowerBounds(order, hyps)
+			allBounded := true
+			for _, v := range activeVars {
+				if _, okB := constBounds[v]; !okB {
+					allBounded = false
+					break
+				}
+			}
+			if !allBounded {
+				return "", false
+			}
+			// Lift activeVars via Int.eq_ofNat_of_zero_le using their lower bounds.
+			natVars := make([]string, len(activeVars))
+			for i := range activeVars {
+				natVars[i] = freshLocalName(fmt.Sprintf("_rn%d", i), used)
+			}
+			subs := make([]*ratPoly, len(activeVars))
+			for i, v := range activeVars {
+				sp := newRatPoly(natVars)
+				e := make([]int, len(natVars))
+				e[i] = 1
+				sp.setExp(e, big.NewRat(1, 1))
+				if sh := constBounds[v]; sh.Sign() != 0 {
+					sp.addExp(make([]int, len(natVars)), new(big.Rat).SetInt(sh))
+				}
+				subs[i] = sp
+			}
+			diffNat := substituteRatPoly(redP, natVars, subs)
+			natId := make(map[string]string, len(natVars))
+			for _, nv := range natVars {
+				natId[nv] = nv
+			}
+			for i, v := range activeVars {
+				sh := constBounds[v]
+				var shExpr string
+				if sh.Sign() == 0 {
+					shExpr = v
+				} else if sh.Sign() > 0 {
+					shExpr = fmt.Sprintf("%s - %s", v, sh.String())
+				} else {
+					shExpr = fmt.Sprintf("%s + %s", v, new(big.Int).Neg(sh).String())
+				}
+				hq := freshLocalName(fmt.Sprintf("_rheq%d", i), used)
+				residualNonnegLines = append(residualNonnegLines,
+					fmt.Sprintf("obtain ⟨%s, %s⟩ := Int.eq_ofNat_of_zero_le (show (0 : Int) ≤ %s by omega)", natVars[i], hq, shExpr))
+			}
+			if isIntPolyAllNonneg(diffNat) {
+				pNode := ratPolyToNatArithNode(diffNat)
+				pStr := renderQuotArith(pNode, natId, false)
+				residualIntExpr = fmt.Sprintf("((%s : Nat) : Int)", pStr)
+				hnn := freshLocalName("_hnn", used)
+				residualNonnegLines = append(residualNonnegLines,
+					fmt.Sprintf("have %s : (0 : Int) ≤ %s := Int.natCast_nonneg _", hnn, residualIntExpr))
+			} else {
+				pP, pN, okSp2 := splitIntRatPoly(diffNat)
+				if !okSp2 {
+					return "", false
+				}
+				pNNode := ratPolyToNatArithNode(pN)
+				pPNode := ratPolyToNatArithNode(pP)
+				innerNat, okIn := synthPolyInequalityCore(natVars, pNNode, pPNode, pN, pP, false)
+				if !okIn {
+					return "", false
+				}
+				pPStr := renderQuotArith(pPNode, natId, false)
+				pNStr := renderQuotArith(pNNode, natId, false)
+				hRed := freshLocalName("_hred", used)
+				hLe := freshLocalName("_hle_r", used)
+				preLemma = fmt.Sprintf("have %s : ∀ %s : Nat, %s ≤ %s := by\n%s\n",
+					hRed, strings.Join(natVars, " "), pNStr, pPStr, indentBlock(innerNat, "  "))
+				residualIntExpr = fmt.Sprintf("(((%s : Nat) : Int) - ((%s : Nat) : Int))", pPStr, pNStr)
+				residualNonnegLines = append(residualNonnegLines,
+					fmt.Sprintf("have %s : ((%s : Nat) : Int) ≤ ((%s : Nat) : Int) := Int.ofNat_le.mpr (%s %s)",
+						hLe, pNStr, pPStr, hRed, strings.Join(natVars, " ")))
+			}
+		}
+	}
+
+	// Step 5: Assemble the complete, self-contained Lean 4 proof!
+	var sb strings.Builder
+	sb.WriteString(preLemma)
+	fmt.Fprintf(&sb, "intro %s %s\n", strings.Join(order, " "), strings.Join(topHypNames, " "))
+	for _, rc := range rcasesLines {
+		sb.WriteString(rc)
+		sb.WriteByte('\n')
+	}
+	if !isInt {
+		for i, eqH := range usedEqHyps {
+			hSub := freshLocalName(fmt.Sprintf("_heq_i%d", i), used)
+			fmt.Fprintf(&sb, "have %s := congrArg Int.ofNat %s\n", hSub, eqH)
+		}
+	}
+	var rhsTerms []string
+	for i, es := range elimSteps {
+		iq := ineqs[es.ineqIdx]
+		iLoInt := renderAsInt(iq.loNode)
+		iHiInt := renderAsInt(iq.hiNode)
+		if !isInt {
+			hCast := freshLocalName(fmt.Sprintf("_hle_h%d", i), used)
+			fmt.Fprintf(&sb, "have %s : %s ≤ %s := Int.ofNat_le.mpr %s\n", hCast, iLoInt, iHiInt, iq.hypName)
+		}
+		term := fmt.Sprintf("(%s - %s)", iHiInt, iLoInt)
+		if es.mult.Cmp(big.NewInt(1)) != 0 {
+			term = fmt.Sprintf("(%s : Int) * %s", es.mult.String(), term)
+		}
+		rhsTerms = append(rhsTerms, term)
+	}
+	for _, ln := range residualNonnegLines {
+		sb.WriteString(ln)
+		sb.WriteByte('\n')
+	}
+	if residualIntExpr != "(0 : Int)" || len(rhsTerms) == 0 {
+		rhsTerms = append(rhsTerms, residualIntExpr)
+	}
+
+	lhsExpr := fmt.Sprintf("(%s - %s)", hiInt, loInt)
+	if scale.Cmp(big.NewInt(1)) != 0 {
+		lhsExpr = fmt.Sprintf("(%s : Int) * %s", scale.String(), lhsExpr)
+	}
+	hId := freshLocalName("_hid", used)
+	fmt.Fprintf(&sb, "have %s : %s = %s := by grind\n", hId, lhsExpr, strings.Join(rhsTerms, " + "))
+	if isInt {
+		sb.WriteString("omega")
+	} else {
+		hFin := freshLocalName("_hfin", used)
+		fmt.Fprintf(&sb, "have %s : %s ≤ %s := by omega\n", hFin, loInt, hiInt)
+		fmt.Fprintf(&sb, "exact Int.ofNat_le.mp %s", hFin)
+	}
+	return sb.String(), true
+}
+
+// ============================================================================
+// Engine 4D: Finite-Sum Cauchy-Schwarz Quadratic Degree-Sum Reduction
+// ============================================================================
+
+// flattenAddTerms decomposes an additive tree `t1 + t2 + ... + tk` into its leaf terms.
+func flattenAddTerms(node arithNode) []arithNode {
+	if b, ok := node.(binArith); ok && b.op == tokPlus {
+		return append(flattenAddTerms(b.left), flattenAddTerms(b.right)...)
+	}
+	return []arithNode{node}
+}
+
+// matchUnitVarSum checks whether node is a sum of distinct binder variables
+// `d_1 + d_2 + ... + d_k` with k >= 2, returning the variable names in order.
+func matchUnitVarSum(node arithNode, orderSet map[string]bool) ([]string, bool) {
+	terms := flattenAddTerms(node)
+	if len(terms) < 2 {
+		return nil, false
+	}
+	seen := make(map[string]bool, len(terms))
+	out := make([]string, 0, len(terms))
+	for _, t := range terms {
+		v, ok := t.(varRef)
+		if !ok || !orderSet[v.name] || seen[v.name] {
+			return nil, false
+		}
+		seen[v.name] = true
+		out = append(out, v.name)
+	}
+	return out, true
+}
+
+// matchAffineSingleVar matches `c * v + b` (with integer c > 0 and integer b)
+// on a single binder variable v.
+func matchAffineSingleVar(node arithNode, order []string) (vName string, cVal, bVal *big.Int, ok bool) {
+	p, okP := arithToRatPoly(node, order)
+	if !okP || p.totalDegree() != 1 {
+		return "", nil, nil, false
+	}
+	uv := ratPolyUsedVars(p)
+	if len(uv) != 1 {
+		return "", nil, nil, false
+	}
+	vName = uv[0]
+	vIdx := -1
+	for i, o := range order {
+		if o == vName {
+			vIdx = i
+			break
+		}
+	}
+	eV := make([]int, len(order))
+	eV[vIdx] = 1
+	cR := p.terms[monoKey(eV)]
+	if cR == nil || !cR.IsInt() || cR.Sign() <= 0 {
+		return "", nil, nil, false
+	}
+	bVal = big.NewInt(0)
+	if bR, hasB := p.terms[monoKey(make([]int, len(order)))]; hasB && bR != nil {
+		if !bR.IsInt() {
+			return "", nil, nil, false
+		}
+		bVal = new(big.Int).Set(bR.Num())
+	}
+	return vName, new(big.Int).Set(cR.Num()), bVal, true
+}
+
+// matchCherryTerm checks if node is `v * (v - 1)` or `(v - 1) * v` (for Nat or Int).
+func matchCherryTerm(node arithNode, varSet map[string]bool) (string, bool) {
+	b, ok := node.(binArith)
+	if !ok || b.op != tokStar {
+		return "", false
+	}
+	checkPair := func(varSide, subSide arithNode) (string, bool) {
+		v, okV := varSide.(varRef)
+		if !okV || !varSet[v.name] {
+			return "", false
+		}
+		sub, okS := subSide.(binArith)
+		if !okS || sub.op != tokMinus {
+			return "", false
+		}
+		v2, okV2 := sub.left.(varRef)
+		lit, okL := sub.right.(intLit)
+		if !okV2 || !okL || v2.name != v.name || lit.val.Cmp(big.NewInt(1)) != 0 {
+			return "", false
+		}
+		return v.name, true
+	}
+	if name, ok := checkPair(b.left, b.right); ok {
+		return name, true
+	}
+	return checkPair(b.right, b.left)
+}
+
+// matchSquareTerm checks if node is `v * v` or `v ^ 2`.
+func matchSquareTerm(node arithNode, varSet map[string]bool) (string, bool) {
+	b, ok := node.(binArith)
+	if !ok {
+		return "", false
+	}
+	if b.op == tokStar {
+		v1, ok1 := b.left.(varRef)
+		v2, ok2 := b.right.(varRef)
+		if ok1 && ok2 && v1.name == v2.name && varSet[v1.name] {
+			return v1.name, true
+		}
+	}
+	if b.op == tokCaret {
+		v1, ok1 := b.left.(varRef)
+		lit, ok2 := b.right.(intLit)
+		if ok1 && ok2 && lit.val.Cmp(big.NewInt(2)) == 0 && varSet[v1.name] {
+			return v1.name, true
+		}
+	}
+	return "", false
+}
+
+// matchUniformQuadSum checks whether node is either a cherry sum
+// `∑_{v ∈ dVars} v * (v - 1)` (isCherry=true) or a direct square sum
+// `∑_{v ∈ dVars} v^2` (isCherry=false), optionally scaled by a uniform positive
+// integer factor `w`, covering every variable in dVars exactly once.
+func matchUniformQuadSum(node arithNode, dVars []string) (isCherry bool, weight *big.Int, ok bool) {
+	dSet := make(map[string]bool, len(dVars))
+	for _, v := range dVars {
+		dSet[v] = true
+	}
+	tryTerms := func(terms []arithNode, w *big.Int) (bool, *big.Int, bool) {
+		if len(terms) != len(dVars) {
+			return false, nil, false
+		}
+		// Try cherry sum first.
+		seenC := make(map[string]bool, len(dVars))
+		allCherry := true
+		for _, t := range terms {
+			v, okC := matchCherryTerm(t, dSet)
+			if !okC || seenC[v] {
+				allCherry = false
+				break
+			}
+			seenC[v] = true
+		}
+		if allCherry && len(seenC) == len(dVars) {
+			return true, w, true
+		}
+		// Try direct square sum.
+		seenS := make(map[string]bool, len(dVars))
+		allSq := true
+		for _, t := range terms {
+			v, okS := matchSquareTerm(t, dSet)
+			if !okS || seenS[v] {
+				allSq = false
+				break
+			}
+			seenS[v] = true
+		}
+		if allSq && len(seenS) == len(dVars) {
+			return false, w, true
+		}
+		return false, nil, false
+	}
+
+	if ic, w, ok := tryTerms(flattenAddTerms(node), big.NewInt(1)); ok {
+		return ic, w, true
+	}
+	if b, isMul := node.(binArith); isMul && b.op == tokStar {
+		if lit, okL := b.left.(intLit); okL && lit.val.Sign() > 0 {
+			if ic, w, ok := tryTerms(flattenAddTerms(b.right), new(big.Int).Set(lit.val)); ok {
+				return ic, w, true
+			}
+		}
+		if lit, okR := b.right.(intLit); okR && lit.val.Sign() > 0 {
+			if ic, w, ok := tryTerms(flattenAddTerms(b.left), new(big.Int).Set(lit.val)); ok {
+				return ic, w, true
+			}
+		}
+	}
+	return false, nil, false
+}
+
+// synthCauchySchwarzDegreeSum proves finite-sum degree/cherry-count upper bounds
+// such as `∑_{i=1}^k d_i = c*e + b → ∑_{i=1}^k d_i*(d_i-1) ≤ C → e ≤ B` (and
+// direct sum-of-squares bounds `∑ d_i^2 ≤ C → e ≤ B`) via exact Cauchy-Schwarz
+// `k * ∑ d_i^2 - (∑ d_i)^2 = ∑_{i<j} (d_i - d_j)^2 ≥ 0` + exact quadratic
+// contradiction at `e = eMax + 1 + t`.
+func synthCauchySchwarzDegreeSum(stmt string) (string, bool) {
+	if strings.Contains(stmt, "%") || strings.Contains(stmt, "∣") || strings.Contains(stmt, "∃") ||
+		strings.Contains(stmt, "NoetherPrime") || strings.Contains(stmt, "noether") ||
+		(!strings.Contains(stmt, "→") && !strings.Contains(stmt, "->")) {
+		return "", false
+	}
+	isInt := strings.Contains(stmt, ": Int")
+	isNat := strings.Contains(stmt, ": Nat")
+	if isInt == isNat {
+		return "", false
+	}
+	toks, err := lexCex(stmt)
+	if err != nil {
+		return "", false
+	}
+	p := &cexParser{toks: toks, vars: make(map[string]bool), signed: isInt, allowCasts: isInt}
+	wantType := "Nat"
+	if isInt {
+		wantType = "Int"
+	}
+	order, err := p.parseQuantifiersOfType(wantType)
+	if err != nil || len(order) < 3 || len(order) > 13 {
+		return "", false
+	}
+	for _, v := range order {
+		p.vars[v] = true
+	}
+	body, err := p.parseIff()
+	if err != nil || p.peek().kind != tokEOF {
+		return "", false
+	}
+
+	used := make(map[string]bool, len(order)+32)
+	for _, v := range order {
+		used[v] = true
+	}
+	topHypNames, rcasesLines, hyps, conc, allCmp, ok := peelAllCmpHyps(body, used)
+	if !ok || !allCmp || len(hyps) < 2 {
+		return "", false
+	}
+
+	// Conclusion must be an upper bound on a single target variable `A_c * e ≤ B_c` (with A_c > 0).
+	cLo, cHi, okC := normalizeCmpToLe(conc, isInt)
+	if !okC || arithNodeHasAnyVar(cHi) {
+		return "", false
+	}
+	rhsConcl, errEval := cHi.eval(map[string]*big.Int{})
+	if errEval != nil {
+		return "", false
+	}
+	eVar, aConcl, bConcl, okAff := matchAffineSingleVar(cLo, order)
+	if !okAff {
+		return "", false
+	}
+	// aConcl * e + bConcl <= rhsConcl  <=>  aConcl * e <= rhsConcl - bConcl.
+	numBound := new(big.Int).Sub(rhsConcl, bConcl)
+	// Floor division for eMax = floor(numBound / aConcl), eMin = eMax + 1.
+	eMax, rem := new(big.Int).QuoRem(numBound, aConcl, new(big.Int))
+	if rem.Sign() < 0 {
+		eMax.Sub(eMax, big.NewInt(1))
+	}
+	eMin := new(big.Int).Add(eMax, big.NewInt(1))
+	if !isInt && eMin.Sign() < 0 {
+		return "", false
+	}
+
+	orderSet := make(map[string]bool, len(order))
+	for _, v := range order {
+		orderSet[v] = true
+	}
+
+	// Find a sum hypothesis `∑_{i=1}^k d_i = c_e * e + b_e` (or `c_e * e + b_e ≤ ∑ d_i`)
+	// paired with a quadratic sum bound `w * ∑ d_i*(d_i-1) ≤ C` or `w * ∑ d_i^2 ≤ C`.
+	for si, sh := range hyps {
+		var sumSide, affSide arithNode
+		var sumIsEq bool
+		if sh.cmp.op == tokEq {
+			sumIsEq = true
+			if _, okL := matchUnitVarSum(sh.cmp.left, orderSet); okL {
+				sumSide, affSide = sh.cmp.left, sh.cmp.right
+			} else if _, okR := matchUnitVarSum(sh.cmp.right, orderSet); okR {
+				sumSide, affSide = sh.cmp.right, sh.cmp.left
+			} else {
+				continue
+			}
+		} else {
+			hLo, hHi, okI := normalizeCmpToLe(sh.cmp, isInt)
+			if !okI {
+				continue
+			}
+			// Require affSide ≤ sumSide so S ≤ ∑ d_i.
+			if _, okHi := matchUnitVarSum(hHi, orderSet); okHi {
+				affSide, sumSide = hLo, hHi
+			} else {
+				continue
+			}
+		}
+
+		dVars, okSum := matchUnitVarSum(sumSide, orderSet)
+		if !okSum {
+			continue
+		}
+		affVar, cE, bE, okAffS := matchAffineSingleVar(affSide, order)
+		if !okAffS || affVar != eVar {
+			continue
+		}
+		// Ensure eVar is distinct from all dVars.
+		eInD := false
+		for _, dv := range dVars {
+			if dv == eVar {
+				eInD = true
+				break
+			}
+		}
+		if eInD {
+			continue
+		}
+
+		kBig := big.NewInt(int64(len(dVars)))
+		// S_0 = cE * eMin + bE.
+		s0 := new(big.Int).Add(new(big.Int).Mul(cE, eMin), bE)
+		if s0.Sign() < 0 {
+			continue
+		}
+
+		for qi, qh := range hyps {
+			if qi == si {
+				continue
+			}
+			qLo, qHi, okQ := normalizeCmpToLe(qh.cmp, isInt)
+			if !okQ || arithNodeHasAnyVar(qHi) {
+				continue
+			}
+			cCap, errCap := qHi.eval(map[string]*big.Int{})
+			if errCap != nil || cCap.Sign() < 0 {
+				continue
+			}
+			isCherry, wBig, okMatch := matchUniformQuadSum(qLo, dVars)
+			if !okMatch {
+				continue
+			}
+			// For inequality sum `S ≤ ∑ d_i` with cherry sum, we need S >= k/2 so
+			// f(x) = w*x^2 - k*w*x is increasing for x >= S_0.
+			delta := big.NewInt(0)
+			if isCherry {
+				delta = big.NewInt(1)
+			}
+
+			// Exact contradiction quadratic at e = eMin + t (t >= 0):
+			//   Q(t) = w*(s0 + cE*t)^2 - k*(cCap + delta*w*(s0 + cE*t))
+			//        = q2*t^2 + q1*t + q0.
+			q2 := new(big.Int).Mul(wBig, new(big.Int).Mul(cE, cE))
+			twoS0MinusDK := new(big.Int).Sub(new(big.Int).Mul(big.NewInt(2), s0), new(big.Int).Mul(delta, kBig))
+			q1 := new(big.Int).Mul(new(big.Int).Mul(wBig, cE), twoS0MinusDK)
+			q0 := new(big.Int).Mul(wBig, new(big.Int).Mul(s0, s0))
+			q0.Sub(q0, new(big.Int).Mul(kBig, cCap))
+			q0.Sub(q0, new(big.Int).Mul(new(big.Int).Mul(delta, kBig), new(big.Int).Mul(wBig, s0)))
+
+			if q2.Sign() <= 0 || q1.Sign() < 0 || q0.Sign() <= 0 {
+				continue
+			}
+			// If sum hypothesis is an inequality (not equality), ensure 2*S_0 >= delta*k
+			// so x -> w*x^2 - delta*k*w*x is monotone nondecreasing on [S_0, ∞).
+			if !sumIsEq && twoS0MinusDK.Sign() < 0 {
+				continue
+			}
+
+			// Emit clean pure-core Lean 4 proof!
+			dInts := make([]string, len(dVars))
+			for i, dv := range dVars {
+				if isInt {
+					dInts[i] = dv
+				} else {
+					dInts[i] = fmt.Sprintf("(%s : Int)", dv)
+				}
+			}
+			eInt := eVar
+			if !isInt {
+				eInt = fmt.Sprintf("(%s : Int)", eVar)
+			}
+			sumDInt := "(" + strings.Join(dInts, " + ") + ")"
+			sqParts := make([]string, len(dVars))
+			for i, di := range dInts {
+				sqParts[i] = fmt.Sprintf("(%s * %s)", di, di)
+			}
+			sumSqInt := "(" + strings.Join(sqParts, " + ") + ")"
+			var pairDiffSq []string
+			var pairDiffArgs []string
+			for i := 0; i < len(dVars); i++ {
+				for j := i + 1; j < len(dVars); j++ {
+					arg := fmt.Sprintf("(%s - %s)", dInts[i], dInts[j])
+					pairDiffArgs = append(pairDiffArgs, arg)
+					pairDiffSq = append(pairDiffSq, fmt.Sprintf("(%s * %s)", arg, arg))
+				}
+			}
+			affInt := fmt.Sprintf("((%s : Int) * %s + (%s : Int))", cE.String(), eInt, bE.String())
+			if bE.Sign() == 0 {
+				affInt = fmt.Sprintf("((%s : Int) * %s)", cE.String(), eInt)
+			}
+
+			var sb strings.Builder
+			fmt.Fprintf(&sb, "intro %s %s\n", strings.Join(order, " "), strings.Join(topHypNames, " "))
+			for _, rc := range rcasesLines {
+				sb.WriteString(rc)
+				sb.WriteByte('\n')
+			}
+
+			// Step 1: Bound `w * ∑ d_i^2 ≤ C + delta * w * ∑ d_i` in Int.
+			hSqLe := freshLocalName("_hsq_le", used)
+			wPrefix := ""
+			if wBig.Cmp(big.NewInt(1)) != 0 {
+				wPrefix = fmt.Sprintf("(%s : Int) * ", wBig.String())
+			}
+			var quadRHSInt string
+			if isCherry {
+				quadRHSInt = fmt.Sprintf("((%s : Int) + %s%s)", cCap.String(), wPrefix, sumDInt)
+			} else {
+				quadRHSInt = fmt.Sprintf("(%s : Int)", cCap.String())
+			}
+
+			if !isInt {
+				if isCherry {
+					hCh := freshLocalName("_hch", used)
+					fmt.Fprintf(&sb, "have %s : ∀ _x : Nat, _x * (_x - 1) + _x = _x * _x := fun _x => by\n", hCh)
+					sb.WriteString("  cases _x with\n")
+					sb.WriteString("  | zero => rfl\n")
+					sb.WriteString("  | succ _m => simp only [Nat.add_sub_cancel]; apply Int.ofNat.inj; grind\n")
+					for i, dv := range dVars {
+						hdi := freshLocalName(fmt.Sprintf("_hd%d", i), used)
+						fmt.Fprintf(&sb, "have %s := %s %s\n", hdi, hCh, dv)
+					}
+				}
+				natSqParts := make([]string, len(dVars))
+				for i, dv := range dVars {
+					natSqParts[i] = fmt.Sprintf("%s * %s", dv, dv)
+				}
+				natSqSum := "(" + strings.Join(natSqParts, " + ") + ")"
+				natLinSum := "(" + strings.Join(dVars, " + ") + ")"
+				wNatPrefix := ""
+				if wBig.Cmp(big.NewInt(1)) != 0 {
+					wNatPrefix = fmt.Sprintf("%s * ", wBig.String())
+				}
+				hSqNat := freshLocalName("_hsq_nat", used)
+				if isCherry {
+					fmt.Fprintf(&sb, "have %s : %s%s ≤ %s + %s%s := by omega\n",
+						hSqNat, wNatPrefix, natSqSum, cCap.String(), wNatPrefix, natLinSum)
+				} else {
+					// Handle `d_i ^ 2` vs `d_i * d_i` seamlessly via grind on Int cast.
+					fmt.Fprintf(&sb, "have %s : %s%s ≤ %s := by\n", hSqNat, wNatPrefix, natSqSum, cCap.String())
+					fmt.Fprintf(&sb, "  have _hqi := Int.ofNat_le.mpr %s\n", qh.hypName)
+					fmt.Fprintf(&sb, "  have _hqs : ((%s%s : Nat) : Int) ≤ (%s : Int) := by grind\n", wNatPrefix, natSqSum, cCap.String())
+					sb.WriteString("  exact Int.ofNat_le.mp _hqs\n")
+				}
+				fmt.Fprintf(&sb, "have %s : %s%s ≤ %s := by\n", hSqLe, wPrefix, sumSqInt, quadRHSInt)
+				fmt.Fprintf(&sb, "  have _hc := Int.ofNat_le.mpr %s\n", hSqNat)
+				sb.WriteString("  grind\n")
+			} else {
+				fmt.Fprintf(&sb, "have %s : %s%s ≤ %s := by\n", hSqLe, wPrefix, sumSqInt, quadRHSInt)
+				fmt.Fprintf(&sb, "  have _hid_q : %s%s - %s = (%s) - (%s) := by grind\n",
+					wPrefix, sumSqInt, quadRHSInt, renderQuotArith(qLo, map[string]string{}, true), renderQuotArith(qHi, map[string]string{}, true))
+				sb.WriteString("  omega\n")
+			}
+
+			// Step 2: Exact Cauchy-Schwarz `k * ∑ d_i^2 - (∑ d_i)^2 = ∑_{i<j} (d_i - d_j)^2 ≥ 0`.
+			hCsId := freshLocalName("_hcs_id", used)
+			hSq0 := freshLocalName("_hsq0", used)
+			hCs := freshLocalName("_hcs", used)
+			fmt.Fprintf(&sb, "have %s : (%s : Int) * %s - %s * %s = %s := by grind only\n",
+				hCsId, kBig.String(), sumSqInt, sumDInt, sumDInt, strings.Join(pairDiffSq, " + "))
+			fmt.Fprintf(&sb, "have %s : ∀ _x : Int, (0 : Int) ≤ _x * _x := fun _x => by\n", hSq0)
+			sb.WriteString("  rcases Int.le_total 0 _x with _h | _h\n")
+			sb.WriteString("  · exact Int.mul_nonneg _h _h\n")
+			sb.WriteString("  · exact Int.mul_nonneg_of_nonpos_of_nonpos _h _h\n")
+			fmt.Fprintf(&sb, "have %s : %s * %s ≤ (%s : Int) * %s := by\n",
+				hCs, sumDInt, sumDInt, kBig.String(), sumSqInt)
+			for i, arg := range pairDiffArgs {
+				pName := freshLocalName(fmt.Sprintf("_p%d", i), used)
+				fmt.Fprintf(&sb, "  have %s := %s %s\n", pName, hSq0, arg)
+			}
+			sb.WriteString("  omega\n")
+
+			// Step 3: Lift sum hypothesis `∑ d_i = (or ≥) cE * e + bE` to Int.
+			hSumI := freshLocalName("_hsum_i", used)
+			if sumIsEq {
+				if !isInt {
+					fmt.Fprintf(&sb, "have %s : %s = %s := by\n  have _hs := congrArg Int.ofNat %s\n  grind\n", hSumI, sumDInt, affInt, sh.hypName)
+				} else {
+					fmt.Fprintf(&sb, "have %s : %s = %s := by grind\n", hSumI, sumDInt, affInt)
+				}
+			} else {
+				if !isInt {
+					fmt.Fprintf(&sb, "have %s : %s ≤ %s := by\n  have _hs := Int.ofNat_le.mpr %s\n  grind\n", hSumI, affInt, sumDInt, sh.hypName)
+				} else {
+					fmt.Fprintf(&sb, "have %s : %s ≤ %s := by omega\n", hSumI, affInt, sumDInt)
+				}
+			}
+
+			// Step 4: Case split `e ≤ eMax` vs `eMin ≤ e`; in the latter, `e = eMin + t` yields exact quadratic contradiction!
+			hLeCase := freshLocalName("_hle", used)
+			tVar := freshLocalName("_t", used)
+			hT := freshLocalName("_ht", used)
+			hTI := freshLocalName("_ht_i", used)
+			hNN := freshLocalName("_hnn", used)
+			hQuad := freshLocalName("_hquad", used)
+			if !isInt {
+				fmt.Fprintf(&sb, "by_cases %s : %s ≤ %s\n", hLeCase, eVar, eMax.String())
+			} else {
+				fmt.Fprintf(&sb, "by_cases %s : %s ≤ (%s : Int)\n", hLeCase, eVar, eMax.String())
+			}
+			sb.WriteString("· omega\n")
+			if !isInt {
+				fmt.Fprintf(&sb, "· obtain ⟨%s, %s⟩ := Nat.exists_eq_add_of_le (show %s ≤ %s by omega)\n", tVar, hT, eMin.String(), eVar)
+				fmt.Fprintf(&sb, "  have %s : %s = (%s : Int) + (%s : Int) := by\n    have _h := congrArg Int.ofNat %s\n    grind\n",
+					hTI, eInt, eMin.String(), tVar, hT)
+			} else {
+				fmt.Fprintf(&sb, "· obtain ⟨%s, %s⟩ := Int.eq_ofNat_of_zero_le (show (0 : Int) ≤ %s - (%s : Int) by omega)\n",
+					tVar, hTI, eVar, eMin.String())
+			}
+			fmt.Fprintf(&sb, "  have %s : (0 : Int) ≤ (%s : Int) * (%s : Int) := Int.mul_nonneg (Int.natCast_nonneg %s) (Int.natCast_nonneg %s)\n",
+				hNN, tVar, tVar, tVar, tVar)
+
+			if sumIsEq {
+				fmt.Fprintf(&sb, "  have %s : %s(%s * %s) - (%s : Int) * %s = (%s : Int) * ((%s : Int) * (%s : Int)) + (%s : Int) * (%s : Int) + (%s : Int) := by grind\n",
+					hQuad, wPrefix, sumDInt, sumDInt, kBig.String(), quadRHSInt,
+					q2.String(), tVar, tVar, q1.String(), tVar, q0.String())
+				sb.WriteString("  omega")
+			} else {
+				// Inequality sum: lift `s0 + cE*t ≤ ∑ d_i` via `u = ∑ d_i - (cE*e + bE) ≥ 0`.
+				uVar := freshLocalName("_u", used)
+				hUI := freshLocalName("_hu_i", used)
+				hU2 := freshLocalName("_hu2", used)
+				hUT := freshLocalName("_hut", used)
+				fmt.Fprintf(&sb, "  obtain ⟨%s, %s⟩ := Int.eq_ofNat_of_zero_le (show (0 : Int) ≤ %s - %s by omega)\n", uVar, hUI, sumDInt, affInt)
+				fmt.Fprintf(&sb, "  have %s : (0 : Int) ≤ (%s : Int) * (%s : Int) := Int.mul_nonneg (Int.natCast_nonneg %s) (Int.natCast_nonneg %s)\n",
+					hU2, uVar, uVar, uVar, uVar)
+				fmt.Fprintf(&sb, "  have %s : (0 : Int) ≤ (%s : Int) * (%s : Int) := Int.mul_nonneg (Int.natCast_nonneg %s) (Int.natCast_nonneg %s)\n",
+					hUT, uVar, tVar, uVar, tVar)
+				// w*(S + u)^2 - k*(C + delta*w*(S + u)) = Q(t) + w*u^2 + 2*w*cE*u*t + w*(2*s0 - delta*k)*u
+				cUT := new(big.Int).Mul(big.NewInt(2), new(big.Int).Mul(wBig, cE))
+				cU := new(big.Int).Mul(wBig, twoS0MinusDK)
+				fmt.Fprintf(&sb, "  have %s : %s(%s * %s) - (%s : Int) * %s = (%s : Int) * ((%s : Int) * (%s : Int)) + (%s : Int) * (%s : Int) + (%s : Int) + (%s : Int) * ((%s : Int) * (%s : Int)) + (%s : Int) * ((%s : Int) * (%s : Int)) + (%s : Int) * (%s : Int) := by grind\n",
+					hQuad, wPrefix, sumDInt, sumDInt, kBig.String(), quadRHSInt,
+					q2.String(), tVar, tVar, q1.String(), tVar, q0.String(),
+					wBig.String(), uVar, uVar, cUT.String(), uVar, tVar, cU.String(), uVar)
+				sb.WriteString("  omega")
+			}
+			return sb.String(), true
+		}
+	}
+	return "", false
+}
+
 func synthPolyEqualityOrInequality(stmt string) (string, bool) {
 	// Fast reject statements with quantifiers/operators outside pure Nat/Int polynomials.
 	if strings.Contains(stmt, "%") || strings.Contains(stmt, "∣") || strings.Contains(stmt, "∃") ||
@@ -941,9 +2499,21 @@ func synthPolyEqualityOrInequality(stmt string) (string, bool) {
 		baseUsed[v] = true
 	}
 
-	// Unquantified signed Int path (no hypothesis peeling for Int).
+	// Equality substitution + linear-target inequality chaining (both Nat and Int,
+	// e.g. `n = a + b → e ≤ a * b → 4 * e ≤ n * n`).
+	if bp, isImp := body.(binProp); isImp && bp.op == tokArrow {
+		if proof, ok := synthPolyEqChainInequality(order, body, isInt, baseUsed); ok {
+			return proof, true
+		}
+	}
+
+	// Signed Int path: unguarded identities/SOS AND guarded Int hypothesis peeling.
 	if isInt {
-		cmp, ok := body.(cmpProp)
+		usedInt := make(map[string]bool, len(baseUsed)+8)
+		for k, v := range baseUsed {
+			usedInt[k] = v
+		}
+		topHypNames, rcasesLines, hyps, cmp, allCmp, ok := peelAllCmpHyps(body, usedInt)
 		if !ok {
 			return "", false
 		}
@@ -953,6 +2523,9 @@ func synthPolyEqualityOrInequality(stmt string) (string, bool) {
 			return "", false
 		}
 		if cmp.op == tokEq {
+			if len(topHypNames) > 0 {
+				return "", false
+			}
 			if len(pR.sub(pL).terms) != 0 {
 				return "", false
 			}
@@ -961,17 +2534,55 @@ func synthPolyEqualityOrInequality(stmt string) (string, bool) {
 			}
 			return fmt.Sprintf("intro %s\ngrind", strings.Join(order, " ")), true
 		}
-		var loNode, hiNode arithNode
-		var pLo, pHi *ratPoly
-		switch cmp.op {
-		case tokLe:
-			loNode, hiNode, pLo, pHi = cmp.left, cmp.right, pL, pR
-		case tokGe:
-			loNode, hiNode, pLo, pHi = cmp.right, cmp.left, pR, pL
-		default:
+		loNode, hiNode, okNorm := normalizeCmpToLe(cmp, true)
+		if !okNorm {
 			return "", false
 		}
-		return synthPolyInequalityCore(order, loNode, hiNode, pLo, pHi, true)
+		pLo, okLo := arithToRatPoly(loNode, order)
+		pHi, okHi := arithToRatPoly(hiNode, order)
+		if !okLo || !okHi {
+			return "", false
+		}
+		if pLo.totalDegree() < 2 && pHi.totalDegree() < 2 {
+			return "", false
+		}
+		if len(topHypNames) == 0 {
+			return synthPolyInequalityCore(order, loNode, hiNode, pLo, pHi, true)
+		}
+
+		diff := pHi.sub(pLo)
+
+		// Guarded Int Path 1: If diff is ALREADY globally SOS over Int (e.g.
+		// Minkowski 2-var squared where extra nonnegativity hyps aren't needed),
+		// emit the direct global SOS certificate!
+		if deg := diff.totalDegree(); deg >= 2 && deg <= 6 && deg%2 == 0 {
+			if globalProof, okSOS := synthSOSLeanProof(order, loNode, hiNode, diff, true); okSOS {
+				idMap := make(map[string]string, len(order))
+				for _, v := range order {
+					idMap[v] = v
+				}
+				loStr := renderQuotArith(loNode, idMap, true)
+				hiStr := renderQuotArith(hiNode, idMap, true)
+				hGlob := freshLocalName("_hglob", usedInt)
+				var sb strings.Builder
+				fmt.Fprintf(&sb, "have %s : ∀ %s : Int, (%s) ≤ (%s) := by\n", hGlob, strings.Join(order, " "), loStr, hiStr)
+				sb.WriteString(indentBlock(globalProof, "  "))
+				sb.WriteByte('\n')
+				fmt.Fprintf(&sb, "intro %s %s\n", strings.Join(order, " "), strings.Join(topHypNames, " "))
+				fmt.Fprintf(&sb, "have _hg := %s %s\n", hGlob, strings.Join(order, " "))
+				sb.WriteString("omega")
+				return sb.String(), true
+			}
+		}
+
+		// Guarded Int Path 2: Peel Int lower bounds (`v ≥ 0`, `v > 0`, `v ≥ c`,
+		// transitive `u ≤ v`) and lift into Nat Direct-Cone / Gap-Cone / Cyclic-Cone / SOS!
+		if allCmp {
+			if proof, okLift := synthIntLiftToNat(order, topHypNames, rcasesLines, hyps, loNode, hiNode, diff, usedInt); okLift {
+				return proof, true
+			}
+		}
+		return "", false
 	}
 
 	// Nat path: peel any leading simple bound/ordering hypotheses (`1 ≤ a`, `0 < a`, `b ≤ a`, conjunctions).
@@ -1153,7 +2764,7 @@ func synthPolyInequalityCore(order []string, loNode, hiNode arithNode, pLo, pHi 
 	}
 
 	// Engine 4C / Engine 5: Exact Rational Gram-SOS Bridge (`SynthesizeSOS` -> Lean 4 `grind`).
-	if deg >= 2 && deg <= 4 && deg%2 == 0 && len(order) <= 8 {
+	if deg >= 2 && deg <= 6 && deg%2 == 0 && len(order) <= 8 {
 		if proof, ok := synthSOSLeanProof(order, loNode, hiNode, diff, isInt); ok {
 			return proof, true
 		}
@@ -1725,7 +3336,7 @@ type intSOSTerm struct {
 }
 
 func clearSOSTermDenominators(terms []kernel.SOSTerm, vars []string) (scale *big.Int, cleared []intSOSTerm, ok bool) {
-	if len(terms) == 0 || len(terms) > 16 {
+	if len(terms) == 0 || len(terms) > 18 {
 		return nil, nil, false
 	}
 	type prep struct {
@@ -1753,6 +3364,24 @@ func clearSOSTermDenominators(terms []kernel.SOSTerm, vars []string) (scale *big
 		for k, qc := range q.terms {
 			qInt.terms[k] = new(big.Rat).Mul(qc, dqRat)
 		}
+		// Divide out integer content of qInt to keep coefficients & denominators minimal.
+		var qContent *big.Int
+		for _, qc := range qInt.terms {
+			absNum := new(big.Int).Abs(qc.Num())
+			if qContent == nil {
+				qContent = absNum
+			} else {
+				qContent = new(big.Int).GCD(nil, nil, qContent, absNum)
+			}
+		}
+		if qContent != nil && qContent.Cmp(big.NewInt(1)) > 0 {
+			invC := new(big.Rat).SetFrac(big.NewInt(1), qContent)
+			for k, qc := range qInt.terms {
+				qInt.terms[k] = new(big.Rat).Mul(qc, invC)
+			}
+			// Adjusted weight multiplies by qContent^2.
+			c = new(big.Rat).Mul(c, new(big.Rat).SetInt(new(big.Int).Mul(qContent, qContent)))
+		}
 		// Adjusted weight w = c / dq^2 so w * qInt^2 == c * q^2.
 		dq2 := new(big.Rat).SetInt(new(big.Int).Mul(dq, dq))
 		w := new(big.Rat).Quo(c, dq2)
@@ -1760,21 +3389,30 @@ func clearSOSTermDenominators(terms []kernel.SOSTerm, vars []string) (scale *big
 		prepped = append(prepped, prep{w: w, q: qInt})
 	}
 
-	if globalDenom.BitLen() > 30 {
+	if globalDenom.BitLen() > 40 {
 		return nil, nil, false
 	}
 
 	scaleRat := new(big.Rat).SetInt(globalDenom)
 	out := make([]intSOSTerm, 0, len(prepped))
+	overallGCD := new(big.Int).Set(globalDenom)
 	for _, pr := range prepped {
 		wScaled := new(big.Rat).Mul(pr.w, scaleRat)
 		if !wScaled.IsInt() || wScaled.Sign() <= 0 {
 			return nil, nil, false
 		}
+		wn := new(big.Int).Set(wScaled.Num())
+		overallGCD = new(big.Int).GCD(nil, nil, overallGCD, wn)
 		out = append(out, intSOSTerm{
-			weight: new(big.Int).Set(wScaled.Num()),
+			weight: wn,
 			poly:   pr.q,
 		})
+	}
+	if overallGCD.Cmp(big.NewInt(1)) > 0 {
+		globalDenom.Quo(globalDenom, overallGCD)
+		for i := range out {
+			out[i].weight.Quo(out[i].weight, overallGCD)
+		}
 	}
 	return globalDenom, out, true
 }
@@ -1946,6 +3584,21 @@ func synthSOSLeanProof(order []string, loNode, hiNode arithNode, diff *ratPoly, 
 		freePairs := collectFreePairs(constraints)
 		if terms, ok := trySynthesizeForBound(diff, big.NewRat(0, 1), sparseBasis, constraints, freePairs); ok && len(terms) > 0 {
 			sosTerms = terms
+		}
+	}
+	// Exact homogeneous / Newton-polytope basis + symmetry-orbit SDP + exact rational rounding
+	// (handles 4-var quartic AM-GM where a^2b^2 has coeff 0, Cirtoaje cyclic quartic, etc.).
+	if len(sosTerms) == 0 {
+		if npBasis, okNP := buildNewtonPolytopeBasis(diff, 18); okNP && len(npBasis) > 0 {
+			if terms, ok := synthSparseComponentSOS(diff, npBasis); ok && len(terms) > 0 {
+				sosTerms = terms
+			} else {
+				constraints := buildGramConstraints(npBasis)
+				freePairs := collectFreePairs(constraints)
+				if terms, ok := trySynthesizeForBound(diff, big.NewRat(0, 1), npBasis, constraints, freePairs); ok && len(terms) > 0 {
+					sosTerms = terms
+				}
+			}
 		}
 	}
 	if len(sosTerms) == 0 && len(order) <= 4 {

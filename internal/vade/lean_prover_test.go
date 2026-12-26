@@ -78,16 +78,24 @@ func TestLeanProverAntiCheatingGuards(t *testing.T) {
 		}
 	}
 
-	// 3. ValidateLeanStatement
-	if err := ValidateLeanStatement("∀ n : Nat, (2 * n) * (2 * n) % 4 = 0"); err != nil {
-		t.Errorf("ValidateLeanStatement rejected valid statement: %v", err)
+	// 3. ValidateLeanStatement (single-line and safe multi-line propositions)
+	validStmts := []string{
+		"∀ n : Nat, (2 * n) * (2 * n) % 4 = 0",
+		"∀ (a b : Nat),\n  a ≤ b →\n  a + 1 ≤ b + 1",
+		"let rec fib : Nat → Nat\n  | 0 => 0\n  | 1 => 1\n  | n + 2 => fib (n + 1) + fib n\n∀ (n : Nat), fib 0 = 0",
+		"let rec fib : Nat → Nat\r\n  | 0 => 0\r\n  | n + 1 => fib n + 1\r\n∀ (n : Nat), fib n = n",
+	}
+	for _, stmt := range validStmts {
+		if err := ValidateLeanStatement(stmt); err != nil {
+			t.Errorf("ValidateLeanStatement(%q) rejected valid statement: %v", stmt, err)
+		}
 	}
 	badStmts := []string{
 		"",
 		"   ",
-		"1 = 1\n2 = 2",
 		"1 = 1\r2 = 2",
 		"1 = 1\x00",
+		"1 = 1\v2 = 2",
 		"(1 = 1",
 		"1 = 1)",
 		"([1] = [1)",
@@ -96,6 +104,15 @@ func TestLeanProverAntiCheatingGuards(t *testing.T) {
 		"sorry",
 		"1 = 1 -- comment",
 		"1 = 1 /- block -/",
+		"1 = 1\ntheorem evil : False",
+		"1 = 1\nlemma evil : False",
+		"1 = 1\ndef f : Nat",
+		"1 = 1\naxiom evil : False",
+		"1 = 1\nimport Lean",
+		"1 = 1\nopen Nat",
+		"1 = 1\nset_option pp.all true",
+		"1 = 1\n#check Nat",
+		"1 = 1\n  sorry",
 	}
 	for _, stmt := range badStmts {
 		if err := ValidateLeanStatement(stmt); err == nil {
@@ -371,5 +388,64 @@ func TestLeanProverCompoundingAndRepair(t *testing.T) {
 	}
 	if names := lib.Names(); len(names) != 3 {
 		t.Fatalf("cheater should not pollute library; got %v", names)
+	}
+}
+
+func TestLeanProverMultilineAndArityAgnosticLadder(t *testing.T) {
+	leanBin := findLeanBinary(t)
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		stmt string
+	}{
+		{
+			name: "div_mod_uniqueness_alpha",
+			stmt: "∀ (m d q rem : Nat), d > 0 → m = d * q + rem → rem < d → (q = m / d ∧ rem = m % d)",
+		},
+		{
+			name: "int_ofnat_tonat_nonneg_alpha",
+			stmt: "∀ (w : Int), w ≥ 0 → Int.ofNat w.toNat = w",
+		},
+		{
+			name: "nat_div_mod_total_alpha",
+			stmt: "∀ (u v : Nat), v * (u / v) + u % v = u",
+		},
+		{
+			name: "ho_exists_elim_curried_alpha",
+			stmt: "∀ (R : Nat → Prop) (S : Prop), (∃ (k : Nat), R k) → ((∀ (k : Nat), (R k → S)) → S)",
+		},
+		{
+			name: "ho_monotone_comp_alpha",
+			stmt: "∀ (h1 h2 : Nat → Nat), (∀ (u v : Nat), u ≤ v → h1 u ≤ h1 v) → (∀ (u v : Nat), u ≤ v → h2 u ≤ h2 v) → (∀ (u v : Nat), u ≤ v → h1 (h2 u) ≤ h1 (h2 v))",
+		},
+		{
+			name: "multiline_graph_mantel_5",
+			stmt: "∀ (e12 e13 e14 e15 e23 e24 e25 e34 e35 e45 : Nat),\n  e12 ≤ 1 → e13 ≤ 1 → e14 ≤ 1 → e15 ≤ 1 → e23 ≤ 1 → e24 ≤ 1 → e25 ≤ 1 → e34 ≤ 1 → e35 ≤ 1 → e45 ≤ 1 →\n  e12 + e23 + e13 ≤ 2 → e12 + e24 + e14 ≤ 2 → e12 + e25 + e15 ≤ 2 →\n  e13 + e34 + e14 ≤ 2 → e13 + e35 + e15 ≤ 2 → e14 + e45 + e15 ≤ 2 →\n  e23 + e34 + e24 ≤ 2 → e23 + e35 + e25 ≤ 2 → e24 + e45 + e25 ≤ 2 → e34 + e45 + e35 ≤ 2 →\n  e12 + e13 + e14 + e15 + e23 + e24 + e25 + e34 + e35 + e45 ≤ 6",
+		},
+		{
+			name: "multiline_let_rec_base",
+			stmt: "let rec seq : Nat → Nat\n  | 0 => 0\n  | 1 => 1\n  | n + 2 => seq (n + 1) + seq n\nseq 3 = 2",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := ProveConjectureLoop(ctx, LeanConjecture{
+				Name:        tc.name,
+				Statement:   tc.stmt,
+				Domain:      "core",
+				MaxAttempts: 2,
+			}, NewLemmaLibrary(), OfflineTacticProposer{}, leanBin, t.TempDir())
+			if err != nil {
+				t.Fatalf("ProveConjectureLoop(%s) errored: %v", tc.name, err)
+			}
+			if out.EpistemicStatus != "PROVED" || !out.VerifiedByLean {
+				t.Fatalf("expected PROVED within 2 attempts for %s, got %+v", tc.name, out)
+			}
+			if strings.Contains(out.Axioms, "sorryAx") || strings.Contains(out.Axioms, "ofReduceBool") {
+				t.Fatalf("unexpected non-standard axioms for %s: %s", tc.name, out.Axioms)
+			}
+		})
 	}
 }
