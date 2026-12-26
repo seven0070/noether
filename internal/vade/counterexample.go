@@ -23,7 +23,10 @@ type CounterexampleResult struct {
 	Summary           string
 }
 
-var errCexUnsupported = errors.New("unsupported expression for bounded Nat counterexample hunter")
+var (
+	errCexUnsupported = errors.New("unsupported expression for bounded Nat counterexample hunter")
+	errCexOverflow    = errors.New("arithmetic magnitude limit exceeded during counterexample evaluation")
+)
 
 type cexTokKind int
 
@@ -47,6 +50,7 @@ const (
 	tokLe
 	tokGt
 	tokGe
+	tokDvd
 	tokPlus
 	tokMinus
 	tokStar
@@ -104,6 +108,10 @@ func lexCex(src string) ([]cexTok, error) {
 			continue
 		case '≥':
 			toks = append(toks, cexTok{tokGe, "≥"})
+			i += w
+			continue
+		case '∣':
+			toks = append(toks, cexTok{tokDvd, "∣"})
 			i += w
 			continue
 		}
@@ -211,6 +219,14 @@ func lexCex(src string) ([]cexTok, error) {
 		}
 
 		if (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || r == '_' {
+			if strings.HasPrefix(src[i:], "Nat.gcd") {
+				end := i + len("Nat.gcd")
+				if end == len(src) || !((src[end] >= 'A' && src[end] <= 'Z') || (src[end] >= 'a' && src[end] <= 'z') || (src[end] >= '0' && src[end] <= '9') || src[end] == '_') {
+					toks = append(toks, cexTok{tokIdent, "Nat.gcd"})
+					i = end
+					continue
+				}
+			}
 			start := i
 			for i < len(src) {
 				c := src[i]
@@ -361,7 +377,7 @@ type binArith struct {
 
 var (
 	bigZero   = big.NewInt(0)
-	bigMaxExp = big.NewInt(20)
+	bigMaxExp = big.NewInt(64)
 	bigMaxPow = big.NewInt(10000)
 )
 
@@ -424,11 +440,20 @@ func (b binArith) eval(env map[string]*big.Int) (*big.Int, error) {
 		return out.Rem(lv, rv), nil
 	case tokCaret:
 		absL := new(big.Int).Abs(lv)
-		if rv.Sign() < 0 || rv.Cmp(bigMaxExp) > 0 || absL.Cmp(bigMaxPow) > 0 {
+		if rv.Sign() < 0 {
 			return nil, errCexUnsupported
 		}
 		if rv.Sign() == 0 {
 			return big.NewInt(1), nil
+		}
+		if absL.Cmp(big.NewInt(1)) <= 0 {
+			return out.Exp(lv, rv, nil), nil
+		}
+		if rv.Cmp(bigMaxExp) > 0 || absL.Cmp(bigMaxPow) > 0 {
+			return nil, errCexOverflow
+		}
+		if int64(absL.BitLen())*rv.Int64() > 256 {
+			return nil, errCexOverflow
 		}
 		return out.Exp(lv, rv, nil), nil
 	default:
@@ -619,6 +644,15 @@ func (p *cexParser) parsePrimaryProp() (propNode, error) {
 		case "False":
 			p.next()
 			return constProp(false), nil
+		case "NoetherPrime":
+			if !p.signed {
+				p.next()
+				arg, err := p.parseAtom()
+				if err != nil {
+					return nil, err
+				}
+				return primeProp{arg: arg}, nil
+			}
 		}
 	}
 
@@ -641,14 +675,24 @@ func (p *cexParser) parsePrimaryProp() (propNode, error) {
 	switch op {
 	case tokEq, tokNeq, tokLt, tokLe, tokGt, tokGe:
 		p.next()
+		right, err := p.parseAdd()
+		if err != nil {
+			return nil, err
+		}
+		return cmpProp{op, left, right}, nil
+	case tokDvd:
+		if p.signed {
+			return nil, errCexUnsupported
+		}
+		p.next()
+		right, err := p.parseAdd()
+		if err != nil {
+			return nil, err
+		}
+		return dvdProp{left: left, right: right}, nil
 	default:
 		return nil, errCexUnsupported
 	}
-	right, err := p.parseAdd()
-	if err != nil {
-		return nil, err
-	}
-	return cmpProp{op, left, right}, nil
 }
 
 func (p *cexParser) parseAdd() (arithNode, error) {
@@ -720,13 +764,13 @@ func (p *cexParser) parseAtom() (arithNode, error) {
 		}
 		return intLit{v}, nil
 	case tokIdent:
-		if !p.signed && (t.text == "noetherFib" || t.text == "noetherFact" || t.text == "noetherChoose") {
+		if !p.signed && (t.text == "noetherFib" || t.text == "noetherFact" || t.text == "noetherChoose" || t.text == "Nat.gcd") {
 			fn := p.next().text
 			arg1, err := p.parseAtom()
 			if err != nil {
 				return nil, err
 			}
-			if fn == "noetherChoose" {
+			if fn == "noetherChoose" || fn == "Nat.gcd" {
 				arg2, err := p.parseAtom()
 				if err != nil {
 					return nil, err
@@ -815,6 +859,9 @@ func HuntNatCounterexample(stmt string) CounterexampleResult {
 		}
 		res, evalErr := body.eval(env)
 		if evalErr != nil {
+			if errors.Is(evalErr, errCexOverflow) {
+				return
+			}
 			supported = false
 			return
 		}
@@ -887,6 +934,8 @@ func HuntNatCounterexample(stmt string) CounterexampleResult {
 		return CounterexampleResult{Supported: true, Found: false, Order: order}
 	}
 
+	shrinkNatCounterexample(body, order, cur)
+
 	assign := make(map[string]uint64, len(order))
 	parts := make([]string, len(order))
 	for i, name := range order {
@@ -950,10 +999,11 @@ func VerifyCounterexampleInLean(leanBin, outDir, name, stmt string, cex Countere
 		app = "(h " + strings.Join(vals, " ") + ")"
 	}
 
-	candidates := []string{
+	candidates := buildPrimeRefutationCandidates(refName, stmt, app, cex)
+	candidates = append(candidates,
 		fmt.Sprintf("theorem %s : ¬ (%s) := by\n  intro h\n  exact absurd %s (by decide)\n", refName, stmt, app),
 		fmt.Sprintf("theorem %s : ¬ (%s) := by\n  intro h\n  have hcex := %s\n  omega\n", refName, stmt, app),
-	}
+	)
 
 	var lastErr error
 	for _, rawSrc := range candidates {
