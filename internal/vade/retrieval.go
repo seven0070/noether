@@ -91,6 +91,7 @@ func SelectRelevantLemmas(conj LeanConjecture, all []VerifiedLemma, topK int) []
 
 	targetTokens := extractRetrievalTokens(conj.Name, conj.Statement, conj.Domain)
 	targetDomain := strings.ToLower(strings.TrimSpace(conj.Domain))
+	targetNorm := normalizeStatementKey(conj.Statement)
 	helperPrefix := conj.Name + "_"
 
 	type scoredLemma struct {
@@ -103,6 +104,9 @@ func SelectRelevantLemmas(conj LeanConjecture, all []VerifiedLemma, topK int) []
 		indexByName[l.Name] = i
 		lToks := extractRetrievalTokens(l.Name, l.Statement, l.Domain)
 		score := 0.0
+		if normalizeStatementKey(l.Statement) == targetNorm {
+			score += 100.0
+		}
 		for tok := range targetTokens {
 			if lToks[tok] {
 				if strings.HasPrefix(tok, "dom_") {
