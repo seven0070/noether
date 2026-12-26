@@ -156,7 +156,8 @@ func HuntIntCounterexample(stmt string) CounterexampleResult {
 
 // HuntCounterexample runs bounded Nat counterexample hunting, then signed Int
 // counterexample hunting, then mixed-quantifier / quantifier-alternation /
-// inner linear Diophantine / higher-order counterexample hunting.
+// inner linear Diophantine / higher-order counterexample hunting, then
+// Rational (`Rat`), structural `List`, and finite abstract-algebra counterexample hunting.
 func HuntCounterexample(stmt string) CounterexampleResult {
 	natRes := HuntNatCounterexample(stmt)
 	if natRes.Found {
@@ -172,5 +173,8 @@ func HuntCounterexample(stmt string) CounterexampleResult {
 	if intRes.Supported {
 		return intRes
 	}
-	return HuntQuantifierAndHOCounterexample(stmt)
+	if hoRes := HuntQuantifierAndHOCounterexample(stmt); hoRes.Found {
+		return hoRes
+	}
+	return HuntRatAndStructCounterexample(stmt)
 }

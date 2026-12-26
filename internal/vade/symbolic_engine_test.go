@@ -16,6 +16,8 @@ func TestSymbolicEngineNamesOrderAndImmutability(t *testing.T) {
 		"comb_graph",
 		"order_div_descent",
 		"prime_nt_field",
+		"rat_field",
+		"algebra_list",
 		"multi_step_composer",
 	}
 	if len(got) != len(want) {
@@ -195,6 +197,54 @@ func TestSymbolicEngineDispatchesAndProvesAllEightEnginesZeroAI(t *testing.T) {
 			domain:     "deep_number_theory",
 		},
 		{
+			name:       "sym_rf_nesbitt",
+			stmt:       "∀ (a b c : Rat), 0 < a → 0 < b → 0 < c → (3 : Rat) / 2 ≤ a / (b + c) + b / (c + a) + c / (a + b)",
+			wantEngine: "rat_field",
+			domain:     "rat_inequalities",
+		},
+		{
+			name:       "sym_rf_titu3",
+			stmt:       "∀ (a b c x y z : Rat), 0 < x → 0 < y → 0 < z → (a + b + c) ^ 2 / (x + y + z) ≤ a ^ 2 / x + b ^ 2 / y + c ^ 2 / z",
+			wantEngine: "rat_field",
+			domain:     "rat_inequalities",
+		},
+		{
+			name:       "sym_rf_partial_frac",
+			stmt:       "∀ (a b : Rat), a - b ≠ 0 → a + b ≠ 0 → 1 / (a - b) - 1 / (a + b) = 2 * b / (a ^ 2 - b ^ 2)",
+			wantEngine: "rat_field",
+			domain:     "rat_field_identities",
+		},
+		{
+			name:       "sym_al_group_shoe_sock",
+			stmt:       "∀ (G : Type) (op : G → G → G) (e : G) (inv : G → G), (∀ x y z, op (op x y) z = op x (op y z)) → (∀ x, op e x = x) → (∀ x, op (inv x) x = e) → ∀ a b, inv (op a b) = op (inv b) (inv a)",
+			wantEngine: "algebra_list",
+			domain:     "abstract_algebra_matrices",
+		},
+		{
+			name:       "sym_al_eckmann_hilton",
+			stmt:       "∀ (M : Type) (op1 op2 : M → M → M) (e : M), (∀ x, op1 e x = x) → (∀ x, op1 x e = x) → (∀ x, op2 e x = x) → (∀ x, op2 x e = x) → (∀ a b c d, op1 (op2 a b) (op2 c d) = op2 (op1 a c) (op1 b d)) → ∀ a b, op1 a b = op1 b a",
+			wantEngine: "algebra_list",
+			domain:     "abstract_algebra_matrices",
+		},
+		{
+			name:       "sym_al_list_rev_append",
+			stmt:       "∀ (α : Type) (xs ys : List α), List.reverse (xs ++ ys) = List.reverse ys ++ List.reverse xs",
+			wantEngine: "algebra_list",
+			domain:     "structural_lists",
+		},
+		{
+			name:       "sym_al_list_filter_len",
+			stmt:       "∀ (α : Type) (p : α → Bool) (xs : List α), List.length (List.filter p xs) ≤ List.length xs",
+			wantEngine: "algebra_list",
+			domain:     "structural_lists",
+		},
+		{
+			name:       "sym_al_mat2_assoc",
+			stmt:       "∀ (a1 a2 a3 a4 b1 b2 b3 b4 c1 c2 c3 c4 : Int), (a1 * b1 + a2 * b3) * c1 + (a1 * b2 + a2 * b4) * c3 = a1 * (b1 * c1 + b2 * c3) + a2 * (b3 * c1 + b4 * c3) ∧ (a3 * b1 + a4 * b3) * c2 + (a3 * b2 + a4 * b4) * c4 = a3 * (b1 * c2 + b2 * c4) + a4 * (b3 * c2 + b4 * c4)",
+			wantEngine: "algebra_list",
+			domain:     "abstract_algebra_matrices",
+		},
+		{
 			name:       "sym_comp_conj_prime240_exp_cube",
 			stmt:       "∀ p n : Nat, NoetherPrime p → 7 ≤ p → 10 ≤ n → (p ^ 4) % 240 = 1 ∧ n ^ 3 < 2 ^ n",
 			wantEngine: "multi_step_composer",
@@ -270,6 +320,8 @@ func TestSymbolicEngineAtomicVsComposedRouting(t *testing.T) {
 		{"∀ m n : Nat, noetherFib m ∣ noetherFib (m * n)", SymbolicEngineCombGraph},
 		{"∀ d x y : Int, x ^ 2 - d * y ^ 2 = 1 → (x ^ 2 + d * y ^ 2) ^ 2 - d * (2 * x * y) ^ 2 = 1", SymbolicEngineOrderDivDescent},
 		{"∀ p a : Nat, NoetherPrime p → (a ^ p) % p = a % p", SymbolicEnginePrimeNTField},
+		{"∀ (a b : Rat), 0 < a → 0 < b → 2 ≤ a / b + b / a", SymbolicEngineRatField},
+		{"∀ (α : Type) (xs : List α), List.reverse (List.reverse xs) = xs", SymbolicEngineAlgebraList},
 	}
 	for _, tc := range atomicCases {
 		atomHit, atomOK := SynthesizeAtomicSymbolicProof(tc.stmt)
@@ -338,6 +390,11 @@ func TestSymbolicEngineRejectsFalseAndLinearClaims(t *testing.T) {
 			rejects = append(rejects, c.Conjecture.Statement)
 		}
 	}
+	for _, c := range Universal40Benchmark() {
+		if c.ExpectRefuted {
+			rejects = append(rejects, c.Conjecture.Statement)
+		}
+	}
 	for _, stmt := range rejects {
 		if hit, ok := SynthesizeAtomicSymbolicProof(stmt); ok {
 			t.Fatalf("SynthesizeAtomicSymbolicProof must NOT claim %q, got engine=%q:\n%s", stmt, hit.Engine, hit.Tactic)
@@ -366,6 +423,8 @@ func TestSymbolicEngineTier15TelemetryInEscalatingProposer(t *testing.T) {
 		{Name: "t15_comb", Statement: "∀ m n : Nat, noetherFib m ∣ noetherFib (m * n)", Domain: "hard_combinatorics_graphs", MaxAttempts: 1, SkipCounterexample: true},
 		{Name: "t15_od", Statement: "∀ x y : Int, x ^ 2 - 2 * y ^ 2 = 1 → (3 * x + 4 * y) ^ 2 - 2 * (2 * x + 3 * y) ^ 2 = 1", Domain: "pell_diophantine", MaxAttempts: 1, SkipCounterexample: true},
 		{Name: "t15_prime_nt", Statement: "∀ a b : Nat, ∃ x y : Int, (Nat.gcd a b : Int) = x * (a : Int) + y * (b : Int)", Domain: "deep_number_theory", MaxAttempts: 1, SkipCounterexample: true},
+		{Name: "t15_rat_field", Statement: "∀ (a b : Rat), 0 < a → 0 < b → 2 ≤ a / b + b / a", Domain: "rat_inequalities", MaxAttempts: 1, SkipCounterexample: true},
+		{Name: "t15_algebra_list", Statement: "∀ (α : Type) (xs : List α), List.reverse (List.reverse xs) = xs", Domain: "structural_lists", MaxAttempts: 1, SkipCounterexample: true},
 		{Name: "t15_composer", Statement: "∀ p n : Nat, NoetherPrime p → 7 ≤ p → 10 ≤ n → (p ^ 4) % 240 = 1 ∧ n ^ 3 < 2 ^ n", Domain: "cross_domain_conj", MaxAttempts: 1, SkipCounterexample: true},
 	}
 	for _, c := range conjs {
@@ -376,8 +435,8 @@ func TestSymbolicEngineTier15TelemetryInEscalatingProposer(t *testing.T) {
 	}
 
 	st := ep.Stats()
-	if st.OfflineHits != 8 || st.PrimaryCalls != 0 || st.EscalatedCalls != 0 {
-		t.Fatalf("expected OfflineHits=8 Primary=0 Escalated=0, got %+v", st)
+	if st.OfflineHits != 10 || st.PrimaryCalls != 0 || st.EscalatedCalls != 0 {
+		t.Fatalf("expected OfflineHits=10 Primary=0 Escalated=0, got %+v", st)
 	}
 	for _, eng := range SymbolicEngineNames() {
 		if st.SymbolicEngineHits[eng] != 1 {
@@ -386,7 +445,7 @@ func TestSymbolicEngineTier15TelemetryInEscalatingProposer(t *testing.T) {
 	}
 }
 
-func TestBenchmarkResolveSuiteIncludesFrontier30Apex40AndCompose30(t *testing.T) {
+func TestBenchmarkResolveSuiteIncludesFrontier30Apex40Compose30AndUniversal40(t *testing.T) {
 	f30, err := ResolveBenchmarkSuite("frontier30")
 	if err != nil {
 		t.Fatalf("ResolveBenchmarkSuite(frontier30) failed: %v", err)
@@ -408,6 +467,13 @@ func TestBenchmarkResolveSuiteIncludesFrontier30Apex40AndCompose30(t *testing.T)
 	if len(c30) != 30 {
 		t.Fatalf("expected 30 cases in compose30, got %d", len(c30))
 	}
+	u40, err := ResolveBenchmarkSuite("universal40")
+	if err != nil {
+		t.Fatalf("ResolveBenchmarkSuite(universal40) failed: %v", err)
+	}
+	if len(u40) != 40 {
+		t.Fatalf("expected 40 cases in universal40, got %d", len(u40))
+	}
 	m50, err := ResolveBenchmarkSuite("master50")
 	if err != nil || len(m50) != 50 {
 		t.Fatalf("ResolveBenchmarkSuite(master50) got len=%d err=%v", len(m50), err)
@@ -417,7 +483,7 @@ func TestBenchmarkResolveSuiteIncludesFrontier30Apex40AndCompose30(t *testing.T)
 		t.Fatalf("ResolveBenchmarkSuite(olympiad30) got len=%d err=%v", len(oly), err)
 	}
 	all, err := ResolveBenchmarkSuite("all")
-	if err != nil || len(all) < 150 {
+	if err != nil || len(all) < 190 {
 		t.Fatalf("ResolveBenchmarkSuite(all) got len=%d err=%v", len(all), err)
 	}
 	allNames := make(map[string]bool, len(all))
@@ -432,9 +498,14 @@ func TestBenchmarkResolveSuiteIncludesFrontier30Apex40AndCompose30(t *testing.T)
 			t.Fatalf("ResolveBenchmarkSuite(all) missing compose30 case %q", c.Conjecture.Name)
 		}
 	}
+	for _, c := range u40 {
+		if !allNames[c.Conjecture.Name] {
+			t.Fatalf("ResolveBenchmarkSuite(all) missing universal40 case %q", c.Conjecture.Name)
+		}
+	}
 	if _, err := ResolveBenchmarkSuite("bogus_suite"); err == nil {
 		t.Fatalf("expected error for unknown suite")
-	} else if !strings.Contains(err.Error(), "compose30") {
-		t.Fatalf("expected unknown suite error to list compose30, got %v", err)
+	} else if !strings.Contains(err.Error(), "universal40") || !strings.Contains(err.Error(), "compose30") {
+		t.Fatalf("expected unknown suite error to list universal40 and compose30, got %v", err)
 	}
 }
