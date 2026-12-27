@@ -58,6 +58,8 @@ func cmdVADE(args []string) int {
 		return cmdVADELeanDist(rest)
 	case "lean-invent":
 		return cmdVADELeanInvent(rest)
+	case "lean-pilot":
+		return cmdVADELeanPilot(rest)
 	case "audit":
 		return cmdVADEAudit(rest)
 	case "status":
@@ -77,7 +79,7 @@ func cmdVADE(args []string) int {
 }
 
 func vadeUsage() {
-	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|audit|status|sink|flashback> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|audit|status|sink|flashback> [flags]")
 	fmt.Fprintln(os.Stderr, "subcommands:")
 	fmt.Fprintln(os.Stderr, "  run                --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  evolve             --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
@@ -96,6 +98,7 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  lean-loop          [--demo-eval] [--generations=3] [--workers=4] [--max-calls=2] [--max-nodes=6] [--seed=42] [--out=discoveries/lean_loop] [--lean-bin=lean] [--lake-dir=<dir>] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-dist          [--demo-cluster] [--workers=4] [--lease-ms=15000] [--max-retries=3] [--max-calls=6] [--max-nodes=12] [--seed=42] [--simulate-faults] [--blood-url=<url>] [--blood-room=<id>] [--blood-key=<key>] [--out=discoveries/lean_dist] [--lean-bin=lean] [--lake-dir=<dir>] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-invent        [--demo-invent] [--min-novelty=0.25] [--min-utility=0.5] [--max-promoted=4] [--max-calls=2] [--seed=42] [--out=discoveries/lean_invent] [--lean-bin=lean] [--lake-dir=<dir>] [--json]")
+	fmt.Fprintln(os.Stderr, "  lean-pilot         [--demo-pilot] [--workers=4] [--generations=2] [--max-calls=2] [--max-nodes=8] [--lease-ms=15000] [--max-retries=3] [--seed=42] [--simulate-faults] [--blood-url=<url>] [--blood-room=<id>] [--blood-key=<key>] [--out=discoveries/lean_pilot] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
 	fmt.Fprintln(os.Stderr, "  audit      --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  status     --ledger=<path/ledger.jsonl> [--json]")
 	fmt.Fprintln(os.Stderr, "  sink       --workspace=<dir> [--max-cx=32] [--json]")
@@ -2365,6 +2368,119 @@ func cmdVADELeanInvent(args []string) int {
 	fmt.Printf("Promoted Concepts:  %s\n", strings.Join(rep.PromotedNames, ", "))
 	fmt.Printf("Registry File:      %s\n", rep.RegistryPath)
 	fmt.Printf("Report JSON:        %s\n", rep.ReportJSONPath)
+	fmt.Printf("Report Markdown:    %s\n", rep.ReportMDPath)
+	fmt.Printf("Elapsed:            %dms\n", rep.WallTimeMs)
+	return 0
+}
+
+func cmdVADELeanPilot(args []string) int {
+	fs := flag.NewFlagSet("vade lean-pilot", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	demoPilot := fs.Bool("demo-pilot", true, "run deterministic Stair 50 Scale & Research Pilots fixture")
+	workers := fs.Int("workers", 4, "number of distributed worker sandboxes for scaled generations")
+	generations := fs.Int("generations", 2, "number of scaled distributed generations")
+	maxCalls := fs.Int("max-calls", 2, "strict equal-compute Lean call budget per goal")
+	maxNodes := fs.Int("max-nodes", 8, "maximum search nodes per job")
+	leaseMs := fs.Int("lease-ms", 15000, "distributed job lease TTL in milliseconds")
+	maxRetries := fs.Int("max-retries", 3, "maximum retry attempts per job")
+	seed := fs.Int64("seed", 42, "deterministic seed")
+	simulateFaults := fs.Bool("simulate-faults", false, "inject one crash-reclaim lease expiry and one duplicate delivery")
+	bloodURL := fs.String("blood-url", "", "optional Blood Compute server URL (strictly heuristic reprioritization)")
+	bloodRoom := fs.String("blood-room", "", "optional Blood Compute room ID")
+	bloodKey := fs.String("blood-key", "", "optional Blood Compute room key")
+	outDir := fs.String("out", "discoveries/lean_pilot", "output directory for pilot manifest, RLVR JSONL, and reports")
+	leanBinFlag := fs.String("lean-bin", "lean", "path to Lean 4 binary")
+	lakeDir := fs.String("lake-dir", "substrate", "pinned Lake substrate directory")
+	asJSON := fs.Bool("json", false, "output structured JSON report")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *workers <= 0 {
+		fmt.Fprintln(os.Stderr, "error: --workers must be >= 1")
+		return 2
+	}
+	if *generations <= 0 {
+		fmt.Fprintln(os.Stderr, "error: --generations must be >= 1")
+		return 2
+	}
+	if *maxCalls <= 0 {
+		fmt.Fprintln(os.Stderr, "error: --max-calls must be >= 1")
+		return 2
+	}
+	if *maxNodes <= 0 {
+		fmt.Fprintln(os.Stderr, "error: --max-nodes must be >= 1")
+		return 2
+	}
+	if *leaseMs <= 0 {
+		fmt.Fprintln(os.Stderr, "error: --lease-ms must be >= 1")
+		return 2
+	}
+	if *maxRetries <= 0 {
+		fmt.Fprintln(os.Stderr, "error: --max-retries must be >= 1")
+		return 2
+	}
+
+	leanArg := strings.TrimSpace(*leanBinFlag)
+	var leanBin string
+	var err error
+	if leanArg == "" || leanArg == "lean" {
+		leanBin, err = resolveLeanBin("")
+	} else if p, lookErr := exec.LookPath(leanArg); lookErr == nil {
+		leanBin = p
+	} else {
+		leanBin, err = resolveLeanBin(leanArg)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+
+	_ = *demoPilot
+	opts := vade.ResearchPilotOptions{
+		OutDir:         strings.TrimSpace(*outDir),
+		LeanBin:        leanBin,
+		LakeDir:        strings.TrimSpace(*lakeDir),
+		Workers:        *workers,
+		Generations:    *generations,
+		MaxCalls:       *maxCalls,
+		MaxNodes:       *maxNodes,
+		LeaseMs:        *leaseMs,
+		MaxRetries:     *maxRetries,
+		Seed:           *seed,
+		SimulateFaults: *simulateFaults,
+		BloodURL:       strings.TrimSpace(*bloodURL),
+		BloodRoom:      strings.TrimSpace(*bloodRoom),
+		BloodKey:       strings.TrimSpace(*bloodKey),
+	}
+
+	rep, err := vade.RunResearchPilot(context.Background(), opts)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error running lean-pilot: %v\n", err)
+		return 1
+	}
+
+	if *asJSON {
+		b, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(b))
+		return 0
+	}
+
+	fmt.Printf("Toolchain ID:       %s\n", rep.ToolchainID)
+	fmt.Printf("Substrate:          hash=%s decls=%d smoke=%v\n",
+		rep.SubstrateManifestHash, rep.SubstrateDeclCount, rep.SubstrateSmokePassed)
+	fmt.Printf("Held-Out Lift:      baseline=%d/%d -> scaled=%d/%d (lift=+%d, calls_saved=%d, throughput=%.2fx)\n",
+		rep.HeldOutBaselineSolved, rep.HeldOutTotal, rep.HeldOutScaledSolved, rep.HeldOutTotal,
+		rep.GeneralizationLift, rep.LeanCallsSaved, rep.ThroughputGainRatio)
+	fmt.Printf("Learning Artifacts: compressed_lemmas=%d concepts=[%s] rejected_zero_state=%v\n",
+		rep.PromotedCompressedLemmas, strings.Join(rep.PromotedConcepts, ", "), rep.RejectedConceptZeroState)
+	fmt.Printf("RLVR Export:        rows=%d positive_binary_rewards=%d path=%s\n",
+		rep.RLVRTrajectoryCount, rep.RLVRPositiveRewards, rep.RLVRTrajectoryPath)
+	fmt.Printf("Soundness & Faults: audits=%d soundness=%v queue_chain=%v reclaimed=%d dup_ignored=%d\n",
+		rep.IndependentKernelAudits, rep.AllSoundnessGatesPassed, rep.QueueChainValid,
+		rep.ScaledGen.ReclaimedLeases, rep.ScaledGen.DuplicateDeliveriesIgnored)
+	fmt.Printf("Epistemic Honesty:  open_conjecture_honesty=%v blood_pruning_class=%s\n",
+		rep.OpenConjectureHonesty, rep.BloodPruningClass)
+	fmt.Printf("Manifest JSON:      %s\n", rep.ManifestPath)
 	fmt.Printf("Report Markdown:    %s\n", rep.ReportMDPath)
 	fmt.Printf("Elapsed:            %dms\n", rep.WallTimeMs)
 	return 0
