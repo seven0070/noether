@@ -77,7 +77,7 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  lean-verify-bundle --manifest=<Theory.lean.bundle.json> [--lean-bin=<path>] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-campaign      --workspace=<dir> [--domains=number_theory,int,divisibility,algebra] [--per-domain=3] [--proposer=offline|http] [--model=<id>] [--escalate-model=<id>] [--workers=2] [--prelude=true] [--seal-bundle=true] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-report        --workspace=<dir> [--out=<REPORT.md>] [--json]")
-	fmt.Fprintln(os.Stderr, "  lean-learn         [--list-open] [--target=collatz|goldbach|legendre|twin_primes|odd_perfect|brocard|all] [--rounds=3] [--max-mod-bits=8] [--out=discoveries/frontier_learn] [--lean-bin=lean] [--workers=4] [--json]")
+	fmt.Fprintln(os.Stderr, "  lean-learn         [--list-open] [--target=collatz|goldbach|legendre|twin_primes|odd_perfect|brocard|erdos_straus|beal|bunyakovsky_sq1|all] [--rounds=3] [--max-mod-bits=8] [--out=discoveries/frontier_learn] [--lean-bin=lean] [--workers=4] [--json]")
 	fmt.Fprintln(os.Stderr, "  audit      --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  status     --ledger=<path/ledger.jsonl> [--json]")
 	fmt.Fprintln(os.Stderr, "  sink       --workspace=<dir> [--max-cx=32] [--json]")
@@ -1493,7 +1493,7 @@ func cmdVADELeanReport(args []string) int {
 func cmdVADELeanLearn(args []string) int {
 	fs := flag.NewFlagSet("vade lean-learn", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	target := fs.String("target", "collatz", "open problem target ID or Lean name (collatz|goldbach|legendre|twin_primes|odd_perfect|brocard|all)")
+	target := fs.String("target", "collatz", "open problem target ID or Lean name (collatz|goldbach|legendre|twin_primes|odd_perfect|brocard|erdos_straus|beal|bunyakovsky_sq1|all)")
 	listOpen := fs.Bool("list-open", false, "list all registered genuine unsolved open problems and exit")
 	rounds := fs.Int("rounds", 3, "number of learning rounds to execute this invocation (continues from existing memory)")
 	maxModBits := fs.Int("max-mod-bits", 8, "max modulus bit-depth for Terras congruence-descent discovery")
@@ -1512,10 +1512,10 @@ func cmdVADELeanLearn(args []string) int {
 			fmt.Println(string(b))
 			return 0
 		}
-		fmt.Printf("%-12s  %-14s  %-40s  %s\n", "ID", "STATUS", "LEAN NAME", "TITLE")
-		fmt.Printf("%-12s  %-14s  %-40s  %s\n", strings.Repeat("-", 12), strings.Repeat("-", 14), strings.Repeat("-", 40), strings.Repeat("-", 30))
+		fmt.Printf("%-16s  %-14s  %-40s  %s\n", "ID", "STATUS", "LEAN NAME", "TITLE")
+		fmt.Printf("%-16s  %-14s  %-40s  %s\n", strings.Repeat("-", 16), strings.Repeat("-", 14), strings.Repeat("-", 40), strings.Repeat("-", 30))
 		for _, p := range probs {
-			fmt.Printf("%-12s  %-14s  %-40s  %s\n", p.ID, p.KnownStatus, p.Name, p.Title)
+			fmt.Printf("%-16s  %-14s  %-40s  %s\n", p.ID, p.KnownStatus, p.Name, p.Title)
 		}
 		return 0
 	}
@@ -1567,16 +1567,20 @@ func cmdVADELeanLearn(args []string) int {
 			fmt.Println(string(b))
 			return 0
 		}
-		fmt.Printf("%-12s | %-13s | %6s | %4s | %4s | %5s | %4s | %6s | %10s | %4s | %5s\n",
-			"ID", "STATUS", "ROUNDS", "INV", "DESC", "BOUND", "REF", "REUSED", "DENSITY", "OBST", "CHAIN")
-		fmt.Printf("%s\n", strings.Repeat("-", 107))
+		fmt.Printf("%-16s | %-13s | %6s | %4s | %4s | %5s | %4s | %6s | %10s | %4s | %-18s | %5s\n",
+			"ID", "STATUS", "ROUNDS", "INV", "DESC", "BOUND", "REF", "REUSED", "DENSITY", "OBST", "BEST_PATH", "CHAIN")
+		fmt.Printf("%s\n", strings.Repeat("-", 132))
 		for _, rep := range reports {
 			densityStr := fmt.Sprintf("%.2f%%", rep.DensityPct)
-			fmt.Printf("%-12s | %-13s | %6d | %4d | %4d | %5d | %4d | %6d | %10s | %4d | %5v\n",
+			bestPath := rep.RecommendedNextPath
+			if bestPath == "" {
+				bestPath = "-"
+			}
+			fmt.Printf("%-16s | %-13s | %6d | %4d | %4d | %5d | %4d | %6d | %10s | %4d | %-18s | %5v\n",
 				rep.TargetID, rep.TargetStatus, rep.RoundsCompleted,
 				rep.InvariantCount, rep.CongruenceDescentCount, rep.BoundedCheckCount,
 				rep.TotalRefutedHypotheses, rep.ReusedFromMemoryCount,
-				densityStr, rep.OpenObstructionsCount, rep.MemoryChainValid)
+				densityStr, rep.OpenObstructionsCount, bestPath, rep.MemoryChainValid)
 		}
 		return 0
 	}
@@ -1620,6 +1624,12 @@ func cmdVADELeanLearn(args []string) int {
 	fmt.Printf("Verified Artifacts:     %d\n", rep.TotalVerifiedArtifacts)
 	if rep.DensityDen > 0 {
 		fmt.Printf("Exact Proved Density:   %d/%d = %.4f%%\n", rep.DensityNum, rep.DensityDen, rep.DensityPct)
+	}
+	if rep.RecommendedNextPath != "" {
+		fmt.Printf("Recommended Path:       %s\n", rep.RecommendedNextPath)
+	}
+	if rep.PathSelectionReason != "" {
+		fmt.Printf("Path Reason:            %s\n", rep.PathSelectionReason)
 	}
 	fmt.Printf("Open Obstructions:      %d\n", rep.OpenObstructionsCount)
 	sampleLimit := len(rep.SampleOpenObstructions)

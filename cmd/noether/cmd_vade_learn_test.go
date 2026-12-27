@@ -44,8 +44,8 @@ func TestVADELeanLearnListOpen(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &probs); err != nil {
 		t.Fatalf("unmarshal --list-open json: %v\nstdout:\n%s", err, out)
 	}
-	if len(probs) != 6 {
-		t.Fatalf("expected 6 registered open problems, got %d", len(probs))
+	if len(probs) != 9 {
+		t.Fatalf("expected 9 registered open problems, got %d", len(probs))
 	}
 
 	seen := make(map[string]bool, len(probs))
@@ -55,7 +55,7 @@ func TestVADELeanLearnListOpen(t *testing.T) {
 			t.Fatalf("open problem %q KnownStatus = %q, want %q", p.ID, p.KnownStatus, vade.FrontierStatusOpenUnsolved)
 		}
 	}
-	for _, wantID := range []string{"collatz", "goldbach", "legendre", "twin_primes", "odd_perfect", "brocard"} {
+	for _, wantID := range []string{"collatz", "goldbach", "legendre", "twin_primes", "odd_perfect", "brocard", "erdos_straus", "beal", "bunyakovsky_sq1"} {
 		if !seen[wantID] {
 			t.Fatalf("missing open problem %q in --list-open output", wantID)
 		}
@@ -214,6 +214,52 @@ func TestVADELeanLearnBrocardCLI(t *testing.T) {
 	}
 	if rep.TotalRefutedHypotheses <= 0 {
 		t.Fatalf("TotalRefutedHypotheses = %d, want > 0", rep.TotalRefutedHypotheses)
+	}
+	if !rep.MemoryChainValid {
+		t.Fatalf("MemoryChainValid = false, want true")
+	}
+	assertVADELearnTaxonomyCLI(t, rep)
+}
+
+func TestVADELeanLearnErdosStrausCLI(t *testing.T) {
+	leanBin := findLeanForCLITest(t)
+	outDir := t.TempDir()
+
+	code, out := captureStdoutForVADELearnTest(t, func() int {
+		return cmdVADE([]string{
+			"lean-learn",
+			"--target=erdos_straus",
+			"--rounds=2",
+			"--max-mod-bits=6",
+			"--out=" + outDir,
+			"--lean-bin=" + leanBin,
+			"--workers=2",
+			"--json",
+		})
+	})
+	if code != 0 {
+		t.Fatalf("lean-learn --target=erdos_straus exit=%d, want 0", code)
+	}
+
+	var rep vade.FrontierLearnReport
+	if err := json.Unmarshal([]byte(out), &rep); err != nil {
+		t.Fatalf("unmarshal erdos_straus report: %v\nstdout:\n%s", err, out)
+	}
+	if rep.TargetID != "erdos_straus" {
+		t.Fatalf("TargetID = %q, want %q", rep.TargetID, "erdos_straus")
+	}
+	if rep.TargetStatus != vade.FrontierStatusOpenUnsolved {
+		t.Fatalf("TargetStatus = %q, want %q", rep.TargetStatus, vade.FrontierStatusOpenUnsolved)
+	}
+	if rep.RoundsCompleted != 2 {
+		t.Fatalf("RoundsCompleted = %d, want 2", rep.RoundsCompleted)
+	}
+	if rep.DensityPct <= 90.0 {
+		t.Fatalf("DensityPct = %.4f%% (%d/%d), want > 90%%", rep.DensityPct, rep.DensityNum, rep.DensityDen)
+	}
+	if len(rep.PathStats) == 0 || rep.RecommendedNextPath != "congruence_descent" || rep.PathSelectionReason == "" {
+		t.Fatalf("adaptive path unexpected: len=%d rec=%q reason=%q",
+			len(rep.PathStats), rep.RecommendedNextPath, rep.PathSelectionReason)
 	}
 	if !rep.MemoryChainValid {
 		t.Fatalf("MemoryChainValid = false, want true")

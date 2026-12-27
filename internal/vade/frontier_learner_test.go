@@ -72,6 +72,115 @@ func TestFrontierLearnerComputeProvedDensity(t *testing.T) {
 	if num != 13 || den != 16 || pct != 81.25 {
 		t.Fatalf("terras mod 16 density = %d/%d (%.4f%%), want 13/16 (81.25%%)", num, den, pct)
 	}
+
+	// Overlapping mixed moduli (0 mod 2 and 0 mod 6) must NOT be double-counted.
+	num, den, pct = ComputeProvedDensity([]FrontierCongruenceClass{
+		{Modulus: 2, Residue: 0},
+		{Modulus: 6, Residue: 0},
+	})
+	if num != 1 || den != 2 || pct != 50.0 {
+		t.Fatalf("overlapping mixed mod 2/6 density = %d/%d (%.4f%%), want 1/2 (50%%)", num, den, pct)
+	}
+
+	// Mixed moduli {0 mod 2, 3 mod 4, 2 mod 3, 0 mod 3}: LCM = 12, uncovered = {1 mod 12} -> 11/12.
+	num, den, pct = ComputeProvedDensity([]FrontierCongruenceClass{
+		{Modulus: 2, Residue: 0},
+		{Modulus: 4, Residue: 3},
+		{Modulus: 3, Residue: 2},
+		{Modulus: 3, Residue: 0},
+	})
+	if num != 11 || den != 12 {
+		t.Fatalf("mixed mod 2/3/4 density = %d/%d (%.4f%%), want 11/12", num, den, pct)
+	}
+
+	// Adding 13 mod 24 refines LCM to 24, leaving only 1 mod 24 uncovered -> 23/24.
+	num, den, pct = ComputeProvedDensity([]FrontierCongruenceClass{
+		{Modulus: 2, Residue: 0},
+		{Modulus: 4, Residue: 3},
+		{Modulus: 3, Residue: 2},
+		{Modulus: 3, Residue: 0},
+		{Modulus: 24, Residue: 13},
+	})
+	if num != 23 || den != 24 {
+		t.Fatalf("mixed mod 2/3/4/24 density = %d/%d (%.4f%%), want 23/24", num, den, pct)
+	}
+
+	// Mixed moduli up to mod 120 (Erdos-Straus covering): uncovered = {1, 73} mod 120 -> 59/60.
+	num, den, pct = ComputeProvedDensity([]FrontierCongruenceClass{
+		{Modulus: 2, Residue: 0},
+		{Modulus: 3, Residue: 0},
+		{Modulus: 3, Residue: 2},
+		{Modulus: 4, Residue: 3},
+		{Modulus: 5, Residue: 0},
+		{Modulus: 24, Residue: 13},
+		{Modulus: 120, Residue: 49},
+		{Modulus: 120, Residue: 97},
+	})
+	if num != 59 || den != 60 {
+		t.Fatalf("mixed mod 120 density = %d/%d (%.4f%%), want 59/60", num, den, pct)
+	}
+}
+
+func TestFrontierLearnerRankFrontierPaths(t *testing.T) {
+	input := []StrategyPathStats{
+		{Kind: "bounded_check", Attempted: 4, Verified: 4, TotalElapsedMs: 800},
+		{Kind: "false_probe", Attempted: 2, Verified: 2, TotalElapsedMs: 400},
+		{Kind: "invariant", Attempted: 3, Verified: 3, TotalElapsedMs: 600},
+		{Kind: "congruence_descent", Attempted: 5, Verified: 5, DensityGainPct: 91.6667, TotalElapsedMs: 1000},
+	}
+	ranked := RankFrontierPaths(input)
+	if len(ranked) != 4 {
+		t.Fatalf("len(ranked) = %d, want 4", len(ranked))
+	}
+	// Input must not be mutated.
+	if input[0].Kind != "bounded_check" {
+		t.Fatalf("RankFrontierPaths mutated input slice: input[0].Kind = %q", input[0].Kind)
+	}
+	if ranked[0].Kind != "congruence_descent" {
+		t.Fatalf("top ranked path = %q, want congruence_descent", ranked[0].Kind)
+	}
+	if ranked[1].Kind != "invariant" {
+		t.Fatalf("second ranked path = %q, want invariant", ranked[1].Kind)
+	}
+	if ranked[0].YieldScore <= ranked[1].YieldScore {
+		t.Fatalf("expected congruence_descent yield (%.4f) > invariant yield (%.4f)",
+			ranked[0].YieldScore, ranked[1].YieldScore)
+	}
+
+	// Without congruence_descent, invariant must rank #1 over bounded_check and false_probe.
+	noDescent := RankFrontierPaths([]StrategyPathStats{
+		{Kind: "bounded_check", Attempted: 4, Verified: 4, TotalElapsedMs: 500},
+		{Kind: "false_probe", Attempted: 2, Verified: 2, TotalElapsedMs: 300},
+		{Kind: "invariant", Attempted: 3, Verified: 3, TotalElapsedMs: 450},
+	})
+	if noDescent[0].Kind != "invariant" {
+		t.Fatalf("no-descent top ranked path = %q, want invariant", noDescent[0].Kind)
+	}
+
+	// Deterministic tie-breaking: equal YieldScore, DensityGainPct, Verified -> Kind ascending.
+	tied := RankFrontierPaths([]StrategyPathStats{
+		{Kind: "zeta_path", Attempted: 1, Verified: 1, TotalElapsedMs: 100},
+		{Kind: "alpha_path", Attempted: 1, Verified: 1, TotalElapsedMs: 100},
+	})
+	if tied[0].Kind != "alpha_path" || tied[1].Kind != "zeta_path" {
+		t.Fatalf("tie-break order = [%s, %s], want [alpha_path, zeta_path]", tied[0].Kind, tied[1].Kind)
+	}
+
+	// Adaptive subgoal reordering puts highest-ranked kind first while preserving relative order.
+	sgs := []FrontierSubGoal{
+		{Name: "b1", Kind: "bounded_check"},
+		{Name: "i1", Kind: "invariant"},
+		{Name: "c1", Kind: "congruence_descent"},
+		{Name: "b2", Kind: "bounded_check"},
+		{Name: "c2", Kind: "congruence_descent"},
+	}
+	flReorderSubGoalsByPathRank(sgs, ranked)
+	wantOrder := []string{"c1", "c2", "i1", "b1", "b2"}
+	for i, want := range wantOrder {
+		if sgs[i].Name != want {
+			t.Fatalf("reordered[%d] = %q, want %q", i, sgs[i].Name, want)
+		}
+	}
 }
 
 func TestFrontierLearnerMemoryTamperDetection(t *testing.T) {
@@ -189,6 +298,10 @@ func TestFrontierLearnerCollatzMultiRoundPersistence(t *testing.T) {
 		t.Fatalf("Round 1 ReusedFromMemoryCount = %d, want 0", rep1.ReusedFromMemoryCount)
 	}
 	flAssertTaxonomy(t, rep1)
+	if len(rep1.PathStats) == 0 || rep1.RecommendedNextPath != "congruence_descent" || rep1.PathSelectionReason == "" {
+		t.Fatalf("Round 1 adaptive path stats unexpected: len=%d rec=%q reason=%q",
+			len(rep1.PathStats), rep1.RecommendedNextPath, rep1.PathSelectionReason)
+	}
 	if rep1.DensityPct <= 0 || rep1.DensityNum == 0 || rep1.DensityDen == 0 {
 		t.Fatalf("Round 1 density = %d/%d (%.4f%%), want > 0", rep1.DensityNum, rep1.DensityDen, rep1.DensityPct)
 	}
@@ -235,6 +348,10 @@ func TestFrontierLearnerCollatzMultiRoundPersistence(t *testing.T) {
 		t.Fatalf("Round 2 ReusedFromMemoryCount = %d, want %d (> 0)", rep2.ReusedFromMemoryCount, rep1.TotalVerifiedArtifacts)
 	}
 	flAssertTaxonomy(t, rep2)
+	if len(rep2.PathStats) == 0 || rep2.RecommendedNextPath != "congruence_descent" || rep2.PathSelectionReason == "" {
+		t.Fatalf("Round 2 adaptive path stats unexpected: len=%d rec=%q reason=%q",
+			len(rep2.PathStats), rep2.RecommendedNextPath, rep2.PathSelectionReason)
+	}
 	if rep2.TotalLearnedTheorems <= rep1.TotalLearnedTheorems {
 		t.Fatalf("Round 2 TotalLearnedTheorems (%d) did not strictly increase over Round 1 (%d)",
 			rep2.TotalLearnedTheorems, rep1.TotalLearnedTheorems)
@@ -339,6 +456,9 @@ func TestFrontierLearnerTwinOddPerfectBrocardSmoke(t *testing.T) {
 			if rep.ReusedFromMemoryCount != 0 {
 				t.Fatalf("%s Round 1 ReusedFromMemoryCount = %d, want 0", targetID, rep.ReusedFromMemoryCount)
 			}
+			if len(rep.PathStats) == 0 || rep.PathSelectionReason == "" {
+				t.Fatalf("%s expected populated PathStats and PathSelectionReason", targetID)
+			}
 			flAssertTaxonomy(t, rep)
 
 			mem, err := LoadFrontierMemory(rep.MemoryFile)
@@ -347,8 +467,11 @@ func TestFrontierLearnerTwinOddPerfectBrocardSmoke(t *testing.T) {
 			}
 			flAssertCleanAxioms(t, mem)
 
-			// Verify cross-run memory reuse on brocard.
+			// Verify cross-run memory reuse and invariant recommendation on brocard.
 			if targetID == "brocard" {
+				if rep.RecommendedNextPath != "invariant" {
+					t.Fatalf("%s Round 1 RecommendedNextPath = %q, want %q", targetID, rep.RecommendedNextPath, "invariant")
+				}
 				rep2, err := RunFrontierLearning(context.Background(), cfg)
 				if err != nil {
 					t.Fatalf("RunFrontierLearning(%s) Round 2 failed: %v", targetID, err)
@@ -368,6 +491,9 @@ func TestFrontierLearnerTwinOddPerfectBrocardSmoke(t *testing.T) {
 				if rep2.TotalLearnedTheorems < rep.TotalLearnedTheorems {
 					t.Fatalf("%s Round 2 TotalLearnedTheorems (%d) regressed below Round 1 (%d)",
 						targetID, rep2.TotalLearnedTheorems, rep.TotalLearnedTheorems)
+				}
+				if rep2.RecommendedNextPath != "invariant" {
+					t.Fatalf("%s Round 2 RecommendedNextPath = %q, want %q", targetID, rep2.RecommendedNextPath, "invariant")
 				}
 				flAssertTaxonomy(t, rep2)
 
@@ -389,6 +515,133 @@ func TestFrontierLearnerTwinOddPerfectBrocardSmoke(t *testing.T) {
 					}
 				}
 			}
+		})
+	}
+}
+
+func TestFrontierLearnerErdosBealBunyakovskySmoke(t *testing.T) {
+	leanBin := flTestLeanBin(t)
+
+	t.Run("erdos_straus", func(t *testing.T) {
+		outDir := t.TempDir()
+		cfg1 := FrontierLearnConfig{
+			TargetID:           "erdos_straus",
+			Rounds:             2,
+			MaxModBits:         6,
+			OutDir:             outDir,
+			LeanBin:            leanBin,
+			Workers:            2,
+			AttemptTargetFirst: true,
+		}
+		rep1, err := RunFrontierLearning(context.Background(), cfg1)
+		if err != nil {
+			t.Fatalf("RunFrontierLearning(erdos_straus) Rounds 1-2 failed: %v", err)
+		}
+		if rep1.TargetStatus != FrontierStatusOpenUnsolved {
+			t.Fatalf("erdos_straus TargetStatus = %q, want %q", rep1.TargetStatus, FrontierStatusOpenUnsolved)
+		}
+		if !rep1.MemoryChainValid {
+			t.Fatalf("erdos_straus MemoryChainValid = false, want true")
+		}
+		if rep1.DensityPct <= 90.0 {
+			t.Fatalf("erdos_straus Rounds 1-2 DensityPct = %.4f%% (%d/%d), want > 90%%",
+				rep1.DensityPct, rep1.DensityNum, rep1.DensityDen)
+		}
+		if len(rep1.PathStats) == 0 || rep1.RecommendedNextPath != "congruence_descent" || rep1.PathSelectionReason == "" {
+			t.Fatalf("erdos_straus adaptive path unexpected: len=%d rec=%q reason=%q",
+				len(rep1.PathStats), rep1.RecommendedNextPath, rep1.PathSelectionReason)
+		}
+		flAssertTaxonomy(t, rep1)
+
+		mem1, err := LoadFrontierMemory(rep1.MemoryFile)
+		if err != nil {
+			t.Fatalf("LoadFrontierMemory(erdos_straus) run 1: %v", err)
+		}
+		flAssertCleanAxioms(t, mem1)
+
+		// Run 2 against the SAME OutDir: must reuse Run 1 memory without duplicates.
+		cfg2 := cfg1
+		cfg2.Rounds = 1
+		rep2, err := RunFrontierLearning(context.Background(), cfg2)
+		if err != nil {
+			t.Fatalf("RunFrontierLearning(erdos_straus) Round 3 failed: %v", err)
+		}
+		if rep2.TargetStatus != FrontierStatusOpenUnsolved {
+			t.Fatalf("erdos_straus Round 3 TargetStatus = %q, want %q", rep2.TargetStatus, FrontierStatusOpenUnsolved)
+		}
+		if !rep2.MemoryChainValid {
+			t.Fatalf("erdos_straus Round 3 MemoryChainValid = false, want true")
+		}
+		if rep2.RoundsCompleted != 3 {
+			t.Fatalf("erdos_straus Round 3 RoundsCompleted = %d, want 3", rep2.RoundsCompleted)
+		}
+		if rep2.ReusedFromMemoryCount <= 0 || rep2.ReusedFromMemoryCount != rep1.TotalVerifiedArtifacts {
+			t.Fatalf("erdos_straus Round 3 ReusedFromMemoryCount = %d, want %d (> 0)",
+				rep2.ReusedFromMemoryCount, rep1.TotalVerifiedArtifacts)
+		}
+		if rep2.RecommendedNextPath != "congruence_descent" {
+			t.Fatalf("erdos_straus Round 3 RecommendedNextPath = %q, want congruence_descent", rep2.RecommendedNextPath)
+		}
+		flAssertTaxonomy(t, rep2)
+
+		mem2, err := LoadFrontierMemory(rep2.MemoryFile)
+		if err != nil {
+			t.Fatalf("LoadFrontierMemory(erdos_straus) run 2: %v", err)
+		}
+		flAssertCleanAxioms(t, mem2)
+
+		seen := make(map[string]int, len(mem2.Entries))
+		for _, e := range mem2.Entries {
+			if e.RecordType == FrontierRecordRoundSnapshot {
+				continue
+			}
+			key := e.RecordType + ":" + e.Name
+			seen[key]++
+			if seen[key] > 1 {
+				t.Fatalf("erdos_straus duplicate persisted entry %q found across rounds (count=%d)", key, seen[key])
+			}
+		}
+	})
+
+	for _, targetID := range []string{"beal", "bunyakovsky_sq1"} {
+		t.Run(targetID, func(t *testing.T) {
+			outDir := t.TempDir()
+			cfg := FrontierLearnConfig{
+				TargetID:           targetID,
+				Rounds:             1,
+				MaxModBits:         6,
+				OutDir:             outDir,
+				LeanBin:            leanBin,
+				Workers:            2,
+				AttemptTargetFirst: true,
+			}
+			rep, err := RunFrontierLearning(context.Background(), cfg)
+			if err != nil {
+				t.Fatalf("RunFrontierLearning(%s) failed: %v", targetID, err)
+			}
+			if rep.TargetStatus != FrontierStatusOpenUnsolved {
+				t.Fatalf("%s TargetStatus = %q, want %q", targetID, rep.TargetStatus, FrontierStatusOpenUnsolved)
+			}
+			if !rep.MemoryChainValid {
+				t.Fatalf("%s MemoryChainValid = false, want true", targetID)
+			}
+			if rep.TotalLearnedTheorems <= 0 {
+				t.Fatalf("%s TotalLearnedTheorems = %d, want > 0", targetID, rep.TotalLearnedTheorems)
+			}
+			if rep.TotalRefutedHypotheses <= 0 {
+				t.Fatalf("%s TotalRefutedHypotheses = %d, want > 0", targetID, rep.TotalRefutedHypotheses)
+			}
+			if len(rep.PathStats) == 0 || rep.RecommendedNextPath != "invariant" || rep.PathSelectionReason == "" {
+				t.Fatalf("%s adaptive path unexpected: len=%d rec=%q reason=%q",
+					targetID, len(rep.PathStats), rep.RecommendedNextPath, rep.PathSelectionReason)
+			}
+			flAssertTaxonomy(t, rep)
+
+			mem, err := LoadFrontierMemory(rep.MemoryFile)
+			if err != nil {
+				t.Fatalf("LoadFrontierMemory(%s): %v", targetID, err)
+			}
+			flAssertCleanAxioms(t, mem)
 		})
 	}
 }

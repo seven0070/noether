@@ -81,11 +81,13 @@ func OpenFrontierRegistry() []OpenProblem {
 			Notes:       "Open since 1798 (Adrien-Marie Legendre); one of Landau's four problems on primes. Implied by strong prime-gap bounds but remains unsolved.",
 		},
 	}
-	return append(base, ofxExtraOpenProblems()...)
+	base = append(base, ofxExtraOpenProblems()...)
+	return append(base, of2ExtraOpenProblems()...)
 }
 
 // ResolveOpenProblem looks up an open problem by ID ("collatz", "goldbach",
-// "legendre", "twin_primes", "odd_perfect", "brocard") or Lean Name.
+// "legendre", "twin_primes", "odd_perfect", "brocard", "erdos_straus", "beal",
+// "bunyakovsky_sq1") or Lean Name.
 func ResolveOpenProblem(id string) (OpenProblem, error) {
 	needle := strings.TrimSpace(strings.ToLower(id))
 	if needle == "" {
@@ -96,7 +98,7 @@ func ResolveOpenProblem(id string) (OpenProblem, error) {
 			return prob, nil
 		}
 	}
-	return OpenProblem{}, fmt.Errorf("unknown open problem %q (valid: collatz, goldbach, legendre, twin_primes, odd_perfect, brocard)", id)
+	return OpenProblem{}, fmt.Errorf("unknown open problem %q (valid: collatz, goldbach, legendre, twin_primes, odd_perfect, brocard, erdos_straus, beal, bunyakovsky_sq1)", id)
 }
 
 // GenerateFrontierRoundSubGoals dynamically generates kernel-verifiable
@@ -134,6 +136,12 @@ func GenerateFrontierRoundSubGoals(
 		return ofxGenerateOddPerfectRound(round, alreadyLearned, alreadyRefuted)
 	case "brocard":
 		return ofxGenerateBrocardRound(round, alreadyLearned, alreadyRefuted)
+	case "erdos_straus":
+		return of2GenerateErdosStrausRound(round, alreadyLearned, alreadyRefuted)
+	case "beal":
+		return of2GenerateBealRound(round, alreadyLearned, alreadyRefuted)
+	case "bunyakovsky_sq1":
+		return of2GenerateBunyakovskySq1Round(round, alreadyLearned, alreadyRefuted)
 	default:
 		return nil, nil
 	}
