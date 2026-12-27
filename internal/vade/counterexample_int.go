@@ -551,5 +551,12 @@ func HuntCounterexample(stmt string) CounterexampleResult {
 	if hoRes := HuntQuantifierAndHOCounterexample(stmt); hoRes.Found {
 		return hoRes
 	}
-	return HuntRatAndStructCounterexample(stmt)
+	ratRes := HuntRatAndStructCounterexample(stmt)
+	if ratRes.Found {
+		return ratRes
+	}
+	if anRes := HuntAnalysisAndBitVecCounterexample(stmt); anRes.Found {
+		return anRes
+	}
+	return ratRes
 }

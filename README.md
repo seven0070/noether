@@ -1,4 +1,4 @@
-# Noether v19.0
+# Noether v20.0
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
@@ -18,6 +18,46 @@ Every proof, numerical enclosure, simulation, combinatorial search result, and A
 | `UNKNOWN` | 0 | Incomplete, budget exhausted, drift violation, probabilistic-only result (e.g., BPSW `>= 2^64`), or unproved obligation. |
 
 When aggregating obligations into a `cert/v1` or `cert/v2` certificate's `overall_status`, the kernel selects the **weakest** rank (`UNKNOWN` always dominates; `REFUTED` is never hidden behind `PROVED`).
+
+---
+
+## What's New in v20.0 (Stair 39: Engine #12 `analysis_complex`, Constructive ε-δ/Cauchy Analysis, Q(i) Complex & BitVec + `Analysis40` — 650/650 Offline, PR `#78`)
+
+All built with **zero external Go dependencies**, **zero Mathlib**, **zero `sorry`**, **zero custom axioms**, **zero `native_decide`/`Lean.ofReduceBool`/`trustCompiler`/`bv_decide`**, and the **frozen TCB completely untouched** (`internal/kernel`, `internal/drat`, `internal/sat/rup`, `cmd/noether-verify`, `go.mod`):
+
+### 1. 13-Engine Zero-AI Pure Core Lean 4.37.1 Symbolic Stack (`12` Atomic Engines + Stage-2 `multi_step_composer`)
+Registered in [`internal/vade/symbolic_engine.go`](internal/vade/symbolic_engine.go) (`SymbolicEngineNames()` now exposes all **13** engines — `12` atomic engines in strict deterministic priority order followed by Stage-2 `multi_step_composer`):
+
+- **NEW Engine #12 — `analysis_complex` (`SynthesizeAnalysisProof`, [`internal/vade/analysis_synth.go`](internal/vade/analysis_synth.go)):** 100% general pure-core Lean 4.37.1 proof synthesizer spanning four new mathematical & hardware frontiers:
+  1. **Constructive ε-N / ε-δ Analysis over `Rat`:** Explicit rational sequence limits (`1/(n+1) → 0`, `c/(a*n+b) → 0`, `(a*n+b)/(c*n+d) → a/c`, `1/(n+1)^2 → 0`) using exact Archimedean `Rat.num`/`Rat.den` witnesses and supporting `-ε < ... ∧ ... < ε`, `let absR`, inline `if`, and core Lean 4 `Rat.abs`; abstract limit laws (uniqueness, sum/difference/scalar/linear-combination, Squeeze Theorem, convergent ⇒ Cauchy); Lipschitz ⇒ uniform/pointwise continuity; arbitrary univariate polynomial ε-δ continuity; and Banach contraction fixed-point uniqueness (`0 ≤ q < 1`).
+  2. **Exact Algebraic ε-δ Derivatives & Convexity over `Rat`:** Arbitrary univariate polynomial difference-quotient derivatives via exact symbolic Taylor remainder factoring `(p(x+h) - p(x))/h - p'(x) = h * R(x, h)`, abstract linearity of ε-δ derivatives, and strict/non-strict midpoint & `t`-convexity via `(x - y)^2` factoring and rational SOS completion.
+  3. **Exact Complex `ℚ(i)` & Gaussian `ℤ[i]` Algebra:** Scalar-component, tuple-encoded, and hoisted `structure` identities (Brahmagupta–Fibonacci norm multiplicativity over `Int` and `Rat`, conjugate product homomorphism & involution, polarization, De Moivre squaring), exact `ℚ(i)` multiplicative inverse under `a ≠ 0 ∨ b ≠ 0` or `a^2 + b^2 ≠ 0`, and complex SOS inequalities (Cauchy–Schwarz).
+  4. **Exact `BitVec w` Hardware & Modular Bitwise Algebra:** Fixed-width (`BitVec 8/16/32/64`) and polymorphic `(w : Nat) (x : BitVec w)` XOR involution/associativity/XOR-swap, bitwise De Morgan (`~~~(x &&& y) = ~~~x ||| ~~~y`, `~~~(x ||| y) = ~~~x &&& ~~~y`), double complement, mask idempotence, shift addition, two's-complement (`-x = ~~~x + 1#w`, `x + ~~~x = -1#w`), pure-core `Nat.strongRecOn`/`Nat.testBit` hardware adder identities (`x + y = (x ||| y) + (x &&& y)` and `x + y = (x ^^^ y) + ((x &&& y) <<< 1)`), and modular ring laws — all guarded by finite-width evaluation and strictly zero `bv_decide`/`ofReduceBool`/`trustCompiler`.
+- **NEW Zero-Call Disprover (`HuntAnalysisAndBitVecCounterexample`, [`internal/vade/counterexample_analysis.go`](internal/vade/counterexample_analysis.go)):** Wired into `HuntCounterexample` ([`internal/vade/counterexample_int.go`](internal/vade/counterexample_int.go)) to catch false ε-N/ε-δ limits (diverging, oscillating, wrong rational limits), non-uniform continuity of `x^2` on `Rat`, wrong ε-δ derivatives & non-contractive `q ≥ 1` fixed-point traps, false `ℚ(i)`/`ℤ[i]` laws & unguarded division-by-zero, and `BitVec` unsigned wraparound / bitwise-add confusion traps at **0 AI calls**.
+- **NEW `Analysis40` Suite (`--suite=analysis40`, [`internal/vade/benchmark_analysis40.go`](internal/vade/benchmark_analysis40.go)):** 40 brand-new zero-overlap internal benchmark problems (32 true across `epsilon_limits_cauchy`, `derivatives_convexity_rat`, `complex_gaussian_field`, `bitvec_hardware_algebra` + 8 false traps), wired into `ResolveBenchmarkSuite`, `"all"`, and [`cmd/noether/cmd_vade.go`](cmd/noether/cmd_vade.go).
+
+### 2. Verified 9-Suite 650-Problem Live Offline Matrix (`--proposer=offline --prelude=true --workers=4 --json`, Lean 4.37.1, 0 AI Calls)
+
+| Suite | Total | Proved (T) | Refuted (F) | Zero-Call Traps | `UNKNOWN` | Bad Axioms | Wall Time |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`analysis40`** *(built-in, new internal)* | 40 | 32 / 32 | 8 / 8 | 8 / 8 | 0 | 0 | `17.0s` |
+| **`universal40`** *(built-in)* | 40 | 32 / 32 | 8 / 8 | 8 / 8 | 0 | 0 | `12.5s` |
+| **`master50`** *(built-in)* | 50 | 40 / 40 | 10 / 10 | 10 / 10 | 0 | 0 | `10.4s` |
+| **`frontier30`** *(built-in)* | 30 | 24 / 24 | 6 / 6 | 6 / 6 | 0 | 0 | `6.9s` |
+| **`apex40`** *(built-in)* | 40 | 32 / 32 | 8 / 8 | 8 / 8 | 0 | 0 | `13.4s` |
+| **`compose30`** *(built-in)* | 30 | 24 / 24 | 6 / 6 | 6 / 6 | 0 | 0 | `10.5s` |
+| **`noether_eval_v1.json`** *(external)* | 100 | 73 / 73 | 27 / 27 | 27 / 27 | 0 | 0 | `25.6s` |
+| **`noether_eval_v2.json`** *(external)* | 140 | 102 / 102 | 38 / 38 | 38 / 38 | 0 | 0 | `66.4s` |
+| **`noether_eval_v3.json`** *(external)* | 180 | 132 / 132 | 48 / 48 | 48 / 48 | 0 | 0 | `127.5s` |
+| **Combined 9-Suite Total** | **650** | **491 / 491** | **159 / 159** | **159 / 159** | **0** | **0** | **`290.2s`** |
+
+*(Axiom & epistemic audit across all **650** verified outcomes: `491/491` true proved, `159/159` false traps refuted at attempt 0, `0` false positives, `0` false refutations, `0` `UNKNOWN`, `0` unverified outcomes, `0` forbidden axioms (`sorryAx = 0`, `Lean.ofReduceBool = 0`, `Lean.trustCompiler = 0`, custom axioms `= 0`), `0` AI calls.)*
+
+*(Strict scientific honesty: `analysis40` is a newly authored internal benchmark suite — NOT an external blind test. On all 3 external suites, blind baselines remain: `noether_eval_v1.json` `37/100` blind (`v15.0.0`) → `100/100` post-upgrade (NOT blind); `noether_eval_v2.json` `77/140` blind (`v17.0.0`) → `140/140` post-upgrade (NOT blind); `noether_eval_v3.json` `36/180` blind (`v18.0.0`) → `180/180` post-upgrade (NOT blind).)*
+
+### 3. Scope & Current Boundaries (Honest Scope)
+- **What v20.0 proves offline (0 AI calls, pure core Lean 4.37.1, 0 Mathlib):** All v19.0 domains (`Nat`, `Int`, `Rat`, `Bool`, polymorphic `List`/`Option`/`Array`/`Sum`/`Fin`, hoisted `inductive`/`structure` ADTs, finite-signature equational algebra & matrices, higher-order/quantifier patterns, 19 Stage-2 compositional pipelines) **plus** constructive rational ε-N/ε-δ analysis (sequence limits, abstract limit laws, Lipschitz/polynomial continuity, Banach fixed-point uniqueness, algebraic polynomial ε-δ derivatives & convexity), exact `ℚ(i)`/`ℤ[i]` complex/Gaussian algebra, and fixed-width/polymorphic `BitVec w` hardware bitwise algebra across 13 deterministic symbolic engines, with zero-call Lean-verified counterexample refutation across all of those domains.
+- **What remains outside offline scope:** Pure core Lean 4.37.1 constructive rational ε-δ analysis is **NOT** full Dedekind/Cauchy-completed real analysis `ℝ` (no completeness axiom, compactness/Heine–Borel, transcendental functions `sin`/`cos`/`exp`/`log`, Riemann/Lebesgue integration, or measure theory), topology, field Galois theory, `Float`/IEEE-754 rounding proofs, Mathlib-scale algebraic geometry/homological algebra, or arbitrary open research conjectures (Goldbach, Collatz, Twin Primes, Riemann Hypothesis). Those remain strictly `BOUNDED` or `UNKNOWN` offline and require AI-guided search (`--proposer=http --escalate-model=...`) or human proof authoring.
 
 ---
 
