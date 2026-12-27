@@ -1,0 +1,162 @@
+package vade
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestSubstrateDeclarationIndexAndDeterministicManifest(t *testing.T) {
+	lakeDir := filepath.Join("..", "..", "substrate")
+	if _, err := os.Stat(lakeDir); err != nil {
+		t.Fatalf("expected substrate directory at %q: %v", lakeDir, err)
+	}
+
+	idx1, err := BuildDeclarationIndex(lakeDir)
+	if err != nil {
+		t.Fatalf("BuildDeclarationIndex(1) failed: %v", err)
+	}
+	idx2, err := BuildDeclarationIndex(lakeDir)
+	if err != nil {
+		t.Fatalf("BuildDeclarationIndex(2) failed: %v", err)
+	}
+
+	if idx1.ManifestHash == "" {
+		t.Fatal("expected non-empty ManifestHash")
+	}
+	if idx1.ManifestHash != idx2.ManifestHash {
+		t.Fatalf("ManifestHash not deterministic: %q != %q", idx1.ManifestHash, idx2.ManifestHash)
+	}
+	if idx1.ModuleCount < 5 {
+		t.Fatalf("expected ModuleCount >= 5, got %d", idx1.ModuleCount)
+	}
+	if idx1.DeclCount < 15 {
+		t.Fatalf("expected DeclCount >= 15, got %d", idx1.DeclCount)
+	}
+	if len(idx1.Modules) != idx1.ModuleCount {
+		t.Fatalf("Modules len=%d != ModuleCount=%d", len(idx1.Modules), idx1.ModuleCount)
+	}
+	if len(idx1.Declarations) != idx1.DeclCount {
+		t.Fatalf("Declarations len=%d != DeclCount=%d", len(idx1.Declarations), idx1.DeclCount)
+	}
+
+	nonEmptyDeps := 0
+	for _, imps := range idx1.Dependencies {
+		if len(imps) > 0 {
+			nonEmptyDeps++
+		}
+	}
+	if nonEmptyDeps == 0 {
+		t.Fatalf("expected non-empty module Dependencies, got %+v", idx1.Dependencies)
+	}
+
+	for _, d := range idx1.Declarations {
+		if d.Name == "" || d.Kind == "" || d.Module == "" || d.RelPath == "" || d.Line <= 0 || d.ContentHash == "" {
+			t.Fatalf("malformed SubstrateDecl: %+v", d)
+		}
+	}
+}
+
+func TestVerifySubstrateSmokeLiveLean(t *testing.T) {
+	leanBin := findLeanBinary(t)
+	lakeDir := filepath.Join("..", "..", "substrate")
+	manifestOut := filepath.Join(t.TempDir(), "library_manifest.json")
+
+	rep, err := VerifySubstrateSmoke(context.Background(), leanBin, lakeDir, manifestOut)
+	if err != nil {
+		t.Fatalf("VerifySubstrateSmoke failed: %v", err)
+	}
+	if !rep.LakeBuildPassed {
+		t.Fatal("expected LakeBuildPassed == true")
+	}
+	if !rep.SmokePassed {
+		t.Fatal("expected SmokePassed == true")
+	}
+	if !rep.NoSorryClean {
+		t.Fatal("expected NoSorryClean == true")
+	}
+	if len(rep.SmokeChecks) < 6 {
+		t.Fatalf("expected len(SmokeChecks) >= 6, got %d (%+v)", len(rep.SmokeChecks), rep.SmokeChecks)
+	}
+	for _, sc := range rep.SmokeChecks {
+		if !sc.Passed {
+			t.Fatalf("smoke check failed for %s: %s", sc.Symbol, sc.Error)
+		}
+		if sc.Symbol == "" {
+			t.Fatalf("empty symbol in SmokeAxiomCheck: %+v", sc)
+		}
+	}
+	if rep.ManifestHash == "" {
+		t.Fatal("expected non-empty ManifestHash")
+	}
+	if rep.ManifestPath != manifestOut {
+		t.Fatalf("ManifestPath=%q, want %q", rep.ManifestPath, manifestOut)
+	}
+
+	raw, err := os.ReadFile(manifestOut)
+	if err != nil {
+		t.Fatalf("read written manifest %q: %v", manifestOut, err)
+	}
+	var mf LibraryManifest
+	if err := json.Unmarshal(raw, &mf); err != nil {
+		t.Fatalf("unmarshal library_manifest.json: %v", err)
+	}
+	if mf.ManifestHash != rep.ManifestHash {
+		t.Fatalf("manifest hash mismatch: file=%q report=%q", mf.ManifestHash, rep.ManifestHash)
+	}
+	if mf.MathlibPin.LakeDir != "" || mf.MathlibPin.LeanPath != "" {
+		t.Fatalf("expected reproducible manifest without volatile LakeDir/LeanPath, got %+v", mf.MathlibPin)
+	}
+	if mf.ModuleCount < 5 || mf.DeclCount < 15 || len(mf.SmokeChecks) < 6 {
+		t.Fatalf("unexpected manifest counts: modules=%d decls=%d smoke=%d", mf.ModuleCount, mf.DeclCount, len(mf.SmokeChecks))
+	}
+}
+
+func TestSubstrateIndexRejectsSorry(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "lean-toolchain"), []byte("leanprover/lean4:v4.37.1\n"), 0o644); err != nil {
+		t.Fatalf("write lean-toolchain: %v", err)
+	}
+	badSrc := "namespace Bad\ntheorem broken : 1 = 2 := by\n  " + "sor" + "ry\nend Bad\n"
+	if err := os.WriteFile(filepath.Join(dir, "Bad.lean"), []byte(badSrc), 0o644); err != nil {
+		t.Fatalf("write Bad.lean: %v", err)
+	}
+
+	if _, err := BuildDeclarationIndex(dir); err == nil {
+		t.Fatal("expected BuildDeclarationIndex to reject forbidden token")
+	} else if !strings.Contains(err.Error(), "forbidden token") {
+		t.Fatalf("expected forbidden token error, got: %v", err)
+	}
+}
+
+func TestSubstrateParseSmokeAxiomOutputMultilineAndWarnings(t *testing.T) {
+	goodOut := strings.Join([]string{
+		"'NoetherSubstrate.smoke_a' does not depend on any axioms",
+		"'NoetherSubstrate.smoke_b' depends on axioms: [propext,",
+		" Classical.choice,",
+		" Quot.sound]",
+	}, "\n")
+	checks, err := siParseSmokeAxiomOutput(goodOut)
+	if err != nil {
+		t.Fatalf("siParseSmokeAxiomOutput(goodOut) failed: %v", err)
+	}
+	if len(checks) != 2 || !checks[0].Passed || !checks[1].Passed {
+		t.Fatalf("unexpected checks: %+v", checks)
+	}
+	if len(checks[0].Axioms) != 0 || len(checks[1].Axioms) != 3 {
+		t.Fatalf("unexpected axioms parsed: %+v", checks)
+	}
+
+	warnOut := "warning: unused variable `x`\n'NoetherSubstrate.smoke_a' does not depend on any axioms\n"
+	if _, err := siParseSmokeAxiomOutput(warnOut); err == nil {
+		t.Fatal("expected siParseSmokeAxiomOutput to reject warnings")
+	}
+
+	badAxOut := "'NoetherSubstrate.smoke_bad' depends on axioms: [propext, " + "sor" + "ryAx]\n"
+	if _, err := siParseSmokeAxiomOutput(badAxOut); err == nil {
+		t.Fatal("expected siParseSmokeAxiomOutput to reject non-standard axiom")
+	}
+}

@@ -61,6 +61,8 @@ jobs:
         run: |
           curl -sSf https://elan.lean-lang.org/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.37.1
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Verify v25.1 reproducible Lean 4.37.1 library substrate and smoke theorems
+        run: ./bin/noether vade lean-substrate --lake-dir=substrate --verify-smoke --manifest-out=/tmp/noether_library_manifest.json
       - name: Verify Stage 5 & 6 DRAT proofs and all pure-kernel Lean 4 theorems
         run: ./scripts/verify_stage5_stage6.sh
       - name: Audit VADE v0.1 SHA-256 ledger, DRAT proofs, and auto-lifted Lean 4 theorems

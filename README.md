@@ -1,4 +1,4 @@
-# Noether v25.0
+# Noether v25.1
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
@@ -18,6 +18,29 @@ Every proof, numerical enclosure, simulation, combinatorial search result, and A
 | `UNKNOWN` | 0 | Incomplete, budget exhausted, drift violation, probabilistic-only result (e.g., BPSW `>= 2^64`), or unproved obligation. |
 
 When aggregating obligations into a `cert/v1` or `cert/v2` certificate's `overall_status`, the kernel selects the **weakest** rank (`UNKNOWN` always dominates; `REFUTED` is never hidden behind `PROVED`).
+
+---
+
+## What's New in v25.1 (Stair 45: Reproducible Pinned Lean/Lake Library Substrate, Declaration Index & CI Gate, PR `#84`)
+
+All built with **zero external Go dependencies**, **pure core Lean 4.37.1 / Lake 5.0.0** (zero external downloads required), **zero `sorry`**, **zero custom axioms**, **zero `native_decide`/`Lean.ofReduceBool`/`trustCompiler`**, and the **frozen TCB completely untouched** (`internal/kernel`, `internal/drat`, `internal/sat/rup`, `cmd/noether-verify`, `go.mod`):
+
+### 1. Reproducible Pinned Lake 5.0.0 / Lean 4.37.1 Library Substrate (`substrate/`)
+- Pinned [`substrate/lean-toolchain`](substrate/lean-toolchain) (`leanprover/lean4:v4.37.1`), [`substrate/lakefile.toml`](substrate/lakefile.toml), and [`substrate/.gitignore`](substrate/.gitignore) (ignoring `.lake/`, `build/`, `lake-manifest.json`).
+- **5** pure-core Lean 4.37.1 modules, **31** declarations, and **6** kernel-checked smoke theorems across [`substrate/NoetherSubstrate/NumberTheory.lean`](substrate/NoetherSubstrate/NumberTheory.lean), [`substrate/NoetherSubstrate/AnalysisRat.lean`](substrate/NoetherSubstrate/AnalysisRat.lean), [`substrate/NoetherSubstrate/AlgebraBasic.lean`](substrate/NoetherSubstrate/AlgebraBasic.lean), [`substrate/NoetherSubstrate/Smoke.lean`](substrate/NoetherSubstrate/Smoke.lean), and [`substrate/NoetherSubstrate.lean`](substrate/NoetherSubstrate.lean) — zero `sorry`, zero warnings, zero forbidden axioms (`5` strictly `[propext, Classical.choice, Quot.sound]`, `smoke_algebra_sock_shoe` zero-axiom).
+
+### 2. Declaration/Dependency Index, Smoke Verifier & Reproducible Manifest ([`internal/vade/substrate_index.go`](internal/vade/substrate_index.go), `noether vade lean-substrate --verify-smoke --manifest-out=...`)
+- **`BuildDeclarationIndex`** and **`VerifySubstrateSmoke`** run clean `lake build`, verify zero `sorry`/forbidden tokens across all `.lean` modules, audit every `#print axioms` output via `VerifyLeanAxiomOutput`, and emit byte-for-byte reproducible `library_manifest.json` (`ManifestHash = 21dc6277f6e0f96823bc5bd1fdb4e49e2aa38fb7ac367be73b1b0dd4050fd84d`; clean checkout `3156ms`, warm `1404ms`, `cmp` exit `0`).
+
+### 3. CI Gate ([`.github/workflows/verify.yml`](.github/workflows/verify.yml))
+- Wired `./bin/noether vade lean-substrate --lake-dir=substrate --verify-smoke --manifest-out=/tmp/noether_library_manifest.json` directly into `drat-lean-and-climb` right after `leanprover/lean4:v4.37.1` installation so every PR and push enforces the `v25.1` merge gate automatically.
+
+```bash
+# Build Lake substrate, index declarations, audit all 6 smoke theorems, and emit reproducible manifest
+noether vade lean-substrate --lake-dir=substrate --verify-smoke --manifest-out=/tmp/noether_library_manifest.json
+```
+
+> **Honest Scope (`v25.1`)**: `v25.1` establishes the reproducible Lean 4.37.1 Lake substrate, declaration/dependency index, reproducible manifest, and CI merge gate; optional external Mathlib checkout/cache remains pluggable via `--lake-dir`, and **`v25.2` (Proof-DAG Compression)** is the next release in the roadmap. All 9 existing offline benchmark suites (`650/650`) and 12 open-frontier learners remain untouched.
 
 ---
 
