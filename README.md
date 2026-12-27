@@ -1,4 +1,4 @@
-# Noether v25.4
+# Noether v25.5
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
@@ -18,6 +18,36 @@ Every proof, numerical enclosure, simulation, combinatorial search result, and A
 | `UNKNOWN` | 0 | Incomplete, budget exhausted, drift violation, probabilistic-only result (e.g., BPSW `>= 2^64`), or unproved obligation. |
 
 When aggregating obligations into a `cert/v1` or `cert/v2` certificate's `overall_status`, the kernel selects the **weakest** rank (`UNKNOWN` always dominates; `REFUTED` is never hidden behind `PROVED`).
+
+---
+
+## What's New in v25.5 (Stair 49: Concept Invention, PR #88)
+
+All built with **zero external Go dependencies**, **pure core Lean 4.37.1** (zero Mathlib, zero external downloads), **zero `sorry`**, **zero custom axioms**, **zero `native_decide`/`Lean.ofReduceBool`/`trustCompiler`**, and the **frozen TCB completely untouched** (`internal/kernel`, `internal/drat`, `internal/sat/rup`, `cmd/noether-verify`, `go.mod`):
+
+### 1. Sandboxed Concept DSL, Triviality/Consistency Filters & Hash-Chained Registry ([`internal/vade/concept_dsl.go`](internal/vade/concept_dsl.go))
+- **`ValidateConceptSyntax` & `VerifyConceptElaboration`**: Restricts candidate concepts (`predicate`, `invariant`, `potential`, `relation`, `combinator`) to allowlisted pure-core Lean 4 types (`Nat`, `Int`, `Bool`, `List Nat`, `Prop`), statically rejects forbidden tokens (`axiom`, `sorry`, `sorryAx`, `admit`, `partial`, `unsafe`, `noncomputable`, `native_decide`, `ofReduceBool`, `trustCompiler`, `implemented_by`, `extern`, `macro`, `elab`, `syntax`, `import`, `open`, `set_option`, `#exit`) after stripping comments, and elaborates every candidate inside an ephemeral temp directory with `#print axioms` verification (`VerifyLeanAxiomOutput`).
+- **`VerifyConceptExamplesAndTriviality`**: Enforces non-triviality in isolated sandboxes — `Prop`/`Bool` concepts require `>= 1` kernel-verified example AND `>= 1` kernel-verified non-example; value-returning concepts (`Nat`/`Int`/`List Nat`) require `>= 2` verified examples with `>= 2` distinct normalized outputs. Every characterization lemma (`CharLemmas`) must compile cleanly in Lean 4, pass `#print axioms`, and pass 6/6 `ValidateSoundnessGate`.
+- **`ScoreConceptNovelty`**: Alpha-normalizes parameter names (`p0`, `p1`, ...) and self-references (`__self__`) before computing minimum unigram/bigram Jaccard distance against promoted concepts, catching alpha-renamed duplicates (`0.0` novelty).
+- **`OpenConceptRegistry`, `VerifyConceptRegistryChain` & `ConceptRegistrySnapshotHash`**: Lazy, mutex-protected, append-only SHA-256 hash-chained `concept_registry.jsonl` store with full tamper detection and byte-level snapshot hashing.
+
+### 2. 5-Stage Generate-Filter-Characterize-Evaluate-Promote Engine ([`internal/vade/concept_invent.go`](internal/vade/concept_invent.go), `noether vade lean-invent`)
+- **Strict 5-Stage Pipeline (`RunConceptInvention`)**: Every candidate passes through (1) `ValidateConceptSyntax`, (2) `VerifyConceptElaboration`, (3) `VerifyConceptExamplesAndTriviality` (including characterization lemmas), (4) `ScoreConceptNovelty`, and (5) `EvaluateConceptUtility` before promotion.
+- **Zero-Axiom, Zero-`sorry` & Zero-Global-State Guarantees**: Candidates can never introduce axioms or `sorry` (enforced both statically and via Lean 4 `#print axioms` + `ValidateSoundnessGate`). All evaluation runs in ephemeral `os.MkdirTemp` sandboxes cleaned up via `defer os.RemoveAll`, and `ConceptRegistrySnapshotHash` is captured before and after every candidate to prove every rejected candidate leaves **zero global state** (`before == after`, `RejectedLeftZeroGlobalState=true`).
+- **Equal-Compute Held-Out Utility Gate (`EvaluateConceptUtility`)**: Compares baseline vs. with-concept held-out search under the exact same `MaxCalls` budget per goal, kernel-verifying and soundness-gating every accepted held-out proof, and runs a final combined evaluation with all promoted concepts together.
+
+### 3. Verified Live CLI Run (Lean 4.37.1)
+- `noether vade lean-invent --demo-invent --json`:
+  - `TotalCandidates=8`, `PassedElaboration=6`, `PassedFilters=4`, **`PromotedCount=2`** (`["isSquareMod4", "binomGap"]`), **`RejectedCount=6`** (`REJECT_LOW_UTILITY`, `REJECT_LOW_NOVELTY`, `REJECT_TRIVIAL`, `REJECT_INCONSISTENT`, `REJECT_ELAB`, `REJECT_FORBIDDEN_TOKEN`).
+  - **`RejectedLeftZeroGlobalState=true`**, **`RegistryChainValid=true`** (`RegistryEntries=2`).
+  - **Equal-Compute Held-Out Lift (`MaxCalls=2`)**: **`2/6 -> 6/6` (`+4`)**, `TotalLeanCallsBaseline=11 -> TotalLeanCallsWithPromoted=7`, `WallTimeMs=44781`.
+
+```bash
+# Run deterministic 8-candidate / 6-goal sandboxed concept invention benchmark
+noether vade lean-invent --demo-invent --out=discoveries/lean_invent --json
+```
+
+> **Honest Scope (`v25.5`)**: `v25.5` delivers the sandboxed pure-core Lean 4 Concept DSL, triviality/consistency/novelty/utility gates, hash-chained concept registry, and zero-global-state promotion engine in zero-dependency Go; **`v26.0` (Scale & Research Pilots)** is next (`v25.1` ✓ → `v25.2` ✓ → `v25.3` ✓ → `v25.4` ✓ → `v25.5` ✓ → `v26.0`). All 9 existing offline suites (`650/650`), 12 open-frontier learners, `v25.1` substrate, `v25.2` compression, `v25.3` expert iteration, and `v25.4` distributed execution remain untouched.
 
 ---
 
