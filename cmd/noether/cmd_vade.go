@@ -54,6 +54,8 @@ func cmdVADE(args []string) int {
 		return cmdVADELeanCompress(rest)
 	case "lean-loop":
 		return cmdVADELeanLoop(rest)
+	case "lean-dist":
+		return cmdVADELeanDist(rest)
 	case "audit":
 		return cmdVADEAudit(rest)
 	case "status":
@@ -73,7 +75,7 @@ func cmdVADE(args []string) int {
 }
 
 func vadeUsage() {
-	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|audit|status|sink|flashback> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|audit|status|sink|flashback> [flags]")
 	fmt.Fprintln(os.Stderr, "subcommands:")
 	fmt.Fprintln(os.Stderr, "  run                --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  evolve             --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
@@ -90,6 +92,7 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  lean-search        --name=<id> --stmt=<prop> [--domain=<d>] [--proposer=offline|http] [--workers=4] [--max-nodes=24] [--max-calls=32] [--out=discoveries/lean_search] [--resume] [--lake-dir=<dir>] [--export-rlvr=<file.jsonl>] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-compress      (--demo-heldout | --trajectories=<trajectories.jsonl>) [--out=discoveries/lean_compress] [--min-utility=0.0] [--max-promoted=8] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-loop          [--demo-eval] [--generations=3] [--workers=4] [--max-calls=2] [--max-nodes=6] [--seed=42] [--out=discoveries/lean_loop] [--lean-bin=lean] [--lake-dir=<dir>] [--json]")
+	fmt.Fprintln(os.Stderr, "  lean-dist          [--demo-cluster] [--workers=4] [--lease-ms=15000] [--max-retries=3] [--max-calls=6] [--max-nodes=12] [--seed=42] [--simulate-faults] [--blood-url=<url>] [--blood-room=<id>] [--blood-key=<key>] [--out=discoveries/lean_dist] [--lean-bin=lean] [--lake-dir=<dir>] [--json]")
 	fmt.Fprintln(os.Stderr, "  audit      --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  status     --ledger=<path/ledger.jsonl> [--json]")
 	fmt.Fprintln(os.Stderr, "  sink       --workspace=<dir> [--max-cx=32] [--json]")
@@ -2127,6 +2130,140 @@ func cmdVADELeanLoop(args []string) int {
 		fmt.Printf("Best Checkpoint:    %s (hash=%s)\n", rep.BestCheckpointPath, rep.BestCheckpointHash)
 	}
 	fmt.Printf("Lineage Chain:      %s (valid=%v)\n", rep.LineageFile, rep.LineageChainValid)
+	fmt.Printf("Report File:        %s\n", rep.ReportPath)
+	fmt.Printf("Elapsed:            %dms\n", rep.ElapsedMs)
+	return 0
+}
+
+func cmdVADELeanDist(args []string) int {
+	fs := flag.NewFlagSet("vade lean-dist", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	demoCluster := fs.Bool("demo-cluster", false, "run the built-in 6-goal + 2-duplicate distributed cluster fixture")
+	workers := fs.Int("workers", 4, "number of isolated sandbox workers (1..16)")
+	leaseMs := fs.Int("lease-ms", 15000, "job lease TTL in milliseconds")
+	maxRetries := fs.Int("max-retries", 3, "maximum attempts per job before FAILED")
+	maxCalls := fs.Int("max-calls", 6, "maximum Lean calls per job")
+	maxNodes := fs.Int("max-nodes", 12, "maximum search nodes per job")
+	seed := fs.Int64("seed", 42, "deterministic seed")
+	simulateFaults := fs.Bool("simulate-faults", false, "inject live worker crash+reclaim and duplicate completion delivery")
+	bloodURL := fs.String("blood-url", "", "optional Blood Compute room base URL (strictly heuristic pre-screen)")
+	bloodRoom := fs.String("blood-room", "", "optional Blood Compute room ID")
+	bloodKey := fs.String("blood-key", "", "optional Blood Compute room key")
+	outDir := fs.String("out", "discoveries/lean_dist", "output directory for queue log, worker sandboxes, and report")
+	leanBinFlag := fs.String("lean-bin", "lean", "path to Lean 4 binary")
+	lakeDir := fs.String("lake-dir", "", "optional pinned Lake/Mathlib workspace")
+	asJSON := fs.Bool("json", false, "output structured JSON report")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *workers <= 0 || *workers > 16 {
+		fmt.Fprintln(os.Stderr, "error: --workers must be between 1 and 16")
+		return 2
+	}
+	if *leaseMs <= 0 {
+		fmt.Fprintln(os.Stderr, "error: --lease-ms must be >= 1")
+		return 2
+	}
+	if *maxRetries <= 0 {
+		fmt.Fprintln(os.Stderr, "error: --max-retries must be >= 1")
+		return 2
+	}
+	if *maxCalls <= 0 {
+		fmt.Fprintln(os.Stderr, "error: --max-calls must be >= 1")
+		return 2
+	}
+	if *maxNodes <= 0 {
+		fmt.Fprintln(os.Stderr, "error: --max-nodes must be >= 1")
+		return 2
+	}
+
+	leanArg := strings.TrimSpace(*leanBinFlag)
+	var leanBin string
+	var err error
+	if leanArg == "" || leanArg == "lean" {
+		leanBin, err = resolveLeanBin("")
+	} else if p, lookErr := exec.LookPath(leanArg); lookErr == nil {
+		leanBin = p
+	} else {
+		leanBin, err = resolveLeanBin(leanArg)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+
+	_ = *demoCluster
+	goals := vade.DefaultDistClusterFixture()
+
+	var bloodClient *vade.BloodComputeClient
+	if strings.TrimSpace(*bloodURL) != "" {
+		bloodClient = vade.NewBloodComputeClient(
+			strings.TrimSpace(*bloodURL),
+			strings.TrimSpace(*bloodRoom),
+			strings.TrimSpace(*bloodKey),
+		)
+	}
+
+	cfg := vade.DistRunConfig{
+		OutDir:                    strings.TrimSpace(*outDir),
+		LeanBin:                   leanBin,
+		LakeDir:                   strings.TrimSpace(*lakeDir),
+		Workers:                   *workers,
+		LeaseTTL:                  time.Duration(*leaseMs) * time.Millisecond,
+		MaxRetries:                *maxRetries,
+		MaxLeanCallsPerJob:        *maxCalls,
+		MaxNodesPerJob:            *maxNodes,
+		Seed:                      *seed,
+		Goals:                     goals,
+		BloodClient:               bloodClient,
+		SimulateWorkerCrashOnce:   *simulateFaults,
+		SimulateDuplicateDelivery: *simulateFaults,
+	}
+
+	rep, err := vade.RunDistributedSearch(context.Background(), vade.NewLemmaLibrary(), cfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error running lean-dist: %v\n", err)
+		return 1
+	}
+
+	if *asJSON {
+		b, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(b))
+		return 0
+	}
+
+	fmt.Printf("Toolchain ID:       %s\n", rep.ToolchainID)
+	fmt.Printf("Cluster Summary:    workers=%d total_jobs=%d proved=%d refuted=%d failed=%d kernel_audits=%d\n",
+		rep.Workers, rep.TotalJobs, rep.VerifiedProved, rep.VerifiedRefuted, rep.FailedJobs, rep.IndependentKernelAudits)
+	if rep.BloodScreenStatus != "" {
+		fmt.Printf("Blood Screen:       applied=%v status=%s\n", rep.BloodScreenApplied, rep.BloodScreenStatus)
+	}
+	fmt.Println("JOB | STATUS | ATTEMPTS | KERNEL | AXIOMS | WORKER")
+	for _, j := range rep.Jobs {
+		status := j.State
+		kernel := "NO"
+		axioms := "-"
+		if j.Result != nil {
+			if j.Result.EpistemicStatus != "" {
+				status = j.Result.EpistemicStatus
+			}
+			if j.Result.VerifiedByLean && j.Result.SoundnessPassed {
+				kernel = "PASS"
+			}
+			if strings.TrimSpace(j.Result.Axioms) != "" {
+				axioms = j.Result.Axioms
+			}
+		}
+		worker := j.LeaseOwner
+		if worker == "" {
+			worker = "-"
+		}
+		fmt.Printf("%-26s | %-8s | %8d | %-6s | %-42s | %s\n",
+			j.GoalName, status, j.AttemptCount, kernel, axioms, worker)
+	}
+	fmt.Printf("Fault Tolerance:    reclaimed_leases=%d deduplicated_submits=%d duplicate_deliveries_ignored=%d queue_chain_valid=%v\n",
+		rep.ReclaimedLeases, rep.DeduplicatedSubmits, rep.DuplicateDeliveriesIgnored, rep.QueueChainValid)
+	fmt.Printf("Queue File:         %s\n", rep.QueueFile)
 	fmt.Printf("Report File:        %s\n", rep.ReportPath)
 	fmt.Printf("Elapsed:            %dms\n", rep.ElapsedMs)
 	return 0
