@@ -82,7 +82,7 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  lean-campaign      --workspace=<dir> [--domains=number_theory,int,divisibility,algebra] [--per-domain=3] [--proposer=offline|http] [--model=<id>] [--escalate-model=<id>] [--workers=2] [--prelude=true] [--seal-bundle=true] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-report        --workspace=<dir> [--out=<REPORT.md>] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-learn         [--list-open] [--target=collatz|goldbach|legendre|twin_primes|odd_perfect|brocard|erdos_straus|beal|bunyakovsky_sq1|sophie_germain|mersenne_primes|fermat_composites|all] [--rounds=3] [--max-mod-bits=8] [--out=discoveries/frontier_learn] [--lean-bin=lean] [--workers=4] [--json]")
-	fmt.Fprintln(os.Stderr, "  lean-substrate     [--lean-bin=lean] [--lake-dir=<dir>] [--json]")
+	fmt.Fprintln(os.Stderr, "  lean-substrate     [--lean-bin=lean] [--lake-dir=<dir>] [--verify-smoke] [--manifest-out=<file.json>] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-search        --name=<id> --stmt=<prop> [--domain=<d>] [--proposer=offline|http] [--workers=4] [--max-nodes=24] [--max-calls=32] [--out=discoveries/lean_search] [--resume] [--lake-dir=<dir>] [--export-rlvr=<file.jsonl>] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  audit      --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  status     --ledger=<path/ledger.jsonl> [--json]")
@@ -1675,6 +1675,8 @@ func cmdVADELeanSubstrate(args []string) int {
 	fs.SetOutput(os.Stderr)
 	leanBinFlag := fs.String("lean-bin", "lean", "path to lean binary (auto-detected from PATH or ~/.elan/bin/lean when set to lean)")
 	lakeDir := fs.String("lake-dir", "", "optional pinned Lake/Mathlib workspace directory")
+	verifySmoke := fs.Bool("verify-smoke", false, "build Lake substrate, index declarations, audit smoke theorem axioms, and verify reproducibility")
+	manifestOut := fs.String("manifest-out", "", "optional path to write deterministic reproducible library manifest JSON")
 	asJSON := fs.Bool("json", false, "output structured JSON report")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -1693,6 +1695,55 @@ func cmdVADELeanSubstrate(args []string) int {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 2
+	}
+
+	if *verifySmoke {
+		dir := strings.TrimSpace(*lakeDir)
+		if dir == "" {
+			dir = "substrate"
+		}
+		rep, verr := vade.VerifySubstrateSmoke(context.Background(), leanBin, dir, strings.TrimSpace(*manifestOut))
+		if *asJSON && rep != nil {
+			b, _ := json.MarshalIndent(rep, "", "  ")
+			fmt.Println(string(b))
+		}
+		if verr != nil {
+			fmt.Fprintf(os.Stderr, "error verifying lean substrate: %v\n", verr)
+			return 1
+		}
+		if !*asJSON {
+			passedChecks := 0
+			for _, sc := range rep.SmokeChecks {
+				if sc.Passed {
+					passedChecks++
+				}
+			}
+			modules := 0
+			decls := 0
+			if rep.Index != nil {
+				modules = rep.Index.ModuleCount
+				decls = rep.Index.DeclCount
+			}
+			if rep.Probe != nil {
+				fmt.Printf("Lean Binary:      %s (%s)\n", rep.Probe.LeanBin, rep.Probe.LeanVersion)
+				fmt.Printf("Toolchain ID:     %s\n", rep.Probe.ToolchainID)
+			}
+			fmt.Printf("Lake Dir:         %s\n", dir)
+			fmt.Printf("Index:            modules=%d declarations=%d\n", modules, decls)
+			fmt.Printf("Lake Build:       passed=%v\n", rep.LakeBuildPassed)
+			fmt.Printf("No-Sorry Clean:   %v\n", rep.NoSorryClean)
+			fmt.Printf("Smoke Audit:      file=%s passed=%v (%d/%d theorems clean)\n",
+				rep.SmokeFile, rep.SmokePassed, passedChecks, len(rep.SmokeChecks))
+			fmt.Printf("Manifest Hash:    %s\n", rep.ManifestHash)
+			if rep.ManifestPath != "" {
+				fmt.Printf("Manifest Path:    %s\n", rep.ManifestPath)
+			}
+			fmt.Printf("Elapsed:          %dms\n", rep.ElapsedMs)
+		}
+		if !rep.LakeBuildPassed || !rep.SmokePassed || !rep.NoSorryClean {
+			return 1
+		}
+		return 0
 	}
 
 	report, err := vade.ProbeLeanSubstrate(context.Background(), leanBin, strings.TrimSpace(*lakeDir))

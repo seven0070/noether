@@ -1,0 +1,6 @@
+name = "noether_substrate"
+version = "0.1.0"
+defaultTargets = ["NoetherSubstrate"]
+
+[[lean_lib]]
+name = "NoetherSubstrate"

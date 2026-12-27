@@ -67,6 +67,59 @@ func TestVADELeanSubstrateCLI(t *testing.T) {
 	}
 }
 
+func TestVADELeanSubstrateVerifySmokeCLI(t *testing.T) {
+	leanBin := findLeanForCLITest(t)
+	manifestOut := filepath.Join(t.TempDir(), "library_manifest.json")
+	lakeDir := filepath.Join("..", "..", "substrate")
+
+	code, out := captureStdoutForVADESearchTest(t, func() int {
+		return cmdVADE([]string{
+			"lean-substrate",
+			"--lean-bin=" + leanBin,
+			"--lake-dir=" + lakeDir,
+			"--verify-smoke",
+			"--manifest-out=" + manifestOut,
+			"--json",
+		})
+	})
+	if code != 0 {
+		t.Fatalf("lean-substrate --verify-smoke --json exit=%d, want 0\nstdout:\n%s", code, out)
+	}
+
+	var rep vade.SubstrateVerifyReport
+	if err := json.Unmarshal([]byte(out), &rep); err != nil {
+		t.Fatalf("unmarshal lean-substrate --verify-smoke json: %v\nstdout:\n%s", err, out)
+	}
+	if !rep.LakeBuildPassed || !rep.SmokePassed || !rep.NoSorryClean {
+		t.Fatalf("expected all verification gates to pass, got build=%v smoke=%v clean=%v",
+			rep.LakeBuildPassed, rep.SmokePassed, rep.NoSorryClean)
+	}
+	if len(rep.SmokeChecks) < 6 {
+		t.Fatalf("expected >= 6 smoke checks, got %d", len(rep.SmokeChecks))
+	}
+	if rep.ManifestHash == "" {
+		t.Fatal("expected non-empty ManifestHash")
+	}
+	if _, err := os.Stat(manifestOut); err != nil {
+		t.Fatalf("expected manifest file at %q: %v", manifestOut, err)
+	}
+
+	codeText, textOut := captureStdoutForVADESearchTest(t, func() int {
+		return cmdVADE([]string{
+			"lean-substrate",
+			"--lean-bin=" + leanBin,
+			"--lake-dir=" + lakeDir,
+			"--verify-smoke",
+		})
+	})
+	if codeText != 0 {
+		t.Fatalf("lean-substrate --verify-smoke text exit=%d, want 0", codeText)
+	}
+	if !strings.Contains(textOut, "Manifest Hash:") || !strings.Contains(textOut, "Smoke Audit:") {
+		t.Fatalf("expected summary fields in text output:\n%s", textOut)
+	}
+}
+
 func TestVADELeanSearchProvedAndResumeCLI(t *testing.T) {
 	leanBin := findLeanForCLITest(t)
 	outDir := t.TempDir()
