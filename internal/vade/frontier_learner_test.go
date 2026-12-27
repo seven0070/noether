@@ -141,6 +141,20 @@ func TestFrontierLearnerMemoryTamperDetection(t *testing.T) {
 	}
 }
 
+func flAssertTaxonomy(t *testing.T, rep *FrontierLearnReport) {
+	t.Helper()
+	sum := rep.InvariantCount + rep.CongruenceDescentCount + rep.BoundedCheckCount
+	if sum != rep.TotalLearnedTheorems {
+		t.Fatalf("%s taxonomy sum inv(%d)+desc(%d)+bound(%d)=%d != TotalLearnedTheorems(%d)",
+			rep.TargetID, rep.InvariantCount, rep.CongruenceDescentCount, rep.BoundedCheckCount, sum, rep.TotalLearnedTheorems)
+	}
+	wantArtifacts := rep.TotalLearnedTheorems + rep.TotalRefutedHypotheses
+	if rep.TotalVerifiedArtifacts != wantArtifacts {
+		t.Fatalf("%s TotalVerifiedArtifacts=%d != learned(%d)+refuted(%d)=%d",
+			rep.TargetID, rep.TotalVerifiedArtifacts, rep.TotalLearnedTheorems, rep.TotalRefutedHypotheses, wantArtifacts)
+	}
+}
+
 func TestFrontierLearnerCollatzMultiRoundPersistence(t *testing.T) {
 	leanBin := flTestLeanBin(t)
 	outDir := t.TempDir()
@@ -171,6 +185,10 @@ func TestFrontierLearnerCollatzMultiRoundPersistence(t *testing.T) {
 	if rep1.TotalRefutedHypotheses <= 0 {
 		t.Fatalf("Round 1 TotalRefutedHypotheses = %d, want > 0", rep1.TotalRefutedHypotheses)
 	}
+	if rep1.ReusedFromMemoryCount != 0 {
+		t.Fatalf("Round 1 ReusedFromMemoryCount = %d, want 0", rep1.ReusedFromMemoryCount)
+	}
+	flAssertTaxonomy(t, rep1)
 	if rep1.DensityPct <= 0 || rep1.DensityNum == 0 || rep1.DensityDen == 0 {
 		t.Fatalf("Round 1 density = %d/%d (%.4f%%), want > 0", rep1.DensityNum, rep1.DensityDen, rep1.DensityPct)
 	}
@@ -196,6 +214,7 @@ func TestFrontierLearnerCollatzMultiRoundPersistence(t *testing.T) {
 	if decodedRep.TargetStatus != FrontierStatusOpenUnsolved {
 		t.Fatalf("decoded report TargetStatus = %q, want %q", decodedRep.TargetStatus, FrontierStatusOpenUnsolved)
 	}
+	flAssertTaxonomy(t, &decodedRep)
 
 	// Round 2 against the SAME OutDir: must reload Round 1 without re-proving and strictly increase progress.
 	cfg2 := cfg1
@@ -212,6 +231,10 @@ func TestFrontierLearnerCollatzMultiRoundPersistence(t *testing.T) {
 	if rep2.RoundsCompleted != 2 {
 		t.Fatalf("Round 2 RoundsCompleted = %d, want 2", rep2.RoundsCompleted)
 	}
+	if rep2.ReusedFromMemoryCount <= 0 || rep2.ReusedFromMemoryCount != rep1.TotalVerifiedArtifacts {
+		t.Fatalf("Round 2 ReusedFromMemoryCount = %d, want %d (> 0)", rep2.ReusedFromMemoryCount, rep1.TotalVerifiedArtifacts)
+	}
+	flAssertTaxonomy(t, rep2)
 	if rep2.TotalLearnedTheorems <= rep1.TotalLearnedTheorems {
 		t.Fatalf("Round 2 TotalLearnedTheorems (%d) did not strictly increase over Round 1 (%d)",
 			rep2.TotalLearnedTheorems, rep1.TotalLearnedTheorems)
@@ -272,11 +295,100 @@ func TestFrontierLearnerGoldbachAndLegendreSmoke(t *testing.T) {
 			if rep.TotalRefutedHypotheses <= 0 {
 				t.Fatalf("%s TotalRefutedHypotheses = %d, want > 0", targetID, rep.TotalRefutedHypotheses)
 			}
+			flAssertTaxonomy(t, rep)
 			mem, err := LoadFrontierMemory(rep.MemoryFile)
 			if err != nil {
 				t.Fatalf("LoadFrontierMemory(%s): %v", targetID, err)
 			}
 			flAssertCleanAxioms(t, mem)
+		})
+	}
+}
+
+func TestFrontierLearnerTwinOddPerfectBrocardSmoke(t *testing.T) {
+	leanBin := flTestLeanBin(t)
+
+	for _, targetID := range []string{"twin_primes", "odd_perfect", "brocard"} {
+		t.Run(targetID, func(t *testing.T) {
+			outDir := t.TempDir()
+			cfg := FrontierLearnConfig{
+				TargetID:           targetID,
+				Rounds:             1,
+				MaxModBits:         6,
+				OutDir:             outDir,
+				LeanBin:            leanBin,
+				Workers:            2,
+				AttemptTargetFirst: true,
+			}
+			rep, err := RunFrontierLearning(context.Background(), cfg)
+			if err != nil {
+				t.Fatalf("RunFrontierLearning(%s) failed: %v", targetID, err)
+			}
+			if rep.TargetStatus != FrontierStatusOpenUnsolved {
+				t.Fatalf("%s TargetStatus = %q, want %q", targetID, rep.TargetStatus, FrontierStatusOpenUnsolved)
+			}
+			if !rep.MemoryChainValid {
+				t.Fatalf("%s MemoryChainValid = false, want true", targetID)
+			}
+			if rep.TotalLearnedTheorems <= 0 {
+				t.Fatalf("%s TotalLearnedTheorems = %d, want > 0", targetID, rep.TotalLearnedTheorems)
+			}
+			if rep.TotalRefutedHypotheses <= 0 {
+				t.Fatalf("%s TotalRefutedHypotheses = %d, want > 0", targetID, rep.TotalRefutedHypotheses)
+			}
+			if rep.ReusedFromMemoryCount != 0 {
+				t.Fatalf("%s Round 1 ReusedFromMemoryCount = %d, want 0", targetID, rep.ReusedFromMemoryCount)
+			}
+			flAssertTaxonomy(t, rep)
+
+			mem, err := LoadFrontierMemory(rep.MemoryFile)
+			if err != nil {
+				t.Fatalf("LoadFrontierMemory(%s): %v", targetID, err)
+			}
+			flAssertCleanAxioms(t, mem)
+
+			// Verify cross-run memory reuse on brocard.
+			if targetID == "brocard" {
+				rep2, err := RunFrontierLearning(context.Background(), cfg)
+				if err != nil {
+					t.Fatalf("RunFrontierLearning(%s) Round 2 failed: %v", targetID, err)
+				}
+				if rep2.TargetStatus != FrontierStatusOpenUnsolved {
+					t.Fatalf("%s Round 2 TargetStatus = %q, want %q", targetID, rep2.TargetStatus, FrontierStatusOpenUnsolved)
+				}
+				if !rep2.MemoryChainValid {
+					t.Fatalf("%s Round 2 MemoryChainValid = false, want true", targetID)
+				}
+				if rep2.RoundsCompleted != 2 {
+					t.Fatalf("%s Round 2 RoundsCompleted = %d, want 2", targetID, rep2.RoundsCompleted)
+				}
+				if rep2.ReusedFromMemoryCount <= 0 || rep2.ReusedFromMemoryCount != rep.TotalVerifiedArtifacts {
+					t.Fatalf("%s Round 2 ReusedFromMemoryCount = %d, want %d (> 0)", targetID, rep2.ReusedFromMemoryCount, rep.TotalVerifiedArtifacts)
+				}
+				if rep2.TotalLearnedTheorems < rep.TotalLearnedTheorems {
+					t.Fatalf("%s Round 2 TotalLearnedTheorems (%d) regressed below Round 1 (%d)",
+						targetID, rep2.TotalLearnedTheorems, rep.TotalLearnedTheorems)
+				}
+				flAssertTaxonomy(t, rep2)
+
+				mem2, err := LoadFrontierMemory(rep2.MemoryFile)
+				if err != nil {
+					t.Fatalf("LoadFrontierMemory(%s) Round 2: %v", targetID, err)
+				}
+				flAssertCleanAxioms(t, mem2)
+
+				seen := make(map[string]int, len(mem2.Entries))
+				for _, e := range mem2.Entries {
+					if e.RecordType == FrontierRecordRoundSnapshot {
+						continue
+					}
+					key := e.RecordType + ":" + e.Name
+					seen[key]++
+					if seen[key] > 1 {
+						t.Fatalf("%s duplicate persisted entry %q found across rounds (count=%d)", targetID, key, seen[key])
+					}
+				}
+			}
 		})
 	}
 }

@@ -49,9 +49,10 @@ const (
 )
 
 // OpenFrontierRegistry returns all registered genuine unsolved open problems
-// (Collatz, Goldbach, Legendre). Every problem carries KnownStatus == "OPEN_UNSOLVED".
+// (Collatz, Goldbach, Legendre, Twin Primes, Odd Perfect Numbers, Brocard).
+// Every problem carries KnownStatus == "OPEN_UNSOLVED".
 func OpenFrontierRegistry() []OpenProblem {
-	return []OpenProblem{
+	base := []OpenProblem{
 		{
 			ID:          "collatz",
 			Name:        "open_collatz_3n_plus_1",
@@ -80,10 +81,11 @@ func OpenFrontierRegistry() []OpenProblem {
 			Notes:       "Open since 1798 (Adrien-Marie Legendre); one of Landau's four problems on primes. Implied by strong prime-gap bounds but remains unsolved.",
 		},
 	}
+	return append(base, ofxExtraOpenProblems()...)
 }
 
 // ResolveOpenProblem looks up an open problem by ID ("collatz", "goldbach",
-// "legendre") or Lean Name (e.g. "open_collatz_3n_plus_1").
+// "legendre", "twin_primes", "odd_perfect", "brocard") or Lean Name.
 func ResolveOpenProblem(id string) (OpenProblem, error) {
 	needle := strings.TrimSpace(strings.ToLower(id))
 	if needle == "" {
@@ -94,7 +96,7 @@ func ResolveOpenProblem(id string) (OpenProblem, error) {
 			return prob, nil
 		}
 	}
-	return OpenProblem{}, fmt.Errorf("unknown open problem %q (valid: collatz, goldbach, legendre)", id)
+	return OpenProblem{}, fmt.Errorf("unknown open problem %q (valid: collatz, goldbach, legendre, twin_primes, odd_perfect, brocard)", id)
 }
 
 // GenerateFrontierRoundSubGoals dynamically generates kernel-verifiable
@@ -126,6 +128,12 @@ func GenerateFrontierRoundSubGoals(
 		return ofGenerateGoldbachRound(round, alreadyLearned, alreadyRefuted)
 	case "legendre":
 		return ofGenerateLegendreRound(round, alreadyLearned, alreadyRefuted)
+	case "twin_primes":
+		return ofxGenerateTwinPrimesRound(round, alreadyLearned, alreadyRefuted)
+	case "odd_perfect":
+		return ofxGenerateOddPerfectRound(round, alreadyLearned, alreadyRefuted)
+	case "brocard":
+		return ofxGenerateBrocardRound(round, alreadyLearned, alreadyRefuted)
 	default:
 		return nil, nil
 	}

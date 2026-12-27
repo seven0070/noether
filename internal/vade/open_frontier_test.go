@@ -98,8 +98,8 @@ func ofTestVerifySubGoalsInLean(t *testing.T, leanBin string, subGoals []Frontie
 
 func TestOpenFrontierRegistryAndResolve(t *testing.T) {
 	reg := OpenFrontierRegistry()
-	if len(reg) != 3 {
-		t.Fatalf("expected 3 open problems, got %d", len(reg))
+	if len(reg) != 6 {
+		t.Fatalf("expected 6 open problems, got %d", len(reg))
 	}
 
 	seenIDs := make(map[string]bool)
@@ -134,7 +134,7 @@ func TestOpenFrontierRegistryAndResolve(t *testing.T) {
 		}
 	}
 
-	for _, want := range []string{"collatz", "goldbach", "legendre"} {
+	for _, want := range []string{"collatz", "goldbach", "legendre", "twin_primes", "odd_perfect", "brocard"} {
 		if !seenIDs[want] {
 			t.Fatalf("missing required open problem %q in registry", want)
 		}
