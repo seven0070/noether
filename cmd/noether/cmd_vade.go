@@ -50,6 +50,8 @@ func cmdVADE(args []string) int {
 		return cmdVADELeanSubstrate(rest)
 	case "lean-search":
 		return cmdVADELeanSearch(rest)
+	case "lean-compress":
+		return cmdVADELeanCompress(rest)
 	case "audit":
 		return cmdVADEAudit(rest)
 	case "status":
@@ -69,7 +71,7 @@ func cmdVADE(args []string) int {
 }
 
 func vadeUsage() {
-	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|audit|status|sink|flashback> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|audit|status|sink|flashback> [flags]")
 	fmt.Fprintln(os.Stderr, "subcommands:")
 	fmt.Fprintln(os.Stderr, "  run                --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  evolve             --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
@@ -84,6 +86,7 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  lean-learn         [--list-open] [--target=collatz|goldbach|legendre|twin_primes|odd_perfect|brocard|erdos_straus|beal|bunyakovsky_sq1|sophie_germain|mersenne_primes|fermat_composites|all] [--rounds=3] [--max-mod-bits=8] [--out=discoveries/frontier_learn] [--lean-bin=lean] [--workers=4] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-substrate     [--lean-bin=lean] [--lake-dir=<dir>] [--verify-smoke] [--manifest-out=<file.json>] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-search        --name=<id> --stmt=<prop> [--domain=<d>] [--proposer=offline|http] [--workers=4] [--max-nodes=24] [--max-calls=32] [--out=discoveries/lean_search] [--resume] [--lake-dir=<dir>] [--export-rlvr=<file.jsonl>] [--lean-bin=lean] [--json]")
+	fmt.Fprintln(os.Stderr, "  lean-compress      (--demo-heldout | --trajectories=<trajectories.jsonl>) [--out=discoveries/lean_compress] [--min-utility=0.0] [--max-promoted=8] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  audit      --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  status     --ledger=<path/ledger.jsonl> [--json]")
 	fmt.Fprintln(os.Stderr, "  sink       --workspace=<dir> [--max-cx=32] [--json]")
@@ -1925,5 +1928,98 @@ func cmdVADELeanSearch(args []string) int {
 		fmt.Printf("RLVR Exported Rows: %d\n", res.RLVRExportedRows)
 	}
 	fmt.Printf("Elapsed:            %dms\n", res.ElapsedMs)
+	return 0
+}
+
+func cmdVADELeanCompress(args []string) int {
+	fs := flag.NewFlagSet("vade lean-compress", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	trajectoriesPath := fs.String("trajectories", "", "path to hash-chained trajectories.jsonl")
+	demoHeldOut := fs.Bool("demo-heldout", false, "run built-in multi-domain proof-DAG compression and equal-compute held-out benchmark")
+	outDir := fs.String("out", "discoveries/lean_compress", "output directory for compression_report.json and compressed_library.jsonl")
+	minUtility := fs.Float64("min-utility", 0.0, "minimum strictly-exceeded utility required to promote a verified lemma")
+	maxPromoted := fs.Int("max-promoted", 8, "maximum number of promoted lemmas to cap library growth")
+	leanBinFlag := fs.String("lean-bin", "lean", "path to lean binary (auto-detected from PATH or ~/.elan/bin/lean when set to lean)")
+	asJSON := fs.Bool("json", false, "output structured JSON report")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	if !*demoHeldOut && strings.TrimSpace(*trajectoriesPath) == "" {
+		fmt.Fprintln(os.Stderr, "error: either --demo-heldout or --trajectories=<path> is required for vade lean-compress")
+		return 2
+	}
+	if *maxPromoted <= 0 {
+		fmt.Fprintln(os.Stderr, "error: --max-promoted must be >= 1")
+		return 2
+	}
+
+	leanArg := strings.TrimSpace(*leanBinFlag)
+	var leanBin string
+	var err error
+	if leanArg == "" || leanArg == "lean" {
+		leanBin, err = resolveLeanBin("")
+	} else if p, lookErr := exec.LookPath(leanArg); lookErr == nil {
+		leanBin = p
+	} else {
+		leanBin, err = resolveLeanBin(leanArg)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+
+	lib := vade.NewLemmaLibrary()
+	var heldOutGoals []vade.HeldOutEvalGoal
+	if *demoHeldOut {
+		seed, goals := vade.DefaultCompressionDemoFixture()
+		for _, l := range seed {
+			if addErr := lib.Add(l); addErr != nil {
+				fmt.Fprintf(os.Stderr, "error loading demo seed lemma %q: %v\n", l.Name, addErr)
+				return 1
+			}
+		}
+		heldOutGoals = goals
+	}
+
+	cfg := vade.CompressionConfig{
+		TrajectoriesPath: strings.TrimSpace(*trajectoriesPath),
+		OutDir:           strings.TrimSpace(*outDir),
+		LeanBin:          leanBin,
+		MinUtility:       *minUtility,
+		MaxPromoted:      *maxPromoted,
+		HeldOutGoals:     heldOutGoals,
+	}
+
+	rep, err := vade.RunProofDAGCompression(context.Background(), lib, cfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error running lean-compress: %v\n", err)
+		return 1
+	}
+
+	if *asJSON {
+		b, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(b))
+		return 0
+	}
+
+	fmt.Printf("DAG Hash:           %s (nodes=%d edges=%d recurring=%d)\n",
+		rep.DAGHash, rep.DAGNodeCount, rep.DAGEdgeCount, rep.RecurringSubproofCount)
+	fmt.Printf("Candidates:         mined=%d kernel_verified=%d promoted=%d rolled_back=%d\n",
+		rep.CandidatesMined, rep.CandidatesKernelVerified, rep.PromotedCount, rep.RolledBackCount)
+	fmt.Printf("Library Size:       before=%d after=%d growth=%+d\n",
+		rep.LibrarySizeBefore, rep.LibrarySizeAfter, rep.LibraryGrowth)
+	fmt.Printf("Held-Out Eval:      goals=%d solved=%d->%d proof_bytes=%d->%d (delta=%+d) lean_calls=%d->%d (delta=%+d)\n",
+		rep.HeldOutGoalCount,
+		rep.HeldOutBaselineSolved, rep.HeldOutCompressedSolved,
+		rep.HeldOutBaselineProofBytes, rep.HeldOutCompressedProofBytes, rep.HeldOutProofSizeDelta,
+		rep.HeldOutBaselineLeanCalls, rep.HeldOutCompressedLeanCalls, rep.HeldOutSearchCostDelta)
+	if rep.ReportPath != "" {
+		fmt.Printf("Report File:        %s\n", rep.ReportPath)
+	}
+	if rep.PromotedLibraryPath != "" {
+		fmt.Printf("Promoted Library:   %s\n", rep.PromotedLibraryPath)
+	}
+	fmt.Printf("Elapsed:            %dms\n", rep.ElapsedMs)
 	return 0
 }

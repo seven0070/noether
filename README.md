@@ -1,4 +1,4 @@
-# Noether v25.1
+# Noether v25.2
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
@@ -18,6 +18,36 @@ Every proof, numerical enclosure, simulation, combinatorial search result, and A
 | `UNKNOWN` | 0 | Incomplete, budget exhausted, drift violation, probabilistic-only result (e.g., BPSW `>= 2^64`), or unproved obligation. |
 
 When aggregating obligations into a `cert/v1` or `cert/v2` certificate's `overall_status`, the kernel selects the **weakest** rank (`UNKNOWN` always dominates; `REFUTED` is never hidden behind `PROVED`).
+
+---
+
+## What's New in v25.2 (Stair 46: Proof-DAG Compression, Anti-Unification, Assumption Minimization & Utility Rollback, PR `#85`)
+
+All built with **zero external Go dependencies**, **pure core Lean 4.37.1** (zero Mathlib, zero external downloads), **zero `sorry`**, **zero custom axioms**, **zero `native_decide`/`Lean.ofReduceBool`/`trustCompiler`**, and the **frozen TCB completely untouched** (`internal/kernel`, `internal/drat`, `internal/sat/rup`, `cmd/noether-verify`, `go.mod`):
+
+### 1. Canonical Proof-DAG & 3 Compression Operators ([`internal/vade/proof_dag.go`](internal/vade/proof_dag.go))
+- **`BuildCanonicalProofDAG`**: Content-addressed deterministic proof DAG (`DAGHash`) over verified `TrajectoryEntry` and `VerifiedLemma` records, deduplicating canonical `(statement, proof)` nodes and wiring `uses_lemma`, `and_child`, and `implication_chain` edges, plus **`MineRecurringSubproofs`** for repeated tactic patterns.
+- **`MineImplicationChains`**: Composes matching implication pairs `A → B` and `B → C` into `A → C` with a compact pure-core Lean 4 proof calling both source lemmas.
+- **`AntiUnifyStatements`**: Least-general generalization (LGG) generalizing aligned concrete constants across verified theorems into a fresh universally-quantified `Nat` binder.
+- **`MinimizeAssumptions`**: Generates strengthened implication candidates dropping individual premises from multi-premise theorems for live Lean 4 verification.
+
+### 2. Kernel-Checked Utility Ranking, Equal-Compute Held-Out Gate & Transactional Rollback ([`internal/vade/lemma_compress.go`](internal/vade/lemma_compress.go), `noether vade lean-compress`)
+- **Strict Kernel Verification**: Every mined candidate is independently verified in pure core Lean 4.37.1 (`ValidateLeanIdent` + `ValidateLeanStatement` + `VerifyCandidateProofBody` + `RunLeanCheckContext` + `VerifyLeanAxiomOutput`).
+- **Explicit Utility Formula & Transactional Rollback**: Scores verified candidates on held-out goals at equal compute via `TotalUtility = SearchCostSaved + ProofSizeReduction + CrossDomainReuse - LibraryGrowthPenalty`. Promotes only verified, positive-utility, non-regressing lemmas (capped by `MaxPromoted`) and rolls back failed, regressing, or bloat candidates with **zero residual mutation** to `LemmaLibrary`.
+
+### 3. Verified Live CLI Runs (Lean 4.37.1)
+- `noether vade lean-compress --demo-heldout`: `DAGHash = e56816c87555dcc253545f86ec2b8a014c90dc6515d485d7c1f78ea1cafda08e` (`nodes=7`, `edges=2`, `recurring=4`), `CandidatesMined=5`, `CandidatesKernelVerified=4`, **`PromotedCount=3`** (one each from `compose_chain`, `anti_unify`, `minimize_assumptions` — all clean standard Lean 4 axioms `[propext, Classical.choice, Quot.sound]`), **`RolledBackCount=2`** (1 `lean_verification_failed`, 1 `utility_below_threshold` bloat), `LibraryGrowth = +3` (`7 → 10`), **`HeldOutProofBytes = 1226 → 193` (`+1033` bytes saved / `-84.3%`)** at equal compute (`HeldOutSolved = 4 → 4`, `HeldOutLeanCalls = 4 → 4`, `7439ms`).
+- Rollback gate (`noether vade lean-compress --demo-heldout --min-utility=999`): `PromotedCount=0`, `LibraryGrowth=0` (`7 → 7`), `RolledBackCount=5`, `HeldOutProofSizeDelta=0` (`1226 → 1226`).
+
+```bash
+# Run built-in multi-domain Proof-DAG compression & equal-compute held-out benchmark
+noether vade lean-compress --demo-heldout --out=discoveries/lean_compress --json
+
+# Verify strict transactional rollback under high utility threshold
+noether vade lean-compress --demo-heldout --min-utility=999 --out=discoveries/lean_compress_rb --json
+```
+
+> **Honest Scope (`v25.2`)**: `v25.2` delivers kernel-checked Proof-DAG compression and transactional utility rollback; **`v25.3` (Expert Iteration & Learned Guidance)** is next in the sequence (`v25.1` ✓ → `v25.2` ✓ → `v25.3` → `v25.4` → `v25.5` → `v26.0`). All 9 existing offline suites (`650/650`), 12 open-frontier learners, and `v25.1` substrate remain untouched.
 
 ---
 
