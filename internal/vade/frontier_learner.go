@@ -10,10 +10,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/bits"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -46,21 +48,23 @@ type FrontierCongruenceClass struct {
 
 // FrontierMemoryEntry is a single hash-chained JSONL record in frontier_memory.jsonl.
 type FrontierMemoryEntry struct {
-	RecordType     string `json:"record_type"`
-	TargetID       string `json:"target_id"`
-	Name           string `json:"name"`
-	Kind           string `json:"kind"`
-	Round          int    `json:"round"`
-	Statement      string `json:"statement"`
-	ProofBody      string `json:"proof_body,omitempty"`
-	Axioms         string `json:"axioms,omitempty"`
-	Modulus        uint64 `json:"modulus,omitempty"`
-	Residue        uint64 `json:"residue,omitempty"`
-	Steps          int    `json:"steps,omitempty"`
-	VerifiedByLean bool   `json:"verified_by_lean"`
-	Timestamp      string `json:"timestamp"`
-	PrevHash       string `json:"prev_hash"`
-	EntryHash      string `json:"entry_hash"`
+	RecordType     string  `json:"record_type"`
+	TargetID       string  `json:"target_id"`
+	Name           string  `json:"name"`
+	Kind           string  `json:"kind"`
+	Round          int     `json:"round"`
+	Statement      string  `json:"statement"`
+	ProofBody      string  `json:"proof_body,omitempty"`
+	Axioms         string  `json:"axioms,omitempty"`
+	Modulus        uint64  `json:"modulus,omitempty"`
+	Residue        uint64  `json:"residue,omitempty"`
+	Steps          int     `json:"steps,omitempty"`
+	ElapsedMs      int64   `json:"elapsed_ms,omitempty"`
+	DensityGainPct float64 `json:"density_gain_pct,omitempty"`
+	VerifiedByLean bool    `json:"verified_by_lean"`
+	Timestamp      string  `json:"timestamp"`
+	PrevHash       string  `json:"prev_hash"`
+	EntryHash      string  `json:"entry_hash"`
 }
 
 // FrontierMemory holds the verified, rehydrated state of a frontier_memory.jsonl store.
@@ -146,6 +150,20 @@ type RoundSummary struct {
 	ElapsedMs             int64   `json:"elapsed_ms"`
 }
 
+// StrategyPathStats aggregates empirical Lean-4 verification telemetry for a
+// single frontier proof strategy kind ("congruence_descent", "invariant",
+// "bounded_check", or "false_probe").
+type StrategyPathStats struct {
+	Kind           string  `json:"kind"`
+	Attempted      int     `json:"attempted"`
+	Verified       int     `json:"verified"`
+	Failed         int     `json:"failed"`
+	SuccessRate    float64 `json:"success_rate"`
+	DensityGainPct float64 `json:"density_gain_pct"`
+	TotalElapsedMs int64   `json:"total_elapsed_ms"`
+	YieldScore     float64 `json:"yield_score"`
+}
+
 // FrontierLearnReport is the structured summary written to frontier_report.json.
 type FrontierLearnReport struct {
 	TargetID               string                `json:"target_id"`
@@ -164,6 +182,9 @@ type FrontierLearnReport struct {
 	DensityPct             float64               `json:"density_pct"`
 	OpenObstructionsCount  int                   `json:"open_obstructions_count"`
 	SampleOpenObstructions []FrontierObstruction `json:"sample_open_obstructions"`
+	PathStats              []StrategyPathStats   `json:"path_stats"`
+	RecommendedNextPath    string                `json:"recommended_next_path"`
+	PathSelectionReason    string                `json:"path_selection_reason"`
 	RoundHistory           []RoundSummary        `json:"round_history"`
 	MemoryFile             string                `json:"memory_file"`
 	MemoryChainValid       bool                  `json:"memory_chain_valid"`
@@ -176,6 +197,7 @@ type flSubGoalOutcome struct {
 	proofBody string
 	axioms    string
 	errMsg    string
+	elapsedMs int64
 }
 
 func flNewEmptyMemory(path string) *FrontierMemory {
@@ -432,6 +454,192 @@ func ComputeProvedDensity(classes []FrontierCongruenceClass) (num uint64, den ui
 	return num, den, pct
 }
 
+func flStrategyBaseWeight(kind string) float64 {
+	switch kind {
+	case "congruence_descent":
+		return 3.0
+	case "invariant":
+		return 2.5
+	case "false_probe":
+		return 1.5
+	case "bounded_check":
+		return 1.0
+	default:
+		return 1.0
+	}
+}
+
+func flPopulateStrategyMetrics(s StrategyPathStats) StrategyPathStats {
+	if s.Attempted == 0 && (s.Verified > 0 || s.Failed > 0) {
+		s.Attempted = s.Verified + s.Failed
+	}
+	if s.Attempted <= 0 {
+		return s
+	}
+
+	rate := float64(s.Verified) / float64(s.Attempted)
+	if rate < 0 {
+		rate = 0
+	}
+	if rate > 1 {
+		rate = 1
+	}
+	s.SuccessRate = rate
+
+	baseCredit := float64(s.Verified) * flStrategyBaseWeight(s.Kind)
+	if s.Kind == "congruence_descent" && s.DensityGainPct > 0 {
+		baseCredit += 0.5 * s.DensityGainPct
+	}
+
+	avgSeconds := 0.0
+	if s.TotalElapsedMs > 0 {
+		avgSeconds = (float64(s.TotalElapsedMs) / float64(s.Attempted)) / 1000.0
+	}
+	speedBonus := 1.0 / (1.0 + avgSeconds/10.0)
+	s.YieldScore = baseCredit * s.SuccessRate * speedBonus
+	return s
+}
+
+// RankFrontierPaths deterministically ranks frontier strategy paths by
+// empirical YieldScore (descending), tie-broken by DensityGainPct (descending),
+// Verified count (descending), and Kind (ascending). The input slice is not mutated.
+func RankFrontierPaths(stats []StrategyPathStats) []StrategyPathStats {
+	if len(stats) == 0 {
+		return []StrategyPathStats{}
+	}
+	ranked := make([]StrategyPathStats, len(stats))
+	for i, s := range stats {
+		ranked[i] = flPopulateStrategyMetrics(s)
+	}
+	sort.Slice(ranked, func(i, j int) bool {
+		if ranked[i].YieldScore != ranked[j].YieldScore {
+			return ranked[i].YieldScore > ranked[j].YieldScore
+		}
+		if ranked[i].DensityGainPct != ranked[j].DensityGainPct {
+			return ranked[i].DensityGainPct > ranked[j].DensityGainPct
+		}
+		if ranked[i].Verified != ranked[j].Verified {
+			return ranked[i].Verified > ranked[j].Verified
+		}
+		return ranked[i].Kind < ranked[j].Kind
+	})
+	return ranked
+}
+
+func flBuildPathStats(mem *FrontierMemory, failedByKind map[string]int, failedElapsedByKind map[string]int64) []StrategyPathStats {
+	byKind := make(map[string]*StrategyPathStats)
+	getOrCreate := func(kind string) *StrategyPathStats {
+		st, ok := byKind[kind]
+		if !ok {
+			st = &StrategyPathStats{Kind: kind}
+			byKind[kind] = st
+		}
+		return st
+	}
+
+	if mem != nil {
+		for _, e := range mem.Entries {
+			if !e.VerifiedByLean {
+				continue
+			}
+			if e.RecordType != FrontierRecordLearnedTheorem && e.RecordType != FrontierRecordRefutedHypothesis {
+				continue
+			}
+			kind := strings.TrimSpace(e.Kind)
+			if kind == "" {
+				if e.RecordType == FrontierRecordRefutedHypothesis {
+					kind = "false_probe"
+				} else {
+					kind = "bounded_check"
+				}
+			}
+			st := getOrCreate(kind)
+			st.Attempted++
+			st.Verified++
+			if e.ElapsedMs > 0 {
+				st.TotalElapsedMs += e.ElapsedMs
+			}
+			if e.DensityGainPct > 0 {
+				st.DensityGainPct += e.DensityGainPct
+			}
+		}
+
+		// Legacy memory compatibility: if congruence_descent entries predate
+		// persisted DensityGainPct, recover total density from CoveredClasses.
+		if st, ok := byKind["congruence_descent"]; ok && st.DensityGainPct == 0 && len(mem.CoveredClasses) > 0 {
+			_, _, totalPct := ComputeProvedDensity(mem.CoveredClasses)
+			st.DensityGainPct = totalPct
+		}
+	}
+
+	for kind, failCount := range failedByKind {
+		if failCount <= 0 {
+			continue
+		}
+		k := strings.TrimSpace(kind)
+		if k == "" {
+			k = "bounded_check"
+		}
+		st := getOrCreate(k)
+		st.Attempted += failCount
+		st.Failed += failCount
+		if ms := failedElapsedByKind[kind]; ms > 0 {
+			st.TotalElapsedMs += ms
+		}
+	}
+
+	if len(byKind) == 0 {
+		return []StrategyPathStats{}
+	}
+	raw := make([]StrategyPathStats, 0, len(byKind))
+	for _, st := range byKind {
+		if st.DensityGainPct > 0 {
+			st.DensityGainPct = math.Round(st.DensityGainPct*1e6) / 1e6
+		}
+		raw = append(raw, *st)
+	}
+	return RankFrontierPaths(raw)
+}
+
+func flReorderSubGoalsByPathRank(subGoals []FrontierSubGoal, ranked []StrategyPathStats) {
+	if len(subGoals) <= 1 || len(ranked) == 0 {
+		return
+	}
+	rankByKind := make(map[string]int, len(ranked))
+	for i, st := range ranked {
+		rankByKind[st.Kind] = i
+	}
+	fallbackRank := len(ranked)
+	sort.SliceStable(subGoals, func(i, j int) bool {
+		ri, ok := rankByKind[subGoals[i].Kind]
+		if !ok {
+			ri = fallbackRank
+		}
+		rj, ok := rankByKind[subGoals[j].Kind]
+		if !ok {
+			rj = fallbackRank
+		}
+		return ri < rj
+	})
+}
+
+func flFormatPathSelectionReason(ranked []StrategyPathStats) (string, string) {
+	if len(ranked) == 0 {
+		return "", "no verified strategy paths recorded yet"
+	}
+	top := ranked[0]
+	if top.DensityGainPct > 0 {
+		return top.Kind, fmt.Sprintf(
+			"%s ranked #1 (yield=%.2f, verified=%d/%d, success=%.0f%%, density_gain=+%.2f%%)",
+			top.Kind, top.YieldScore, top.Verified, top.Attempted, top.SuccessRate*100.0, top.DensityGainPct,
+		)
+	}
+	return top.Kind, fmt.Sprintf(
+		"%s ranked #1 (yield=%.2f, verified=%d/%d, success=%.0f%%)",
+		top.Kind, top.YieldScore, top.Verified, top.Attempted, top.SuccessRate*100.0,
+	)
+}
+
 func flResolveLeanBin(leanBin string) (string, error) {
 	if trimmed := strings.TrimSpace(leanBin); trimmed != "" {
 		if p, err := exec.LookPath(trimmed); err == nil {
@@ -513,8 +721,12 @@ func flAttemptMainTarget(ctx context.Context, leanBin, workDir string, prob Open
 	return FrontierStatusOpenUnsolved
 }
 
-func flVerifySubGoal(ctx context.Context, leanBin, workDir string, sg FrontierSubGoal) flSubGoalOutcome {
-	out := flSubGoalOutcome{subGoal: sg}
+func flVerifySubGoal(ctx context.Context, leanBin, workDir string, sg FrontierSubGoal) (out flSubGoalOutcome) {
+	start := time.Now()
+	out.subGoal = sg
+	defer func() {
+		out.elapsedMs = time.Since(start).Milliseconds()
+	}()
 	if err := ctx.Err(); err != nil {
 		out.errMsg = err.Error()
 		return out
@@ -685,6 +897,8 @@ func RunFrontierLearning(ctx context.Context, cfg FrontierLearnConfig) (*Frontie
 
 	roundHistory := make([]RoundSummary, 0, rounds)
 	var latestObstructions []FrontierObstruction
+	failedByKind := make(map[string]int)
+	failedElapsedByKind := make(map[string]int64)
 
 	for iter := 0; iter < rounds; iter++ {
 		if err := ctx.Err(); err != nil {
@@ -719,6 +933,13 @@ func RunFrontierLearning(ctx context.Context, cfg FrontierLearnConfig) (*Frontie
 			subGoals = append(subGoals, sg)
 		}
 
+		// Adaptive path selection: rank strategies from already-verified memory
+		// (including prior runs loaded from frontier_memory.jsonl) and execute
+		// the highest-yielding learned path first.
+		if priorRanked := flBuildPathStats(mem, failedByKind, failedElapsedByKind); len(priorRanked) > 0 {
+			flReorderSubGoalsByPathRank(subGoals, priorRanked)
+		}
+
 		outcomes := flRunSubGoalBatch(ctx, leanBin, workDir, subGoals, workers)
 
 		newLearned := 0
@@ -726,14 +947,31 @@ func RunFrontierLearning(ctx context.Context, cfg FrontierLearnConfig) (*Frontie
 		failed := 0
 
 		for _, outcome := range outcomes {
+			sg := outcome.subGoal
 			if !outcome.verified {
 				failed++
+				failedByKind[sg.Kind]++
+				if outcome.elapsedMs > 0 {
+					failedElapsedByKind[sg.Kind] += outcome.elapsedMs
+				}
 				continue
 			}
-			sg := outcome.subGoal
 			recType := FrontierRecordLearnedTheorem
 			if outcome.isRefuted {
 				recType = FrontierRecordRefutedHypothesis
+			}
+			var densityGainPct float64
+			if !outcome.isRefuted && sg.Kind == "congruence_descent" && sg.Modulus > 0 {
+				beforeClasses := mem.CoveredCongruenceClasses()
+				_, _, beforePct := ComputeProvedDensity(beforeClasses)
+				afterClasses := append(beforeClasses, FrontierCongruenceClass{
+					Modulus: sg.Modulus,
+					Residue: sg.Residue % sg.Modulus,
+				})
+				_, _, afterPct := ComputeProvedDensity(afterClasses)
+				if delta := afterPct - beforePct; delta > 0 {
+					densityGainPct = math.Round(delta*1e6) / 1e6
+				}
 			}
 			entry := FrontierMemoryEntry{
 				RecordType:     recType,
@@ -747,6 +985,8 @@ func RunFrontierLearning(ctx context.Context, cfg FrontierLearnConfig) (*Frontie
 				Modulus:        sg.Modulus,
 				Residue:        sg.Residue,
 				Steps:          sg.Steps,
+				ElapsedMs:      outcome.elapsedMs,
+				DensityGainPct: densityGainPct,
 				VerifiedByLean: true,
 			}
 			if _, err := store.Append(entry); err != nil {
@@ -813,6 +1053,9 @@ func RunFrontierLearning(ctx context.Context, cfg FrontierLearnConfig) (*Frontie
 	totalLearned := len(reloaded.LearnedByName)
 	totalRefuted := len(reloaded.RefutedByName)
 
+	pathStats := flBuildPathStats(reloaded, failedByKind, failedElapsedByKind)
+	recommendedPath, pathReason := flFormatPathSelectionReason(pathStats)
+
 	sampleObs := latestObstructions
 	if len(sampleObs) > flMaxSampleObstruct {
 		sampleObs = sampleObs[:flMaxSampleObstruct]
@@ -838,6 +1081,9 @@ func RunFrontierLearning(ctx context.Context, cfg FrontierLearnConfig) (*Frontie
 		DensityPct:             densityPct,
 		OpenObstructionsCount:  len(latestObstructions),
 		SampleOpenObstructions: sampleObs,
+		PathStats:              pathStats,
+		RecommendedNextPath:    recommendedPath,
+		PathSelectionReason:    pathReason,
 		RoundHistory:           roundHistory,
 		MemoryFile:             memPath,
 		MemoryChainValid:       reloaded.ChainValid,

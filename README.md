@@ -1,4 +1,4 @@
-# Noether v22.0
+# Noether v23.0
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
@@ -18,6 +18,56 @@ Every proof, numerical enclosure, simulation, combinatorial search result, and A
 | `UNKNOWN` | 0 | Incomplete, budget exhausted, drift violation, probabilistic-only result (e.g., BPSW `>= 2^64`), or unproved obligation. |
 
 When aggregating obligations into a `cert/v1` or `cert/v2` certificate's `overall_status`, the kernel selects the **weakest** rank (`UNKNOWN` always dominates; `REFUTED` is never hidden behind `PROVED`).
+
+---
+
+## What's New in v23.0 (Stair 42: Nine Unsolved Open Problems, Generalized LCM Density & Adaptive Path-Finding Learner, PR `#81`)
+
+All built with **zero external Go dependencies**, **zero Mathlib**, **zero `sorry`**, **zero custom axioms**, **zero `native_decide`/`Lean.ofReduceBool`/`trustCompiler`**, and the **frozen TCB completely untouched** (`internal/kernel`, `internal/drat`, `internal/sat/rup`, `cmd/noether-verify`, `go.mod`):
+
+### 1. Nine Genuine Unsolved Open Problems (`OpenFrontierRegistry`, [`internal/vade/open_frontier.go`](internal/vade/open_frontier.go), [`internal/vade/open_frontier_v2.go`](internal/vade/open_frontier_v2.go))
+Expands `OpenFrontierRegistry()` from 6 to **9 genuine unsolved open mathematical problems** formalized in pure core Lean 4.37.1 (zero Mathlib, passing `ValidateLeanStatement` and live Lean 4.37.1 type-checking), each strictly remaining **`OPEN_UNSOLVED`**:
+
+- **Existing (v21.0–v22.0)**: `collatz` (`open_collatz_3n_plus_1`), `goldbach` (`open_goldbach_even_ge4`), `legendre` (`open_legendre_prime_between_squares`), `twin_primes` (`open_twin_prime_conjecture`), `odd_perfect` (`open_no_odd_perfect_number`), `brocard` (`open_brocard_brown_numbers`).
+- **New in v23.0 (`internal/vade/open_frontier_v2.go`)**:
+  - **`erdos_straus` (`open_erdos_straus_4_over_n`)** — Erdős–Straus Conjecture ($4/n = 1/x + 1/y + 1/z$, unsolved since 1948): 2 universal invariants + 8 parametric congruence-class proofs across mixed moduli (`mod 2, 3, 4, 5, 24, 120` → exact **`59/60 = 98.3333%`** of $\mathbb{N}$ proven in Lean 4, leaving `{1, 49} mod 120`) + 3 Lean-refuted false probes.
+  - **`beal` (`open_beal_conjecture`)** — Beal's Conjecture (\$1,000,000 prize problem, unsolved since 1993): 5 universal invariants (mod-2/mod-3 common-factor proofs + 3 witnesses) + 3 expanding `Fin`-decidable bounded checks + 3 Lean-refuted false probes (including exponent-2 counterexamples).
+  - **`bunyakovsky_sq1` (`open_landau_n_sq_plus_1_primes`)** — Landau's 4th Problem / Bunyakovsky for $n^2 + 1$ (unsolved since 1857): 5 universal invariants (base witnesses, evenness, base-10 last digits `{0, 4, 6}` for $n \ge 3$, mod-3 & mod-7 non-divisibility) + 3 expanding prime milestones ($n = 20, 40, 66$) + 3 Lean-refuted false probes.
+
+### 2. Generalized LCM Density & Adaptive Path-Finding Learner ([`internal/vade/frontier_learner.go`](internal/vade/frontier_learner.go), [`cmd/noether/cmd_vade.go`](cmd/noether/cmd_vade.go))
+- **Generalized Arbitrary-Modulus Density (`ComputeProvedDensity`)**: Computes the exact overflow-checked LCM of all verified `congruence_descent` moduli, unions residue classes in a common-modulus bitset (zero double-counting on mixed moduli like `2, 3, 4, 5, 24, 120` as well as power-of-2 Collatz classes), and reduces `covered / LCM` by `GCD`.
+- **Empirical Strategy Path Ranking & Adaptive Execution**: Adds `StrategyPathStats`, `RankFrontierPaths`, `flReorderSubGoalsByPathRank`, `RecommendedNextPath`, and `PathSelectionReason` (plus backwards-compatible `omitempty` per-entry `ElapsedMs` and `DensityGainPct` telemetry in `frontier_memory.jsonl`). Each round learns empirical Lean 4 proof yield directly from verified persisted memory, prioritizes the highest-yielding path first, and surfaces `BEST_PATH` in `noether vade lean-learn --target=all` (and `Recommended Path` / `Path Reason` in single-target output).
+
+### 3. Verified Live 9-Problem Multi-Frontier CLI Run (`noether vade lean-learn --target=all --rounds=3 --max-mod-bits=8 --workers=4`, Lean 4.37.1)
+Wall time **`37.302s`**, **`107`** verified artifacts across R1–R3 (`36` inv + `23` desc + `21` bound = `80` learned + `27` refuted), **`0`** duplicates, **`0`** bad axioms (strictly `[propext, Classical.choice, Quot.sound]` or axiom-free), all 9 strictly `OPEN_UNSOLVED`, all `9/9` `MemoryChainValid = true`:
+
+| ID | Status | Rounds | Inv | Desc | Bound | Ref | Density | Obst | `BEST_PATH` (`RecommendedNextPath`) | Chain |
+|---|---|---:|---:|---:|---:|---:|---|---:|---|---|
+| `collatz` | `OPEN_UNSOLVED` | 3 | 3 | 15 | 0 | 3 | `237/256` (`92.58%`) | 19 | `congruence_descent` | `true` |
+| `goldbach` | `OPEN_UNSOLVED` | 3 | 3 | 0 | 3 | 3 | `0/1` (`0.00%`) | 1 | `invariant` | `true` |
+| `legendre` | `OPEN_UNSOLVED` | 3 | 3 | 0 | 3 | 3 | `0/1` (`0.00%`) | 1 | `invariant` | `true` |
+| `twin_primes` | `OPEN_UNSOLVED` | 3 | 4 | 0 | 3 | 3 | `0/1` (`0.00%`) | 1 | `invariant` | `true` |
+| `odd_perfect` | `OPEN_UNSOLVED` | 3 | 5 | 0 | 3 | 3 | `0/1` (`0.00%`) | 1 | `invariant` | `true` |
+| `brocard` | `OPEN_UNSOLVED` | 3 | 6 | 0 | 3 | 3 | `0/1` (`0.00%`) | 1 | `invariant` | `true` |
+| `erdos_straus` | `OPEN_UNSOLVED` | 3 | 2 | 8 | 0 | 3 | `59/60` (`98.33%`) | 2 | `congruence_descent` | `true` |
+| `beal` | `OPEN_UNSOLVED` | 3 | 5 | 0 | 3 | 3 | `0/1` (`0.00%`) | 1 | `invariant` | `true` |
+| `bunyakovsky_sq1` | `OPEN_UNSOLVED` | 3 | 5 | 0 | 3 | 3 | `0/1` (`0.00%`) | 1 | `invariant` | `true` |
+| **Total (R1–R3)** | **All `OPEN_UNSOLVED`** | **27** | **36** | **23** | **21** | **27** | — | **28** | **107 verified artifacts** | **9/9 `true`** |
+
+- **Cross-Process Reuse Check (`--target=erdos_straus --rounds=1 --out=<out>/erdos_straus --json`)**: `reused_from_memory_count=13`, `recommended_next_path="congruence_descent"`, `density=59/60 (98.3333%)`, `0` duplicates, `memory_chain_valid=true`.
+
+```bash
+# List all 9 registered unsolved open problems
+noether vade lean-learn --list-open
+
+# Run 3 rounds across all 9 open problems with adaptive path ranking
+noether vade lean-learn --target=all --rounds=3 --max-mod-bits=8 --workers=4 --out=discoveries/frontier_all
+
+# Resume Erdős–Straus in a separate process (reusing persisted verified memory)
+noether vade lean-learn --target=erdos_straus --rounds=1 --out=discoveries/frontier_all/erdos_straus --json
+```
+
+*(Strict scientific honesty: All 9 conjectures remain strictly **`OPEN_UNSOLVED`**. Proving `98.33%` of residue classes mod 120 for Erdős–Straus or `92.58%` mod 256 for Collatz, or finite bounded checks/invariants, does **not** prove the full open conjecture. All 9 existing offline benchmark suites remain untouched at **650/650 (100%)** with `0` bad axioms.)*
 
 ---
 
