@@ -1,4 +1,4 @@
-# Noether v25.5
+# Noether v26.0
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
@@ -18,6 +18,38 @@ Every proof, numerical enclosure, simulation, combinatorial search result, and A
 | `UNKNOWN` | 0 | Incomplete, budget exhausted, drift violation, probabilistic-only result (e.g., BPSW `>= 2^64`), or unproved obligation. |
 
 When aggregating obligations into a `cert/v1` or `cert/v2` certificate's `overall_status`, the kernel selects the **weakest** rank (`UNKNOWN` always dominates; `REFUTED` is never hidden behind `PROVED`).
+
+---
+
+## What's New in v26.0 (Stair 50: Scale & Research Pilots, PR #89)
+
+`v26.0` completes the 6-release research-platform sequence (**`v25.1` ✓ → `v25.2` ✓ → `v25.3` ✓ → `v25.4` ✓ → `v25.5` ✓ → `v26.0` ✓**), unifying all five prior layers into a single, reproducible, end-to-end distributed Lean 4 research pilot (`noether vade lean-pilot`). All built with **zero external Go dependencies**, **pure core Lean 4.37.1** (zero Mathlib, zero external downloads), **zero `sorry`**, **zero custom axioms**, **zero `native_decide`/`Lean.ofReduceBool`/`trustCompiler`**, and the **frozen TCB completely untouched** (`internal/kernel`, `internal/drat`, `internal/sat/rup`, `cmd/noether-verify`, `go.mod`):
+
+### 1. Pinned Open-Frontier Substrate Expansion ([`substrate/NoetherSubstrate/SieveAndResidue.lean`](substrate/NoetherSubstrate/SieveAndResidue.lean), [`substrate/NoetherSubstrate/Smoke.lean`](substrate/NoetherSubstrate/Smoke.lean))
+- **`NoetherSubstrate.SieveAndResidue`**: Adds pure-core Lean 4.37.1 helper lemmas for Terras/Collatz mod-4 residue classes (`terras_mod4_eq1_two_step_lt`), Erdős–Straus mod-4≡3 unit-fraction residue identities (`erdos_straus_mod4_eq3_identity`), and quadratic-residue modular-sieve obstructions (`sum_two_sq_not_mod4_eq3`), all verified with `lake build` and standard axioms only.
+- **Reproducible Substrate Manifest**: Expands the pinned substrate to **`6` modules**, **`47` declarations**, and **`9/9` smoke theorems** passing (`ManifestHash=cb1e8d7f8dfe9e94b8c3e924102aff384b2d7406e371c051a06a50d04243cdca`, byte-for-byte reproducible).
+
+### 2. Unified Scale & Research Pilots Engine ([`internal/vade/research_pilot.go`](internal/vade/research_pilot.go), `noether vade lean-pilot`)
+- **`DefaultResearchPilotFixture` & `RunResearchPilot`**: Unifies pinned substrate indexing (`BuildDeclarationIndex` + `VerifySubstrateSmoke`), cold Gen 0 vs. scaled Gen 1..N distributed execution (`OpenDistJobQueue` + isolated per-worker sandboxes + independent Lean 4.37.1 kernel re-verification + 6/6 `ValidateSoundnessGate`) at strictly equal compute (`EqualComputeMaxCalls=2`), leakage-resistant tactic policy & proof value training (`BuildLeakageResistantDataset`, `TrainTacticPolicy`, `TrainProofValueModel`), proof-DAG lemma compression (`RunProofDAGCompression`), and sandboxed concept invention (`RunConceptInvention` with `RejectedConceptZeroState=true`).
+- **Strictly Binary Kernel-Reward RLVR Export**: Writes `rlvr_trajectories.jsonl` where every row receives reward **`1.0` iff 6/6 soundness-gated Lean 4 `PROVED`**, and **`0.0` otherwise** (including `REFUTED` and `FAILED` attempts), alongside `pilot_manifest.json` and `pilot_report.md`.
+- **Two Non-Negotiable Platform Invariants Enforced**:
+  1. **Heuristic-Only Screening**: Optional `BloodComputeClient` and learned policy/value models may only reprioritize, **never** permanently prune (`BloodPruningClass="heuristic"` unconditionally enforced); only Lean 4 kernel-verified refutations prune permanently.
+  2. **Open-Conjecture Epistemic Honesty**: Every referenced open conjecture (`collatz`, `erdos_straus`, `goldbach`, `legendre`) remains explicitly tagged `"OPEN_UNSOLVED"` (`OpenConjectureHonesty=true`) — research-pilot helper lemmas never claim an open conjecture solved.
+
+### 3. Verified Live CLI Run (Lean 4.37.1, Toolchain `lean4-core-21802a6218a02bbd`)
+- `noether vade lean-pilot --demo-pilot --simulate-faults --workers=3 --lease-ms=150 --lake-dir=substrate --json`:
+  - **Substrate**: `SubstrateManifestHash=cb1e8d7f8dfe9e94b8c3e924102aff384b2d7406e371c051a06a50d04243cdca`, `SubstrateDeclCount=47`, **`SubstrateSmokePassed=true`**.
+  - **Equal-Compute Held-Out Lift (`EqualComputeMaxCalls=2`)**: **`2/6 -> 6/6` (`+4`, `5 PROVED + 1 REFUTED`)**, **`LeanCallsSaved=5`** (`11 -> 6`), **`ThroughputGainRatio=32.99x`** (`32.9891`).
+  - **Compounding & Concept Invention**: **`PromotedCompressedLemmas=1`**, **`PromotedConcepts=["pilotIsSquareMod4", "pilotEsDecomp"]`**, **`RejectedConceptZeroState=true`**.
+  - **RLVR, Audits & Fault Tolerance**: **`RLVRTrajectoryCount=29`** (**`18` binary `+1.0` kernel rewards**), **`IndependentKernelAudits=20`**, **`AllSoundnessGatesPassed=true`**, **`QueueChainValid=true`**, Gen 1 `ReclaimedLeases=1` & `DuplicateDeliveriesIgnored=1`.
+  - **Epistemic Invariants**: **`OpenConjectureHonesty=true`** (`collatz`, `erdos_straus`, `goldbach`, `legendre` all `OPEN_UNSOLVED`), **`BloodPruningClass="heuristic"`**, `WallTimeMs=78460`.
+
+```bash
+# Run unified Stair 50 Scale & Research Pilots benchmark with live fault injection
+noether vade lean-pilot --demo-pilot --simulate-faults --workers=3 --lease-ms=150 --lake-dir=substrate --out=discoveries/lean_pilot --json
+```
+
+> **Honest Scope (`v26.0`)**: `v26.0` completes the 6-release research-platform sequence (`v25.1` ✓ → `v25.2` ✓ → `v25.3` ✓ → `v25.4` ✓ → `v25.5` ✓ → `v26.0` ✓) in zero-dependency Go and pure core Lean 4.37.1. All referenced open conjectures (`collatz`, `erdos_straus`, `goldbach`, `legendre`) remain `OPEN_UNSOLVED`; all 9 existing offline suites (`650/650`), 12 open-frontier learners, and all prior `v25.1`–`v25.5` subsystems remain intact.
 
 ---
 

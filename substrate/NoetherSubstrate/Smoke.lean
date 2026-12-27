@@ -1,12 +1,14 @@
 import NoetherSubstrate.NumberTheory
 import NoetherSubstrate.AnalysisRat
 import NoetherSubstrate.AlgebraBasic
+import NoetherSubstrate.SieveAndResidue
 
 namespace NoetherSubstrate.Smoke
 
 open NoetherSubstrate.NumberTheory
 open NoetherSubstrate.AnalysisRat
 open NoetherSubstrate.AlgebraBasic
+open NoetherSubstrate.SieveAndResidue
 
 /-- Smoke theorem 1: odd square modulo 8 applied to `2 * k + 1`. -/
 theorem smoke_nt_odd_sq_mod8 (k : Nat) : ((2 * k + 1) * (2 * k + 1)) % 8 = 1 :=
@@ -37,11 +39,30 @@ theorem smoke_algebra_gaussian_norm (a b c d : Rat) :
     (a ^ 2 + b ^ 2) * (c ^ 2 + d ^ 2) = (a * c - b * d) ^ 2 + (a * d + b * c) ^ 2 :=
   gaussian_norm_mul_rat a b c d
 
+/-- Smoke theorem 7: two-step Terras descent on `4 * k + 5`. -/
+theorem smoke_sieve_terras_mod4 (k : Nat) :
+    terrasStep (terrasStep (4 * k + 5)) < 4 * k + 5 :=
+  terras_mod4_eq1_two_step_lt (4 * k + 5) (by omega) (by omega)
+
+/-- Smoke theorem 8: no sum of two squares is congruent to `3` modulo `4`. -/
+theorem smoke_sieve_sum_two_sq_mod4 (a b : Nat) :
+    (a * a + b * b) % 4 ≠ 3 :=
+  sum_two_sq_not_mod4_eq3 a b
+
+/-- Smoke theorem 9: Erdős–Straus residue class `n ≡ 3 (mod 4)`. -/
+theorem smoke_sieve_erdos_straus_mod4_eq3 (k : Nat) :
+    ∃ x y z : Nat, 0 < x ∧ 0 < y ∧ 0 < z ∧
+      4 * x * y * z = (4 * k + 3) * (y * z + x * z + x * y) :=
+  erdos_straus_mod4_eq3_identity k
+
 #print axioms NoetherSubstrate.Smoke.smoke_nt_odd_sq_mod8
 #print axioms NoetherSubstrate.Smoke.smoke_nt_fermat_coprime_step
 #print axioms NoetherSubstrate.Smoke.smoke_analysis_triangle
 #print axioms NoetherSubstrate.Smoke.smoke_analysis_limit_unique
 #print axioms NoetherSubstrate.Smoke.smoke_algebra_sock_shoe
 #print axioms NoetherSubstrate.Smoke.smoke_algebra_gaussian_norm
+#print axioms NoetherSubstrate.Smoke.smoke_sieve_terras_mod4
+#print axioms NoetherSubstrate.Smoke.smoke_sieve_sum_two_sq_mod4
+#print axioms NoetherSubstrate.Smoke.smoke_sieve_erdos_straus_mod4_eq3
 
 end NoetherSubstrate.Smoke
