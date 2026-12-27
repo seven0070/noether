@@ -1,4 +1,4 @@
-# Noether v25.3
+# Noether v25.4
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
@@ -18,6 +18,36 @@ Every proof, numerical enclosure, simulation, combinatorial search result, and A
 | `UNKNOWN` | 0 | Incomplete, budget exhausted, drift violation, probabilistic-only result (e.g., BPSW `>= 2^64`), or unproved obligation. |
 
 When aggregating obligations into a `cert/v1` or `cert/v2` certificate's `overall_status`, the kernel selects the **weakest** rank (`UNKNOWN` always dominates; `REFUTED` is never hidden behind `PROVED`).
+
+---
+
+## What's New in v25.4 (Stair 48: Distributed Execution & Blood Compute Adapter, PR #87)
+
+All built with **zero external Go dependencies**, **pure core Lean 4.37.1** (zero Mathlib, zero external downloads), **zero `sorry`**, **zero custom axioms**, **zero `native_decide`/`Lean.ofReduceBool`/`trustCompiler`**, and the **frozen TCB completely untouched** (`internal/kernel`, `internal/drat`, `internal/sat/rup`, `cmd/noether-verify`, `go.mod`):
+
+### 1. Fault-Tolerant, Content-Addressed Persistent Job Queue ([`internal/vade/dist_queue.go`](internal/vade/dist_queue.go))
+- **`OpenDistJobQueue` & `VerifyDistQueueChain`**: Mutex-protected, append-only SHA-256 hash-chained `dist_queue.jsonl` store with full crash-reload replay and 1-byte tamper detection.
+- **Content-Addressed Deduplication (`ComputeDistJobID`)**: Deduplicates identical `(goalName, canonicalStatement, toolchainID, maxCalls, maxNodes, seed)` submissions cleanly without duplicating execution.
+- **Lease Reclamation & Idempotent Completion**: `ClaimNext` automatically reclaims expired leases (`AttemptCount < MaxRetries`, emitting `job_reclaimed`) and marks exhausted leases `FAILED` (`lease_exhausted`). `Complete` strictly rejects unverified `PROVED`/`REFUTED` payloads, lease-owner mismatches, and conflicting stale writes, while idempotently ignoring identical duplicate deliveries (`ComputeDistArtifactHash`).
+
+### 2. Optional Blood Compute Plug-in Room Client ([`internal/vade/blood_compute.go`](internal/vade/blood_compute.go))
+- **`NewBloodComputeClient` & `RunMathScreen`**: Stdlib-only HTTP adapter for external Blood/Wasm compute rooms (e.g. `blood-compute.apps.grok.bot`) supporting `GetRoomInfo`, `SubmitCommand`, `PollResult`, and `RunMathScreen` with bounded retries on transient 5xx/network errors.
+- **Strict Epistemic Boundary**: Every `BloodScreenSummary` unconditionally carries `PruningClass = PruningHeuristic` — Blood Compute outputs are strictly heuristic pre-screening signals and **never** prune or prove theorems without independent Lean 4.37.1 kernel verification.
+
+### 3. Sandboxed Distributed Execution Runner ([`internal/vade/dist_runner.go`](internal/vade/dist_runner.go), `noether vade lean-dist`)
+- **`RunDistributedSearch` & `DefaultDistClusterFixture`**: Runs isolated per-worker sandboxes (`worker_<w>/`), executing `RunParallelBestFirstSearch` (`Workers: 1` per job) followed by an **independent Lean 4.37.1 kernel re-audit** (`ValidateSoundnessGate` + `RunLeanCheckWithLeanPathContext` + `VerifyLeanAxiomOutput`) before calling `queue.Complete(...)`.
+- **Live Fault-Injection Hooks (`--simulate-faults`)**: Supports `SimulateWorkerCrashOnce` (live abrupt worker crash + short lease expiry + reclaim) and `SimulateDuplicateDelivery` (live duplicate completion delivery idempotency check).
+
+### 4. Verified Live CLI Run (Lean 4.37.1, Toolchain `lean4-core-2d6bc43665ab40e4`)
+- `noether vade lean-dist --demo-cluster --simulate-faults --lease-ms=150 --workers=3 --json`:
+  - `TotalJobs=6`, `DeduplicatedSubmits=2`, **`VerifiedProved=5`**, **`VerifiedRefuted=1`**, `FailedJobs=0`, **`ReclaimedLeases=1`**, **`DuplicateDeliveriesIgnored=1`**, **`IndependentKernelAudits=6`**, **`QueueChainValid=true`**, wall `4980ms`.
+
+```bash
+# Run fault-tolerant 3-worker distributed cluster demo with live crash-reclaim & duplicate delivery
+noether vade lean-dist --demo-cluster --simulate-faults --lease-ms=150 --workers=3 --out=discoveries/lean_dist --json
+```
+
+> **Honest Scope (`v25.4`)**: `v25.4` delivers fault-tolerant distributed Lean 4 execution, persistent hash-chained job leasing/reclamation, and the heuristic-only Blood Compute room adapter in zero-dependency Go; **`v25.5` (Concept Invention)** and **`v26.0` (Scale & Research Pilots)** are next (`v25.1` ✓ → `v25.2` ✓ → `v25.3` ✓ → `v25.4` ✓ → `v25.5` → `v26.0`). All 9 existing offline suites (`650/650`), 12 open-frontier learners, `v25.1` substrate, `v25.2` compression, and `v25.3` expert iteration remain untouched.
 
 ---
 
