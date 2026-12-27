@@ -1,4 +1,4 @@
-# Noether v25.2
+# Noether v25.3
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
@@ -18,6 +18,43 @@ Every proof, numerical enclosure, simulation, combinatorial search result, and A
 | `UNKNOWN` | 0 | Incomplete, budget exhausted, drift violation, probabilistic-only result (e.g., BPSW `>= 2^64`), or unproved obligation. |
 
 When aggregating obligations into a `cert/v1` or `cert/v2` certificate's `overall_status`, the kernel selects the **weakest** rank (`UNKNOWN` always dominates; `REFUTED` is never hidden behind `PROVED`).
+
+---
+
+## What's New in v25.3 (Stair 47: Expert Iteration & Looped Autonomous Research Engine, PR `#86`)
+
+All built with **zero external Go dependencies**, **pure core Lean 4.37.1** (zero Mathlib, zero external downloads), **zero `sorry`**, **zero custom axioms**, **zero `native_decide`/`Lean.ofReduceBool`/`trustCompiler`**, and the **frozen TCB completely untouched** (`internal/kernel`, `internal/drat`, `internal/sat/rup`, `cmd/noether-verify`, `go.mod`):
+
+### 1. Leakage-Resistant Dataset, Behavior-Cloned Tactic Policy & Value Model ([`internal/vade/expert_iter.go`](internal/vade/expert_iter.go))
+- **`BuildLeakageResistantDataset` & `StatementSkeletonHash`**: Normalizes binders and numeric literals to enforce `ZeroExactOverlap && ZeroSkeletonOverlap` (and disjoint non-empty `FamilyKey`s) across train and held-out splits before any search or training begins.
+- **`TrainTacticPolicy` & `TrainProofValueModel`**: Trains a smoothed feature-weighted behavior-cloned tactic policy (`RankActions`) alongside an online L2-regularized logistic regression proof value model (`PredictSuccessProb`) from real kernel-verified (`+1.0`) and failed (`0.0`) Lean 4 trajectories.
+- **`PolicyGuidedProposer` & Tamper-Verified Checkpoints**: Combines policy confidence and value probability (`combinedScore = action.Confidence * valueProb`) with binder-aware tactic rendering above an unchanged fallback proposer, with SHA-256 tamper-verified `SaveExpertCheckpoint` / `LoadExpertCheckpoint`.
+
+### 2. Looped Autonomous Research Engine ([`internal/vade/research_loop.go`](internal/vade/research_loop.go), `noether vade lean-loop`)
+Synthesizes four autonomous-research methodologies cleanly from scratch in zero-dependency Go:
+- **Karpathy `autoresearch` Ratchet**: Immutable held-out evaluator at fixed equal compute (`MaxLeanCallsPerGoal`, `MaxNodesPerGoal`, `Seed`) with strict `KEEP` / `REVERT` selection (only strict held-out improvements are kept; ties and regressions revert and preserve `ActiveBest`).
+- **Sapient `PRAXIST` Lineages & Agenda Synthesis**: Multi-generation parent→child checkpoint lineage recorded in a SHA-256 hash-chained `loop_lineage.jsonl` (`VerifyLoopLineageChain`) plus concrete `NextAgenda` synthesis from unsolved or high-call held-out goals.
+- **Google Research `Model Specializer` Hygiene & Independent Auditor Veto**: Enforces leakage-proof grouped splits AND runs an independent `AuditGenerationOutcome` gate re-verifying **6/6 `ValidateSoundnessGate`** checks on every claimed held-out proof — any Auditor failure issues a hard veto (`Decision: "REVERT"`).
+- **FutureHouse `AI Scientist` World-Model Loop**: Continuously updates `TacticPolicyModel`, `ProofValueModel`, and verified `LemmaLibrary` from kernel-verified training experiments each generation.
+
+### 3. Verified Live CLI Run (Lean 4.37.1, Toolchain `lean4-core-2d6bc43665ab40e4`)
+- `noether vade lean-loop --demo-eval --generations=3 --workers=4 --max-calls=2 --json`:
+  - `SplitAudit`: `8` train groups / `6` held-out groups, `ZeroExactOverlap=true`, `ZeroSkeletonOverlap=true`, `split_hash=ef3b83079ae36194578daf099c0ab3358af3ae8c92abb2ea7d4e13d0b0916474`.
+  - Equal-compute generation ratchet (`LineageChainValid=true`, wall `25930ms`, `BestGeneration=1`, `BestCheckpointHash=5e28d34a8b55728873147bf83ecca6817e483358a9571c97ef5592a77302fbb6`):
+
+| Gen | Decision | Solved | Lean Calls | Proof Bytes | Train Trajs | Auditor | Elapsed |
+|---:|---|---:|---:|---:|---:|---|---:|
+| 0 | `BASELINE` | `1/6` | `12` | `6` | `0` | `PASS (1/1)` | `3836ms` |
+| 1 | `KEEP` | **`6/6` (`+5`)** | **`6` (`-50%`, `6` saved)** | `287` | `24` | `PASS (6/6)` | `9557ms` |
+| 2 | `REVERT` | `6/6` | `6` | `287` | `40` | `PASS (6/6)` | `5667ms` |
+| 3 | `REVERT` | `6/6` | `6` | `287` | `56` | `PASS (6/6)` | `5631ms` |
+
+```bash
+# Run 3-generation equal-compute Expert Iteration & Looped Research Engine demo
+noether vade lean-loop --demo-eval --generations=3 --workers=4 --max-calls=2 --out=discoveries/lean_loop --json
+```
+
+> **Honest Scope (`v25.3`)**: `v25.3` delivers behavior-cloned expert iteration, value-guided search, and the looped keep-or-revert research engine in zero-dependency Go; **`v25.4` (Distributed Execution)** is next (`v25.1` ✓ → `v25.2` ✓ → `v25.3` ✓ → `v25.4` → `v25.5` → `v26.0`), and neural weight-level RLVR training requires external GPU training infrastructure. All 9 existing offline suites (`650/650`), 12 open-frontier learners, `v25.1` substrate, and `v25.2` compression remain untouched.
 
 ---
 
