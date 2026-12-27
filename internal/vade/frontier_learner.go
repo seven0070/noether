@@ -1,0 +1,830 @@
+package vade
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math/bits"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	// FrontierRecordLearnedTheorem marks a Lean-4-verified stepping-stone theorem.
+	FrontierRecordLearnedTheorem = "learned_theorem"
+	// FrontierRecordRefutedHypothesis marks a Lean-4-verified refuted sub-conjecture dead-end.
+	FrontierRecordRefutedHypothesis = "refuted_hypothesis"
+	// FrontierRecordRoundSnapshot marks a completed learning round checkpoint.
+	FrontierRecordRoundSnapshot = "round_snapshot"
+
+	// FrontierStatusOpenUnsolved is the honest epistemic status for any open problem
+	// whose full statement has not itself been proved or refuted in Lean 4.
+	FrontierStatusOpenUnsolved = "OPEN_UNSOLVED"
+
+	flMemoryFilename     = "frontier_memory.jsonl"
+	flReportFilename     = "frontier_report.json"
+	flMaxScannerTokenLen = 4 * 1024 * 1024
+	flMaxDensityModulus  = uint64(1) << 20
+	flMaxSampleObstruct  = 16
+)
+
+// FrontierCongruenceClass represents a residue class r (mod M) proven to descend.
+type FrontierCongruenceClass struct {
+	Modulus uint64 `json:"modulus"`
+	Residue uint64 `json:"residue"`
+}
+
+// FrontierMemoryEntry is a single hash-chained JSONL record in frontier_memory.jsonl.
+type FrontierMemoryEntry struct {
+	RecordType     string `json:"record_type"`
+	TargetID       string `json:"target_id"`
+	Name           string `json:"name"`
+	Kind           string `json:"kind"`
+	Round          int    `json:"round"`
+	Statement      string `json:"statement"`
+	ProofBody      string `json:"proof_body,omitempty"`
+	Axioms         string `json:"axioms,omitempty"`
+	Modulus        uint64 `json:"modulus,omitempty"`
+	Residue        uint64 `json:"residue,omitempty"`
+	Steps          int    `json:"steps,omitempty"`
+	VerifiedByLean bool   `json:"verified_by_lean"`
+	Timestamp      string `json:"timestamp"`
+	PrevHash       string `json:"prev_hash"`
+	EntryHash      string `json:"entry_hash"`
+}
+
+// FrontierMemory holds the verified, rehydrated state of a frontier_memory.jsonl store.
+type FrontierMemory struct {
+	Path            string
+	Entries         []FrontierMemoryEntry
+	LearnedByName   map[string]FrontierMemoryEntry
+	RefutedByName   map[string]FrontierMemoryEntry
+	CoveredClasses  []FrontierCongruenceClass
+	CompletedRounds int
+	LastHash        string
+	ChainValid      bool
+}
+
+// LearnedSet returns a fresh set of all verified learned theorem names in memory.
+func (m *FrontierMemory) LearnedSet() map[string]bool {
+	out := make(map[string]bool, len(m.LearnedByName))
+	for name := range m.LearnedByName {
+		out[name] = true
+	}
+	return out
+}
+
+// RefutedSet returns a fresh set of all verified refuted hypothesis names in memory.
+func (m *FrontierMemory) RefutedSet() map[string]bool {
+	out := make(map[string]bool, len(m.RefutedByName))
+	for name := range m.RefutedByName {
+		out[name] = true
+	}
+	return out
+}
+
+// CoveredCongruenceClasses returns a copy of all Lean-verified congruence_descent classes.
+func (m *FrontierMemory) CoveredCongruenceClasses() []FrontierCongruenceClass {
+	out := make([]FrontierCongruenceClass, len(m.CoveredClasses))
+	copy(out, m.CoveredClasses)
+	return out
+}
+
+// FrontierMemoryStore manages append-only, hash-chained persistence for frontier learning.
+type FrontierMemoryStore struct {
+	mu   sync.Mutex
+	path string
+	mem  *FrontierMemory
+}
+
+// FrontierLearnConfig configures a multi-round persistent frontier learning run.
+type FrontierLearnConfig struct {
+	TargetID           string `json:"target_id"`
+	Rounds             int    `json:"rounds"`
+	MaxModBits         int    `json:"max_mod_bits"`
+	OutDir             string `json:"out_dir"`
+	LeanBin            string `json:"lean_bin"`
+	Workers            int    `json:"workers"`
+	AttemptTargetFirst bool   `json:"attempt_target_first"`
+}
+
+// DefaultFrontierLearnConfig returns a safe, honest default configuration for a learning run.
+func DefaultFrontierLearnConfig(targetID, outDir string) FrontierLearnConfig {
+	return FrontierLearnConfig{
+		TargetID:           targetID,
+		Rounds:             1,
+		MaxModBits:         6,
+		OutDir:             outDir,
+		Workers:            2,
+		AttemptTargetFirst: true,
+	}
+}
+
+// RoundSummary records per-round verified progress and remaining open obstructions.
+type RoundSummary struct {
+	Round                 int     `json:"round"`
+	SubGoalsAttempted     int     `json:"subgoals_attempted"`
+	NewLearned            int     `json:"new_learned"`
+	NewRefuted            int     `json:"new_refuted"`
+	FailedOrUnverified    int     `json:"failed_or_unverified"`
+	CumulativeLearned     int     `json:"cumulative_learned"`
+	CumulativeRefuted     int     `json:"cumulative_refuted"`
+	DensityNum            uint64  `json:"density_num"`
+	DensityDen            uint64  `json:"density_den"`
+	DensityPct            float64 `json:"density_pct"`
+	OpenObstructionsCount int     `json:"open_obstructions_count"`
+	ElapsedMs             int64   `json:"elapsed_ms"`
+}
+
+// FrontierLearnReport is the structured summary written to frontier_report.json.
+type FrontierLearnReport struct {
+	TargetID               string                `json:"target_id"`
+	TargetName             string                `json:"target_name"`
+	TargetStatus           string                `json:"target_status"`
+	RoundsCompleted        int                   `json:"rounds_completed"`
+	TotalLearnedTheorems   int                   `json:"total_learned_theorems"`
+	TotalRefutedHypotheses int                   `json:"total_refuted_hypotheses"`
+	DensityNum             uint64                `json:"density_num"`
+	DensityDen             uint64                `json:"density_den"`
+	DensityPct             float64               `json:"density_pct"`
+	OpenObstructionsCount  int                   `json:"open_obstructions_count"`
+	SampleOpenObstructions []FrontierObstruction `json:"sample_open_obstructions"`
+	RoundHistory           []RoundSummary        `json:"round_history"`
+	MemoryFile             string                `json:"memory_file"`
+	MemoryChainValid       bool                  `json:"memory_chain_valid"`
+}
+
+type flSubGoalOutcome struct {
+	subGoal   FrontierSubGoal
+	verified  bool
+	isRefuted bool
+	proofBody string
+	axioms    string
+	errMsg    string
+}
+
+func flNewEmptyMemory(path string) *FrontierMemory {
+	return &FrontierMemory{
+		Path:          path,
+		LearnedByName: make(map[string]FrontierMemoryEntry),
+		RefutedByName: make(map[string]FrontierMemoryEntry),
+		ChainValid:    true,
+	}
+}
+
+func flComputeEntryHash(e FrontierMemoryEntry) (string, error) {
+	canonical := e
+	canonical.EntryHash = ""
+	raw, err := json.Marshal(canonical)
+	if err != nil {
+		return "", fmt.Errorf("marshal frontier memory entry for hashing: %w", err)
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func flValidRecordType(rt string) bool {
+	switch rt {
+	case FrontierRecordLearnedTheorem, FrontierRecordRefutedHypothesis, FrontierRecordRoundSnapshot:
+		return true
+	default:
+		return false
+	}
+}
+
+func flApplyEntry(mem *FrontierMemory, e FrontierMemoryEntry) {
+	mem.Entries = append(mem.Entries, e)
+	mem.LastHash = e.EntryHash
+	switch e.RecordType {
+	case FrontierRecordLearnedTheorem:
+		if e.VerifiedByLean && e.Name != "" {
+			mem.LearnedByName[e.Name] = e
+			if e.Kind == "congruence_descent" && e.Modulus > 0 {
+				mem.CoveredClasses = append(mem.CoveredClasses, FrontierCongruenceClass{
+					Modulus: e.Modulus,
+					Residue: e.Residue % e.Modulus,
+				})
+			}
+		}
+	case FrontierRecordRefutedHypothesis:
+		if e.VerifiedByLean && e.Name != "" {
+			mem.RefutedByName[e.Name] = e
+		}
+	case FrontierRecordRoundSnapshot:
+		if e.Round > mem.CompletedRounds {
+			mem.CompletedRounds = e.Round
+		}
+	}
+	if e.Round > mem.CompletedRounds {
+		mem.CompletedRounds = e.Round
+	}
+}
+
+// LoadFrontierMemory loads and verifies an append-only frontier_memory.jsonl file.
+// It rejects any malformed JSON line, unknown field, invalid record type, broken
+// PrevHash link, or SHA-256 EntryHash mismatch.
+func LoadFrontierMemory(path string) (*FrontierMemory, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	mem := flNewEmptyMemory(path)
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), flMaxScannerTokenLen)
+
+	lineNum := 0
+	expectedPrev := ""
+	for scanner.Scan() {
+		lineNum++
+		line := scanner.Bytes()
+		if len(bytes.TrimSpace(line)) == 0 {
+			return nil, fmt.Errorf("frontier memory %s line %d: empty/corrupted line", path, lineNum)
+		}
+
+		var entry FrontierMemoryEntry
+		dec := json.NewDecoder(bytes.NewReader(line))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&entry); err != nil {
+			return nil, fmt.Errorf("frontier memory %s line %d: invalid json: %w", path, lineNum, err)
+		}
+		if err := dec.Decode(&struct{}{}); err != io.EOF {
+			return nil, fmt.Errorf("frontier memory %s line %d: trailing data after json object", path, lineNum)
+		}
+		if !flValidRecordType(entry.RecordType) {
+			return nil, fmt.Errorf("frontier memory %s line %d: unknown record_type %q", path, lineNum, entry.RecordType)
+		}
+		if entry.PrevHash != expectedPrev {
+			return nil, fmt.Errorf("frontier memory %s line %d: hash chain break (prev_hash=%q, want %q)", path, lineNum, entry.PrevHash, expectedPrev)
+		}
+		if entry.EntryHash == "" {
+			return nil, fmt.Errorf("frontier memory %s line %d: missing entry_hash", path, lineNum)
+		}
+		wantHash, err := flComputeEntryHash(entry)
+		if err != nil {
+			return nil, err
+		}
+		if entry.EntryHash != wantHash {
+			return nil, fmt.Errorf("frontier memory %s line %d: sha256 mismatch (got %s, want %s)", path, lineNum, entry.EntryHash, wantHash)
+		}
+
+		flApplyEntry(mem, entry)
+		expectedPrev = entry.EntryHash
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("scan frontier memory %s: %w", path, err)
+	}
+	mem.ChainValid = true
+	return mem, nil
+}
+
+// OpenFrontierMemoryStore opens or initializes a hash-chained frontier_memory.jsonl store.
+func OpenFrontierMemoryStore(path string) (*FrontierMemoryStore, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, fmt.Errorf("create frontier memory directory: %w", err)
+	}
+	mem, err := LoadFrontierMemory(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			mem = flNewEmptyMemory(path)
+		} else {
+			return nil, err
+		}
+	}
+	return &FrontierMemoryStore{
+		path: path,
+		mem:  mem,
+	}, nil
+}
+
+// Memory returns the live in-memory view of the store.
+func (s *FrontierMemoryStore) Memory() *FrontierMemory {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.mem
+}
+
+// Append stamps PrevHash, Timestamp, and EntryHash on entry, appends it atomically
+// to the JSONL file, and updates the in-memory index.
+func (s *FrontierMemoryStore) Append(entry FrontierMemoryEntry) (FrontierMemoryEntry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if !flValidRecordType(entry.RecordType) {
+		return FrontierMemoryEntry{}, fmt.Errorf("invalid frontier record_type %q", entry.RecordType)
+	}
+	if entry.Timestamp == "" {
+		entry.Timestamp = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	entry.PrevHash = s.mem.LastHash
+	hash, err := flComputeEntryHash(entry)
+	if err != nil {
+		return FrontierMemoryEntry{}, err
+	}
+	entry.EntryHash = hash
+
+	raw, err := json.Marshal(entry)
+	if err != nil {
+		return FrontierMemoryEntry{}, fmt.Errorf("marshal frontier memory entry: %w", err)
+	}
+	raw = append(raw, '\n')
+
+	f, err := os.OpenFile(s.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return FrontierMemoryEntry{}, fmt.Errorf("open frontier memory for append: %w", err)
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		return FrontierMemoryEntry{}, fmt.Errorf("write frontier memory entry: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return FrontierMemoryEntry{}, fmt.Errorf("close frontier memory file: %w", err)
+	}
+
+	flApplyEntry(s.mem, entry)
+	return entry, nil
+}
+
+func flGCD(a, b uint64) uint64 {
+	for b != 0 {
+		a, b = b, a%b
+	}
+	return a
+}
+
+func flLCM(a, b uint64) (uint64, bool) {
+	if a == 0 || b == 0 {
+		return 0, false
+	}
+	g := flGCD(a, b)
+	q := a / g
+	if b > flMaxDensityModulus/q {
+		return 0, false
+	}
+	return q * b, true
+}
+
+// ComputeProvedDensity computes the exact irreducible fraction (num / den) and
+// percentage of positive integers covered by the supplied congruence_descent
+// residue classes (Modulus = 2^m or general positive modulus, Residue = r).
+// Overlapping residue classes are unioned in a common-modulus bitset so they are
+// never double-counted.
+func ComputeProvedDensity(classes []FrontierCongruenceClass) (num uint64, den uint64, pct float64) {
+	if len(classes) == 0 {
+		return 0, 1, 0.0
+	}
+
+	commonMod := uint64(1)
+	valid := make([]FrontierCongruenceClass, 0, len(classes))
+	for _, c := range classes {
+		if c.Modulus == 0 || c.Modulus > flMaxDensityModulus {
+			continue
+		}
+		lcm, ok := flLCM(commonMod, c.Modulus)
+		if !ok {
+			continue
+		}
+		commonMod = lcm
+		valid = append(valid, FrontierCongruenceClass{
+			Modulus: c.Modulus,
+			Residue: c.Residue % c.Modulus,
+		})
+	}
+	if len(valid) == 0 {
+		return 0, 1, 0.0
+	}
+
+	words := make([]uint64, (commonMod+63)/64)
+	for _, c := range valid {
+		for x := c.Residue; x < commonMod; x += c.Modulus {
+			words[x>>6] |= 1 << (x & 63)
+		}
+	}
+
+	var covered uint64
+	for _, w := range words {
+		covered += uint64(bits.OnesCount64(w))
+	}
+	if covered == 0 {
+		return 0, 1, 0.0
+	}
+
+	g := flGCD(covered, commonMod)
+	num = covered / g
+	den = commonMod / g
+	pct = (float64(num) / float64(den)) * 100.0
+	return num, den, pct
+}
+
+func flResolveLeanBin(leanBin string) (string, error) {
+	if trimmed := strings.TrimSpace(leanBin); trimmed != "" {
+		if p, err := exec.LookPath(trimmed); err == nil {
+			return p, nil
+		}
+		if _, err := os.Stat(trimmed); err == nil {
+			return trimmed, nil
+		}
+		return "", fmt.Errorf("configured lean binary %q not found", trimmed)
+	}
+	if p, err := exec.LookPath("lean"); err == nil {
+		return p, nil
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		cand := filepath.Join(home, ".elan", "bin", "lean")
+		if _, statErr := os.Stat(cand); statErr == nil {
+			return cand, nil
+		}
+	}
+	return "", errors.New("lean binary not found in PATH or $HOME/.elan/bin/lean")
+}
+
+func flVerifyLeanSource(ctx context.Context, leanBin, workDir, name, statement, proofBody string, negated bool) (string, error) {
+	if err := ValidateLeanIdent(name); err != nil {
+		return "", fmt.Errorf("invalid theorem identifier %q: %w", name, err)
+	}
+	if err := ValidateLeanStatement(statement); err != nil {
+		return "", fmt.Errorf("invalid Lean statement for %s: %w", name, err)
+	}
+	if err := VerifyCandidateProofBody(proofBody); err != nil {
+		return "", fmt.Errorf("rejected proof body for %s: %w", name, err)
+	}
+
+	src := RenderTheoremWithHoistedDecls(name, statement, proofBody, negated)
+	tmpFile, err := os.CreateTemp(workDir, name+"_*.lean")
+	if err != nil {
+		return "", fmt.Errorf("create temp lean file for %s: %w", name, err)
+	}
+	leanPath := tmpFile.Name()
+	defer os.Remove(leanPath)
+
+	if _, err := tmpFile.WriteString(src); err != nil {
+		_ = tmpFile.Close()
+		return "", fmt.Errorf("write temp lean file for %s: %w", name, err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return "", fmt.Errorf("close temp lean file for %s: %w", name, err)
+	}
+
+	axOut, err := RunLeanCheckContext(ctx, leanBin, leanPath, name)
+	if err != nil {
+		return "", err
+	}
+	axLine, err := VerifyLeanAxiomOutput(axOut, name)
+	if err != nil {
+		return "", err
+	}
+	return axLine, nil
+}
+
+func flAttemptMainTarget(ctx context.Context, leanBin, workDir string, prob OpenProblem) string {
+	if err := ValidateLeanStatement(prob.Statement); err != nil {
+		return FrontierStatusOpenUnsolved
+	}
+	// Try offline symbolic synthesis; only promote to PROVED if the full target
+	// statement itself passes live Lean 4 kernel verification + axiom audit.
+	if hit, ok := SynthesizeSymbolicProofForTheorem(prob.Name, prob.Statement); ok && strings.TrimSpace(hit.Tactic) != "" {
+		if _, err := flVerifyLeanSource(ctx, leanBin, workDir, prob.Name, prob.Statement, hit.Tactic, false); err == nil {
+			return "PROVED"
+		}
+	}
+	// Try offline counterexample hunter; only promote to REFUTED if Lean 4
+	// independently verifies the negation with clean axioms.
+	if cex := HuntCounterexample(prob.Statement); cex.Found {
+		if _, _, err := VerifyCounterexampleInLean(leanBin, workDir, prob.Name, prob.Statement, cex); err == nil {
+			return "REFUTED"
+		}
+	}
+	return FrontierStatusOpenUnsolved
+}
+
+func flVerifySubGoal(ctx context.Context, leanBin, workDir string, sg FrontierSubGoal) flSubGoalOutcome {
+	out := flSubGoalOutcome{subGoal: sg}
+	if err := ctx.Err(); err != nil {
+		out.errMsg = err.Error()
+		return out
+	}
+
+	if !sg.ExpectRefuted {
+		proofBody := strings.TrimSpace(sg.ProofBody)
+		if proofBody == "" {
+			if hit, ok := SynthesizeSymbolicProofForTheorem(sg.Name, sg.Statement); ok {
+				proofBody = strings.TrimSpace(hit.Tactic)
+			}
+		}
+		if proofBody == "" {
+			out.errMsg = "no candidate proof body available"
+			return out
+		}
+		axLine, err := flVerifyLeanSource(ctx, leanBin, workDir, sg.Name, sg.Statement, proofBody, false)
+		if err != nil {
+			out.errMsg = err.Error()
+			return out
+		}
+		out.verified = true
+		out.isRefuted = false
+		out.proofBody = proofBody
+		out.axioms = axLine
+		return out
+	}
+
+	// False sub-conjecture probe: verify via explicit RefutationTactic or HuntCounterexample.
+	out.isRefuted = true
+	if refTac := strings.TrimSpace(sg.RefutationTactic); refTac != "" {
+		if axLine, err := flVerifyLeanSource(ctx, leanBin, workDir, sg.Name, sg.Statement, refTac, true); err == nil {
+			out.verified = true
+			out.proofBody = refTac
+			out.axioms = axLine
+			return out
+		}
+	}
+
+	if err := ValidateLeanStatement(sg.Statement); err != nil {
+		out.errMsg = err.Error()
+		return out
+	}
+	if cex := HuntCounterexample(sg.Statement); cex.Found {
+		subDir, err := os.MkdirTemp(workDir, "cex-*")
+		if err != nil {
+			out.errMsg = err.Error()
+			return out
+		}
+		defer os.RemoveAll(subDir)
+
+		_, axLine, err := VerifyCounterexampleInLean(leanBin, subDir, sg.Name, sg.Statement, cex)
+		if err == nil {
+			out.verified = true
+			out.proofBody = cex.Summary
+			out.axioms = axLine
+			return out
+		}
+		out.errMsg = err.Error()
+		return out
+	}
+
+	out.errMsg = "false probe could not be independently refuted in Lean 4"
+	return out
+}
+
+func flRunSubGoalBatch(ctx context.Context, leanBin, workDir string, subGoals []FrontierSubGoal, workers int) []flSubGoalOutcome {
+	results := make([]flSubGoalOutcome, len(subGoals))
+	if len(subGoals) == 0 {
+		return results
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > len(subGoals) {
+		workers = len(subGoals)
+	}
+	if workers == 1 {
+		for i, sg := range subGoals {
+			results[i] = flVerifySubGoal(ctx, leanBin, workDir, sg)
+		}
+		return results
+	}
+
+	jobs := make(chan int, len(subGoals))
+	for i := range subGoals {
+		jobs <- i
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				results[idx] = flVerifySubGoal(ctx, leanBin, workDir, subGoals[idx])
+			}
+		}()
+	}
+	wg.Wait()
+	return results
+}
+
+// RunFrontierLearning executes a multi-round, Lean-4-verified partial-progress
+// learning loop on a registered open problem, persisting verified stepping-stone
+// theorems and refuted dead-ends to <OutDir>/frontier_memory.jsonl and writing a
+// structured summary to <OutDir>/frontier_report.json.
+func RunFrontierLearning(ctx context.Context, cfg FrontierLearnConfig) (*FrontierLearnReport, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if strings.TrimSpace(cfg.TargetID) == "" {
+		return nil, errors.New("frontier learning requires a non-empty TargetID")
+	}
+	if strings.TrimSpace(cfg.OutDir) == "" {
+		return nil, errors.New("frontier learning requires a non-empty OutDir")
+	}
+	prob, err := ResolveOpenProblem(cfg.TargetID)
+	if err != nil {
+		return nil, err
+	}
+
+	leanBin, err := flResolveLeanBin(cfg.LeanBin)
+	if err != nil {
+		return nil, err
+	}
+
+	rounds := cfg.Rounds
+	if rounds <= 0 {
+		rounds = 1
+	}
+	maxModBits := cfg.MaxModBits
+	if maxModBits <= 0 {
+		maxModBits = 6
+	}
+	workers := cfg.Workers
+	if workers <= 0 {
+		workers = 2
+	}
+
+	if err := os.MkdirAll(cfg.OutDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create OutDir %q: %w", cfg.OutDir, err)
+	}
+
+	memPath := filepath.Join(cfg.OutDir, flMemoryFilename)
+	store, err := OpenFrontierMemoryStore(memPath)
+	if err != nil {
+		return nil, fmt.Errorf("open frontier memory store: %w", err)
+	}
+
+	mem := store.Memory()
+	if len(mem.Entries) > 0 && mem.Entries[0].TargetID != "" && mem.Entries[0].TargetID != prob.ID {
+		return nil, fmt.Errorf("frontier memory %q belongs to target %q, not %q", memPath, mem.Entries[0].TargetID, prob.ID)
+	}
+
+	workDir, err := os.MkdirTemp(cfg.OutDir, ".lean-work-*")
+	if err != nil {
+		return nil, fmt.Errorf("create temp Lean work dir: %w", err)
+	}
+	defer os.RemoveAll(workDir)
+
+	targetStatus := FrontierStatusOpenUnsolved
+	if cfg.AttemptTargetFirst {
+		targetStatus = flAttemptMainTarget(ctx, leanBin, workDir, prob)
+	}
+
+	roundHistory := make([]RoundSummary, 0, rounds)
+	var latestObstructions []FrontierObstruction
+
+	for iter := 0; iter < rounds; iter++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		roundStart := time.Now()
+		effectiveRound := mem.CompletedRounds + 1
+
+		rawSubGoals, obstructions := GenerateFrontierRoundSubGoals(
+			prob,
+			effectiveRound,
+			maxModBits,
+			mem.LearnedSet(),
+			mem.RefutedSet(),
+		)
+		latestObstructions = obstructions
+
+		// Defensive deduplication: never re-prove or re-refute items already in memory.
+		subGoals := make([]FrontierSubGoal, 0, len(rawSubGoals))
+		seenInRound := make(map[string]bool, len(rawSubGoals))
+		for _, sg := range rawSubGoals {
+			if sg.Name == "" || seenInRound[sg.Name] {
+				continue
+			}
+			if _, ok := mem.LearnedByName[sg.Name]; ok {
+				continue
+			}
+			if _, ok := mem.RefutedByName[sg.Name]; ok {
+				continue
+			}
+			seenInRound[sg.Name] = true
+			subGoals = append(subGoals, sg)
+		}
+
+		outcomes := flRunSubGoalBatch(ctx, leanBin, workDir, subGoals, workers)
+
+		newLearned := 0
+		newRefuted := 0
+		failed := 0
+
+		for _, outcome := range outcomes {
+			if !outcome.verified {
+				failed++
+				continue
+			}
+			sg := outcome.subGoal
+			recType := FrontierRecordLearnedTheorem
+			if outcome.isRefuted {
+				recType = FrontierRecordRefutedHypothesis
+			}
+			entry := FrontierMemoryEntry{
+				RecordType:     recType,
+				TargetID:       prob.ID,
+				Name:           sg.Name,
+				Kind:           sg.Kind,
+				Round:          effectiveRound,
+				Statement:      sg.Statement,
+				ProofBody:      outcome.proofBody,
+				Axioms:         outcome.axioms,
+				Modulus:        sg.Modulus,
+				Residue:        sg.Residue,
+				Steps:          sg.Steps,
+				VerifiedByLean: true,
+			}
+			if _, err := store.Append(entry); err != nil {
+				return nil, fmt.Errorf("persist %s %q: %w", recType, sg.Name, err)
+			}
+			if outcome.isRefuted {
+				newRefuted++
+			} else {
+				newLearned++
+			}
+		}
+
+		densityNum, densityDen, densityPct := ComputeProvedDensity(mem.CoveredCongruenceClasses())
+
+		snap := FrontierMemoryEntry{
+			RecordType:     FrontierRecordRoundSnapshot,
+			TargetID:       prob.ID,
+			Name:           fmt.Sprintf("%s_round_%d_snapshot", prob.ID, effectiveRound),
+			Kind:           FrontierRecordRoundSnapshot,
+			Round:          effectiveRound,
+			Statement:      fmt.Sprintf("density=%d/%d (%.4f%%) learned=%d refuted=%d obstructions=%d", densityNum, densityDen, densityPct, len(mem.LearnedByName), len(mem.RefutedByName), len(obstructions)),
+			VerifiedByLean: true,
+		}
+		if _, err := store.Append(snap); err != nil {
+			return nil, fmt.Errorf("persist round %d snapshot: %w", effectiveRound, err)
+		}
+
+		roundHistory = append(roundHistory, RoundSummary{
+			Round:                 effectiveRound,
+			SubGoalsAttempted:     len(subGoals),
+			NewLearned:            newLearned,
+			NewRefuted:            newRefuted,
+			FailedOrUnverified:    failed,
+			CumulativeLearned:     len(mem.LearnedByName),
+			CumulativeRefuted:     len(mem.RefutedByName),
+			DensityNum:            densityNum,
+			DensityDen:            densityDen,
+			DensityPct:            densityPct,
+			OpenObstructionsCount: len(obstructions),
+			ElapsedMs:             time.Since(roundStart).Milliseconds(),
+		})
+	}
+
+	// Independently reload and verify the hash chain from disk.
+	reloaded, err := LoadFrontierMemory(memPath)
+	if err != nil {
+		return nil, fmt.Errorf("re-verify frontier memory chain: %w", err)
+	}
+	densityNum, densityDen, densityPct := ComputeProvedDensity(reloaded.CoveredCongruenceClasses())
+
+	sampleObs := latestObstructions
+	if len(sampleObs) > flMaxSampleObstruct {
+		sampleObs = sampleObs[:flMaxSampleObstruct]
+	}
+	if sampleObs == nil {
+		sampleObs = []FrontierObstruction{}
+	}
+
+	report := &FrontierLearnReport{
+		TargetID:               prob.ID,
+		TargetName:             prob.Name,
+		TargetStatus:           targetStatus,
+		RoundsCompleted:        reloaded.CompletedRounds,
+		TotalLearnedTheorems:   len(reloaded.LearnedByName),
+		TotalRefutedHypotheses: len(reloaded.RefutedByName),
+		DensityNum:             densityNum,
+		DensityDen:             densityDen,
+		DensityPct:             densityPct,
+		OpenObstructionsCount:  len(latestObstructions),
+		SampleOpenObstructions: sampleObs,
+		RoundHistory:           roundHistory,
+		MemoryFile:             memPath,
+		MemoryChainValid:       reloaded.ChainValid,
+	}
+
+	reportPath := filepath.Join(cfg.OutDir, flReportFilename)
+	reportBytes, err := json.MarshalIndent(report, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("marshal frontier report: %w", err)
+	}
+	reportBytes = append(reportBytes, '\n')
+	if err := os.WriteFile(reportPath, reportBytes, 0o644); err != nil {
+		return nil, fmt.Errorf("write frontier report %q: %w", reportPath, err)
+	}
+
+	return report, nil
+}

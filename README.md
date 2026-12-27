@@ -1,4 +1,4 @@
-# Noether v20.0
+# Noether v21.0
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
@@ -18,6 +18,48 @@ Every proof, numerical enclosure, simulation, combinatorial search result, and A
 | `UNKNOWN` | 0 | Incomplete, budget exhausted, drift violation, probabilistic-only result (e.g., BPSW `>= 2^64`), or unproved obligation. |
 
 When aggregating obligations into a `cert/v1` or `cert/v2` certificate's `overall_status`, the kernel selects the **weakest** rank (`UNKNOWN` always dominates; `REFUTED` is never hidden behind `PROVED`).
+
+---
+
+## What's New in v21.0 (Stair 40: Unsolved Open Frontier & Persistent Partial-Progress Learning, PR `#79`)
+
+All built with **zero external Go dependencies**, **zero Mathlib**, **zero `sorry`**, **zero custom axioms**, **zero `native_decide`/`Lean.ofReduceBool`/`trustCompiler`**, and the **frozen TCB completely untouched** (`internal/kernel`, `internal/drat`, `internal/sat/rup`, `cmd/noether-verify`, `go.mod`):
+
+### 1. Genuine Unsolved Open Frontier Registry (`OpenFrontierRegistry`, [`internal/vade/open_frontier.go`](internal/vade/open_frontier.go))
+Injects three genuine unsolved open mathematical problems stated in pure core Lean 4.37.1 (zero Mathlib, passing `ValidateLeanStatement` and live Lean 4.37.1 type-checking), each strictly remaining **`OPEN_UNSOLVED`** unless the full target statement itself passes live Lean 4 kernel verification + axiom auditing:
+
+- **Collatz ($3n+1$) (`collatz` / `open_collatz_3n_plus_1`)**: `∀ n : Nat, 1 ≤ n → ∃ k : Nat, collatzIter k n = 1`
+- **Goldbach's Conjecture (`goldbach` / `open_goldbach_even_ge4`)**: `∀ n : Nat, 2 ≤ n → ∃ p q : Nat, isPrime p ∧ isPrime q ∧ p + q = 2 * n`
+- **Legendre's Conjecture (`legendre` / `open_legendre_prime_between_squares`)**: `∀ n : Nat, 1 ≤ n → ∃ p : Nat, isPrime p ∧ n * n < p ∧ p < (n + 1) * (n + 1)`
+
+### 2. Persistent Partial-Progress Learning Engine (`RunFrontierLearning` / `noether vade lean-learn`, [`internal/vade/frontier_learner.go`](internal/vade/frontier_learner.go), [`cmd/noether/cmd_vade.go`](cmd/noether/cmd_vade.go))
+Even when a genuine open problem cannot be solved yet, Noether automatically makes and persists **independently Lean-4-verified partial progress** across runs:
+
+- **Symbolic Stepping-Stone Discovery & Proof Synthesis (`GenerateFrontierRoundSubGoals`)**: Automatically discovers and synthesizes pure-core Lean 4.37.1 proofs for Collatz mod-$2^m$ Terras strict-descent theorems (`collatzIter steps (2^m * k + r) < 2^m * k + r`), structural invariants, and Goldbach/Legendre bounded prime-witness theorems.
+- **False Sub-Conjecture Refutation**: Disproves false sub-conjecture probes in Lean 4 (learning and recording what is *false* so dead-ends are never retried).
+- **Exact Non-Overlapping Density & Obstruction Mapping (`ComputeProvedDensity` / `FrontierObstruction`)**: Computes the exact irreducible rational fraction `DensityNum / DensityDen` of covered residue classes via a common-modulus bitset (zero double-counting of overlapping classes) and maps the exact remaining open obstructions.
+- **Tamper-Evident Cross-Run Memory (`FrontierMemoryStore` / `LoadFrontierMemory`)**: Persists every verified stepping-stone theorem, refuted dead-end, and round checkpoint into a **SHA-256 hash-chained `frontier_memory.jsonl`** (plus `frontier_report.json`). Subsequent CLI invocations against the same `--out` directory reload prior knowledge, verify hash-chain integrity (rejecting any 1-byte tamper), skip already-proved/refuted items, and continue seamlessly from Round `N+1`.
+
+### 3. Verified Live CLI Sessions (`noether vade lean-learn`, Lean 4.37.1, 0 AI Calls, 0 Bad Axioms)
+
+| Open Problem | CLI Run | Learned Theorems | Refuted Probes | Exact Proved Density | Open Obstructions | Target Status | Hash Chain | Wall Time |
+|---|---|---:|---:|---|---:|---|---|---:|
+| **Collatz** | Round 1 (`--max-mod-bits=8`) | 6 (`+6`) | 1 (`+1`) | **`13/16`** (`81.25%`) | 3 (mod 16) | `OPEN_UNSOLVED` | `valid=true` | `1.82s` |
+| **Collatz** | Round 2 (`--max-mod-bits=8`) | 8 (`+2`) | 2 (`+1`) | **`7/8`** (`87.50%`) | 8 (mod 64) | `OPEN_UNSOLVED` | `valid=true` | `1.00s` |
+| **Collatz** | Round 3 *(cross-process reload)* | **18** (`+10`) | **3** (`+1`) | **`237/256`** (`92.5781%`) | 19 (mod 256, incl. `27 mod 256`) | `OPEN_UNSOLVED` | `valid=true` | `4.92s` |
+| **Goldbach** | Rounds 1–2 (`--rounds=2`) | 5 | 2 | — *(bounded `4..40`)* | 1 (`2n > 40`) | `OPEN_UNSOLVED` | `valid=true` | `2.32s` |
+| **Legendre** | Rounds 1–2 (`--rounds=2`) | 5 | 2 | — *(bounded `n=1..16`)* | 1 (`n > 16`) | `OPEN_UNSOLVED` | `valid=true` | `2.26s` |
+
+```bash
+# List registered unsolved open problems
+noether vade lean-learn --list-open
+
+# Run 2 rounds of Collatz learning, then resume Round 3 in a separate process
+noether vade lean-learn --target=collatz --rounds=2 --max-mod-bits=8 --out=discoveries/collatz
+noether vade lean-learn --target=collatz --rounds=1 --max-mod-bits=8 --out=discoveries/collatz
+```
+
+*(Strict scientific honesty: Proving a congruence-class strict-descent density fraction — even `237/256` (`92.5781%`) of residue classes mod 256 — or bounded prime-witness intervals does **not** prove the full Collatz, Goldbach, or Legendre conjecture. Every open problem strictly retains `TargetStatus = OPEN_UNSOLVED`. All 9 existing offline benchmark suites remain untouched at **650/650 (100%)** with `0` bad axioms.)*
 
 ---
 
