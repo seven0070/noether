@@ -645,3 +645,236 @@ func TestFrontierLearnerErdosBealBunyakovskySmoke(t *testing.T) {
 		})
 	}
 }
+
+func TestFrontierLearnerCrossProblemMetaPriors(t *testing.T) {
+	// Unit-check cold-start vs local-evidence ordering precedence.
+	metaOrder := []StrategyPathStats{
+		{Kind: "congruence_descent", Attempted: 4, Verified: 4, DensityGainPct: 90.0},
+		{Kind: "invariant", Attempted: 2, Verified: 2},
+		{Kind: "false_probe", Attempted: 1, Verified: 1},
+	}
+	cold := []FrontierSubGoal{
+		{Name: "b1", Kind: "bounded_check"},
+		{Name: "f1", Kind: "false_probe"},
+		{Name: "i1", Kind: "invariant"},
+		{Name: "c1", Kind: "congruence_descent"},
+	}
+	if !flReorderSubGoalsWithPriors(cold, false, nil, metaOrder) {
+		t.Fatalf("expected cold-start reordering to report usedMeta=true")
+	}
+	wantCold := []string{"c1", "i1", "f1", "b1"}
+	for i, want := range wantCold {
+		if cold[i].Name != want {
+			t.Fatalf("cold[%d] = %q, want %q", i, cold[i].Name, want)
+		}
+	}
+
+	// Once local telemetry exists, strictly trust local order and use meta-priors
+	// only to tie-break among locally unseen kinds.
+	localOrder := []StrategyPathStats{
+		{Kind: "bounded_check", Attempted: 3, Verified: 3},
+	}
+	warm := []FrontierSubGoal{
+		{Name: "u_other", Kind: "unknown_kind"},
+		{Name: "u_false", Kind: "false_probe"},
+		{Name: "u_inv", Kind: "invariant"},
+		{Name: "loc_b", Kind: "bounded_check"},
+	}
+	if flReorderSubGoalsWithPriors(warm, true, localOrder, metaOrder) {
+		t.Fatalf("expected warm reordering with local evidence to report usedMeta=false")
+	}
+	wantWarm := []string{"loc_b", "u_inv", "u_false", "u_other"}
+	for i, want := range wantWarm {
+		if warm[i].Name != want {
+			t.Fatalf("warm[%d] = %q, want %q", i, warm[i].Name, want)
+		}
+	}
+
+	// Live cross-problem meta-prior test with tampered sibling rejection.
+	leanBin := flTestLeanBin(t)
+	parentDir := t.TempDir()
+
+	erdosDir := filepath.Join(parentDir, "erdos_straus")
+	erdosRep, err := RunFrontierLearning(context.Background(), FrontierLearnConfig{
+		TargetID:           "erdos_straus",
+		Rounds:             1,
+		MaxModBits:         6,
+		OutDir:             erdosDir,
+		LeanBin:            leanBin,
+		Workers:            2,
+		AttemptTargetFirst: true,
+	})
+	if err != nil {
+		t.Fatalf("RunFrontierLearning(erdos_straus) Round 1 failed: %v", err)
+	}
+	if erdosRep.TargetStatus != FrontierStatusOpenUnsolved || !erdosRep.MemoryChainValid {
+		t.Fatalf("erdos_straus status=%q chain=%v", erdosRep.TargetStatus, erdosRep.MemoryChainValid)
+	}
+
+	// Plant a tampered sibling frontier_memory.jsonl that must be silently ignored.
+	tamperedDir := filepath.Join(parentDir, "collatz_tampered")
+	if err := os.MkdirAll(tamperedDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll tamperedDir: %v", err)
+	}
+	erdosRaw, err := os.ReadFile(filepath.Join(erdosDir, flMemoryFilename))
+	if err != nil {
+		t.Fatalf("ReadFile erdos memory: %v", err)
+	}
+	tamperedRaw := strings.Replace(string(erdosRaw), `"erdos_straus"`, `"collatz"`, 1)
+	if tamperedRaw == string(erdosRaw) {
+		t.Fatalf("failed to mutate sibling memory for tamper test")
+	}
+	if err := os.WriteFile(filepath.Join(tamperedDir, flMemoryFilename), []byte(tamperedRaw), 0o644); err != nil {
+		t.Fatalf("WriteFile tampered sibling: %v", err)
+	}
+	// Also plant a corrupted JSON sibling directory.
+	corruptDir := filepath.Join(parentDir, "corrupt_sibling")
+	if err := os.MkdirAll(corruptDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll corruptDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(corruptDir, flMemoryFilename), []byte("{not-json\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile corrupt sibling: %v", err)
+	}
+
+	// Excluding erdos_straus leaves zero valid siblings (tampered & corrupt ignored).
+	selfExcluded, selfSources, err := LoadSiblingMetaPriors(parentDir, "erdos_straus")
+	if err != nil {
+		t.Fatalf("LoadSiblingMetaPriors(exclude erdos_straus): %v", err)
+	}
+	if selfSources != 0 || len(selfExcluded) != 0 {
+		t.Fatalf("expected 0 valid siblings when excluding erdos_straus, got sources=%d len=%d", selfSources, len(selfExcluded))
+	}
+
+	priors, sources, err := LoadSiblingMetaPriors(parentDir, "sophie_germain")
+	if err != nil {
+		t.Fatalf("LoadSiblingMetaPriors(sophie_germain): %v", err)
+	}
+	if sources != 1 {
+		t.Fatalf("sibling sources = %d, want 1", sources)
+	}
+	if len(priors) == 0 || priors[0].Kind != "congruence_descent" {
+		t.Fatalf("top meta-prior = %+v, want congruence_descent first", priors)
+	}
+
+	// Warm-start Round 1 on sophie_germain using the sibling meta-priors.
+	sgDir := filepath.Join(parentDir, "sophie_germain")
+	sgCfg := FrontierLearnConfig{
+		TargetID:           "sophie_germain",
+		Rounds:             1,
+		MaxModBits:         6,
+		OutDir:             sgDir,
+		LeanBin:            leanBin,
+		Workers:            2,
+		AttemptTargetFirst: true,
+		MetaPriors:         priors,
+	}
+	sgRep1, err := RunFrontierLearning(context.Background(), sgCfg)
+	if err != nil {
+		t.Fatalf("RunFrontierLearning(sophie_germain) Round 1 failed: %v", err)
+	}
+	if sgRep1.TargetStatus != FrontierStatusOpenUnsolved {
+		t.Fatalf("sophie_germain Round 1 TargetStatus = %q, want %q", sgRep1.TargetStatus, FrontierStatusOpenUnsolved)
+	}
+	if sgRep1.CrossProblemPriorPath != "congruence_descent" {
+		t.Fatalf("CrossProblemPriorPath = %q, want %q", sgRep1.CrossProblemPriorPath, "congruence_descent")
+	}
+	if sgRep1.CrossProblemSources != 1 {
+		t.Fatalf("CrossProblemSources = %d, want 1", sgRep1.CrossProblemSources)
+	}
+	if !strings.Contains(sgRep1.MetaInsight, "Warm-started Round 1") {
+		t.Fatalf("unexpected Round 1 MetaInsight: %q", sgRep1.MetaInsight)
+	}
+	if sgRep1.ReusedFromMemoryCount != 0 {
+		t.Fatalf("sophie_germain Round 1 ReusedFromMemoryCount = %d, want 0 (no sibling inflation)", sgRep1.ReusedFromMemoryCount)
+	}
+	if !sgRep1.MemoryChainValid {
+		t.Fatalf("sophie_germain Round 1 MemoryChainValid = false, want true")
+	}
+	flAssertTaxonomy(t, sgRep1)
+
+	sgMem1, err := LoadFrontierMemory(sgRep1.MemoryFile)
+	if err != nil {
+		t.Fatalf("LoadFrontierMemory(sophie_germain) Round 1: %v", err)
+	}
+	flAssertCleanAxioms(t, sgMem1)
+
+	// Round 2: local Lean-verified telemetry must govern ordering while keeping
+	// ReusedFromMemoryCount strictly equal to sophie_germain's own Round 1 artifacts.
+	sgRep2, err := RunFrontierLearning(context.Background(), sgCfg)
+	if err != nil {
+		t.Fatalf("RunFrontierLearning(sophie_germain) Round 2 failed: %v", err)
+	}
+	if sgRep2.TargetStatus != FrontierStatusOpenUnsolved || !sgRep2.MemoryChainValid {
+		t.Fatalf("sophie_germain Round 2 status=%q chain=%v", sgRep2.TargetStatus, sgRep2.MemoryChainValid)
+	}
+	if sgRep2.ReusedFromMemoryCount != sgRep1.TotalVerifiedArtifacts {
+		t.Fatalf("sophie_germain Round 2 ReusedFromMemoryCount = %d, want %d", sgRep2.ReusedFromMemoryCount, sgRep1.TotalVerifiedArtifacts)
+	}
+	if sgRep2.CrossProblemSources != 1 || sgRep2.CrossProblemPriorPath != "congruence_descent" {
+		t.Fatalf("sophie_germain Round 2 meta fields unexpected: prior=%q sources=%d", sgRep2.CrossProblemPriorPath, sgRep2.CrossProblemSources)
+	}
+	if !strings.Contains(sgRep2.MetaInsight, "Local Lean evidence") {
+		t.Fatalf("expected Round 2 MetaInsight to reflect local evidence takeover, got %q", sgRep2.MetaInsight)
+	}
+	flAssertTaxonomy(t, sgRep2)
+}
+
+func TestFrontierLearnerSophieMersenneFermatSmoke(t *testing.T) {
+	leanBin := flTestLeanBin(t)
+
+	for _, targetID := range []string{"sophie_germain", "mersenne_primes", "fermat_composites"} {
+		t.Run(targetID, func(t *testing.T) {
+			outDir := t.TempDir()
+			cfg := FrontierLearnConfig{
+				TargetID:           targetID,
+				Rounds:             1,
+				MaxModBits:         6,
+				OutDir:             outDir,
+				LeanBin:            leanBin,
+				Workers:            2,
+				AttemptTargetFirst: true,
+			}
+			rep, err := RunFrontierLearning(context.Background(), cfg)
+			if err != nil {
+				t.Fatalf("RunFrontierLearning(%s) failed: %v", targetID, err)
+			}
+			if rep.TargetStatus != FrontierStatusOpenUnsolved {
+				t.Fatalf("%s TargetStatus = %q, want %q", targetID, rep.TargetStatus, FrontierStatusOpenUnsolved)
+			}
+			if !rep.MemoryChainValid {
+				t.Fatalf("%s MemoryChainValid = false, want true", targetID)
+			}
+			if rep.TotalLearnedTheorems <= 0 {
+				t.Fatalf("%s TotalLearnedTheorems = %d, want > 0", targetID, rep.TotalLearnedTheorems)
+			}
+			if rep.TotalRefutedHypotheses <= 0 {
+				t.Fatalf("%s TotalRefutedHypotheses = %d, want > 0", targetID, rep.TotalRefutedHypotheses)
+			}
+			if rep.ReusedFromMemoryCount != 0 {
+				t.Fatalf("%s Round 1 ReusedFromMemoryCount = %d, want 0", targetID, rep.ReusedFromMemoryCount)
+			}
+			if len(rep.PathStats) == 0 || rep.PathSelectionReason == "" {
+				t.Fatalf("%s expected populated PathStats and PathSelectionReason", targetID)
+			}
+			flAssertTaxonomy(t, rep)
+
+			mem, err := LoadFrontierMemory(rep.MemoryFile)
+			if err != nil {
+				t.Fatalf("LoadFrontierMemory(%s): %v", targetID, err)
+			}
+			flAssertCleanAxioms(t, mem)
+
+			seen := make(map[string]int, len(mem.Entries))
+			for _, e := range mem.Entries {
+				if e.RecordType == FrontierRecordRoundSnapshot {
+					continue
+				}
+				key := e.RecordType + ":" + e.Name
+				seen[key]++
+				if seen[key] > 1 {
+					t.Fatalf("%s duplicate persisted entry %q found (count=%d)", targetID, key, seen[key])
+				}
+			}
+		})
+	}
+}
