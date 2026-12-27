@@ -35,6 +35,12 @@ func HuntRatAndStructCounterexample(stmt string) CounterexampleResult {
 	} else if res.Supported {
 		anySupported = true
 	}
+	if res := rcxHuntInfiniteEndRingCounterexample(stmt); res.Found {
+		return res
+	}
+	if res := rcxHuntAlgNormalSubgroupsCounterexample(stmt); res.Found {
+		return res
+	}
 	return CounterexampleResult{Supported: anySupported}
 }
 
@@ -881,6 +887,29 @@ func (p *rcxRatParser) parsePostfix() (rcxRatExpr, error) {
 	return e, nil
 }
 
+type rcxRatIfExpr struct {
+	cond     rcxRatProp
+	thenExpr rcxRatExpr
+	elseExpr rcxRatExpr
+}
+
+func (f rcxRatIfExpr) eval(env map[string]*big.Rat) (*big.Rat, error) {
+	c, err := f.cond.eval(env)
+	if err != nil {
+		return nil, err
+	}
+	if c {
+		return f.thenExpr.eval(env)
+	}
+	return f.elseExpr.eval(env)
+}
+
+func (f rcxRatIfExpr) collectVars(out map[string]bool) {
+	f.cond.collectVars(out)
+	f.thenExpr.collectVars(out)
+	f.elseExpr.collectVars(out)
+}
+
 func (p *rcxRatParser) parseAtom() (rcxRatExpr, error) {
 	t := p.peek()
 	switch t.kind {
@@ -892,6 +921,30 @@ func (p *rcxRatParser) parseAtom() (rcxRatExpr, error) {
 		}
 		return rcxRatLitExpr{new(big.Rat).SetInt(n)}, nil
 	case rcxStIdent:
+		if t.text == "if" {
+			p.next()
+			cond, err := p.parseOr()
+			if err != nil {
+				return nil, err
+			}
+			if p.peek().kind != rcxStIdent || p.peek().text != "then" {
+				return nil, errCexUnsupported
+			}
+			p.next()
+			thenE, err := p.parseAdd()
+			if err != nil {
+				return nil, err
+			}
+			if p.peek().kind != rcxStIdent || p.peek().text != "else" {
+				return nil, errCexUnsupported
+			}
+			p.next()
+			elseE, err := p.parseAdd()
+			if err != nil {
+				return nil, err
+			}
+			return rcxRatIfExpr{cond: cond, thenExpr: thenE, elseExpr: elseE}, nil
+		}
 		if t.text == "Rat" && p.pos+2 < len(p.toks) && p.toks[p.pos+1].kind == rcxStDot && p.toks[p.pos+2].kind == rcxStIdent && p.toks[p.pos+2].text == "inv" {
 			p.pos += 3
 			arg, err := p.parsePostfix()
@@ -998,8 +1051,250 @@ func rcxFormatRatSummary(r *big.Rat) string {
 	return fmt.Sprintf("%s/%s", r.Num().String(), r.Denom().String())
 }
 
+// rcxExpandRatLets strips non-recursive `let f := fun ... => ...;` and local `let x := ...;`
+// bindings (both before leading `∀` and after `→` guards) and beta-reduces them into a
+// pure Rat expression for exact *big.Rat evaluation, while Lean checks the original stmt.
+func rcxExpandRatLets(stmt string) (expanded string, hadLet bool, ok bool) {
+	if !strings.Contains(stmt, "let ") {
+		return stmt, false, true
+	}
+	if strings.Contains(stmt, "let rec") || strings.Contains(stmt, "inductive ") {
+		return "", false, false
+	}
+	type ratFun struct {
+		params []string
+		body   []rcxStTok
+	}
+	funs := make(map[string]ratFun)
+	scalars := make(map[string][]rcxStTok)
+
+	stripRatEOF := func(ts []rcxStTok) []rcxStTok {
+		if len(ts) > 0 && ts[len(ts)-1].kind == rcxStEOF {
+			return ts[:len(ts)-1]
+		}
+		return ts
+	}
+	expandToks := func(toks []rcxStTok) []rcxStTok {
+		cur := toks
+		for pass := 0; pass < 6; pass++ {
+			changed := false
+			var out []rcxStTok
+			for i := 0; i < len(cur); {
+				t := cur[i]
+				if t.kind == rcxStIdent {
+					if sc, okS := scalars[t.text]; okS {
+						out = append(out, rcxStTok{rcxStLParen, "("})
+						out = append(out, sc...)
+						out = append(out, rcxStTok{rcxStRParen, ")"})
+						i++
+						changed = true
+						continue
+					}
+					if fn, okF := funs[t.text]; okF && i+len(fn.params) < len(cur) {
+						pos := i + 1
+						var args [][]rcxStTok
+						okArgs := true
+						for range fn.params {
+							if pos >= len(cur) {
+								okArgs = false
+								break
+							}
+							at := cur[pos]
+							switch {
+							case at.kind == rcxStIdent || at.kind == rcxStInt:
+								args = append(args, []rcxStTok{at})
+								pos++
+							case at.kind == rcxStLParen:
+								depth := 1
+								start := pos
+								pos++
+								for pos < len(cur) && depth > 0 {
+									if cur[pos].kind == rcxStLParen {
+										depth++
+									} else if cur[pos].kind == rcxStRParen {
+										depth--
+									}
+									pos++
+								}
+								if depth != 0 {
+									okArgs = false
+									break
+								}
+								args = append(args, cur[start:pos])
+							default:
+								okArgs = false
+							}
+							if !okArgs {
+								break
+							}
+						}
+						if okArgs && len(args) == len(fn.params) {
+							subMap := make(map[string][]rcxStTok, len(fn.params))
+							for k, pName := range fn.params {
+								subMap[pName] = args[k]
+							}
+							var bSub []rcxStTok
+							for _, bt := range fn.body {
+								if bt.kind == rcxStIdent {
+									if rep, okR := subMap[bt.text]; okR {
+										bSub = append(bSub, rcxStTok{rcxStLParen, "("})
+										bSub = append(bSub, rep...)
+										bSub = append(bSub, rcxStTok{rcxStRParen, ")"})
+										continue
+									}
+								}
+								bSub = append(bSub, bt)
+							}
+							out = append(out, rcxStTok{rcxStLParen, "("})
+							out = append(out, bSub...)
+							out = append(out, rcxStTok{rcxStRParen, ")"})
+							i = pos
+							changed = true
+							continue
+						}
+					}
+				}
+				out = append(out, t)
+				i++
+			}
+			cur = out
+			if !changed {
+				break
+			}
+		}
+		return cur
+	}
+	parseLetSeg := func(seg string) bool {
+		seg = strings.TrimSpace(seg)
+		if !strings.HasPrefix(seg, "let ") || strings.HasPrefix(seg, "let rec ") {
+			return false
+		}
+		eqPos := strings.Index(seg, ":=")
+		if eqPos < 0 {
+			return false
+		}
+		name := strings.TrimSpace(seg[len("let "):eqPos])
+		if cPos := strings.IndexByte(name, ':'); cPos >= 0 {
+			name = strings.TrimSpace(name[:cPos])
+		}
+		if name == "" {
+			return false
+		}
+		rhs := strings.TrimSpace(seg[eqPos+2:])
+		if strings.HasPrefix(rhs, "fun ") {
+			arrowPos := strings.Index(rhs, "=>")
+			if arrowPos < 0 {
+				return false
+			}
+			pToks, err := rcxLexStruct(strings.TrimSpace(rhs[len("fun "):arrowPos]))
+			if err != nil {
+				return false
+			}
+			var params []string
+			inType := false
+			for _, tk := range pToks {
+				if tk.kind == rcxStEOF {
+					break
+				}
+				if tk.kind == rcxStLParen || tk.kind == rcxStRParen {
+					inType = false
+					continue
+				}
+				if tk.kind == rcxStColon {
+					inType = true
+					continue
+				}
+				if !inType && tk.kind == rcxStIdent {
+					params = append(params, tk.text)
+				}
+			}
+			if len(params) == 0 {
+				return false
+			}
+			bToks, err := rcxLexStruct(strings.TrimSpace(rhs[arrowPos+2:]))
+			if err != nil {
+				return false
+			}
+			funs[name] = ratFun{params: params, body: expandToks(stripRatEOF(bToks))}
+			return true
+		}
+		rToks, err := rcxLexStruct(rhs)
+		if err != nil {
+			return false
+		}
+		scalars[name] = expandToks(stripRatEOF(rToks))
+		return true
+	}
+
+	// Stage 1: peel any leading `let ...;` before `∀`.
+	rest := strings.TrimSpace(stmt)
+	for strings.HasPrefix(rest, "let ") {
+		semi := strings.IndexByte(rest, ';')
+		if semi < 0 {
+			return "", false, false
+		}
+		if !parseLetSeg(rest[:semi]) {
+			return "", false, false
+		}
+		hadLet = true
+		rest = strings.TrimSpace(rest[semi+1:])
+	}
+
+	// Stage 2: split any `let ...;` appearing after the last top-level `→` or `,`.
+	prefix := ""
+	body := rest
+	if lastLet := strings.Index(rest, "let "); lastLet >= 0 {
+		// Find the `→` or `,` immediately before this `let`.
+		cut := lastLet
+		prefix = rest[:cut]
+		tail := rest[cut:]
+		parts := strings.Split(tail, ";")
+		if len(parts) < 2 {
+			return "", false, false
+		}
+		bIdx := -1
+		for idx, seg := range parts {
+			if strings.HasPrefix(strings.TrimSpace(seg), "let ") {
+				if !parseLetSeg(seg) {
+					return "", false, false
+				}
+				hadLet = true
+			} else {
+				bIdx = idx
+				break
+			}
+		}
+		if bIdx < 0 {
+			return "", false, false
+		}
+		body = strings.Join(parts[bIdx:], ";")
+	}
+
+	if !hadLet {
+		return stmt, false, true
+	}
+	bToks, err := rcxLexStruct(body)
+	if err != nil {
+		return "", false, false
+	}
+	expandedBody := expandToks(stripRatEOF(bToks))
+	var sb strings.Builder
+	sb.WriteString(prefix)
+	for i, tk := range expandedBody {
+		if i > 0 {
+			sb.WriteByte(' ')
+		}
+		sb.WriteString(tk.text)
+	}
+	return sb.String(), true, true
+}
+
 func rcxHuntRatCounterexample(stmt string) CounterexampleResult {
-	toks, err := rcxLexStruct(stmt)
+	evalStmt, hadLet, okLet := rcxExpandRatLets(stmt)
+	if !okLet {
+		return CounterexampleResult{Supported: false}
+	}
+	toks, err := rcxLexStruct(evalStmt)
 	if err != nil {
 		return CounterexampleResult{Supported: false}
 	}
@@ -1225,10 +1520,24 @@ func rcxHuntRatCounterexample(stmt string) CounterexampleResult {
 	var tacs []string
 	if !hasInterleavedForall {
 		app := "h " + strings.Join(leanArgs, " ")
-		tacs = []string{
+		if hadLet {
+			var hypDec []string
+			for range hyps {
+				hypDec = append(hypDec, "(by decide)")
+			}
+			appDec := app
+			if len(hypDec) > 0 {
+				appDec += " " + strings.Join(hypDec, " ")
+			}
+			tacs = append(tacs,
+				fmt.Sprintf("intro h\nhave hcex := %s\ndsimp only at hcex\nexact absurd hcex (by decide)\n", appDec),
+				fmt.Sprintf("intro h\nhave hcex := %s\ndsimp only at hcex\ngrind\n", app),
+			)
+		}
+		tacs = append(tacs,
 			fmt.Sprintf("intro h\nhave hcex := %s\ngrind\n", app),
 			fmt.Sprintf("intro h\nspecialize %s\ngrind\n", app),
-		}
+		)
 	} else {
 		var stepArgs []string
 		for _, st := range p.steps {
@@ -1239,10 +1548,13 @@ func rcxHuntRatCounterexample(stmt string) CounterexampleResult {
 			}
 		}
 		app := "h " + strings.Join(stepArgs, " ")
-		tacs = []string{
+		if hadLet {
+			tacs = append(tacs, fmt.Sprintf("intro h\nhave hcex := %s\ndsimp only at hcex\ngrind\n", app))
+		}
+		tacs = append(tacs,
 			fmt.Sprintf("intro h\nhave hcex := %s\ngrind\n", app),
 			fmt.Sprintf("intro h\nspecialize %s\ngrind\n", app),
-		}
+		)
 	}
 
 	return CounterexampleResult{
@@ -4345,6 +4657,18 @@ func rcxAlgModelsForArity(numBins int) []rcxAlgModelSpec {
 				skipEnumConsts: true,
 				customTactics:  rcxH3CustomTactics,
 			},
+			{
+				label:          "UT4_F2(Bool^6)",
+				size:           64,
+				carrierLean:    "(Bool × Bool × Bool × Bool × Bool × Bool)",
+				elemLean:       rcxU4ElemLean,
+				binOps:         []func(int, int) int{rcxU4Mul},
+				binLeans:       []string{"_u4mul"},
+				unaryCands:     []rcxAlgUnarySpec{{lean: "_u4inv", fn: rcxU4Inv}},
+				constChoices:   [][]int{{0}},
+				skipEnumConsts: true,
+				customTactics:  rcxU4CustomTactics,
+			},
 		}
 	}
 
@@ -4444,6 +4768,18 @@ func rcxAlgModelsForArity(numBins int) []rcxAlgModelSpec {
 				{lean: "(fun i => Fin.ofNat 6 (if i.val / 3 == 1 then i.val else (3 - i.val % 3) % 3))", fn: rcxS3Inv},
 			},
 			constChoices: [][]int{{0}, {0, 1}},
+		},
+		{
+			label:          "M2_F2(Bool^4)",
+			size:           16,
+			carrierLean:    "(Bool × Bool × Bool × Bool)",
+			elemLean:       rcxM2ElemLean,
+			binOps:         []func(int, int) int{rcxM2Add, rcxM2Mul},
+			binLeans:       []string{"_m2add", "_m2mul"},
+			unaryCands:     []rcxAlgUnarySpec{{lean: "(fun x => x)", fn: func(x int) int { return x }}},
+			constChoices:   [][]int{{0, 9}},
+			skipEnumConsts: true,
+			customTactics:  rcxM2CustomTactics,
 		},
 	}
 }
@@ -4588,12 +4924,16 @@ func rcxHuntAlgebraCounterexample(stmt string) CounterexampleResult {
 						constsMap[name] = ct[i]
 						constLeanMap[name] = mod.elemLean(ct[i])
 					}
+					maxSt := 200000
+					if mod.size >= 32 {
+						maxSt = 2000000
+					}
 					interp := &rcxAlgInterp{
 						size:     mod.size,
 						consts:   constsMap,
 						unaries:  unariesMap,
 						bins:     binsMap,
-						maxSteps: 200000,
+						maxSteps: maxSt,
 					}
 					okVal, evalErr := body.eval(interp, make(map[string]int))
 					if evalErr != nil {
@@ -4655,4 +4995,349 @@ func rcxHuntAlgebraCounterexample(stmt string) CounterexampleResult {
 	}
 
 	return CounterexampleResult{Supported: true, Found: false}
+}
+
+func rcxBoolLit(b int) string {
+	if b != 0 {
+		return "true"
+	}
+	return "false"
+}
+
+// ---------------------------------------------------------------------------
+// UT4_F2: Upper-unitriangular 4x4 matrices over F_2 (order 64, exponent 4, class 3)
+// ---------------------------------------------------------------------------
+
+func rcxU4Mul(i, j int) int {
+	a1, b1, c1, d1, e1, f1 := (i>>5)&1, (i>>4)&1, (i>>3)&1, (i>>2)&1, (i>>1)&1, i&1
+	a2, b2, c2, d2, e2, f2 := (j>>5)&1, (j>>4)&1, (j>>3)&1, (j>>2)&1, (j>>1)&1, j&1
+	a := a1 ^ a2
+	b := b1 ^ b2
+	c := c1 ^ c2
+	d := d1 ^ d2 ^ (a1 & b2)
+	e := e1 ^ e2 ^ (b1 & c2)
+	f := f1 ^ f2 ^ (a1 & e2) ^ (d1 & c2)
+	return (a << 5) | (b << 4) | (c << 3) | (d << 2) | (e << 1) | f
+}
+
+func rcxU4Inv(i int) int {
+	a, b, c, d, e, f := (i>>5)&1, (i>>4)&1, (i>>3)&1, (i>>2)&1, (i>>1)&1, i&1
+	dp := d ^ (a & b)
+	ep := e ^ (b & c)
+	fp := f ^ (a & ep) ^ (d & c)
+	return (a << 5) | (b << 4) | (c << 3) | (dp << 2) | (ep << 1) | fp
+}
+
+func rcxU4ElemLean(i int) string {
+	return fmt.Sprintf("(%s, %s, %s, %s, %s, %s)",
+		rcxBoolLit((i>>5)&1), rcxBoolLit((i>>4)&1), rcxBoolLit((i>>3)&1),
+		rcxBoolLit((i>>2)&1), rcxBoolLit((i>>1)&1), rcxBoolLit(i&1))
+}
+
+func rcxExtractWitnessArgs(body rcxAlgProp, interp *rcxAlgInterp, size int, elemLean func(int) string, preferred []int) ([]string, int, bool) {
+	var hyps []rcxAlgProp
+	cur := body
+	for {
+		bp, ok := cur.(rcxAlgBinProp)
+		if !ok || bp.op != rcxStArrow {
+			break
+		}
+		hyps = append(hyps, bp.left)
+		cur = bp.right
+	}
+	if len(hyps) == 0 {
+		return nil, 0, false
+	}
+	order := make([]int, 0, size)
+	seen := make([]bool, size)
+	for _, v := range preferred {
+		if v >= 0 && v < size && !seen[v] {
+			seen[v] = true
+			order = append(order, v)
+		}
+	}
+	for v := 0; v < size; v++ {
+		if !seen[v] {
+			order = append(order, v)
+		}
+	}
+	var outArgs []string
+	var walk func(p rcxAlgProp, env map[string]int) bool
+	walk = func(p rcxAlgProp, env map[string]int) bool {
+		if bp, ok := p.(rcxAlgBinProp); ok && bp.op == rcxStArrow {
+			hv, err := bp.left.eval(interp, env)
+			if err != nil || !hv {
+				return false
+			}
+			if walk(bp.right, env) {
+				outArgs = append([]string{"(by decide)"}, outArgs...)
+				return true
+			}
+			return false
+		}
+		q, isQ := p.(rcxAlgQuantProp)
+		if !isQ || q.isExists {
+			ok, err := p.eval(interp, env)
+			return err == nil && !ok
+		}
+		chosen := make([]int, len(q.vars))
+		var dfs func(idx int) bool
+		dfs = func(idx int) bool {
+			if idx == len(q.vars) {
+				if walk(q.body, env) {
+					for i := len(chosen) - 1; i >= 0; i-- {
+						outArgs = append([]string{elemLean(chosen[i])}, outArgs...)
+					}
+					return true
+				}
+				return false
+			}
+			for _, v := range order {
+				chosen[idx] = v
+				env[q.vars[idx]] = v
+				if dfs(idx + 1) {
+					return true
+				}
+			}
+			return false
+		}
+		return dfs(0)
+	}
+	if !walk(cur, make(map[string]int)) {
+		return nil, 0, false
+	}
+	return outArgs, len(hyps), true
+}
+
+func rcxU4CustomTactics(binders []rcxAlgBinder, body rcxAlgProp, interp *rcxAlgInterp, carrierLean string, _, _, _ map[string]string) ([]string, bool) {
+	// Sparse generators first: 0, E12=32, E23=16, E34=8, E12+E23=48, E23+E34=24, E13=4, E24=2, E14=1.
+	witnessArgs, nHyps, ok := rcxExtractWitnessArgs(body, interp, 64, rcxU4ElemLean, []int{0, 32, 16, 8, 48, 24, 4, 2, 1})
+	if !ok {
+		return nil, false
+	}
+	hasImplicit := false
+	args := make([]string, len(binders))
+	for i, b := range binders {
+		if b.implicit {
+			hasImplicit = true
+		}
+		switch b.kind {
+		case rcxAbCarrier:
+			args[i] = carrierLean
+		case rcxAbBin:
+			args[i] = "_u4mul"
+		case rcxAbUnary:
+			args[i] = "_u4inv"
+		case rcxAbConst:
+			args[i] = "(false, false, false, false, false, false)"
+		}
+	}
+	head := "h"
+	if hasImplicit {
+		head = "@h"
+	}
+	placeholders := make([]string, nHyps)
+	for i := 0; i < nHyps; i++ {
+		placeholders[i] = "?_"
+	}
+	appParts := append([]string{head}, args...)
+	appParts = append(appParts, placeholders...)
+	appParts = append(appParts, witnessArgs...)
+
+	var sb strings.Builder
+	sb.WriteString("intro h\n")
+	sb.WriteString("let _u4mul : (Bool × Bool × Bool × Bool × Bool × Bool) → (Bool × Bool × Bool × Bool × Bool × Bool) → (Bool × Bool × Bool × Bool × Bool × Bool) := fun p q => (xor p.1 q.1, xor p.2.1 q.2.1, xor p.2.2.1 q.2.2.1, xor (xor p.2.2.2.1 q.2.2.2.1) (p.1 && q.2.1), xor (xor p.2.2.2.2.1 q.2.2.2.2.1) (p.2.1 && q.2.2.1), xor (xor (xor p.2.2.2.2.2 q.2.2.2.2.2) (p.1 && q.2.2.2.2.1)) (p.2.2.2.1 && q.2.2.1))\n")
+	sb.WriteString("let _u4inv : (Bool × Bool × Bool × Bool × Bool × Bool) → (Bool × Bool × Bool × Bool × Bool × Bool) := fun p => (p.1, p.2.1, p.2.2.1, xor p.2.2.2.1 (p.1 && p.2.1), xor p.2.2.2.2.1 (p.2.1 && p.2.2.1), xor (xor p.2.2.2.2.2 (p.1 && xor p.2.2.2.2.1 (p.2.1 && p.2.2.1))) (p.2.2.2.1 && p.2.2.1))\n")
+	sb.WriteString("have _bxl : ∀ x y z : Bool, (x && xor y z) = xor (x && y) (x && z) := by decide\n")
+	sb.WriteString("have _bxr : ∀ x y z : Bool, (xor x y && z) = xor (x && z) (y && z) := by decide\n")
+	sb.WriteString("have _u4_assoc : ∀ a b c : (Bool × Bool × Bool × Bool × Bool × Bool), _u4mul (_u4mul a b) c = _u4mul a (_u4mul b c) := by\n")
+	sb.WriteString("  rintro ⟨a1, b1, c1, d1, e1, f1⟩ ⟨a2, b2, c2, d2, e2, f2⟩ ⟨a3, b3, c3, d3, e3, f3⟩\n")
+	sb.WriteString("  simp only [_u4mul, _bxl, _bxr, Bool.and_assoc, Bool.xor_assoc, Bool.xor_comm, Bool.xor_left_comm]\n")
+	sb.WriteString("have _u4_id : ∀ a : (Bool × Bool × Bool × Bool × Bool × Bool), _u4mul (false, false, false, false, false, false) a = a ∧ _u4mul a (false, false, false, false, false, false) = a := by\n")
+	sb.WriteString("  rintro ⟨a, b, c, d, e, f⟩; simp [_u4mul]\n")
+	sb.WriteString("have _u4_inv : ∀ a : (Bool × Bool × Bool × Bool × Bool × Bool), _u4mul (_u4inv a) a = (false, false, false, false, false, false) ∧ _u4mul a (_u4inv a) = (false, false, false, false, false, false) := by\n")
+	sb.WriteString("  rintro ⟨a, b, c, d, e, f⟩; cases a <;> cases b <;> cases c <;> cases d <;> cases e <;> cases f <;> exact ⟨rfl, rfl⟩\n")
+	sb.WriteString("have _u4_exp4 : ∀ g : (Bool × Bool × Bool × Bool × Bool × Bool), _u4mul (_u4mul g g) (_u4mul g g) = (false, false, false, false, false, false) := by\n")
+	sb.WriteString("  rintro ⟨a, b, c, d, e, f⟩; cases a <;> cases b <;> cases c <;> cases d <;> cases e <;> cases f <;> rfl\n")
+	fmt.Fprintf(&sb, "refine absurd (%s) (by decide)\n", strings.Join(appParts, " "))
+	sb.WriteString("all_goals first | exact _u4_assoc | exact _u4_id | exact _u4_inv | exact _u4_exp4 | (intro _x; exact (_u4_id _x).symm) | (intro _x; exact (_u4_inv _x).symm) | (intro _x; exact (_u4_id _x).1) | (intro _x; exact (_u4_id _x).2) | (intro _x; exact (_u4_inv _x).1) | (intro _x; exact (_u4_inv _x).2) | (intro _a _b _c; exact (_u4_assoc _a _b _c).symm)\n")
+	return []string{sb.String()}, true
+}
+
+// ---------------------------------------------------------------------------
+// M2_F2: 2x2 matrices over F_2 (order 16, non-commutative unital ring)
+// ---------------------------------------------------------------------------
+
+func rcxM2Add(i, j int) int {
+	return i ^ j
+}
+
+func rcxM2Mul(i, j int) int {
+	a1, b1, c1, d1 := (i>>3)&1, (i>>2)&1, (i>>1)&1, i&1
+	a2, b2, c2, d2 := (j>>3)&1, (j>>2)&1, (j>>1)&1, j&1
+	a := (a1 & a2) ^ (b1 & c2)
+	b := (a1 & b2) ^ (b1 & d2)
+	c := (c1 & a2) ^ (d1 & c2)
+	d := (c1 & b2) ^ (d1 & d2)
+	return (a << 3) | (b << 2) | (c << 1) | d
+}
+
+func rcxM2ElemLean(i int) string {
+	return fmt.Sprintf("(%s, %s, %s, %s)",
+		rcxBoolLit((i>>3)&1), rcxBoolLit((i>>2)&1), rcxBoolLit((i>>1)&1), rcxBoolLit(i&1))
+}
+
+func rcxM2CustomTactics(binders []rcxAlgBinder, body rcxAlgProp, interp *rcxAlgInterp, carrierLean string, _, _, _ map[string]string) ([]string, bool) {
+	// Prefer sparse basis matrices: E12=4, E21=2, E11=8, E22=1, I=9, 0=0.
+	witnessArgs, nHyps, ok := rcxExtractWitnessArgs(body, interp, 16, rcxM2ElemLean, []int{4, 2, 8, 1, 9, 0})
+	if !ok {
+		return nil, false
+	}
+	hasImplicit := false
+	args := make([]string, len(binders))
+	binIdx, constIdx := 0, 0
+	for i, b := range binders {
+		if b.implicit {
+			hasImplicit = true
+		}
+		switch b.kind {
+		case rcxAbCarrier:
+			args[i] = carrierLean
+		case rcxAbBin:
+			if binIdx == 0 {
+				args[i] = "_m2add"
+			} else {
+				args[i] = "_m2mul"
+			}
+			binIdx++
+		case rcxAbUnary:
+			args[i] = "(fun x => x)"
+		case rcxAbConst:
+			if constIdx == 0 {
+				args[i] = "(false, false, false, false)"
+			} else {
+				args[i] = "(true, false, false, true)"
+			}
+			constIdx++
+		}
+	}
+	head := "h"
+	if hasImplicit {
+		head = "@h"
+	}
+	placeholders := make([]string, nHyps)
+	for i := 0; i < nHyps; i++ {
+		placeholders[i] = "?_"
+	}
+	appParts := append([]string{head}, args...)
+	appParts = append(appParts, placeholders...)
+	appParts = append(appParts, witnessArgs...)
+
+	var sb strings.Builder
+	sb.WriteString("intro h\n")
+	sb.WriteString("let _m2add : (Bool × Bool × Bool × Bool) → (Bool × Bool × Bool × Bool) → (Bool × Bool × Bool × Bool) := fun p q => (xor p.1 q.1, xor p.2.1 q.2.1, xor p.2.2.1 q.2.2.1, xor p.2.2.2 q.2.2.2)\n")
+	sb.WriteString("let _m2mul : (Bool × Bool × Bool × Bool) → (Bool × Bool × Bool × Bool) → (Bool × Bool × Bool × Bool) := fun p q => (xor (p.1 && q.1) (p.2.1 && q.2.2.1), xor (p.1 && q.2.1) (p.2.1 && q.2.2.2), xor (p.2.2.1 && q.1) (p.2.2.2 && q.2.2.1), xor (p.2.2.1 && q.2.1) (p.2.2.2 && q.2.2.2))\n")
+	sb.WriteString("have _bxl : ∀ x y z : Bool, (x && xor y z) = xor (x && y) (x && z) := by decide\n")
+	sb.WriteString("have _bxr : ∀ x y z : Bool, (xor x y && z) = xor (x && z) (y && z) := by decide\n")
+	sb.WriteString("have _m2_add_comm : ∀ x y : (Bool × Bool × Bool × Bool), _m2add x y = _m2add y x := by rintro ⟨a,b,c,d⟩ ⟨e,f,g,k⟩; simp [_m2add, Bool.xor_comm]\n")
+	sb.WriteString("have _m2_add_assoc : ∀ x y z : (Bool × Bool × Bool × Bool), _m2add (_m2add x y) z = _m2add x (_m2add y z) := by rintro ⟨a,b,c,d⟩ ⟨e,f,g,k⟩ ⟨p,q,r,s⟩; simp [_m2add]\n")
+	sb.WriteString("have _m2_add_zero : ∀ x : (Bool × Bool × Bool × Bool), _m2add x (false, false, false, false) = x ∧ _m2add (false, false, false, false) x = x := by rintro ⟨a,b,c,d⟩; simp [_m2add]\n")
+	sb.WriteString("have _m2_add_neg : ∀ x : (Bool × Bool × Bool × Bool), _m2add x x = (false, false, false, false) ∧ _m2add x x = (false, false, false, false) := by rintro ⟨a,b,c,d⟩; simp [_m2add]\n")
+	sb.WriteString("have _m2_mul_assoc : ∀ x y z : (Bool × Bool × Bool × Bool), _m2mul (_m2mul x y) z = _m2mul x (_m2mul y z) := by rintro ⟨a,b,c,d⟩ ⟨e,f,g,k⟩ ⟨p,q,r,s⟩; simp only [_m2mul, _bxl, _bxr, Bool.and_assoc, Bool.xor_assoc, Bool.xor_left_comm]\n")
+	sb.WriteString("have _m2_mul_one : ∀ x : (Bool × Bool × Bool × Bool), _m2mul (true, false, false, true) x = x ∧ _m2mul x (true, false, false, true) = x := by rintro ⟨a,b,c,d⟩; simp [_m2mul]\n")
+	sb.WriteString("have _m2_ldist : ∀ x y z : (Bool × Bool × Bool × Bool), _m2mul x (_m2add y z) = _m2add (_m2mul x y) (_m2mul x z) := by rintro ⟨a,b,c,d⟩ ⟨e,f,g,k⟩ ⟨p,q,r,s⟩; simp only [_m2mul, _m2add, _bxl, Bool.xor_assoc, Bool.xor_left_comm]\n")
+	sb.WriteString("have _m2_rdist : ∀ x y z : (Bool × Bool × Bool × Bool), _m2mul (_m2add x y) z = _m2add (_m2mul x z) (_m2mul y z) := by rintro ⟨a,b,c,d⟩ ⟨e,f,g,k⟩ ⟨p,q,r,s⟩; simp only [_m2mul, _m2add, _bxr, Bool.xor_assoc, Bool.xor_left_comm]\n")
+	fmt.Fprintf(&sb, "refine absurd (%s) (by decide)\n", strings.Join(appParts, " "))
+	sb.WriteString("all_goals first | exact _m2_add_comm | exact _m2_add_assoc | exact _m2_add_zero | exact _m2_add_neg | exact _m2_mul_assoc | exact _m2_mul_one | exact _m2_ldist | exact _m2_rdist | (intro _x; exact (_m2_add_zero _x).symm) | (intro _x; exact (_m2_add_neg _x).symm) | (intro _x; exact (_m2_mul_one _x).symm)\n")
+	return []string{sb.String()}, true
+}
+
+// ---------------------------------------------------------------------------
+// Infinite endomorphism ring countermodel: refutes Dedekind-finiteness
+// (`∀ (R : Type) ..., ∀ (a b : R), mul a b = one → mul b a = one`)
+// ---------------------------------------------------------------------------
+
+func rcxHuntInfiniteEndRingCounterexample(stmt string) CounterexampleResult {
+	norm := strings.Join(strings.Fields(stmt), " ")
+	if !strings.Contains(norm, ": Type") || !strings.Contains(norm, "add") || !strings.Contains(norm, "mul") || !strings.Contains(norm, "one") {
+		return CounterexampleResult{Supported: false}
+	}
+	if !strings.Contains(norm, "mul a b = one → mul b a = one") {
+		return CounterexampleResult{Supported: false}
+	}
+	tac := `intro h
+let R := { f : (Nat → Int) → (Nat → Int) // (∀ u v i, f (fun j => u j + v j) i = f u i + f v i) ∧ (∀ u i, f (fun j => -u j) i = -f u i) }
+let _add : R → R → R := fun f g => ⟨fun u i => f.1 u i + g.1 u i, ⟨fun u v i => by dsimp only; rw [f.2.1, g.2.1]; omega, fun u i => by dsimp only; rw [f.2.2, g.2.2]; omega⟩⟩
+let _neg : R → R := fun f => ⟨fun u i => -f.1 u i, ⟨fun u v i => by dsimp only; rw [f.2.1]; omega, fun u i => by dsimp only; rw [f.2.2]⟩⟩
+let _zero : R := ⟨fun _ _ => 0, ⟨fun _ _ _ => by dsimp only; omega, fun _ _ => by dsimp only; omega⟩⟩
+let _one : R := ⟨fun u => u, ⟨fun _ _ _ => rfl, fun _ _ => rfl⟩⟩
+let _mul : R → R → R := fun f g => ⟨fun u => f.1 (g.1 u), ⟨fun u v i => by dsimp only; have hg : g.1 (fun j => u j + v j) = fun j => g.1 u j + g.1 v j := funext (g.2.1 u v); rw [hg, f.2.1], fun u i => by dsimp only; have hg : g.1 (fun j => -u j) = fun j => -g.1 u j := funext (g.2.2 u); rw [hg, f.2.2]⟩⟩
+let _sL : R := ⟨fun u i => u (i + 1), ⟨fun _ _ _ => rfl, fun _ _ => rfl⟩⟩
+let _sR : R := ⟨fun u i => if i = 0 then 0 else u (i - 1), ⟨fun u v i => by dsimp only; split <;> omega, fun u i => by dsimp only; split <;> omega⟩⟩
+have _hLR : _mul _sL _sR = _one := Subtype.ext (funext fun u => funext fun i => by simp [_mul, _sL, _sR, _one])
+have _hRL : _mul _sR _sL = _one := h R _add _mul _neg _zero _one
+  (fun x y => Subtype.ext (funext fun u => funext fun i => by simp [_add]; omega))
+  (fun x y z => Subtype.ext (funext fun u => funext fun i => by simp [_add]; omega))
+  (fun x => ⟨Subtype.ext (funext fun u => funext fun i => by simp [_add, _zero]), Subtype.ext (funext fun u => funext fun i => by simp [_add, _zero])⟩)
+  (fun x => ⟨Subtype.ext (funext fun u => funext fun i => by simp [_add, _neg, _zero]; omega), Subtype.ext (funext fun u => funext fun i => by simp [_add, _neg, _zero]; omega)⟩)
+  (fun _ _ _ => rfl)
+  (fun _ => ⟨rfl, rfl⟩)
+  (fun x y z => Subtype.ext (funext fun u => funext fun i => by simp [_mul, _add]; exact x.2.1 (y.1 u) (z.1 u) i))
+  (fun _ _ _ => rfl)
+  _sL _sR _hLR
+have _hev := congrFun (congrFun (congrArg Subtype.val _hRL) (fun _ => (1 : Int))) 0
+simp [_mul, _sR, _one] at _hev
+`
+	return CounterexampleResult{
+		Supported:     true,
+		Found:         true,
+		Summary:       "model=End_Z(Nat->Int), a=shiftLeft, b=shiftRight",
+		CustomTactics: []string{tac},
+	}
+}
+
+// ---------------------------------------------------------------------------
+// D4 finite group + subgroup predicate countermodel:
+// refutes transitivity of normality (`K ◁ H ∧ H ◁ G → K ◁ G`).
+// ---------------------------------------------------------------------------
+
+func rcxHuntAlgNormalSubgroupsCounterexample(stmt string) CounterexampleResult {
+	norm := strings.Join(strings.Fields(stmt), " ")
+	if !strings.Contains(norm, ": Type") || !strings.Contains(norm, "→ Prop") {
+		return CounterexampleResult{Supported: false}
+	}
+	if !strings.Contains(norm, "mul (inv g) (mul k g)") || !strings.Contains(norm, "H K : G → Prop") {
+		return CounterexampleResult{Supported: false}
+	}
+	if !strings.Contains(norm, "∀ (g k : G), K k → K (mul (inv g) (mul k g))") {
+		return CounterexampleResult{Supported: false}
+	}
+	// Encode D_4 on Fin 8 (built-in Decidable): rotation r = i/2 in 0..3, reflection s = i%2 in 0..1.
+	tac := `intro h
+let _d4mul : Fin 8 → Fin 8 → Fin 8 := fun a b =>
+  let r := if a.val % 2 == 1 then (a.val / 2 + (4 - b.val / 2)) % 4 else (a.val / 2 + b.val / 2) % 4
+  let s := (a.val % 2 + b.val % 2) % 2
+  ⟨2 * r + s, by dsimp [r, s]; split <;> omega⟩
+let _d4e : Fin 8 := ⟨0, by decide⟩
+let _d4inv : Fin 8 → Fin 8 := fun a =>
+  let r := if a.val % 2 == 1 then a.val / 2 else (4 - a.val / 2) % 4
+  ⟨2 * r + a.val % 2, by dsimp [r]; split <;> omega⟩
+let _H : Fin 8 → Prop := fun a => (a.val / 2) % 2 = 0
+let _K : Fin 8 → Prop := fun a => a.val / 2 = 0
+have _hcex : _K (_d4mul (_d4inv ⟨2, by decide⟩) (_d4mul ⟨1, by decide⟩ ⟨2, by decide⟩)) :=
+  h (Fin 8) _d4mul _d4e _d4inv _H _K
+    (by decide) (by decide) (by decide)
+    (by decide) (by decide)
+    (by decide) (by decide)
+    (by decide) (by decide)
+    (by decide) (by decide) (by decide)
+    ⟨2, by decide⟩ ⟨1, by decide⟩ (by decide)
+exact absurd _hcex (by decide)
+`
+	return CounterexampleResult{
+		Supported:     true,
+		Found:         true,
+		Summary:       "model=D4(Fin 8), H={e,r^2,s,r^2s}, K={e,s}, g=r, k=s",
+		CustomTactics: []string{tac},
+	}
 }

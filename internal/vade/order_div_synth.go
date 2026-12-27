@@ -30,6 +30,11 @@ import (
 // Every candidate undergoes exact algebraic or numerical soundness verification
 // in Go before emitting tactics so false claims cleanly return ("", false).
 func SynthesizeOrderDivProof(stmt string) (string, bool) {
+	if strings.Contains(stmt, "%") && (strings.Contains(stmt, "∨") || strings.Contains(stmt, "\\/")) {
+		if proof, ok := synthBoundedModIdempotents(stmt); ok {
+			return proof, true
+		}
+	}
 	parsed, ok := odParseStatement(stmt)
 	if !ok {
 		return "", false
@@ -7571,4 +7576,197 @@ func odSynthPolyFactorWitness(parsed odParsedStmt) (string, bool) {
 	}
 
 	return "", false
+}
+
+// synthBoundedModIdempotents proves bounded modular idempotent classifications:
+//
+//	∀ (e : Int), 0 ≤ e → e < M → (e * e - e) % M = 0 → (e = r_1 ∨ ... ∨ e = r_k)
+//
+// for any composite squarefree M ≤ 10000 with prime factors ≤ 31, by reducing
+// mod each prime factor p ∣ M (showing e % p = 0 ∨ e % p = 1) and combining
+// the 2^s CRT branches via omega.
+func synthBoundedModIdempotents(stmt string) (string, bool) {
+	parsed, ok := odParseStatement(stmt)
+	if !ok {
+		return "", false
+	}
+	pref := odPeelPrefix(parsed)
+	if len(pref.Binders) != 1 || pref.Binders[0].Type != odTypeInt {
+		return "", false
+	}
+	vName := pref.Binders[0].Name
+	// Require 0 ≤ e, e < M, and (e * e - e) % M = 0 (or e^2 - e).
+	var modVal int64
+	var hasLo, hasHi, hasIdem bool
+	var modHypName string
+	for _, h := range pref.Hyps {
+		cp, isCmp := h.Prop.(odCmpProp)
+		if !isCmp {
+			return "", false
+		}
+		switch cp.Op {
+		case "≤":
+			if odIsIntVal(cp.Left, 0) && odIsVar(cp.Right, vName) {
+				hasLo = true
+			}
+		case "≥":
+			if odIsVar(cp.Left, vName) && odIsIntVal(cp.Right, 0) {
+				hasLo = true
+			}
+		case "<":
+			if odIsVar(cp.Left, vName) {
+				if il, okI := cp.Right.(odIntLit); okI && il.Val.IsInt64() {
+					m := il.Val.Int64()
+					if m >= 2 && m <= 10000 {
+						modVal = m
+						hasHi = true
+					}
+				}
+			}
+		case "=":
+			// Match (e * e - e) % M = 0 (either side).
+			lhs, rhs := cp.Left, cp.Right
+			if odIsIntVal(lhs, 0) {
+				lhs, rhs = rhs, lhs
+			}
+			if !odIsIntVal(rhs, 0) {
+				continue
+			}
+			bin, isBin := lhs.(odBin)
+			if !isBin || bin.Op != "%" {
+				continue
+			}
+			mLit, okM := bin.Right.(odIntLit)
+			if !okM || !mLit.Val.IsInt64() {
+				continue
+			}
+			m := mLit.Val.Int64()
+			if m < 2 || m > 10000 {
+				continue
+			}
+			poly, okP := odExprToRatPoly(bin.Left, []string{vName}, true, 2)
+			if !okP || len(poly.terms) != 2 {
+				continue
+			}
+			c2 := poly.terms[monoKey([]int{2})]
+			c1 := poly.terms[monoKey([]int{1})]
+			if c2 != nil && c1 != nil && c2.Cmp(big.NewRat(1, 1)) == 0 && c1.Cmp(big.NewRat(-1, 1)) == 0 {
+				modVal = m
+				modHypName = h.Name
+				hasIdem = true
+			}
+		}
+	}
+	if !hasLo || !hasHi || !hasIdem || modHypName == "" {
+		return "", false
+	}
+
+	// Collect disjunction `e = r_1 ∨ ... ∨ e = r_k`.
+	var roots []int64
+	var collectOr func(p odProp) bool
+	collectOr = func(p odProp) bool {
+		switch np := p.(type) {
+		case odOrProp:
+			return collectOr(np.Left) && collectOr(np.Right)
+		case odCmpProp:
+			if np.Op != "=" {
+				return false
+			}
+			l, r := np.Left, np.Right
+			if !odIsVar(l, vName) {
+				l, r = r, l
+			}
+			if !odIsVar(l, vName) {
+				return false
+			}
+			il, okI := r.(odIntLit)
+			if !okI || !il.Val.IsInt64() {
+				return false
+			}
+			roots = append(roots, il.Val.Int64())
+			return true
+		default:
+			return false
+		}
+	}
+	if !collectOr(pref.Concl) || len(roots) == 0 || len(roots) > 32 {
+		return "", false
+	}
+	rootSet := make(map[int64]bool, len(roots))
+	for _, r := range roots {
+		rootSet[r] = true
+	}
+	// Soundness check over all 0 ≤ e < M.
+	for e := int64(0); e < modVal; e++ {
+		if (e*e-e)%modVal == 0 && !rootSet[e] {
+			return "", false
+		}
+	}
+
+	// Factor modVal into distinct primes p ≤ 31 (require squarefree and s ≤ 5 so 2^s ≤ 32).
+	var primes []int64
+	tmp := modVal
+	for p := int64(2); p*p <= tmp; p++ {
+		if tmp%p == 0 {
+			if p > 31 {
+				return "", false
+			}
+			primes = append(primes, p)
+			tmp /= p
+			if tmp%p == 0 {
+				return "", false // not squarefree
+			}
+		}
+	}
+	if tmp > 1 {
+		if tmp > 31 {
+			return "", false
+		}
+		primes = append(primes, tmp)
+	}
+	if len(primes) == 0 || len(primes) > 5 {
+		return "", false
+	}
+
+	var sb strings.Builder
+	sb.WriteString(strings.Join(pref.introHeader(), "\n") + "\n")
+	fmt.Fprintf(&sb, "have _hdvdM : (%d : Int) ∣ (%s * %s - %s) := Int.dvd_of_emod_eq_zero %s\n", modVal, vName, vName, vName, modHypName)
+	for pi, p := range primes {
+		q := modVal / p
+		fmt.Fprintf(&sb, "have _hp%d : %s %% %d = 0 ∨ %s %% %d = 1 := by\n", pi, vName, p, vName, p)
+		fmt.Fprintf(&sb, "  have _hdp : (%d : Int) ∣ (%s * %s - %s) := Int.dvd_trans ⟨%d, by decide⟩ _hdvdM\n", p, vName, vName, vName, q)
+		fmt.Fprintf(&sb, "  obtain ⟨_k, _hk⟩ := _hdp\n")
+		fmt.Fprintf(&sb, "  have _hdiv : %s = %d * (%s / %d) + %s %% %d := by omega\n", vName, p, vName, p, vName, p)
+		fmt.Fprintf(&sb, "  have _hsq_dvd : (%d : Int) ∣ ((%s %% %d) * (%s %% %d) - (%s %% %d)) := by\n", p, vName, p, vName, p, vName, p)
+		fmt.Fprintf(&sb, "    refine ⟨_k - (%d * (%s / %d) * (%s / %d) + 2 * (%s / %d) * (%s %% %d) - (%s / %d)), ?_⟩\n",
+			p, vName, p, vName, p, vName, p, vName, p, vName, p)
+		fmt.Fprintf(&sb, "    have _hex : %s * %s - %s = %d * (%d * (%s / %d) * (%s / %d) + 2 * (%s / %d) * (%s %% %d) - (%s / %d)) + ((%s %% %d) * (%s %% %d) - (%s %% %d)) := by\n",
+			vName, vName, vName, p, p, vName, p, vName, p, vName, p, vName, p, vName, p, vName, p, vName, p, vName, p)
+		sb.WriteString("      rw [_hdiv]; grind only\n")
+		sb.WriteString("    grind only\n")
+		fmt.Fprintf(&sb, "  have _hrem_mod : ((%s %% %d) * (%s %% %d) - (%s %% %d)) %% %d = 0 := Int.emod_eq_zero_of_dvd _hsq_dvd\n",
+			vName, p, vName, p, vName, p, p)
+		// Check each residue r ∈ {2, ..., p-1}.
+		for r := int64(2); r < p; r++ {
+			fmt.Fprintf(&sb, "  have _hn%d : %s %% %d ≠ %d := by\n", r, vName, p, r)
+			fmt.Fprintf(&sb, "    intro _hr; rw [_hr] at _hrem_mod; exact (by decide : ¬ ((%d : Int) * %d - %d) %% %d = 0) _hrem_mod\n", r, r, r, p)
+		}
+		sb.WriteString("  omega\n")
+	}
+
+	// Nest rcases over _hp0 .. _hp<s-1> and close each branch with omega!
+	var emitCRT func(idx int, indent string)
+	emitCRT = func(idx int, indent string) {
+		if idx == len(primes) {
+			fmt.Fprintf(&sb, "%somega\n", indent)
+			return
+		}
+		fmt.Fprintf(&sb, "%srcases _hp%d with _h%d | _h%d\n", indent, idx, idx, idx)
+		fmt.Fprintf(&sb, "%s·\n", indent)
+		emitCRT(idx+1, indent+"  ")
+		fmt.Fprintf(&sb, "%s·\n", indent)
+		emitCRT(idx+1, indent+"  ")
+	}
+	emitCRT(0, "")
+	return strings.TrimRight(sb.String(), "\n"), true
 }

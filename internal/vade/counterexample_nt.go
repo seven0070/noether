@@ -887,3 +887,674 @@ func huntModularPrimalityTrap(stmt string) CounterexampleResult {
 		},
 	}
 }
+
+// huntNTExtendedCounterexample disproves three classic false number-theory theorem
+// families via fast, 100% general mathematical witness synthesis (zero whnf timeouts):
+//  1. Polynomial primality claims `∀ (n d : Nat), ... → P(n) % d ≠ 0`
+//  2. Pell / quadratic norm lower-bound claims `∀ (x y : Nat), y > 0 → x^2 ≠ 1 + D*y^2`
+//  3. Modular existential claims `∀ (a : Nat|Int), ... → ∃ (x : Nat|Int), E(a, x) % M = R`
+func huntNTExtendedCounterexample(stmt string) CounterexampleResult {
+	if res := huntPolynomialPrimalityTrap(stmt); res.Found {
+		return res
+	}
+	if res := huntPellUnitTrap(stmt); res.Found {
+		return res
+	}
+	if res := huntModularExistsTrap(stmt); res.Found {
+		return res
+	}
+	return CounterexampleResult{Supported: false}
+}
+
+func collectNatExprLiterals(n arithNode, out *[]int64) {
+	switch x := n.(type) {
+	case intLit:
+		if x.val.IsInt64() && x.val.Sign() >= 0 && x.val.Int64() <= 10000 {
+			*out = append(*out, x.val.Int64())
+		}
+	case binArith:
+		collectNatExprLiterals(x.left, out)
+		collectNatExprLiterals(x.right, out)
+	case negArith:
+		collectNatExprLiterals(x.sub, out)
+	case castToIntArith:
+		collectNatExprLiterals(x.sub, out)
+	case castToNatArith:
+		collectNatExprLiterals(x.sub, out)
+	case toNatArith:
+		collectNatExprLiterals(x.sub, out)
+	case callArith:
+		for _, a := range x.args {
+			collectNatExprLiterals(a, out)
+		}
+	case recCallArith:
+		collectNatExprLiterals(x.arg, out)
+	}
+}
+
+func huntPolynomialPrimalityTrap(stmt string) CounterexampleResult {
+	if !strings.Contains(stmt, "%") && !strings.Contains(stmt, "∣") {
+		return CounterexampleResult{Supported: false}
+	}
+	toks, err := lexCex(stmt)
+	if err != nil {
+		return CounterexampleResult{Supported: false}
+	}
+	p := &cexParser{toks: toks, vars: make(map[string]bool), varTypes: make(map[string]bool)}
+	vars, err := p.parseQuantifiersOfType("Nat")
+	if err != nil || len(vars) != 2 {
+		return CounterexampleResult{Supported: false}
+	}
+	for _, v := range vars {
+		p.vars[v] = true
+		p.varTypes[v] = false
+	}
+	body, err := p.parseIff()
+	if err != nil || p.peek().kind != tokEOF {
+		return CounterexampleResult{Supported: false}
+	}
+	hyps, concl := extractHypotheses(body)
+	// Match conclusion `P(n) % d ≠ 0` (either var order in `vars`).
+	cmp, okCmp := concl.(cmpProp)
+	if !okCmp || cmp.op != tokNeq {
+		return CounterexampleResult{Supported: false}
+	}
+	var modNode binArith
+	var okMod bool
+	if mn, ok := cmp.left.(binArith); ok && mn.op == tokPercent && !mn.signed {
+		if lit, isZ := cmp.right.(intLit); isZ && lit.val.Sign() == 0 {
+			modNode, okMod = mn, true
+		}
+	} else if mn, ok := cmp.right.(binArith); ok && mn.op == tokPercent && !mn.signed {
+		if lit, isZ := cmp.left.(intLit); isZ && lit.val.Sign() == 0 {
+			modNode, okMod = mn, true
+		}
+	}
+	if !okMod {
+		return CounterexampleResult{Supported: false}
+	}
+	divVar, okDV := modNode.right.(varRef)
+	if !okDV {
+		return CounterexampleResult{Supported: false}
+	}
+	dName := divVar.name
+	nName := vars[0]
+	if nName == dName {
+		nName = vars[1]
+	}
+	polyVars := make(map[string]bool)
+	cexCollectArithVars(modNode.left, polyVars)
+	if !polyVars[nName] || polyVars[dName] {
+		return CounterexampleResult{Supported: false}
+	}
+
+	var lits []int64
+	collectNatExprLiterals(modNode.left, &lits)
+	seenN := make(map[int64]bool)
+	var candNs []int64
+	addN := func(v int64) {
+		if v >= 0 && v <= 5000 && !seenN[v] {
+			seenN[v] = true
+			candNs = append(candNs, v)
+		}
+	}
+	for v := int64(0); v <= 200; v++ {
+		addN(v)
+	}
+	for _, l := range lits {
+		addN(l - 1)
+		addN(l)
+		addN(l + 1)
+	}
+	for _, n := range candNs {
+		env := map[string]*big.Int{nName: big.NewInt(n), dName: big.NewInt(0)}
+		val, errV := modNode.left.eval(env)
+		if errV != nil || val.Cmp(big.NewInt(4)) < 0 {
+			continue
+		}
+		d, q, foundFac := smallestProperFactor(val)
+		if !foundFac {
+			continue
+		}
+		// Check both d and q in case a hypothesis requires d in a particular range.
+		for _, candD := range []*big.Int{d, q} {
+			env[dName] = candD
+			res, errB := body.eval(env)
+			if errB == nil && !res {
+				args := make([]string, len(vars))
+				assign := make(map[string]uint64, 2)
+				for i, name := range vars {
+					v := env[name]
+					if !v.IsUint64() {
+						args = nil
+						break
+					}
+					assign[name] = v.Uint64()
+					args[i] = v.String()
+				}
+				if args == nil {
+					continue
+				}
+				hypArgs := make([]string, len(hyps))
+				for i := range hyps {
+					hypArgs[i] = "(by decide)"
+				}
+				appFull := "h " + strings.Join(args, " ")
+				if len(hypArgs) > 0 {
+					appFull += " " + strings.Join(hypArgs, " ")
+				}
+				return CounterexampleResult{
+					Supported:   true,
+					Found:       true,
+					Assignments: assign,
+					Order:       vars,
+					Summary:     fmt.Sprintf("%s=%s, %s=%s", nName, env[nName].String(), dName, candD.String()),
+					CustomTactics: []string{
+						fmt.Sprintf("intro h\nexact absurd (%s) (by decide)\n", appFull),
+						fmt.Sprintf("intro h\nhave hcex := h %s\nomega\n", strings.Join(args, " ")),
+					},
+				}
+			}
+		}
+	}
+	return CounterexampleResult{Supported: false}
+}
+
+// solvePellFundamental computes the minimal positive integer solution (x, y) to
+// x^2 - D*y^2 = 1 using the exact continued fraction expansion of sqrt(D).
+func solvePellFundamental(d int64) (x, y *big.Int, ok bool) {
+	if d <= 1 {
+		return nil, nil, false
+	}
+	dBig := big.NewInt(d)
+	a0 := new(big.Int).Sqrt(dBig)
+	if new(big.Int).Mul(a0, a0).Cmp(dBig) == 0 {
+		return nil, nil, false
+	}
+	m := big.NewInt(0)
+	den := big.NewInt(1)
+	a := new(big.Int).Set(a0)
+
+	pPrev, pCur := big.NewInt(1), new(big.Int).Set(a0)
+	qPrev, qCur := big.NewInt(0), big.NewInt(1)
+	one := big.NewInt(1)
+
+	for step := 0; step < 500; step++ {
+		lhs := new(big.Int).Mul(pCur, pCur)
+		rhs := new(big.Int).Mul(dBig, new(big.Int).Mul(qCur, qCur))
+		rhs.Add(rhs, one)
+		if qCur.Sign() > 0 && lhs.Cmp(rhs) == 0 {
+			return pCur, qCur, true
+		}
+		if pCur.BitLen() > 256 || qCur.BitLen() > 256 {
+			return nil, nil, false
+		}
+		// m_{k+1} = d_k * a_k - m_k
+		mNext := new(big.Int).Mul(den, a)
+		mNext.Sub(mNext, m)
+		// d_{k+1} = (D - m_{k+1}^2) / d_k
+		denNext := new(big.Int).Mul(mNext, mNext)
+		denNext.Sub(dBig, denNext)
+		denNext.Quo(denNext, den)
+		if denNext.Sign() == 0 {
+			return nil, nil, false
+		}
+		// a_{k+1} = floor((a0 + m_{k+1}) / d_{k+1})
+		aNext := new(big.Int).Add(a0, mNext)
+		aNext.Quo(aNext, denNext)
+
+		pNext := new(big.Int).Mul(aNext, pCur)
+		pNext.Add(pNext, pPrev)
+		qNext := new(big.Int).Mul(aNext, qCur)
+		qNext.Add(qNext, qPrev)
+
+		m, den, a = mNext, denNext, aNext
+		pPrev, pCur = pCur, pNext
+		qPrev, qCur = qCur, qNext
+	}
+	return nil, nil, false
+}
+
+// matchSquareTerm matches `v * v` or `v ^ 2` for a variable v, or `D * v * v` / `D * (v ^ 2)`.
+func matchScaledSquare(n arithNode) (coeff int64, varName string, ok bool) {
+	if b, isB := n.(binArith); isB {
+		switch b.op {
+		case tokCaret:
+			if v, isV := b.left.(varRef); isV {
+				if e, isE := b.right.(intLit); isE && e.val.Cmp(big.NewInt(2)) == 0 {
+					return 1, v.name, true
+				}
+			}
+		case tokStar:
+			// v * v
+			if v1, ok1 := b.left.(varRef); ok1 {
+				if v2, ok2 := b.right.(varRef); ok2 && v1.name == v2.name {
+					return 1, v1.name, true
+				}
+			}
+			// (D * v) * v
+			if lb, okL := b.left.(binArith); okL && lb.op == tokStar {
+				if c, isC := lb.left.(intLit); isC && c.val.IsInt64() && c.val.Sign() > 0 {
+					if v1, ok1 := lb.right.(varRef); ok1 {
+						if v2, ok2 := b.right.(varRef); ok2 && v1.name == v2.name {
+							return c.val.Int64(), v1.name, true
+						}
+					}
+				}
+			}
+			// D * (v * v) or D * (v ^ 2)
+			if c, isC := b.left.(intLit); isC && c.val.IsInt64() && c.val.Sign() > 0 {
+				if innerC, innerV, okI := matchScaledSquare(b.right); okI && innerC == 1 {
+					return c.val.Int64(), innerV, true
+				}
+			}
+			if c, isC := b.right.(intLit); isC && c.val.IsInt64() && c.val.Sign() > 0 {
+				if innerC, innerV, okI := matchScaledSquare(b.left); okI && innerC == 1 {
+					return c.val.Int64(), innerV, true
+				}
+			}
+		}
+	}
+	return 0, "", false
+}
+
+func huntPellUnitTrap(stmt string) CounterexampleResult {
+	toks, err := lexCex(stmt)
+	if err != nil {
+		return CounterexampleResult{Supported: false}
+	}
+	p := &cexParser{toks: toks, vars: make(map[string]bool), varTypes: make(map[string]bool)}
+	vars, err := p.parseQuantifiersOfType("Nat")
+	if err != nil || len(vars) != 2 {
+		return CounterexampleResult{Supported: false}
+	}
+	for _, v := range vars {
+		p.vars[v] = true
+		p.varTypes[v] = false
+	}
+	body, err := p.parseIff()
+	if err != nil || p.peek().kind != tokEOF {
+		return CounterexampleResult{Supported: false}
+	}
+	hyps, concl := extractHypotheses(body)
+	cmp, okCmp := concl.(cmpProp)
+	if !okCmp || cmp.op != tokNeq {
+		return CounterexampleResult{Supported: false}
+	}
+
+	// Match `x^2 ≠ 1 + D*y^2` or `1 + D*y^2 ≠ x^2` (or `D*y^2 + 1`).
+	matchSide := func(sqSide, rhsSide arithNode) (xName, yName string, d int64, ok bool) {
+		cx, vx, okX := matchScaledSquare(sqSide)
+		if !okX || cx != 1 {
+			return "", "", 0, false
+		}
+		rb, okR := rhsSide.(binArith)
+		if !okR || rb.op != tokPlus {
+			return "", "", 0, false
+		}
+		if l1, ok1 := rb.left.(intLit); ok1 && l1.val.Cmp(big.NewInt(1)) == 0 {
+			if cy, vy, okY := matchScaledSquare(rb.right); okY && cy > 1 && vy != vx {
+				return vx, vy, cy, true
+			}
+		}
+		if r1, ok1 := rb.right.(intLit); ok1 && r1.val.Cmp(big.NewInt(1)) == 0 {
+			if cy, vy, okY := matchScaledSquare(rb.left); okY && cy > 1 && vy != vx {
+				return vx, vy, cy, true
+			}
+		}
+		return "", "", 0, false
+	}
+	xName, yName, dVal, matched := matchSide(cmp.left, cmp.right)
+	if !matched {
+		xName, yName, dVal, matched = matchSide(cmp.right, cmp.left)
+	}
+	if !matched {
+		return CounterexampleResult{Supported: false}
+	}
+
+	px, py, okSol := solvePellFundamental(dVal)
+	if !okSol {
+		return CounterexampleResult{Supported: false}
+	}
+	env := map[string]*big.Int{xName: px, yName: py}
+	res, errB := body.eval(env)
+	if errB != nil || res {
+		return CounterexampleResult{Supported: false}
+	}
+
+	args := make([]string, 2)
+	for i, v := range vars {
+		args[i] = env[v].String()
+	}
+	hypArgs := make([]string, len(hyps))
+	for i := range hyps {
+		hypArgs[i] = "(by decide)"
+	}
+	appFull := "h " + strings.Join(args, " ")
+	if len(hypArgs) > 0 {
+		appFull += " " + strings.Join(hypArgs, " ")
+	}
+	var assign map[string]uint64
+	if px.IsUint64() && py.IsUint64() {
+		assign = map[string]uint64{xName: px.Uint64(), yName: py.Uint64()}
+	}
+	return CounterexampleResult{
+		Supported:   true,
+		Found:       true,
+		Assignments: assign,
+		Order:       vars,
+		Summary:     fmt.Sprintf("%s=%s, %s=%s (D=%d)", xName, px.String(), yName, py.String(), dVal),
+		CustomTactics: []string{
+			fmt.Sprintf("intro h\nexact (%s) (by decide)\n", appFull),
+			fmt.Sprintf("intro h\nhave hcex := %s\nomega\n", appFull),
+			fmt.Sprintf("intro h\nhave hcex := %s\ngrind\n", appFull),
+		},
+	}
+}
+
+func renderCexArithTemplate(n arithNode, varSubst map[string]string, isInt bool) (string, bool) {
+	switch x := n.(type) {
+	case intLit:
+		if isInt {
+			return fmt.Sprintf("(%s : Int)", x.val.String()), true
+		}
+		return x.val.String(), true
+	case varRef:
+		if s, ok := varSubst[x.name]; ok {
+			return s, true
+		}
+		return x.name, true
+	case negArith:
+		s, ok := renderCexArithTemplate(x.sub, varSubst, isInt)
+		if !ok {
+			return "", false
+		}
+		return fmt.Sprintf("(-%s)", s), true
+	case binArith:
+		ls, ok1 := renderCexArithTemplate(x.left, varSubst, isInt)
+		rs, ok2 := renderCexArithTemplate(x.right, varSubst, isInt)
+		if !ok1 || !ok2 {
+			return "", false
+		}
+		var op string
+		switch x.op {
+		case tokPlus:
+			op = "+"
+		case tokMinus:
+			op = "-"
+		case tokStar:
+			op = "*"
+		case tokPercent:
+			op = "%"
+		case tokCaret:
+			op = "^"
+		default:
+			return "", false
+		}
+		return fmt.Sprintf("(%s %s %s)", ls, op, rs), true
+	default:
+		return "", false
+	}
+}
+
+func isPolyInVar(n arithNode, vName string) bool {
+	switch x := n.(type) {
+	case intLit:
+		return true
+	case varRef:
+		return true
+	case negArith:
+		return isPolyInVar(x.sub, vName)
+	case binArith:
+		if x.op == tokPlus || x.op == tokMinus || x.op == tokStar {
+			return isPolyInVar(x.left, vName) && isPolyInVar(x.right, vName)
+		}
+		if x.op == tokCaret {
+			if e, isLit := x.right.(intLit); isLit && e.val.Sign() >= 0 && e.val.Cmp(big.NewInt(10)) <= 0 {
+				return isPolyInVar(x.left, vName)
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func huntModularExistsTrap(stmt string) CounterexampleResult {
+	if !strings.Contains(stmt, "%") || (!strings.Contains(stmt, "∃") && !strings.Contains(stmt, "exists")) {
+		return CounterexampleResult{Supported: false}
+	}
+	toks, err := lexCex(stmt)
+	if err != nil {
+		return CounterexampleResult{Supported: false}
+	}
+	p := &cexParser{toks: toks, vars: make(map[string]bool), varTypes: make(map[string]bool)}
+	outerVars, err := p.parseMixedQuantifiers(tokForall)
+	if err != nil || len(outerVars) != 1 {
+		return CounterexampleResult{Supported: false}
+	}
+	aVar := outerVars[0]
+	p.signed = aVar.isInt
+	p.vars[aVar.name] = true
+	p.varTypes[aVar.name] = aVar.isInt
+
+	var hyps []propNode
+	for p.peek().kind != tokExists {
+		save := p.pos
+		h, herr := p.parseOr()
+		if herr != nil || p.peek().kind != tokArrow {
+			p.pos = save
+			return CounterexampleResult{Supported: false}
+		}
+		p.next()
+		hyps = append(hyps, h)
+	}
+	exVars, err := p.parseMixedQuantifiers(tokExists)
+	if err != nil || len(exVars) != 1 || exVars[0].isInt != aVar.isInt {
+		return CounterexampleResult{Supported: false}
+	}
+	xVar := exVars[0]
+	if p.vars[xVar.name] {
+		return CounterexampleResult{Supported: false}
+	}
+	p.vars[xVar.name] = true
+	p.varTypes[xVar.name] = xVar.isInt
+
+	concl, err := p.parsePrimaryProp()
+	if err != nil || p.peek().kind != tokEOF {
+		return CounterexampleResult{Supported: false}
+	}
+	cmp, okCmp := concl.(cmpProp)
+	if !okCmp || cmp.op != tokEq {
+		return CounterexampleResult{Supported: false}
+	}
+	var modNode binArith
+	var remNode arithNode
+	if mn, ok := cmp.left.(binArith); ok && mn.op == tokPercent {
+		modNode, remNode = mn, cmp.right
+	} else if mn, ok := cmp.right.(binArith); ok && mn.op == tokPercent {
+		modNode, remNode = mn, cmp.left
+	} else {
+		return CounterexampleResult{Supported: false}
+	}
+	mLit, okM := modNode.right.(intLit)
+	if !okM || !mLit.val.IsInt64() {
+		return CounterexampleResult{Supported: false}
+	}
+	modVal := mLit.val.Int64()
+	if modVal < 2 || modVal > 200 {
+		return CounterexampleResult{Supported: false}
+	}
+	if !isPolyInVar(modNode.left, xVar.name) {
+		return CounterexampleResult{Supported: false}
+	}
+	remVars := make(map[string]bool)
+	cexCollectArithVars(remNode, remVars)
+	if remVars[xVar.name] {
+		return CounterexampleResult{Supported: false}
+	}
+
+	var aCands []int64
+	for a := int64(0); a < modVal; a++ {
+		aCands = append(aCands, a)
+	}
+	if aVar.isInt {
+		for a := int64(-1); a > -modVal; a-- {
+			aCands = append(aCands, a)
+		}
+	}
+
+	for _, a := range aCands {
+		env := map[string]*big.Int{aVar.name: big.NewInt(a)}
+		allH := true
+		for _, h := range hyps {
+			okH, errH := h.eval(env)
+			if errH != nil || !okH {
+				allH = false
+				break
+			}
+		}
+		if !allH {
+			continue
+		}
+		remVal, errR := remNode.eval(env)
+		if errR != nil {
+			continue
+		}
+		remMod := euclideanMod(remVal, big.NewInt(modVal))
+		if remVal.Cmp(remMod) != 0 && remVal.Sign() >= 0 && remVal.Cmp(big.NewInt(modVal)) >= 0 {
+			// Remainder outside [0, M-1] trivially impossible; still valid, handle below.
+		}
+		solvable := false
+		for x := int64(0); x < modVal; x++ {
+			env[xVar.name] = big.NewInt(x)
+			okC, errC := concl.eval(env)
+			if errC != nil {
+				solvable = true
+				break
+			}
+			if okC {
+				solvable = true
+				break
+			}
+		}
+		if solvable {
+			continue
+		}
+		// Found a verified witness a! Emit pure-core Lean 4 refutation.
+		aLean := strconv.FormatInt(a, 10)
+		if aVar.isInt {
+			aLean = fmt.Sprintf("(%d : Int)", a)
+		}
+		hypArgs := make([]string, len(hyps))
+		for i := range hyps {
+			hypArgs[i] = "(by decide)"
+		}
+		appParts := "h " + aLean
+		if len(hypArgs) > 0 {
+			appParts += " " + strings.Join(hypArgs, " ")
+		}
+
+		var tac string
+		if aVar.isInt {
+			lhsR, okL := renderCexArithTemplate(modNode.left, map[string]string{
+				aVar.name: aLean,
+				xVar.name: fmt.Sprintf("(%s %% %d)", xVar.name, modVal),
+			}, true)
+			lhsFin, okF := renderCexArithTemplate(modNode.left, map[string]string{
+				aVar.name: aLean,
+				xVar.name: "(r.val : Int)",
+			}, true)
+			lhsOrig, okO := renderCexArithTemplate(modNode.left, map[string]string{
+				aVar.name: aLean,
+				xVar.name: xVar.name,
+			}, true)
+			rhsStr, okRm := renderCexArithTemplate(remNode, map[string]string{
+				aVar.name: aLean,
+			}, true)
+			if !okL || !okF || !okO || !okRm {
+				continue
+			}
+			var simpArgs []string
+			if strings.Contains(lhsOrig, "+") {
+				simpArgs = append(simpArgs, "Int.add_emod")
+			}
+			if strings.Contains(lhsOrig, "-") {
+				simpArgs = append(simpArgs, "Int.sub_emod")
+			}
+			if strings.Contains(lhsOrig, "*") {
+				simpArgs = append(simpArgs, "Int.mul_emod")
+			}
+			if len(simpArgs) == 0 {
+				simpArgs = []string{"Int.emod_emod"}
+			}
+			tac = fmt.Sprintf(
+				"intro h\n"+
+					"rcases %s with ⟨%s, hx⟩\n"+
+					"have hmod : %s %% (%d : Int) = %s %% (%d : Int) := by simp [%s]\n"+
+					"have hx' : %s %% (%d : Int) = %s := by rw [← hmod]; exact hx\n"+
+					"have hfin : ∀ r : Fin %d, %s %% (%d : Int) ≠ %s := by decide\n"+
+					"have hlt : (%s %% (%d : Int)).toNat < %d := by omega\n"+
+					"have hcast : (((%s %% (%d : Int)).toNat : Nat) : Int) = %s %% (%d : Int) := Int.toNat_of_nonneg (Int.emod_nonneg %s (by decide))\n"+
+					"exact hfin ⟨(%s %% (%d : Int)).toNat, hlt⟩ (by rw [hcast]; exact hx')\n",
+				appParts, xVar.name,
+				lhsOrig, modVal, lhsR, modVal, strings.Join(simpArgs, ", "),
+				lhsR, modVal, rhsStr,
+				modVal, lhsFin, modVal, rhsStr,
+				xVar.name, modVal, modVal,
+				xVar.name, modVal, xVar.name, modVal, xVar.name,
+				xVar.name, modVal,
+			)
+		} else {
+			lhsR, okL := renderCexArithTemplate(modNode.left, map[string]string{
+				aVar.name: aLean,
+				xVar.name: fmt.Sprintf("(%s %% %d)", xVar.name, modVal),
+			}, false)
+			lhsFin, okF := renderCexArithTemplate(modNode.left, map[string]string{
+				aVar.name: aLean,
+				xVar.name: "r.val",
+			}, false)
+			lhsOrig, okO := renderCexArithTemplate(modNode.left, map[string]string{
+				aVar.name: aLean,
+				xVar.name: xVar.name,
+			}, false)
+			rhsStr, okRm := renderCexArithTemplate(remNode, map[string]string{
+				aVar.name: aLean,
+			}, false)
+			if !okL || !okF || !okO || !okRm {
+				continue
+			}
+			var simpArgs []string
+			if strings.Contains(lhsOrig, "+") {
+				simpArgs = append(simpArgs, "Nat.add_mod")
+			}
+			if strings.Contains(lhsOrig, "*") {
+				simpArgs = append(simpArgs, "Nat.mul_mod")
+			}
+			if len(simpArgs) == 0 {
+				simpArgs = []string{"Nat.mod_mod"}
+			}
+			tac = fmt.Sprintf(
+				"intro h\n"+
+					"rcases %s with ⟨%s, hx⟩\n"+
+					"have hmod : %s %% %d = %s %% %d := by simp [%s]\n"+
+					"have hx' : %s %% %d = %s := by rw [← hmod]; exact hx\n"+
+					"have hfin : ∀ r : Fin %d, %s %% %d ≠ %s := by decide\n"+
+					"exact hfin ⟨%s %% %d, Nat.mod_lt _ (by decide)⟩ hx'\n",
+				appParts, xVar.name,
+				lhsOrig, modVal, lhsR, modVal, strings.Join(simpArgs, ", "),
+				lhsR, modVal, rhsStr,
+				modVal, lhsFin, modVal, rhsStr,
+				xVar.name, modVal,
+			)
+		}
+		return CounterexampleResult{
+			Supported:     true,
+			Found:         true,
+			IsSigned:      aVar.isInt,
+			Summary:       fmt.Sprintf("%s=%d (no solution mod %d)", aVar.name, a, modVal),
+			CustomTactics: []string{tac},
+		}
+	}
+	return CounterexampleResult{Supported: false}
+}

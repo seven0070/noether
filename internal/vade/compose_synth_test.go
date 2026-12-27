@@ -688,3 +688,172 @@ func TestComposeStair37GeneralZeroAI(t *testing.T) {
 		}
 	}
 }
+
+func TestComposeStair38Wave2Pipelines(t *testing.T) {
+	leanBin := findLeanBinary(t)
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		stmt string
+	}{
+		{
+			"pipe_leaf_tree_mod2_cs",
+			"inductive LeafTreeW2 where\n  | leaf : Int → LeafTreeW2\n  | node : LeafTreeW2 → LeafTreeW2 → LeafTreeW2\nlet rec leafCnt : LeafTreeW2 → Int\n  | .leaf _ => 1\n  | .node l r => leafCnt l + leafCnt r\nlet rec leafSum : LeafTreeW2 → Int\n  | .leaf v => v\n  | .node l r => leafSum l + leafSum r\nlet rec leafSqSum : LeafTreeW2 → Int\n  | .leaf v => v * v\n  | .node l r => leafSqSum l + leafSqSum r\n∀ (t : LeafTreeW2),\n  (leafSqSum t - leafSum t) % 2 = 0 ∧\n  leafCnt t * leafSqSum t ≥ (leafSum t) ^ 2",
+		},
+		{
+			"pipe_poly_ast_taylor_h2",
+			"inductive PolyASTW2 where\n  | var : PolyASTW2\n  | cst : Int → PolyASTW2\n  | add : PolyASTW2 → PolyASTW2 → PolyASTW2\n  | mul : PolyASTW2 → PolyASTW2 → PolyASTW2\nlet rec evalP : Int → PolyASTW2 → Int\n  | x, .var => x\n  | _, .cst c => c\n  | x, .add a b => evalP x a + evalP x b\n  | x, .mul a b => evalP x a * evalP x b\nlet rec diffP : PolyASTW2 → PolyASTW2\n  | .var => .cst 1\n  | .cst _ => .cst 0\n  | .add a b => .add (diffP a) (diffP b)\n  | .mul a b => .add (.mul (diffP a) b) (.mul a (diffP b))\n∀ (e : PolyASTW2) (x h : Int),\n  (h * h) ∣ (evalP (x + h) e - evalP x e - h * evalP x (diffP e))",
+		},
+		{
+			"pipe_mat2_unimodular_pow",
+			"let rec shearPow : Nat → Int × Int × Int × Int\n  | 0 => (1, 0, 0, 1)\n  | k + 1 =>\n    let m := shearPow k\n    (2 * m.1 + m.2.2.1, 2 * m.2.1 + m.2.2.2, m.1 + m.2.2.1, m.2.1 + m.2.2.2)\n∀ (n : Nat),\n  let m := shearPow n\n  m.1 * m.2.2.2 - m.2.1 * m.2.2.1 = 1 ∧\n  (∀ g : Int, g > 1 → ¬ (g ∣ m.1 ∧ g ∣ m.2.1)) ∧\n  m.1 ^ 2 + m.2.1 ^ 2 + m.2.2.1 ^ 2 + m.2.2.2 ^ 2 ≥ 2 * Int.ofNat (n + 1)",
+		},
+		{
+			"pipe_heisenberg_pow",
+			"let rec heisPow : Int → Int → Int → Nat → Int × Int × Int\n  | _, _, _, 0 => (0, 0, 0)\n  | a, b, c, k + 1 =>\n    let u := heisPow a b c k\n    (u.1 + a, u.2.1 + b, u.2.2 + u.1 * b + c)\n∀ (a b c : Int) (n : Nat),\n  let u := heisPow a b c n\n  u.1 = (Int.ofNat n) * a ∧\n  u.2.1 = (Int.ofNat n) * b ∧\n  2 * u.2.2 = 2 * (Int.ofNat n) * c + (Int.ofNat n) * (Int.ofNat n - 1) * a * b ∧\n  (n % 2 = 1 → (Int.ofNat n) ∣ u.2.2)",
+		},
+		{
+			"pipe_coupled_pell2",
+			"let rec pell2 : Nat → Int × Int\n  | 0 => (1, 0)\n  | n + 1 => let p := pell2 n; (3 * p.1 + 4 * p.2, 2 * p.1 + 3 * p.2)\nlet rec pow3 : Nat → Int\n  | 0 => 1\n  | n + 1 => 3 * pow3 n\n∀ (n : Nat),\n  let p := pell2 n\n  p.1 ^ 2 - 2 * p.2 ^ 2 = 1 ∧\n  p.1 % 4 = (if n % 2 == 0 then 1 else 3) ∧\n  p.2 % 2 = 0 ∧\n  p.1 ≥ pow3 n",
+		},
+		{
+			"pipe_two_step_cheb",
+			"let rec uSeq : Nat → Int\n  | 0 => 2\n  | 1 => 4\n  | n + 2 => 4 * uSeq (n + 1) - uSeq n\n∀ (n : Nat),\n  (uSeq (n + 1)) ^ 2 - 4 * uSeq (n + 1) * uSeq n + (uSeq n) ^ 2 = -12 ∧\n  uSeq n % 6 = (if n % 2 == 0 then 2 else 4) ∧\n  (uSeq n) ^ 2 ≥ 4",
+		},
+		{
+			"pipe_rat_heron2",
+			"let rec heron2 : Nat → Rat\n  | 0 => 2\n  | n + 1 => (heron2 n + 2 / heron2 n) / 2\n∀ (n : Nat),\n  0 < heron2 n ∧ 2 < (heron2 n) ^ 2 ∧ heron2 (n + 1) < heron2 n",
+		},
+		{
+			"pipe_sb_tree_walk",
+			"let rec sbWalk : List Bool → Int × Int × Int × Int\n  | [] => (1, 1, 2, 1)\n  | step :: rest =>\n    let b := sbWalk rest\n    if step then (b.1 + b.2.2.1, b.2.1 + b.2.2.2, b.2.2.1, b.2.2.2)\n    else (b.1, b.2.1, b.1 + b.2.2.1, b.2.1 + b.2.2.2)\n∀ (path : List Bool),\n  let b := sbWalk path\n  b.2.1 ≥ 1 ∧ b.2.2.2 ≥ 1 ∧\n  b.2.2.1 * b.2.1 - b.1 * b.2.2.2 = 1 ∧\n  (Rat.ofInt b.1) / (Rat.ofInt b.2.1) < (Rat.ofInt b.2.2.1) / (Rat.ofInt b.2.2.2)",
+		},
+		{
+			"pipe_list_horner",
+			"let rec horner : List Int → Int → Int\n  | [], _ => 0\n  | c :: cs, x => c + x * horner cs x\n∀ (cs : List Int) (x y m : Int),\n  (x - y) ∣ (horner cs x - horner cs y) ∧\n  (m > 0 → (x - y) % m = 0 → (horner cs x - horner cs y) % m = 0)",
+		},
+		{
+			"pipe_list_parity_cs",
+			"let rec sumL : List Int → Int\n  | [] => 0\n  | x :: xs => x + sumL xs\nlet rec sumSqL : List Int → Int\n  | [] => 0\n  | x :: xs => x * x + sumSqL xs\nlet rec oddCount : List Int → Int\n  | [] => 0\n  | x :: xs => (if x % 2 == 0 then 0 else 1) + oddCount xs\n∀ (xs : List Int),\n  (sumL xs - oddCount xs) % 2 = 0 ∧\n  (Int.ofNat xs.length) * sumSqL xs ≥ (sumL xs) ^ 2",
+		},
+		{
+			"pipe_list_partition_sq",
+			"let rec partLE : Int → List Int → List Int\n  | _, [] => []\n  | p, x :: xs => if x ≤ p then x :: partLE p xs else partLE p xs\nlet rec partGT : Int → List Int → List Int\n  | _, [] => []\n  | p, x :: xs => if x ≤ p then partGT p xs else x :: partGT p xs\nlet rec sqSum : List Int → Int\n  | [] => 0\n  | x :: xs => x * x + sqSum xs\n∀ (p : Int) (xs : List Int),\n  (∀ u : Int, u ∈ partLE p xs → u ≤ p) ∧\n  (∀ v : Int, v ∈ partGT p xs → p < v) ∧\n  sqSum (partLE p xs) + sqSum (partGT p xs) = sqSum xs ∧\n  sqSum (partLE p xs) ≤ sqSum xs",
+		},
+		{
+			"pipe_dfa_parity_rev",
+			"let rec runParity : Bool → List Bool → Bool\n  | s, [] => s\n  | s, b :: bs => runParity (xor s b) bs\nlet rec countTrue : List Bool → Nat\n  | [] => 0\n  | b :: bs => (if b then 1 else 0) + countTrue bs\n∀ (s : Bool) (xs ys : List Bool),\n  runParity s (xs ++ ys.reverse) = xor s ((countTrue xs + countTrue ys) % 2 == 1)",
+		},
+		{
+			"pipe_kleene_fin4",
+			"let rec iterF : ((Fin 4 → Nat) → (Fin 4 → Nat)) → Nat → (Fin 4 → Nat)\n  | _, 0 => fun _ => 0\n  | F, k + 1 => F (iterF F k)\n∀ (F : (Fin 4 → Nat) → (Fin 4 → Nat)) (M : Nat),\n  (∀ u v : Fin 4 → Nat, (∀ i : Fin 4, u i ≤ v i) → (∀ i : Fin 4, F u i ≤ F v i)) →\n  (∀ u : Fin 4 → Nat, ∀ i : Fin 4, F u i ≤ M) →\n  ∃ s : Nat, s ≤ 4 * M ∧ ∀ i : Fin 4, iterF F (s + 1) i = iterF F s i",
+		},
+		{
+			"pipe_mixed_crt_engel",
+			"∀ (e : Int) (w1 w2 w3 : Rat),\n  0 ≤ e → e < 105 → (e * e - e) % 105 = 0 →\n  (e = 0 ∨ e = 1 ∨ e = 15 ∨ e = 21 ∨ e = 36 ∨ e = 70 ∨ e = 85 ∨ e = 91) ∧\n  (0 < w1 → 0 < w2 → 0 < w3 →\n    (70 : Rat) ^ 2 / w1 + (21 : Rat) ^ 2 / w2 + (15 : Rat) ^ 2 / w3 ≥\n      (106 : Rat) ^ 2 / (w1 + w2 + w3))",
+		},
+		{
+			"pipe_householder_3d",
+			"∀ (u v w : Rat), (u ≠ 0 ∨ v ≠ 0 ∨ w ≠ 0) →\n  let s := u ^ 2 + v ^ 2 + w ^ 2\n  let refl := fun (x y z : Rat) =>\n    let dot := u * x + v * y + w * z\n    (x - 2 * u * dot / s, y - 2 * v * dot / s, z - 2 * w * dot / s)\n  (∀ x y z : Rat,\n    let p := refl x y z\n    refl p.1 p.2.1 p.2.2 = (x, y, z) ∧\n    p.1 ^ 2 + p.2.1 ^ 2 + p.2.2 ^ 2 = x ^ 2 + y ^ 2 + z ^ 2) ∧\n  (∃ px py pz : Rat, (px ≠ 0 ∨ py ≠ 0 ∨ pz ≠ 0) ∧ refl px py pz = (px, py, pz))",
+		},
+		{
+			"pipe_markov_doubly_stochastic",
+			"∀ (p x y : Rat),\n  0 < p → p < 1 →\n  let x' := (1 - p) * x + p * y\n  let y' := p * x + (1 - p) * y\n  x' + y' = x + y ∧\n  (if x ≤ y then x else y) ≤ x' ∧\n  x' ≤ (if x ≤ y then y else x) ∧\n  (x ≠ y → (x' - y') ^ 2 < (x - y) ^ 2)",
+		},
+		{
+			"pipe_option_safe_hm_am",
+			"let safeHM := fun (x y : Rat) =>\n  if x + y == 0 then (none : Option Rat) else some (2 * x * y / (x + y))\nlet safeGM2 := fun (h a : Rat) =>\n  if h ≤ 0 then (none : Option Rat) else some (h * a)\n∀ (x y : Rat), 0 < x → 0 < y →\n  ∃ (h p : Rat),\n    safeHM x y = some h ∧\n    Option.bind (safeHM x y) (fun v => safeGM2 v ((x + y) / 2)) = some p ∧\n    0 < h ∧ h ≤ (x + y) / 2 ∧ p = x * y",
+		},
+		{
+			"pipe_bezout_partial_frac",
+			"∀ (a b u v : Int),\n  a > 0 → b > 0 → u * a + v * b = 1 →\n  let ra := Rat.ofInt a\n  let rb := Rat.ofInt b\n  let ru := Rat.ofInt u\n  let rv := Rat.ofInt v\n  1 / (ra * rb) = ru / rb + rv / ra ∧\n  (ru / rb) ^ 2 + (rv / ra) ^ 2 ≥ 1 / (2 * (ra * rb) ^ 2)",
+		},
+		{
+			"pipe_four_squares_mod8_euler",
+			"∀ (a b c d : Int),\n  (a ^ 2 + b ^ 2 + c ^ 2 + d ^ 2) % 8 = 7 →\n  ((a % 2) * (a % 2) + (b % 2) * (b % 2) + (c % 2) * (c % 2) + (d % 2) * (d % 2) = 3) ∧\n  (∀ u v w t : Int,\n    ∃ q0 q1 q2 q3 : Int,\n      q0 ^ 2 + q1 ^ 2 + q2 ^ 2 + q3 ^ 2 =\n        (a ^ 2 + b ^ 2 + c ^ 2 + d ^ 2) * (u ^ 2 + v ^ 2 + w ^ 2 + t ^ 2) ∧\n      q0 ^ 2 + q1 ^ 2 + q2 ^ 2 + q3 ^ 2 ≥ 7 * (u ^ 2 + v ^ 2 + w ^ 2 + t ^ 2))",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, ok := SynthesizeComposedProof(tc.stmt)
+			if !ok {
+				t.Fatalf("SynthesizeComposedProof declined %s", tc.name)
+			}
+			if err := VerifyCandidateProofBody(res.Tactic); err != nil {
+				t.Fatalf("anti-cheat failed for %s: %v\n%s", tc.name, err, res.Tactic)
+			}
+			out, err := ProveConjectureLoop(ctx, LeanConjecture{
+				Name:               tc.name,
+				Statement:          tc.stmt,
+				Domain:             "compositional",
+				MaxAttempts:        1,
+				SkipCounterexample: true,
+			}, NewLemmaLibrary(), composeSynthTestProposer{t: t}, leanBin, t.TempDir())
+			if err != nil {
+				t.Fatalf("ProveConjectureLoop errored on %s: %v", tc.name, err)
+			}
+			if out.EpistemicStatus != "PROVED" || !out.VerifiedByLean || out.Attempts != 1 {
+				t.Fatalf("Lean failed %s: out=%+v\ntactic:\n%s", tc.name, out, res.Tactic)
+			}
+			for _, bad := range []string{"sorryAx", "ofReduceBool", "trustCompiler"} {
+				if strings.Contains(out.Axioms, bad) {
+					t.Fatalf("forbidden axiom %q in %s: %s", bad, tc.name, out.Axioms)
+				}
+			}
+		})
+	}
+}
+
+func TestComposeStair38Wave3NormalizedSingleLine(t *testing.T) {
+	leanBin := findLeanBinary(t)
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		stmt string
+	}{
+		{"norm_mat2_pow", "let rec shearPow : Nat → Int × Int × Int × Int | 0 => (1, 0, 0, 1) | k + 1 => (let m := shearPow k; (2 * m.1 + m.2.2.1, 2 * m.2.1 + m.2.2.2, m.1 + m.2.2.1, m.2.1 + m.2.2.2)); ∀ (n : Nat), let m := shearPow n; m.1 * m.2.2.2 - m.2.1 * m.2.2.1 = 1 ∧ (∀ g : Int, g > 1 → ¬ (g ∣ m.1 ∧ g ∣ m.2.1)) ∧ m.1 ^ 2 + m.2.1 ^ 2 + m.2.2.1 ^ 2 + m.2.2.2 ^ 2 ≥ 2 * Int.ofNat (n + 1)"},
+		{"norm_rat_heron2", "let rec heron2 : Nat → Rat | 0 => 2 | n + 1 => (heron2 n + 2 / heron2 n) / 2; ∀ (n : Nat), 0 < heron2 n ∧ 2 < (heron2 n) ^ 2 ∧ heron2 (n + 1) < heron2 n"},
+		{"norm_list_horner", "let rec horner : List Int → Int → Int | [], _ => 0 | c :: cs, x => c + x * horner cs x; ∀ (cs : List Int) (x y m : Int), (x - y) ∣ (horner cs x - horner cs y) ∧ (m > 0 → (x - y) % m = 0 → (horner cs x - horner cs y) % m = 0)"},
+		{"norm_coupled_pell2", "let rec pell2 : Nat → Int × Int | 0 => (1, 0) | n + 1 => let p := pell2 n; (3 * p.1 + 4 * p.2, 2 * p.1 + 3 * p.2); let rec pow3 : Nat → Int | 0 => 1 | n + 1 => 3 * pow3 n; ∀ (n : Nat), let p := pell2 n; p.1 ^ 2 - 2 * p.2 ^ 2 = 1 ∧ p.1 % 4 = (if n % 2 == 0 then 1 else 3) ∧ p.2 % 2 = 0 ∧ p.1 ≥ pow3 n"},
+		{"norm_dfa_parity_rev", "let rec runParity : Bool → List Bool → Bool | s, [] => s | s, b :: bs => runParity (xor s b) bs; let rec countTrue : List Bool → Nat | [] => 0 | b :: bs => (if b then 1 else 0) + countTrue bs; ∀ (s : Bool) (xs ys : List Bool), runParity s (xs ++ ys.reverse) = xor s ((countTrue xs + countTrue ys) % 2 == 1)"},
+		{"norm_sb_walk", "let rec sbWalk : List Bool → Int × Int × Int × Int | [] => (1, 1, 2, 1) | step :: rest => (let b := sbWalk rest; if step then (b.1 + b.2.2.1, b.2.1 + b.2.2.2, b.2.2.1, b.2.2.2) else (b.1, b.2.1, b.1 + b.2.2.1, b.2.1 + b.2.2.2)); ∀ (path : List Bool), let b := sbWalk path; b.2.1 ≥ 1 ∧ b.2.2.2 ≥ 1 ∧ b.2.2.1 * b.2.1 - b.1 * b.2.2.2 = 1 ∧ (Rat.ofInt b.1) / (Rat.ofInt b.2.1) < (Rat.ofInt b.2.2.1) / (Rat.ofInt b.2.2.2)"},
+		{"norm_list_parity_cs", "let rec sumL : List Int → Int | [] => 0 | x :: xs => x + sumL xs; let rec sumSqL : List Int → Int | [] => 0 | x :: xs => x * x + sumSqL xs; let rec oddCount : List Int → Int | [] => 0 | x :: xs => (if x % 2 == 0 then 0 else 1) + oddCount xs; ∀ (xs : List Int), (sumL xs - oddCount xs) % 2 = 0 ∧ (Int.ofNat xs.length) * sumSqL xs ≥ (sumL xs) ^ 2"},
+		{"norm_two_step_cheb", "let rec uSeq : Nat → Int | 0 => 2 | 1 => 4 | n + 2 => 4 * uSeq (n + 1) - uSeq n; ∀ (n : Nat), (uSeq (n + 1)) ^ 2 - 4 * uSeq (n + 1) * uSeq n + (uSeq n) ^ 2 = -12 ∧ uSeq n % 6 = (if n % 2 == 0 then 2 else 4) ∧ (uSeq n) ^ 2 ≥ 4"},
+		{"norm_kleene_fin4", "let rec iterF : ((Fin 4 → Nat) → (Fin 4 → Nat)) → Nat → (Fin 4 → Nat) | _, 0 => fun _ => 0 | F, k + 1 => F (iterF F k); ∀ (F : (Fin 4 → Nat) → (Fin 4 → Nat)) (M : Nat), (∀ u v : Fin 4 → Nat, (∀ i : Fin 4, u i ≤ v i) → (∀ i : Fin 4, F u i ≤ F v i)) → (∀ u : Fin 4 → Nat, ∀ i : Fin 4, F u i ≤ M) → ∃ s : Nat, s ≤ 4 * M ∧ ∀ i : Fin 4, iterF F (s + 1) i = iterF F s i"},
+		{"norm_heisenberg", "let rec heisPow : Int → Int → Int → Nat → Int × Int × Int | _, _, _, 0 => (0, 0, 0) | a, b, c, k + 1 => (let u := heisPow a b c k; (u.1 + a, u.2.1 + b, u.2.2 + u.1 * b + c)); ∀ (a b c : Int) (n : Nat), let u := heisPow a b c n; u.1 = (Int.ofNat n) * a ∧ u.2.1 = (Int.ofNat n) * b ∧ 2 * u.2.2 = 2 * (Int.ofNat n) * c + (Int.ofNat n) * (Int.ofNat n - 1) * a * b ∧ (n % 2 = 1 → (Int.ofNat n) ∣ u.2.2)"},
+		{"norm_partition_sq", "let rec partLE : Int → List Int → List Int | _, [] => [] | p, x :: xs => if x ≤ p then x :: partLE p xs else partLE p xs; let rec partGT : Int → List Int → List Int | _, [] => [] | p, x :: xs => if x ≤ p then partGT p xs else x :: partGT p xs; let rec sqSum : List Int → Int | [] => 0 | x :: xs => x * x + sqSum xs; ∀ (p : Int) (xs : List Int), (∀ u : Int, u ∈ partLE p xs → u ≤ p) ∧ (∀ v : Int, v ∈ partGT p xs → p < v) ∧ sqSum (partLE p xs) + sqSum (partGT p xs) = sqSum xs ∧ sqSum (partLE p xs) ≤ sqSum xs"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, ok := SynthesizeComposedProof(tc.stmt)
+			if !ok {
+				t.Fatalf("SynthesizeComposedProof declined %s", tc.name)
+			}
+			if err := VerifyCandidateProofBody(res.Tactic); err != nil {
+				t.Fatalf("anti-cheat failed for %s: %v\n%s", tc.name, err, res.Tactic)
+			}
+			out, err := ProveConjectureLoop(ctx, LeanConjecture{
+				Name:               tc.name,
+				Statement:          tc.stmt,
+				Domain:             "compositional",
+				MaxAttempts:        1,
+				SkipCounterexample: true,
+			}, NewLemmaLibrary(), composeSynthTestProposer{t: t}, leanBin, t.TempDir())
+			if err != nil {
+				t.Fatalf("ProveConjectureLoop errored on %s: %v", tc.name, err)
+			}
+			if out.EpistemicStatus != "PROVED" || !out.VerifiedByLean || out.Attempts != 1 {
+				t.Fatalf("Lean failed %s: out=%+v\ntactic:\n%s", tc.name, out, res.Tactic)
+			}
+			for _, bad := range []string{"sorryAx", "ofReduceBool", "trustCompiler"} {
+				if strings.Contains(out.Axioms, bad) {
+					t.Fatalf("forbidden axiom %q in %s: %s", bad, tc.name, out.Axioms)
+				}
+			}
+		})
+	}
+}

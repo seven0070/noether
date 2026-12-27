@@ -433,3 +433,136 @@ func TestRecurrenceStair37GeneralZeroAI(t *testing.T) {
 		}
 	}
 }
+
+func TestRecurrenceWave2CombinatorialLetRecZeroAI(t *testing.T) {
+	leanBin := findLeanBinary(t)
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		stmt string
+	}{
+		{
+			name: "rc_cantor_pairing",
+			stmt: `let rec tri : Nat → Nat
+  | 0 => 0
+  | n + 1 => tri n + (n + 1)
+∀ (x1 y1 x2 y2 : Nat),
+  tri (x1 + y1) + y1 = tri (x2 + y2) + y2 → x1 = x2 ∧ y1 = y2`,
+		},
+		{
+			name: "rc_pascal_vandermonde",
+			stmt: `let rec bnm : Nat → Nat → Nat
+  | 0, 0 => 1
+  | 0, _ + 1 => 0
+  | _ + 1, 0 => 1
+  | a + 1, b + 1 => bnm a b + bnm a (b + 1)
+let rec vConv : Nat → Nat → Nat → Nat → Nat
+  | m, n, r, 0 => bnm m 0 * bnm n r
+  | m, n, r, j + 1 => vConv m n r j + bnm m (j + 1) * bnm n (r - (j + 1))
+∀ (m n r : Nat), vConv m n r r = bnm (m + n) r`,
+		},
+		{
+			name: "rc_derangement_equiv",
+			stmt: `let rec dEul : Nat → Int
+  | 0 => 1
+  | 1 => 0
+  | n + 2 => (Int.ofNat (n + 1)) * (dEul (n + 1) + dEul n)
+let rec dAlt : Nat → Int
+  | 0 => 1
+  | n + 1 => (Int.ofNat (n + 1)) * dAlt n + (if (n + 1) % 2 == 0 then 1 else -1)
+∀ (n : Nat), dEul n = dAlt n`,
+		},
+		{
+			name: "rc_fib_self_conv",
+			stmt: `let rec fibI : Nat → Int
+  | 0 => 0
+  | 1 => 1
+  | n + 2 => fibI (n + 1) + fibI n
+let rec fcAux : Nat → Nat → Int
+  | n, 0 => fibI 0 * fibI n
+  | n, k + 1 => fcAux n k + fibI (k + 1) * fibI (n - (k + 1))
+let fc := fun (n : Nat) => fcAux n n
+∀ (n : Nat), fc (n + 2) - fc (n + 1) - fc n = fibI (n + 1)`,
+		},
+		{
+			name: "rc_stirling2_basis",
+			stmt: `let rec st2 : Nat → Nat → Int
+  | 0, 0 => 1
+  | 0, _ + 1 => 0
+  | _ + 1, 0 => 0
+  | n + 1, k + 1 => st2 n k + (Int.ofNat (k + 1)) * st2 n (k + 1)
+let rec ff : Int → Nat → Int
+  | _, 0 => 1
+  | x, k + 1 => ff x k * (x - Int.ofNat k)
+let rec bSum : Nat → Nat → Int → Int
+  | n, 0, x => st2 n 0 * ff x 0
+  | n, k + 1, x => bSum n k x + st2 n (k + 1) * ff x (k + 1)
+∀ (n : Nat) (x : Int), bSum n n x = x ^ n`,
+		},
+		{
+			name: "rc_eulerian_row_sum",
+			stmt: `let rec eul : Nat → Nat → Nat
+  | 0, 0 => 1
+  | 0, _ + 1 => 0
+  | _ + 1, 0 => 1
+  | n + 1, k + 1 => (k + 2) * eul n (k + 1) + (n - k) * eul n k
+let rec rSum : Nat → Nat → Nat
+  | n, 0 => eul n 0
+  | n, k + 1 => rSum n k + eul n (k + 1)
+let rec fac : Nat → Nat
+  | 0 => 1
+  | n + 1 => (n + 1) * fac n
+∀ (n : Nat), rSum n n = fac n`,
+		},
+		{
+			name: "rc_binom_alt_orthogonality",
+			stmt: `let rec bnmI : Nat → Nat → Int
+  | 0, 0 => 1
+  | 0, _ + 1 => 0
+  | _ + 1, 0 => 1
+  | n + 1, k + 1 => bnmI n k + bnmI n (k + 1)
+let rec aSum : Nat → Nat → Int
+  | n, 0 => bnmI n 0
+  | n, k + 1 => aSum n k + (if (k + 1) % 2 == 0 then 1 else -1) * bnmI n (k + 1)
+∀ (n : Nat), aSum (n + 1) (n + 1) = 0`,
+		},
+		{
+			name: "rc_delannoy_parity_sym",
+			stmt: `let rec dln : Nat → Nat → Nat
+  | 0, _ => 1
+  | _ + 1, 0 => 1
+  | m + 1, n + 1 => dln m (n + 1) + dln (m + 1) n + dln m n
+∀ (m n : Nat), dln m n % 2 = 1 ∧ dln m n = dln n m ∧ dln m n ≥ m * n + 1`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			norm := normalizeBenchmarkStatement(tc.stmt)
+			tac, ok := SynthesizeRecurrenceProof(norm)
+			if !ok {
+				t.Fatalf("SynthesizeRecurrenceProof declined %s", tc.name)
+			}
+			if err := VerifyCandidateProofBody(tac); err != nil {
+				t.Fatalf("anti-cheat rejected %s: %v\n%s", tc.name, err, tac)
+			}
+			out, err := ProveConjectureLoop(ctx, LeanConjecture{
+				Name:               tc.name,
+				Statement:          norm,
+				Domain:             "combinatorics_graphs",
+				MaxAttempts:        1,
+				SkipCounterexample: true,
+			}, NewLemmaLibrary(), OfflineTacticProposer{}, leanBin, t.TempDir())
+			if err != nil {
+				t.Fatalf("ProveConjectureLoop error on %s: %v", tc.name, err)
+			}
+			if out.EpistemicStatus != "PROVED" || !out.VerifiedByLean {
+				t.Fatalf("expected PROVED for %s, got %+v\nTactic:\n%s", tc.name, out, tac)
+			}
+			if strings.Contains(out.Axioms, "sorryAx") || strings.Contains(out.Axioms, "ofReduceBool") || strings.Contains(out.Axioms, "trustCompiler") {
+				t.Fatalf("forbidden axioms on %s: %s", tc.name, out.Axioms)
+			}
+		})
+	}
+}

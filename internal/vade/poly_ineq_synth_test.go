@@ -269,3 +269,74 @@ func TestAlgebraicSynthesizerStair37GeneralUpgradesZeroAI(t *testing.T) {
 		})
 	}
 }
+
+func TestPolyIneqStair38Wave2(t *testing.T) {
+	leanBin := findLeanBinary(t)
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		stmt string
+	}{
+		{
+			"let_symmetric_elem_quartic_int",
+			"∀ (a b c d : Int),\n  let e1 := a + b + c + d\n  let e2 := a * b + a * c + a * d + b * c + b * d + c * d\n  let e3 := a * b * c + a * b * d + a * c * d + b * c * d\n  4 * e2 ^ 2 ≥ 9 * e1 * e3",
+		},
+		{
+			"strict_ordered_5var_variance_int",
+			"∀ (a b c d e : Int),\n  a < b → b < c → c < d → d < e →\n  5 * (a ^ 2 + b ^ 2 + c ^ 2 + d ^ 2 + e ^ 2) ≥ (a + b + c + d + e) ^ 2 + 50",
+		},
+		{
+			"strict_ordered_4var_variance_int",
+			"∀ (x y z w : Int),\n  x < y → y < z → z < w →\n  4 * (x ^ 2 + y ^ 2 + z ^ 2 + w ^ 2) ≥ (x + y + z + w) ^ 2 + 20",
+		},
+		{
+			"six_var_sextic_amgm_int",
+			"∀ (a b c d e f : Int),\n  0 ≤ a → 0 ≤ b → 0 ≤ c → 0 ≤ d → 0 ≤ e → 0 ≤ f →\n  a ^ 6 + b ^ 6 + c ^ 6 + d ^ 6 + e ^ 6 + f ^ 6 ≥ 6 * a * b * c * d * e * f",
+		},
+		{
+			"signed_four_term_quartic_int",
+			"∀ (w x y z : Int),\n  w ^ 4 + x ^ 2 * y ^ 2 + y ^ 2 * z ^ 2 + z ^ 2 * x ^ 2 ≥ 4 * w * x * y * z",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synth, ok := SynthesizeAlgebraicProof(tc.stmt)
+			if !ok {
+				t.Fatalf("expected SynthesizeAlgebraicProof to synthesize %s", tc.name)
+			}
+			if err := VerifyCandidateProofBody(synth); err != nil {
+				t.Fatalf("anti-cheat failed for %s: %v\n%s", tc.name, err, synth)
+			}
+			out, err := ProveConjectureLoop(ctx, LeanConjecture{
+				Name:               tc.name,
+				Statement:          tc.stmt,
+				Domain:             "polynomial_inequality",
+				MaxAttempts:        1,
+				SkipCounterexample: true,
+			}, NewLemmaLibrary(), OfflineTacticProposer{}, leanBin, t.TempDir())
+			if err != nil {
+				t.Fatalf("ProveConjectureLoop errored: %v", err)
+			}
+			if out.EpistemicStatus != "PROVED" || !out.VerifiedByLean || out.Attempts != 1 {
+				t.Fatalf("expected PROVED on %s, got %+v\nsynth:\n%s", tc.name, out, synth)
+			}
+			for _, bad := range []string{"sorryAx", "ofReduceBool", "trustCompiler"} {
+				if strings.Contains(out.Axioms, bad) {
+					t.Fatalf("forbidden axiom %q in %s: %s", bad, tc.name, out.Axioms)
+				}
+			}
+		})
+	}
+
+	rejects := []string{
+		"∀ (a b c d e : Int), a < b → b < c → c < d → d < e → 5 * (a ^ 2 + b ^ 2 + c ^ 2 + d ^ 2 + e ^ 2) ≥ (a + b + c + d + e) ^ 2 + 52",
+		"∀ (a b c d e f : Int), 0 ≤ a → 0 ≤ b → 0 ≤ c → 0 ≤ d → 0 ≤ e → 0 ≤ f → a ^ 6 + b ^ 6 + c ^ 6 + d ^ 6 + e ^ 6 + f ^ 6 ≥ 7 * a * b * c * d * e * f",
+	}
+	for _, stmt := range rejects {
+		if body, ok := SynthesizeAlgebraicProof(stmt); ok {
+			t.Fatalf("must reject false statement %q, got:\n%s", stmt, body)
+		}
+	}
+}

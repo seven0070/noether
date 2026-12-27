@@ -76,7 +76,7 @@ type cexTok struct {
 }
 
 func isIdentChar(c byte) bool {
-	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '\''
 }
 
 func lexCex(src string) ([]cexTok, error) {
@@ -1923,7 +1923,8 @@ func VerifyCounterexampleInLean(leanBin, outDir, name, stmt string, cex Countere
 		if strings.TrimSpace(tac) == "" {
 			continue
 		}
-		candidates = append(candidates, preamblePrefix+renderLeanNegatedTheorem(refName, stmt, tac))
+		tacExpanded := strings.ReplaceAll(tac, "__STMT__", refName+"__stmt")
+		candidates = append(candidates, preamblePrefix+renderLeanNegatedTheorem(refName, stmt, tacExpanded))
 	}
 
 	if len(cex.CustomTactics) == 0 || len(cex.Order) > 0 {

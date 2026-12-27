@@ -32,6 +32,12 @@ func HuntQuantifierAndHOCounterexample(stmt string) CounterexampleResult {
 	if res := huntHigherOrderCounterexample(stmt); res.Found {
 		return res
 	}
+	if res := huntFinAndClosureHOCounterexample(stmt); res.Found {
+		return res
+	}
+	if res := huntPolymorphicCounterexample(stmt); res.Found {
+		return res
+	}
 	return CounterexampleResult{Supported: false}
 }
 
@@ -1304,6 +1310,8 @@ func hoCatalogFor(typ hoTypeKind, innerForall bool, cfg *hoEvalCfg) []hoVal {
 			{kind: hoTyNatToNatToProp, binPredFn: func(x, y int64) bool { return y == x+1 }, skolemFn: func(x int64) int64 { return x + 1 }, skolemLean: func(x string) string { return fmt.Sprintf("(%s + 1)", x) }, leanExpr: "(fun x y => y = x + 1)", label: "fun x y => y = x+1"},
 			{kind: hoTyNatToNatToProp, binPredFn: func(x, y int64) bool { return x < y }, skolemFn: func(x int64) int64 { return x + 1 }, skolemLean: func(x string) string { return fmt.Sprintf("(%s + 1)", x) }, leanExpr: "(fun x y => x < y)", label: "fun x y => x < y"},
 			{kind: hoTyNatToNatToProp, binPredFn: func(x, y int64) bool { return x <= y }, skolemFn: func(x int64) int64 { return x }, skolemLean: func(x string) string { return x }, leanExpr: "(fun x y => x ≤ y)", label: "fun x y => x ≤ y"},
+			{kind: hoTyNatToNatToProp, binPredFn: func(x, y int64) bool { return y <= x }, skolemFn: func(x int64) int64 { return x }, skolemLean: func(x string) string { return x }, leanExpr: "(fun x y => y ≤ x)", label: "fun x y => y ≤ x"},
+			{kind: hoTyNatToNatToProp, binPredFn: func(x, y int64) bool { return y < x }, skolemFn: func(x int64) int64 { return x + 1 }, skolemLean: func(x string) string { return fmt.Sprintf("(%s + 1)", x) }, leanExpr: "(fun x y => y < x)", label: "fun x y => y < x"},
 			{kind: hoTyNatToNatToProp, binPredFn: func(x, y int64) bool { return x == y }, skolemFn: func(x int64) int64 { return x }, skolemLean: func(x string) string { return x }, leanExpr: "(fun x y => x = y)", label: "fun x y => x = y"},
 			{kind: hoTyNatToNatToProp, binPredFn: func(x, y int64) bool { return y == x*x }, skolemFn: func(x int64) int64 { return x * x }, skolemLean: func(x string) string { return fmt.Sprintf("(%s * %s)", x, x) }, leanExpr: "(fun x y => y = x * x)", label: "fun x y => y = x*x"},
 			{kind: hoTyNatToNatToProp, binPredFn: func(_, _ int64) bool { return true }, skolemFn: func(_ int64) int64 { return 0 }, skolemLean: func(_ string) string { return "0" }, leanExpr: "(fun _ _ => True)", label: "fun _ _ => True"},
@@ -1443,7 +1451,23 @@ func (q hoQuantProp) evalRec(idx int, env map[string]hoVal, cfg *hoEvalCfg, witn
 		return q.body.evalProp(env, cfg)
 	}
 	b := q.binders[idx]
-	cands := hoCatalogFor(b.typ, !q.isExists, cfg)
+	innerFlag := !q.isExists
+	if b.typ == hoTyNat {
+		_, hasForallInBody := q.body.(hoQuantProp)
+		hasOuterNat := false
+		for _, v := range env {
+			if v.kind == hoTyNat {
+				hasOuterNat = true
+				break
+			}
+		}
+		if !q.isExists || hasOuterNat || !hasForallInBody {
+			innerFlag = true
+		} else {
+			innerFlag = false
+		}
+	}
+	cands := hoCatalogFor(b.typ, innerFlag, cfg)
 	if len(cands) == 0 {
 		return false, errCexUnsupported
 	}
@@ -1495,8 +1519,24 @@ func (q hoQuantProp) findQuantWitness(env map[string]hoVal, cfg *hoEvalCfg, want
 			return
 		}
 		b := q.binders[idx]
-		// For witnesses we emit into Lean, prefer clean outer catalog functions first.
-		cands := hoCatalogFor(b.typ, false, cfg)
+		// For witnesses we emit into Lean, prefer clean outer catalog functions first,
+		// while keeping Nat domains symmetric with evalRec.
+		innerFlag := b.typ == hoTyNat
+		if b.typ == hoTyNat && q.isExists {
+			if _, hasForallInBody := q.body.(hoQuantProp); hasForallInBody {
+				hasOuterNat := false
+				for _, v := range env {
+					if v.kind == hoTyNat {
+						hasOuterNat = true
+						break
+					}
+				}
+				if !hasOuterNat {
+					innerFlag = false
+				}
+			}
+		}
+		cands := hoCatalogFor(b.typ, innerFlag, cfg)
 		prev, hadPrev := env[b.name]
 		defer func() {
 			if hadPrev {
@@ -2054,7 +2094,7 @@ func (s *hoSynth) synthTrueTerm(node hoProp, env map[string]hoVal) (string, bool
 			}
 			return fmt.Sprintf("⟨%s, %s⟩", strings.Join(exprs, ", "), bodyTerm), true
 		}
-		// Skolem witness for `∀ x : Nat, ∃ y : Nat, R x y` when R has a known Lean Skolem term.
+		// Skolem witness for `∀ x : Nat, ∃ y : Nat, R x y` (or `∀ z : Nat, z ≤ x → R y z`) when R has a known Lean Skolem term.
 		if len(n.binders) == 1 && n.binders[0].typ == hoTyNat {
 			if innerEx, okEx := n.body.(hoQuantProp); okEx && innerEx.isExists && len(innerEx.binders) == 1 && innerEx.binders[0].typ == hoTyNat {
 				if p2, okP2 := innerEx.body.(hoPred2AppProp); okP2 {
@@ -2064,6 +2104,43 @@ func (s *hoSynth) synthTrueTerm(node hoProp, env map[string]hoVal) (string, bool
 								xv := s.fresh("_sx")
 								return fmt.Sprintf("(by intro %s; exact ⟨%s, by first | rfl | omega | grind | simp_all⟩)", xv, rv.skolemLean(xv)), true
 							}
+						}
+					}
+				}
+				if innerAll, okAll := innerEx.body.(hoQuantProp); okAll && !innerAll.isExists && len(innerAll.binders) == 1 && innerAll.binders[0].typ == hoTyNat {
+					xv := s.fresh("_sx")
+					zv := s.fresh("_sz")
+					hz := s.fresh("_hz")
+					xOrig := n.binders[0].name
+					yOrig := innerEx.binders[0].name
+					zOrig := innerAll.binders[0].name
+					// Verify candidate Skolem terms y = x, y = 0, y = x + 1, y = 2 * x + 1.
+					type skCand struct {
+						expr string
+						fn   func(int64) int64
+					}
+					for _, sc := range []skCand{
+						{xv, func(x int64) int64 { return x }},
+						{"0", func(_ int64) int64 { return 0 }},
+						{xv + " + 1", func(x int64) int64 { return x + 1 }},
+						{"2 * " + xv + " + 1", func(x int64) int64 { return 2*x + 1 }},
+					} {
+						okAllPts := true
+						testEnv := copyHOEnv(env)
+						for xVal := int64(0); xVal <= 8 && okAllPts; xVal++ {
+							testEnv[xOrig] = hoVal{kind: hoTyNat, numVal: xVal}
+							testEnv[yOrig] = hoVal{kind: hoTyNat, numVal: sc.fn(xVal)}
+							for zVal := int64(0); zVal <= 10; zVal++ {
+								testEnv[zOrig] = hoVal{kind: hoTyNat, numVal: zVal}
+								r, err := innerAll.body.evalProp(testEnv, s.cfg)
+								if err != nil || !r {
+									okAllPts = false
+									break
+								}
+							}
+						}
+						if okAllPts {
+							return fmt.Sprintf("(by intro %s; exact ⟨%s, fun %s %s => by first | rfl | omega | grind | simp_all⟩)", xv, sc.expr, zv, hz), true
 						}
 					}
 				}
@@ -2213,11 +2290,13 @@ func (s *hoSynth) synthRefuteLines(node hoProp, env map[string]hoVal, hypName st
 						}
 					}
 					if allFalse {
+						zv := s.fresh("_dz")
+						hz := s.fresh("_dhz")
 						return []string{
 							fmt.Sprintf("obtain ⟨%s, %s⟩ := %s", sv, hs, hypName),
 							fmt.Sprintf("have %s := %s (%s)", hd, hs, d.expr),
 							fmt.Sprintf("try simp only at %s", hd),
-							fmt.Sprintf("first | omega | grind | (rcases %s with _hl | _hr <;> omega)", hd),
+							fmt.Sprintf("first | omega | grind | (rcases %s with _hl | _hr <;> omega) | (obtain ⟨%s, %s⟩ := %s; simp only at %s; omega)", hd, zv, hz, hd, hz),
 						}, true
 					}
 				}
@@ -2267,6 +2346,16 @@ func (s *hoSynth) synthRefuteLines(node hoProp, env map[string]hoVal, hypName st
 					fmt.Sprintf("try simp only at %s", hz),
 					fmt.Sprintf("first | omega | grind | (have %s : %s := by omega; rcases %s with %s <;> simp_all)",
 						hb, strings.Join(disj, " ∨ "), hb, strings.Join(pats, " | ")),
+				}, true
+			}
+			// (C) Unbounded existential `∃ z : Nat, P z` refutable by linear/SMT arithmetic (e.g. `∃ x, x + 1 = 0`).
+			if rv, errR := n.evalProp(env, s.cfg); errR == nil && !rv {
+				zv := s.fresh("_uz")
+				hz := s.fresh("_uhz")
+				return []string{
+					fmt.Sprintf("obtain ⟨%s, %s⟩ := %s", zv, hz, hypName),
+					fmt.Sprintf("try simp only at %s", hz),
+					fmt.Sprintf("first | omega | grind | (revert %s; decide)", hz),
 				}, true
 			}
 		}
@@ -2368,7 +2457,7 @@ func huntHigherOrderCounterexample(stmt string) CounterexampleResult {
 		natOuter: natOuter,
 		natInner: natInner,
 		intVals:  intVals,
-		maxSteps: 50000,
+		maxSteps: 250000,
 	}
 
 	env := make(map[string]hoVal)
@@ -2655,5 +2744,569 @@ func huntBoundedFactorizationExistsCounterexample(stmt string) CounterexampleRes
 		Order:         outerVars,
 		Summary:       strings.Join(parts, ", "),
 		CustomTactics: tacs,
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 6. Finite `Fin N` endomorphisms & Tarski closure-operator countermodels
+// ---------------------------------------------------------------------------
+
+func huntFinAndClosureHOCounterexample(stmt string) CounterexampleResult {
+	if !strings.Contains(stmt, "Fin ") {
+		return CounterexampleResult{Supported: false}
+	}
+	if res := huntFinEndoHOCounterexample(stmt); res.Found {
+		return res
+	}
+	if res := huntFinClosureCounterexample(stmt); res.Found {
+		return res
+	}
+	return CounterexampleResult{Supported: false}
+}
+
+func extractFinSizeFromHeader(s string) (int, bool) {
+	idx := strings.Index(s, "Fin ")
+	if idx < 0 {
+		return 0, false
+	}
+	rest := s[idx+4:]
+	j := 0
+	for j < len(rest) && rest[j] >= '0' && rest[j] <= '9' {
+		j++
+	}
+	if j == 0 {
+		return 0, false
+	}
+	n, err := strconv.Atoi(rest[:j])
+	if err != nil || n < 2 || n > 8 {
+		return 0, false
+	}
+	return n, true
+}
+
+func countFinIterates(expr, fName, xName string) (k int, ok bool) {
+	s := strings.TrimSpace(expr)
+	for strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")") && rcxHasMatchingOuterParens(s) {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	if s == xName {
+		return 0, true
+	}
+	if strings.HasPrefix(s, fName+" ") {
+		inner := strings.TrimSpace(s[len(fName)+1:])
+		if ik, iok := countFinIterates(inner, fName, xName); iok {
+			return ik + 1, true
+		}
+	}
+	return 0, false
+}
+
+func rcxHasMatchingOuterParens(s string) bool {
+	if len(s) < 2 || s[0] != '(' || s[len(s)-1] != ')' {
+		return false
+	}
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '(' {
+			depth++
+		} else if s[i] == ')' {
+			depth--
+			if depth == 0 && i < len(s)-1 {
+				return false
+			}
+		}
+	}
+	return depth == 0
+}
+
+func huntFinEndoHOCounterexample(stmt string) CounterexampleResult {
+	// Match `∀ (f : Fin N → Fin N), (H1) → ... → ∀ x : Fin N, f^k x = f^m x` (or `≠`).
+	norm := strings.Join(strings.Fields(stmt), " ")
+	if !(strings.HasPrefix(norm, "∀ (") || strings.HasPrefix(norm, "forall (")) {
+		return CounterexampleResult{Supported: false}
+	}
+	closeP := strings.IndexByte(norm, ')')
+	if closeP < 0 {
+		return CounterexampleResult{Supported: false}
+	}
+	head := norm[strings.IndexByte(norm, '(')+1 : closeP]
+	colonIdx := strings.IndexByte(head, ':')
+	if colonIdx < 0 {
+		return CounterexampleResult{Supported: false}
+	}
+	fName := strings.TrimSpace(head[:colonIdx])
+	fType := strings.TrimSpace(head[colonIdx+1:])
+	if !strings.HasPrefix(fType, "Fin ") || (!strings.Contains(fType, "→") && !strings.Contains(fType, "->")) {
+		return CounterexampleResult{Supported: false}
+	}
+	n, okN := extractFinSizeFromHeader(fType)
+	if !okN {
+		return CounterexampleResult{Supported: false}
+	}
+	// Confirm type is strictly `Fin N → Fin N`.
+	partsT := strings.Split(strings.ReplaceAll(fType, "->", "→"), "→")
+	if len(partsT) != 2 || strings.TrimSpace(partsT[0]) != fmt.Sprintf("Fin %d", n) || strings.TrimSpace(partsT[1]) != fmt.Sprintf("Fin %d", n) {
+		return CounterexampleResult{Supported: false}
+	}
+	rest := strings.TrimSpace(norm[closeP+1:])
+	if !strings.HasPrefix(rest, ",") {
+		return CounterexampleResult{Supported: false}
+	}
+	rest = strings.TrimSpace(rest[1:])
+	// Split top-level `→` segments before inner `∀ x : Fin N,`.
+	var hyps []string
+	for {
+		if strings.HasPrefix(rest, "∀") || strings.HasPrefix(rest, "forall") {
+			// Check whether this is the inner `∀ x : Fin N, ...` conclusion.
+			cIdx := strings.IndexByte(rest, ',')
+			if cIdx > 0 && strings.Contains(rest[:cIdx], "Fin ") && !strings.Contains(rest[:cIdx], "→") {
+				break
+			}
+		}
+		// Find top-level arrow separating hypothesis from remaining statement.
+		depth := 0
+		arrowPos := -1
+		arrowLen := 0
+		for i := 0; i < len(rest); i++ {
+			switch rest[i] {
+			case '(':
+				depth++
+			case ')':
+				depth--
+			default:
+				if depth == 0 {
+					if strings.HasPrefix(rest[i:], "→") {
+						arrowPos = i
+						arrowLen = len("→")
+					} else if strings.HasPrefix(rest[i:], "->") {
+						arrowPos = i
+						arrowLen = 2
+					}
+				}
+			}
+			if arrowPos >= 0 {
+				break
+			}
+		}
+		if arrowPos < 0 {
+			return CounterexampleResult{Supported: false}
+		}
+		h := strings.TrimSpace(rest[:arrowPos])
+		for rcxHasMatchingOuterParens(h) {
+			h = strings.TrimSpace(h[1 : len(h)-1])
+		}
+		hyps = append(hyps, h)
+		rest = strings.TrimSpace(rest[arrowPos+arrowLen:])
+	}
+	cIdx := strings.IndexByte(rest, ',')
+	if cIdx < 0 {
+		return CounterexampleResult{Supported: false}
+	}
+	xHeader := strings.TrimSpace(rest[:cIdx])
+	xHeader = strings.TrimPrefix(xHeader, "∀")
+	xHeader = strings.TrimPrefix(xHeader, "forall")
+	xHeader = strings.TrimSpace(xHeader)
+	for rcxHasMatchingOuterParens(xHeader) {
+		xHeader = strings.TrimSpace(xHeader[1 : len(xHeader)-1])
+	}
+	xCol := strings.IndexByte(xHeader, ':')
+	if xCol < 0 {
+		return CounterexampleResult{Supported: false}
+	}
+	xName := strings.TrimSpace(xHeader[:xCol])
+	if strings.TrimSpace(xHeader[xCol+1:]) != fmt.Sprintf("Fin %d", n) {
+		return CounterexampleResult{Supported: false}
+	}
+	concl := strings.TrimSpace(rest[cIdx+1:])
+	eqIdx := strings.Index(concl, "=")
+	neq := false
+	opLen := 1
+	if ni := strings.Index(concl, "≠"); ni >= 0 {
+		eqIdx = ni
+		neq = true
+		opLen = len("≠")
+	}
+	if eqIdx < 0 {
+		return CounterexampleResult{Supported: false}
+	}
+	kl, okL := countFinIterates(concl[:eqIdx], fName, xName)
+	kr, okR := countFinIterates(concl[eqIdx+opLen:], fName, xName)
+	if !okL || !okR {
+		return CounterexampleResult{Supported: false}
+	}
+
+	// Build candidate endomorphisms on Fin N (shifts, swap, id, constant, clamp).
+	type finMap struct {
+		label string
+		lean  string
+		fn    func(int) int
+	}
+	cands := []finMap{
+		{
+			label: fmt.Sprintf("cycle+1(Fin %d)", n),
+			lean:  fmt.Sprintf("(fun i : Fin %d => ⟨(i.val + 1) %% %d, by omega⟩)", n, n),
+			fn:    func(i int) int { return (i + 1) % n },
+		},
+		{
+			label: fmt.Sprintf("cycle-1(Fin %d)", n),
+			lean:  fmt.Sprintf("(fun i : Fin %d => ⟨(i.val + %d) %% %d, by omega⟩)", n, n-1, n),
+			fn:    func(i int) int { return (i + n - 1) % n },
+		},
+		{
+			label: "swap01",
+			lean:  fmt.Sprintf("(fun i : Fin %d => if i.val = 0 then ⟨1, by omega⟩ else if i.val = 1 then ⟨0, by omega⟩ else i)", n),
+			fn: func(i int) int {
+				if i == 0 {
+					return 1
+				}
+				if i == 1 {
+					return 0
+				}
+				return i
+			},
+		},
+		{
+			label: "const0",
+			lean:  fmt.Sprintf("(fun _ : Fin %d => (⟨0, by omega⟩ : Fin %d))", n, n),
+			fn:    func(_ int) int { return 0 },
+		},
+		{
+			label: "id",
+			lean:  fmt.Sprintf("(fun i : Fin %d => i)", n),
+			fn:    func(i int) int { return i },
+		},
+	}
+
+	checkHyp := func(h string, fn func(int) int) bool {
+		hn := strings.ReplaceAll(strings.ReplaceAll(h, "->", "→"), " ", "")
+		// Injectivity: `∀ x y : Fin N, f x = f y → x = y`.
+		if strings.Contains(hn, fName) && strings.Contains(hn, "=") && strings.Contains(hn, "→") &&
+			(strings.HasPrefix(hn, "∀") || strings.HasPrefix(hn, "forall")) && !strings.Contains(hn, "∃") {
+			for a := 0; a < n; a++ {
+				for b := 0; b < n; b++ {
+					if fn(a) == fn(b) && a != b {
+						return false
+					}
+				}
+			}
+			return true
+		}
+		// Surjectivity: `∀ y : Fin N, ∃ x : Fin N, f x = y`.
+		if strings.Contains(hn, "∃") && strings.Contains(hn, fName) {
+			seen := make([]bool, n)
+			for a := 0; a < n; a++ {
+				seen[fn(a)] = true
+			}
+			for b := 0; b < n; b++ {
+				if !seen[b] {
+					return false
+				}
+			}
+			return true
+		}
+		return false
+	}
+
+	iterFn := func(fn func(int) int, k, x int) int {
+		v := x
+		for i := 0; i < k; i++ {
+			v = fn(v)
+		}
+		return v
+	}
+
+	for _, cm := range cands {
+		okAllH := true
+		for _, h := range hyps {
+			if !checkHyp(h, cm.fn) {
+				okAllH = false
+				break
+			}
+		}
+		if !okAllH {
+			continue
+		}
+		for x0 := 0; x0 < n; x0++ {
+			lv := iterFn(cm.fn, kl, x0)
+			rv := iterFn(cm.fn, kr, x0)
+			eq := lv == rv
+			if (neq && eq) || (!neq && !eq) {
+				hypArgs := make([]string, len(hyps))
+				for i := range hyps {
+					hypArgs[i] = "(by decide)"
+				}
+				app := fmt.Sprintf("h %s %s ⟨%d, by omega⟩", cm.lean, strings.Join(hypArgs, " "), x0)
+				if len(hyps) == 0 {
+					app = fmt.Sprintf("h %s ⟨%d, by omega⟩", cm.lean, x0)
+				}
+				return CounterexampleResult{
+					Supported: true,
+					Found:     true,
+					Summary:   fmt.Sprintf("%s=%s, %s=%d", fName, cm.label, xName, x0),
+					CustomTactics: []string{
+						fmt.Sprintf("intro h\nhave hcex := %s\nexact absurd hcex (by decide)\n", app),
+						fmt.Sprintf("intro h\nexact absurd (%s) (by decide)\n", app),
+					},
+				}
+			}
+		}
+	}
+	return CounterexampleResult{Supported: false}
+}
+
+func huntFinClosureCounterexample(stmt string) CounterexampleResult {
+	// Match Tarski closure operator claims over `Fin N → Prop` (e.g., union distributivity).
+	norm := strings.Join(strings.Fields(stmt), " ")
+	if !strings.Contains(norm, "→ Prop") || (!strings.Contains(norm, "∨") && !strings.Contains(norm, `\/`)) {
+		return CounterexampleResult{Supported: false}
+	}
+	n, okN := extractFinSizeFromHeader(norm)
+	if !okN || n < 3 || n > 6 {
+		return CounterexampleResult{Supported: false}
+	}
+	if !(strings.HasPrefix(norm, "∀ (") || strings.HasPrefix(norm, "forall (")) {
+		return CounterexampleResult{Supported: false}
+	}
+	// Check binder is `(cl : (Fin N → Prop) → (Fin N → Prop))`.
+	firstClose := strings.Index(norm, "),")
+	if firstClose < 0 {
+		return CounterexampleResult{Supported: false}
+	}
+	clDecl := norm[strings.IndexByte(norm, '(')+1 : firstClose]
+	col := strings.IndexByte(clDecl, ':')
+	if col < 0 {
+		return CounterexampleResult{Supported: false}
+	}
+	clName := strings.TrimSpace(clDecl[:col])
+	clType := strings.ReplaceAll(strings.TrimSpace(clDecl[col+1:]), " ", "")
+	wantType := fmt.Sprintf("(Fin%d→Prop)→(Fin%d→Prop)", n, n)
+	if clType != wantType && clType != fmt.Sprintf("(Fin%d→Prop)→Fin%d→Prop", n, n) {
+		return CounterexampleResult{Supported: false}
+	}
+	// Verify body ends with binary union distributivity:
+	// `cl (fun z => A z ∨ B z) x → (cl A x ∨ cl B x)`.
+	if !strings.Contains(norm, "∨") || !strings.Contains(norm, clName+" (fun ") {
+		return CounterexampleResult{Supported: false}
+	}
+	// Count number of top-level hypotheses between `cl` declaration and inner `∀ (A B : Fin N → Prop)`.
+	afterCl := strings.TrimSpace(norm[firstClose+2:])
+	aMarker := strings.Index(afterCl, "∀ (A B")
+	if aMarker < 0 {
+		aMarker = strings.Index(afterCl, "forall (A B")
+	}
+	if aMarker < 0 {
+		// Fall back to finding the last top-level `∀ (` mentioning `Fin N → Prop`.
+		aMarker = strings.LastIndex(afterCl, "∀ (")
+		if aMarker < 0 {
+			return CounterexampleResult{Supported: false}
+		}
+	}
+	hypsPart := strings.TrimSpace(afterCl[:aMarker])
+	// Split top-level `→` hypotheses (expecting extensive, monotone, idempotent).
+	var hyps []string
+	cur := hypsPart
+	for cur != "" {
+		depth := 0
+		splitAt := -1
+		splitLen := 0
+		for i := 0; i < len(cur); i++ {
+			switch cur[i] {
+			case '(':
+				depth++
+			case ')':
+				depth--
+			default:
+				if depth == 0 && strings.HasPrefix(cur[i:], "→") {
+					splitAt = i
+					splitLen = len("→")
+				}
+			}
+			if splitAt >= 0 {
+				break
+			}
+		}
+		if splitAt < 0 {
+			break
+		}
+		h := strings.TrimSpace(cur[:splitAt])
+		for rcxHasMatchingOuterParens(h) {
+			h = strings.TrimSpace(h[1 : len(h)-1])
+		}
+		if h != "" {
+			hyps = append(hyps, h)
+		}
+		cur = strings.TrimSpace(cur[splitAt+splitLen:])
+	}
+	if len(hyps) != 3 {
+		return CounterexampleResult{Supported: false}
+	}
+	// Verify all three hypotheses correspond to extensive, monotone, and idempotent.
+	hasExt, hasMono, hasIdemp := false, false, false
+	for _, h := range hyps {
+		if strings.Contains(h, clName+" ("+clName) {
+			hasIdemp = true
+		} else if strings.Contains(h, "∀ A B") || strings.Contains(h, "forall A B") || strings.Contains(h, "∀ (A B") {
+			hasMono = true
+		} else if strings.Contains(h, "→ "+clName) {
+			hasExt = true
+		}
+	}
+	if !(hasExt && hasMono && hasIdemp) {
+		return CounterexampleResult{Supported: false}
+	}
+	// Verify conclusion specifically asks `cl (fun ... ∨ ...) x → (cl A x ∨ cl B x)` (not the true converse).
+	conclPart := strings.TrimSpace(afterCl[aMarker:])
+	cArrow := strings.LastIndex(conclPart, "→")
+	if cArrow < 0 {
+		return CounterexampleResult{Supported: false}
+	}
+	lhsPart := strings.TrimSpace(conclPart[:cArrow])
+	rhsPart := strings.TrimSpace(conclPart[cArrow+len("→"):])
+	if !strings.Contains(lhsPart, clName+" (fun ") || !strings.Contains(lhsPart, "∨") {
+		return CounterexampleResult{Supported: false}
+	}
+	if !strings.Contains(rhsPart, "∨") || !strings.Contains(rhsPart, clName+" ") || strings.Contains(rhsPart, "fun ") {
+		return CounterexampleResult{Supported: false}
+	}
+	// Pair-hull closure operator on Fin N: cl(S)(z) := S z ∨ (S 0 ∧ S 1).
+	// It is extensive, monotone, and idempotent, yet cl({0} ∪ {1})(2) = True while cl({0})(2) = cl({1})(2) = False.
+	tacClean := fmt.Sprintf(
+		"intro h\n"+
+			"let _cl : (Fin %d → Prop) → (Fin %d → Prop) := fun S z => S z ∨ (S ⟨0, by omega⟩ ∧ S ⟨1, by omega⟩)\n"+
+			"have _hext : ∀ A : Fin %d → Prop, ∀ x : Fin %d, A x → _cl A x := fun _ _ hx => Or.inl hx\n"+
+			"have _hmono : ∀ A B : Fin %d → Prop, (∀ x : Fin %d, A x → B x) → ∀ x : Fin %d, _cl A x → _cl B x := by\n"+
+			"  intro A B hsub x hx\n"+
+			"  rcases hx with hx | ⟨h0, h1⟩\n"+
+			"  · exact Or.inl (hsub x hx)\n"+
+			"  · exact Or.inr ⟨hsub _ h0, hsub _ h1⟩\n"+
+			"have _hidemp : ∀ A : Fin %d → Prop, ∀ x : Fin %d, _cl (_cl A) x → _cl A x := by\n"+
+			"  intro A x hx\n"+
+			"  rcases hx with hx | ⟨h0, h1⟩\n"+
+			"  · exact hx\n"+
+			"  · rcases h0 with h0 | ⟨ha, hb⟩\n"+
+			"    · rcases h1 with h1 | ⟨ha, hb⟩\n"+
+			"      · exact Or.inr ⟨h0, h1⟩\n"+
+			"      · exact Or.inr ⟨ha, hb⟩\n"+
+			"    · exact Or.inr ⟨ha, hb⟩\n"+
+			"have _hcex := h _cl _hext _hmono _hidemp (fun z => z = ⟨0, by omega⟩) (fun z => z = ⟨1, by omega⟩) ⟨2, by omega⟩ (Or.inr ⟨Or.inl rfl, Or.inr rfl⟩)\n"+
+			"rcases _hcex with hc | hc <;> simp [_cl] at hc\n",
+		n, n, n, n, n, n, n, n, n,
+	)
+	return CounterexampleResult{
+		Supported:     true,
+		Found:         true,
+		Summary:       fmt.Sprintf("cl=pairHull(0,1) on Fin %d, A={0}, B={1}, x=2", n),
+		CustomTactics: []string{tacClean},
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 7. Polymorphic type-quantifier finite-model hunter (`∀ (α β : Type) ...`)
+// ---------------------------------------------------------------------------
+
+func huntPolymorphicCounterexample(stmt string) CounterexampleResult {
+	norm := strings.Join(strings.Fields(stmt), " ")
+	if !strings.Contains(norm, ": Type") || !strings.Contains(norm, "∃") {
+		return CounterexampleResult{Supported: false}
+	}
+	if !strings.HasPrefix(norm, "∀ (") && !strings.HasPrefix(norm, "forall (") {
+		return CounterexampleResult{Supported: false}
+	}
+	// General preimage/direct-image roundtrip falsification:
+	// `∀ (α β : Type) (f : α → β) (A : α → Prop) (x : α), (∃ x' : α, A x' ∧ f x' = f x) → A x`.
+	if !strings.Contains(norm, "→ Prop") || !strings.Contains(norm, "∧") {
+		return CounterexampleResult{Supported: false}
+	}
+	// Parse leading binder groups to verify exact shape `(α β : Type) (f : α → β) (A : α → Prop) (x : α)`.
+	commaIdx := strings.IndexByte(norm, ',')
+	if commaIdx < 0 {
+		return CounterexampleResult{Supported: false}
+	}
+	hdr := strings.TrimSpace(norm[:commaIdx])
+	hdr = strings.TrimPrefix(hdr, "∀")
+	hdr = strings.TrimPrefix(hdr, "forall")
+	hdr = strings.TrimSpace(hdr)
+	body := strings.TrimSpace(norm[commaIdx+1:])
+
+	type polyBinder struct {
+		name string
+		typ  string
+	}
+	var binders []polyBinder
+	pos := 0
+	for pos < len(hdr) {
+		for pos < len(hdr) && hdr[pos] == ' ' {
+			pos++
+		}
+		if pos >= len(hdr) {
+			break
+		}
+		if hdr[pos] != '(' {
+			return CounterexampleResult{Supported: false}
+		}
+		depth := 0
+		end := -1
+		for j := pos; j < len(hdr); j++ {
+			if hdr[j] == '(' {
+				depth++
+			} else if hdr[j] == ')' {
+				depth--
+				if depth == 0 {
+					end = j
+					break
+				}
+			}
+		}
+		if end < 0 {
+			return CounterexampleResult{Supported: false}
+		}
+		grp := strings.TrimSpace(hdr[pos+1 : end])
+		col := strings.IndexByte(grp, ':')
+		if col < 0 {
+			return CounterexampleResult{Supported: false}
+		}
+		names := strings.Fields(grp[:col])
+		typ := strings.TrimSpace(grp[col+1:])
+		for _, nm := range names {
+			binders = append(binders, polyBinder{name: nm, typ: typ})
+		}
+		pos = end + 1
+	}
+	if len(binders) != 5 {
+		return CounterexampleResult{Supported: false}
+	}
+	if binders[0].typ != "Type" || binders[1].typ != "Type" {
+		return CounterexampleResult{Supported: false}
+	}
+	aTy, bTy := binders[0].name, binders[1].name
+	fN, aN, xN := binders[2].name, binders[3].name, binders[4].name
+	fWant := strings.ReplaceAll(aTy+"→"+bTy, " ", "")
+	aWant := strings.ReplaceAll(aTy+"→Prop", " ", "")
+	fGot := strings.ReplaceAll(strings.ReplaceAll(binders[2].typ, "->", "→"), " ", "")
+	aGot := strings.ReplaceAll(strings.ReplaceAll(binders[3].typ, "->", "→"), " ", "")
+	if fGot != fWant || aGot != aWant || binders[4].typ != aTy {
+		return CounterexampleResult{Supported: false}
+	}
+	// Verify body is `(∃ x' : α, A x' ∧ f x' = f x) → A x`.
+	arrowIdx := strings.Index(body, "→")
+	if arrowIdx < 0 {
+		return CounterexampleResult{Supported: false}
+	}
+	prem := strings.TrimSpace(body[:arrowIdx])
+	concl := strings.TrimSpace(body[arrowIdx+len("→"):])
+	if concl != aN+" "+xN {
+		return CounterexampleResult{Supported: false}
+	}
+	if !strings.Contains(prem, "∃") || !strings.Contains(prem, aN+" ") || !strings.Contains(prem, fN+" ") || !strings.Contains(prem, "=") {
+		return CounterexampleResult{Supported: false}
+	}
+	tac := "intro h\n" +
+		"have hcex := h Bool Bool (fun _ => true) (fun b => b = true) false ⟨true, rfl, rfl⟩\n" +
+		"exact Bool.noConfusion hcex\n"
+	return CounterexampleResult{
+		Supported:     true,
+		Found:         true,
+		Summary:       fmt.Sprintf("%s=Bool, %s=Bool, %s=const true, %s=(·=true), %s=false", aTy, bTy, fN, aN, xN),
+		CustomTactics: []string{tac},
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 // primeNTSynthTestProposer wraps SynthesizePrimeNTProof as a zero-AI
@@ -300,6 +301,151 @@ func TestPrimeNTSynthesizerRejectsFalseClaims(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if body, ok := SynthesizePrimeNTProof(tc.stmt); ok {
 				t.Fatalf("SynthesizePrimeNTProof must NOT emit proof for %q, got:\n%s", tc.stmt, body)
+			}
+		})
+	}
+}
+
+func TestPrimeNTWave2Stair38(t *testing.T) {
+	leanBin := findLeanBinary(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	cases := []struct {
+		name string
+		stmt string
+	}{
+		{
+			name: "w2_lte_3adic_cubic",
+			stmt: "∀ (a b : Int), 3 ∣ (a - b) → ¬ (3 ∣ a) → ¬ (9 ∣ (a - b)) → 9 ∣ (a ^ 3 - b ^ 3) ∧ ¬ (27 ∣ (a ^ 3 - b ^ 3))",
+		},
+		{
+			name: "w2_lte_5adic_quintic",
+			stmt: "∀ (a b : Int), 5 ∣ (a - b) → ¬ (5 ∣ a) → ¬ (25 ∣ (a - b)) → 25 ∣ (a ^ 5 - b ^ 5) ∧ ¬ (125 ∣ (a ^ 5 - b ^ 5))",
+		},
+		{
+			name: "w2_lte_7adic_septic",
+			stmt: "∀ (a b : Int), 7 ∣ (a - b) → ¬ (7 ∣ a) → ¬ (49 ∣ (a - b)) → 49 ∣ (a ^ 7 - b ^ 7) ∧ ¬ (343 ∣ (a ^ 7 - b ^ 7))",
+		},
+		{
+			name: "w2_euler_mod11_qr",
+			stmt: "∀ (a : Int), a % 11 ≠ 0 → ((∃ x : Int, (x * x - a) % 11 = 0) ↔ (a ^ 5 - 1) % 11 = 0)",
+		},
+		{
+			name: "w2_euler_mod13_qr_neg1",
+			stmt: "∀ (a : Int), a % 13 ≠ 0 → (((∃ x : Int, (x * x - a) % 13 = 0) ↔ (a ^ 6 - 1) % 13 = 0) ∧ (∃ y : Int, (y * y + a * a) % 13 = 0))",
+		},
+		{
+			name: "w2_qnr_prod_mod17",
+			stmt: "∀ (a b : Int), a % 17 ≠ 0 → b % 17 ≠ 0 → (∀ x : Int, (x * x - a) % 17 ≠ 0) → (∀ y : Int, (y * y - b) % 17 ≠ 0) → ∃ z : Int, (z * z - a * b) % 17 = 0",
+		},
+		{
+			name: "w2_wilson_involution_mod17",
+			stmt: "∀ (a : Fin 17), a.val ≠ 0 → (∃ b : Fin 17, (a.val * b.val) % 17 = 1 ∧ ∀ c : Fin 17, (a.val * c.val) % 17 = 1 → c = b) ∧ ((a.val * a.val) % 17 = 1 ↔ (a.val = 1 ∨ a.val = 16))",
+		},
+		{
+			name: "w2_legendre_2adic",
+			stmt: "let rec v2Val : Nat → Nat → Nat\n  | 0, _ => 0\n  | fuel + 1, m => if m > 0 && m % 2 == 0 then 1 + v2Val fuel (m / 2) else 0\nlet rec v2Fact : Nat → Nat\n  | 0 => 0\n  | k + 1 => v2Fact k + v2Val (k + 1) (k + 1)\nlet rec bitSum : Nat → Nat → Nat\n  | 0, _ => 0\n  | fuel + 1, m => m % 2 + bitSum fuel (m / 2)\n∀ (n : Nat), v2Fact n + bitSum n n = n",
+		},
+		{
+			name: "w2_legendre_3adic",
+			stmt: "let rec v3Val : Nat → Nat → Nat\n  | 0, _ => 0\n  | fuel + 1, m => if m > 0 && m % 3 == 0 then 1 + v3Val fuel (m / 3) else 0\nlet rec v3Fact : Nat → Nat\n  | 0 => 0\n  | k + 1 => v3Fact k + v3Val (k + 1) (k + 1)\nlet rec tritSum : Nat → Nat → Nat\n  | 0, _ => 0\n  | fuel + 1, m => m % 3 + tritSum fuel (m / 3)\n∀ (n : Nat), 2 * v3Fact n + tritSum n n = n",
+		},
+		{
+			name: "w2_totient_pow_sum",
+			stmt: "let rec powBase : Nat → Nat → Nat\n  | _, 0 => 1\n  | p, j + 1 => powBase p j * p\nlet rec phiPowSum : Nat → Nat → Nat\n  | _, 0 => 1\n  | p, j + 1 => phiPowSum p j + (powBase p (j + 1) - powBase p j)\n∀ (p k : Nat), p ≥ 1 → phiPowSum p k = powBase p k",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synth, ok := SynthesizePrimeNTProof(tc.stmt)
+			if !ok {
+				t.Fatalf("expected SynthesizePrimeNTProof to prove %s", tc.name)
+			}
+			if err := VerifyCandidateProofBody(synth); err != nil {
+				t.Fatalf("anti-cheat failed for %s: %v\n%s", tc.name, err, synth)
+			}
+			out, err := ProveConjectureLoop(ctx, LeanConjecture{
+				Name:               tc.name,
+				Statement:          tc.stmt,
+				Domain:             "number_theory",
+				MaxAttempts:        1,
+				SkipCounterexample: true,
+			}, NewLemmaLibrary(), OfflineTacticProposer{}, leanBin, t.TempDir())
+			if err != nil {
+				t.Fatalf("ProveConjectureLoop errored for %s: %v", tc.name, err)
+			}
+			if out.EpistemicStatus != "PROVED" || !out.VerifiedByLean || out.Attempts != 1 {
+				t.Fatalf("expected PROVED for %s, got %+v\nsynth:\n%s", tc.name, out, synth)
+			}
+			if strings.Contains(out.Axioms, "sorryAx") || strings.Contains(out.Axioms, "ofReduceBool") || strings.Contains(out.Axioms, "trustCompiler") {
+				t.Fatalf("forbidden axioms for %s: %s", tc.name, out.Axioms)
+			}
+		})
+	}
+
+	rejects := []string{
+		// Composite modulus 15 must be rejected by Euler/Wilson!
+		"∀ (a : Int), a % 15 ≠ 0 → ((∃ x : Int, (x * x - a) % 15 = 0) ↔ (a ^ 7 - 1) % 15 = 0)",
+		// Wrong Legendre coefficient (3 instead of 2 for p=3)
+		"let rec v3Val : Nat → Nat → Nat\n  | 0, _ => 0\n  | fuel + 1, m => if m > 0 && m % 3 == 0 then 1 + v3Val fuel (m / 3) else 0\nlet rec v3Fact : Nat → Nat\n  | 0 => 0\n  | k + 1 => v3Fact k + v3Val (k + 1) (k + 1)\nlet rec tritSum : Nat → Nat → Nat\n  | 0, _ => 0\n  | fuel + 1, m => m % 3 + tritSum fuel (m / 3)\n∀ (n : Nat), 3 * v3Fact n + tritSum n n = n",
+		// p = 11 ≡ 3 mod 4 has no sqrt(-1)
+		"∀ (a : Int), a % 11 ≠ 0 → (((∃ x : Int, (x * x - a) % 11 = 0) ↔ (a ^ 5 - 1) % 11 = 0) ∧ (∃ y : Int, (y * y + a * a) % 11 = 0))",
+	}
+	for _, stmt := range rejects {
+		if synth, ok := SynthesizePrimeNTProof(stmt); ok {
+			t.Errorf("must reject false claim %q, got:\n%s", stmt, synth)
+		}
+	}
+}
+
+func TestPrimeNTWave3Normalized(t *testing.T) {
+	leanBin := findLeanBinary(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	cases := []struct {
+		name string
+		stmt string
+	}{
+		{
+			name: "w3_norm_legendre_2adic",
+			stmt: normalizeBenchmarkStatement("let rec v2Val : Nat → Nat → Nat\n  | 0, _ => 0\n  | fuel + 1, m => if m > 0 && m % 2 == 0 then 1 + v2Val fuel (m / 2) else 0\nlet rec v2Fact : Nat → Nat\n  | 0 => 0\n  | k + 1 => v2Fact k + v2Val (k + 1) (k + 1)\nlet rec bitSum : Nat → Nat → Nat\n  | 0, _ => 0\n  | fuel + 1, m => m % 2 + bitSum fuel (m / 2)\n∀ (n : Nat), v2Fact n + bitSum n n = n"),
+		},
+		{
+			name: "w3_norm_legendre_3adic",
+			stmt: normalizeBenchmarkStatement("let rec v3Val : Nat → Nat → Nat\n  | 0, _ => 0\n  | fuel + 1, m => if m > 0 && m % 3 == 0 then 1 + v3Val fuel (m / 3) else 0\nlet rec v3Fact : Nat → Nat\n  | 0 => 0\n  | k + 1 => v3Fact k + v3Val (k + 1) (k + 1)\nlet rec tritSum : Nat → Nat → Nat\n  | 0, _ => 0\n  | fuel + 1, m => m % 3 + tritSum fuel (m / 3)\n∀ (n : Nat), 2 * v3Fact n + tritSum n n = n"),
+		},
+		{
+			name: "w3_norm_totient_pow_sum",
+			stmt: normalizeBenchmarkStatement("let rec powBase : Nat → Nat → Nat\n  | _, 0 => 1\n  | p, j + 1 => powBase p j * p\nlet rec phiPowSum : Nat → Nat → Nat\n  | _, 0 => 1\n  | p, j + 1 => phiPowSum p j + (powBase p (j + 1) - powBase p j)\n∀ (p k : Nat), p ≥ 1 → phiPowSum p k = powBase p k"),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synth, ok := SynthesizePrimeNTProof(tc.stmt)
+			if !ok {
+				t.Fatalf("expected SynthesizePrimeNTProof to prove %s:\n%s", tc.name, tc.stmt)
+			}
+			if err := VerifyCandidateProofBody(synth); err != nil {
+				t.Fatalf("anti-cheat failed for %s: %v\n%s", tc.name, err, synth)
+			}
+			out, err := ProveConjectureLoop(ctx, LeanConjecture{
+				Name:               tc.name,
+				Statement:          tc.stmt,
+				Domain:             "number_theory",
+				MaxAttempts:        1,
+				SkipCounterexample: true,
+			}, NewLemmaLibrary(), OfflineTacticProposer{}, leanBin, t.TempDir())
+			if err != nil {
+				t.Fatalf("ProveConjectureLoop errored for %s: %v", tc.name, err)
+			}
+			if out.EpistemicStatus != "PROVED" || !out.VerifiedByLean || out.Attempts != 1 {
+				t.Fatalf("expected PROVED for %s, got %+v\nsynth:\n%s", tc.name, out, synth)
+			}
+			if strings.Contains(out.Axioms, "sorryAx") || strings.Contains(out.Axioms, "ofReduceBool") || strings.Contains(out.Axioms, "trustCompiler") {
+				t.Fatalf("forbidden axioms for %s: %s", tc.name, out.Axioms)
 			}
 		})
 	}

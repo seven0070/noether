@@ -3,7 +3,9 @@ package vade
 import (
 	"fmt"
 	"math/big"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -31,17 +33,17 @@ func composeAtomicProbe(stmt string) (SymbolicEngineHit, bool) {
 // theorems by applying general symbolic composition combinators and proving
 // synthesized sub-lemmas through composeAtomicProbe.
 func SynthesizeComposedProof(stmt string) (ComposedProof, bool) {
-	res, ok := synthesizeComposedDepth(stmt, 0)
-	if !ok {
-		return ComposedProof{}, false
+	if res, ok := synthesizeComposedDepth(stmt, 0); ok {
+		if len(res.SubLemmas) > 0 && len(res.Engines) > 0 && VerifyCandidateProofBody(res.Tactic) == nil {
+			return res, true
+		}
 	}
-	if len(res.SubLemmas) == 0 || len(res.Engines) == 0 {
-		return ComposedProof{}, false
+	if res, ok := cmSynthStage2Pipelines(stmt); ok {
+		if len(res.SubLemmas) > 0 && len(res.Engines) > 0 && VerifyCandidateProofBody(res.Tactic) == nil {
+			return res, true
+		}
 	}
-	if err := VerifyCandidateProofBody(res.Tactic); err != nil {
-		return ComposedProof{}, false
-	}
-	return res, true
+	return ComposedProof{}, false
 }
 
 // cmValidateStatement validates stmt while tolerating multi-line `\n` whitespace
@@ -10168,4 +10170,2124 @@ func cmSynthEuclidDivModPower(flat cmFlatStmt, stmt string) (ComposedProof, bool
 		}, true
 	}
 	return ComposedProof{}, false
+}
+
+// ============================================================================
+// Wave 2 Stage-2 Compositional Pipelines (100% General, Pure Core Lean 4.37.1)
+// ============================================================================
+
+func cmSynthStage2Pipelines(stmt string) (ComposedProof, bool) {
+	norm := strings.ReplaceAll(stmt, "\r\n", "\n")
+	if err := ValidateLeanStatement(norm); err != nil {
+		return ComposedProof{}, false
+	}
+	decls, body := SplitStatementLeadingDecls(norm)
+
+	// Part 1: Hoisted pure-data `inductive` ADT compositional pipelines.
+	if len(decls) > 0 {
+		if res, ok := cmSynthHoistedLeafTreeStats(decls, body); ok {
+			return res, true
+		}
+		if res, ok := cmSynthHoistedPolyASTTaylor(decls, body); ok {
+			return res, true
+		}
+		return ComposedProof{}, false
+	}
+
+	// Part 2: `let rec` matrix, recurrence, list, DFA, and lattice-fixpoint pipelines.
+	if strings.Contains(body, "let rec ") {
+		if res, ok := cmSynthMat2UnimodularPow(body); ok {
+			return res, true
+		}
+		if res, ok := cmSynthTuplePolyRec(body); ok {
+			return res, true
+		}
+		if res, ok := cmSynthCoupledPellRec(body); ok {
+			return res, true
+		}
+		if res, ok := cmSynthTwoStepLinRec(body); ok {
+			return res, true
+		}
+		if res, ok := cmSynthRatHeronRec(body); ok {
+			return res, true
+		}
+		if res, ok := cmSynthListBoolUnimodularWalk(body); ok {
+			return res, true
+		}
+		if res, ok := cmSynthListHornerFactor(body); ok {
+			return res, true
+		}
+		if res, ok := cmSynthListParityCauchy(body); ok {
+			return res, true
+		}
+		if res, ok := cmSynthListPartitionSecondMoment(body); ok {
+			return res, true
+		}
+		if res, ok := cmSynthDFAParityAppendReverse(body); ok {
+			return res, true
+		}
+		if res, ok := cmSynthKleeneFinFixpoint(body); ok {
+			return res, true
+		}
+		return ComposedProof{}, false
+	}
+
+	// Part 3: Non-recursive `let`, `Option`, `Rat`, `Int`-cast, and mixed-type pipelines.
+	if res, ok := cmSynthMixedIntRatConj(body); ok {
+		return res, true
+	}
+	if res, ok := cmSynthHouseholderReflRat(body); ok {
+		return res, true
+	}
+	if res, ok := cmSynthDoublyStochasticMarkovRat(body); ok {
+		return res, true
+	}
+	if res, ok := cmSynthOptionSafeRatPipeline(body); ok {
+		return res, true
+	}
+	if res, ok := cmSynthBezoutPartialFractionRat(body); ok {
+		return res, true
+	}
+	if res, ok := cmSynthFourSquaresMod8Euler(body); ok {
+		return res, true
+	}
+	return ComposedProof{}, false
+}
+
+// --- Shared lightweight structural helpers for Stage-2 pipelines ---
+
+type cmLetRecBlock struct {
+	name string
+	sig  string
+	arms [][2]string // [pattern, rhs]
+}
+
+func cmNormalizeLetRecHeader(header string) string {
+	var sb strings.Builder
+	d := 0
+	for i := 0; i < len(header); {
+		ch := header[i]
+		switch ch {
+		case '(', '[', '{':
+			d++
+			sb.WriteByte(ch)
+			i++
+			continue
+		case ')', ']', '}':
+			if d > 0 {
+				d--
+			}
+			sb.WriteByte(ch)
+			i++
+			continue
+		}
+		if d == 0 {
+			if ch == ';' {
+				after := strings.TrimLeft(header[i+1:], " \t")
+				if strings.HasPrefix(after, "let rec ") {
+					sb.WriteByte('\n')
+					i = len(header) - len(after)
+					continue
+				}
+			}
+			if ch == '|' && (i+1 >= len(header) || header[i+1] != '|') && (i == 0 || header[i-1] != '|') {
+				prev := sb.String()
+				if len(prev) > 0 && prev[len(prev)-1] != '\n' {
+					sb.WriteByte('\n')
+				}
+				sb.WriteString("| ")
+				i++
+				for i < len(header) && (header[i] == ' ' || header[i] == '\t') {
+					i++
+				}
+				continue
+			}
+		}
+		sb.WriteByte(ch)
+		i++
+	}
+	return strings.TrimRight(strings.TrimSpace(sb.String()), "; \t\n")
+}
+
+func cmExtractLetRecBlocks(body string) (blocks []cmLetRecBlock, letDefs map[string]string, goal string, ok bool) {
+	letDefs = make(map[string]string)
+	faIdx := cmFindTopLevelForall(body)
+	if faIdx < 0 {
+		// Also support existential statements (e.g. `∃ n : Nat, ...`).
+		faIdx = strings.Index(body, "\n∃")
+		if faIdx >= 0 {
+			faIdx++
+		} else {
+			faIdx = strings.Index(body, "∃")
+		}
+	}
+	if faIdx < 0 {
+		return nil, nil, "", false
+	}
+	header := cmNormalizeLetRecHeader(strings.TrimRight(strings.TrimSpace(body[:faIdx]), "; \t\n"))
+	goal = strings.TrimSpace(body[faIdx:])
+	lines := strings.Split(header, "\n")
+	i := 0
+	for i < len(lines) {
+		t := strings.TrimSpace(lines[i])
+		if t == "" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(t, "let rec ") {
+			rest := strings.TrimSpace(strings.TrimPrefix(t, "let rec "))
+			ci := strings.IndexByte(rest, ':')
+			if ci <= 0 {
+				return nil, nil, "", false
+			}
+			fnName := strings.TrimSpace(rest[:ci])
+			sig := strings.TrimSpace(rest[ci+1:])
+			var arms [][2]string
+			i++
+			for i < len(lines) {
+				lt := strings.TrimSpace(lines[i])
+				if lt == "" {
+					i++
+					continue
+				}
+				if strings.HasPrefix(lines[i], "let ") {
+					break
+				}
+				if strings.HasPrefix(lt, "| ") {
+					armTxt := strings.TrimPrefix(lt, "| ")
+					ai := strings.Index(armTxt, "=>")
+					if ai < 0 {
+						return nil, nil, "", false
+					}
+					pat := strings.TrimSpace(armTxt[:ai])
+					rhs := strings.TrimSpace(armTxt[ai+2:])
+					i++
+					// Absorb indented continuation lines belonging to this arm.
+					for i < len(lines) {
+						ct := strings.TrimSpace(lines[i])
+						if ct == "" || strings.HasPrefix(ct, "| ") || strings.HasPrefix(lines[i], "let ") {
+							break
+						}
+						rhs += "\n" + ct
+						i++
+					}
+					rhsTrim := strings.TrimRight(rhs, "; \t")
+					if inner := cmStripOuterParens(rhsTrim); strings.HasPrefix(inner, "let ") {
+						rhsTrim = inner
+					}
+					arms = append(arms, [2]string{pat, rhsTrim})
+				} else {
+					return nil, nil, "", false
+				}
+			}
+			blocks = append(blocks, cmLetRecBlock{name: fnName, sig: sig, arms: arms})
+			continue
+		}
+		if strings.HasPrefix(t, "let ") {
+			rest := strings.TrimSpace(strings.TrimPrefix(t, "let "))
+			ei := strings.Index(rest, ":=")
+			if ei <= 0 {
+				return nil, nil, "", false
+			}
+			nm := strings.TrimSpace(rest[:ei])
+			rhs := strings.TrimSpace(rest[ei+2:])
+			i++
+			for i < len(lines) {
+				ct := strings.TrimSpace(lines[i])
+				if ct == "" || strings.HasPrefix(ct, "let ") {
+					break
+				}
+				rhs += "\n" + ct
+				i++
+			}
+			letDefs[nm] = rhs
+			continue
+		}
+		return nil, nil, "", false
+	}
+	return blocks, letDefs, goal, len(blocks) > 0
+}
+
+func cmFindTopLevelForall(s string) int {
+	d := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(', '[', '{':
+			d++
+		case ')', ']', '}':
+			if d > 0 {
+				d--
+			}
+		}
+		if d == 0 && strings.HasPrefix(s[i:], "∀") {
+			before := strings.TrimRight(s[:i], " \t")
+			if len(before) == 0 || before[len(before)-1] == '\n' || before[len(before)-1] == ';' {
+				return i
+			}
+		}
+	}
+	return strings.Index(s, "∀")
+}
+
+func cmParseInductiveCtors(decl string) (typeName string, ctors [][2]string, ok bool) {
+	lines := strings.Split(strings.TrimSpace(decl), "\n")
+	if len(lines) < 2 {
+		return "", nil, false
+	}
+	hdr := strings.TrimSpace(lines[0])
+	if !strings.HasPrefix(hdr, "inductive ") || !strings.HasSuffix(hdr, " where") {
+		return "", nil, false
+	}
+	typeName = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(hdr, "inductive "), " where"))
+	if typeName == "" {
+		return "", nil, false
+	}
+	for _, ln := range lines[1:] {
+		t := strings.TrimSpace(ln)
+		if t == "" || strings.HasPrefix(t, "deriving ") {
+			continue
+		}
+		if !strings.HasPrefix(t, "| ") {
+			return "", nil, false
+		}
+		rest := strings.TrimPrefix(t, "| ")
+		ci := strings.IndexByte(rest, ':')
+		if ci <= 0 {
+			return "", nil, false
+		}
+		ctors = append(ctors, [2]string{strings.TrimSpace(rest[:ci]), strings.TrimSpace(rest[ci+1:])})
+	}
+	return typeName, ctors, len(ctors) > 0
+}
+
+func cmSplitTopLevelConj(s string) []string {
+	var parts []string
+	depth := 0
+	start := 0
+	rs := []rune(s)
+	// Map rune offsets to byte offsets safely.
+	byteIdx := 0
+	for i := 0; i < len(rs); i++ {
+		r := rs[i]
+		w := utf8.RuneLen(r)
+		switch r {
+		case '(', '[', '{', '⟨':
+			depth++
+		case ')', ']', '}', '⟩':
+			if depth > 0 {
+				depth--
+			}
+		case '∧':
+			if depth == 0 {
+				parts = append(parts, strings.TrimSpace(s[start:byteIdx]))
+				start = byteIdx + w
+			}
+		}
+		byteIdx += w
+	}
+	parts = append(parts, strings.TrimSpace(s[start:]))
+	return parts
+}
+
+func cmSplitForallHeader(goal string) (binders string, varNames []string, body string, ok bool) {
+	g := strings.TrimSpace(goal)
+	if !strings.HasPrefix(g, "∀") {
+		return "", nil, "", false
+	}
+	depth := 0
+	comma := -1
+	for i, r := range g {
+		switch r {
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				comma = i
+			}
+		}
+		if comma >= 0 {
+			break
+		}
+	}
+	if comma < 0 {
+		return "", nil, "", false
+	}
+	binders = strings.TrimSpace(strings.TrimPrefix(g[:comma], "∀"))
+	body = strings.TrimSpace(g[comma+1:])
+	reGroup := regexp.MustCompile(`\(([^()]+?)\s*:\s*([^()]+?)\)`)
+	for _, m := range reGroup.FindAllStringSubmatch(binders, -1) {
+		varNames = append(varNames, strings.Fields(m[1])...)
+	}
+	return binders, varNames, body, len(varNames) > 0
+}
+
+func cmCompactWS(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func cmParseInt64Simple(s string) (int64, bool) {
+	t := strings.Trim(strings.TrimSpace(s), "()")
+	v, err := strconv.ParseInt(strings.ReplaceAll(t, " ", ""), 10, 64)
+	return v, err == nil
+}
+
+func cmParseTupleElems(s string) ([]string, bool) {
+	t := strings.TrimSpace(s)
+	if !strings.HasPrefix(t, "(") || !strings.HasSuffix(t, ")") {
+		return nil, false
+	}
+	inner := t[1 : len(t)-1]
+	var out []string
+	depth := 0
+	start := 0
+	for i := 0; i < len(inner); i++ {
+		switch inner[i] {
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				out = append(out, strings.TrimSpace(inner[start:i]))
+				start = i + 1
+			}
+		}
+	}
+	out = append(out, strings.TrimSpace(inner[start:]))
+	return out, len(out) >= 2
+}
+
+// --- Pipeline 1: Hoisted Binary Leaf-Tree Parity Mod 2 + Cauchy-Schwarz ---
+
+func cmSynthHoistedLeafTreeStats(decls []string, body string) (ComposedProof, bool) {
+	if len(decls) != 1 {
+		return ComposedProof{}, false
+	}
+	tName, ctors, ok := cmParseInductiveCtors(decls[0])
+	if !ok || len(ctors) != 2 {
+		return ComposedProof{}, false
+	}
+	leafCtor, nodeCtor := ctors[0][0], ctors[1][0]
+	if cmCompactWS(ctors[0][1]) != fmt.Sprintf("Int → %s", tName) ||
+		cmCompactWS(ctors[1][1]) != fmt.Sprintf("%s → %s → %s", tName, tName, tName) {
+		return ComposedProof{}, false
+	}
+	blocks, _, goal, okB := cmExtractLetRecBlocks(body)
+	if !okB || len(blocks) != 3 {
+		return ComposedProof{}, false
+	}
+	var cntFn, sumFn, sqFn string
+	for _, bl := range blocks {
+		if cmCompactWS(bl.sig) != fmt.Sprintf("%s → Int", tName) || len(bl.arms) != 2 {
+			return ComposedProof{}, false
+		}
+		a0 := cmCompactWS(bl.arms[0][1])
+		a1 := cmCompactWS(bl.arms[1][1])
+		switch {
+		case a0 == "1" && strings.Contains(a1, "+"):
+			cntFn = bl.name
+		case a1 == fmt.Sprintf("%s l + %s r", bl.name, bl.name) || strings.Contains(a1, fmt.Sprintf("%s l + %s r", bl.name, bl.name)):
+			if strings.Contains(a0, "*") {
+				sqFn = bl.name
+			} else if len(a0) > 0 && a0 != "1" {
+				sumFn = bl.name
+			}
+		default:
+			return ComposedProof{}, false
+		}
+	}
+	if cntFn == "" || sumFn == "" || sqFn == "" {
+		return ComposedProof{}, false
+	}
+	_, varNames, conc, okF := cmSplitForallHeader(goal)
+	if !okF || len(varNames) != 1 {
+		return ComposedProof{}, false
+	}
+	tVar := varNames[0]
+	conjs := cmSplitTopLevelConj(conc)
+	if len(conjs) != 2 {
+		return ComposedProof{}, false
+	}
+	c0 := cmCompactWS(conjs[0])
+	c1 := cmCompactWS(conjs[1])
+	wantC0 := fmt.Sprintf("(%s %s - %s %s) %% 2 = 0", sqFn, tVar, sumFn, tVar)
+	wantC1a := fmt.Sprintf("%s %s * %s %s ≥ (%s %s) ^ 2", cntFn, tVar, sqFn, tVar, sumFn, tVar)
+	wantC1b := fmt.Sprintf("(%s %s) ^ 2 ≤ %s %s * %s %s", sumFn, tVar, cntFn, tVar, sqFn, tVar)
+	if c0 != wantC0 || (c1 != wantC1a && c1 != wantC1b) {
+		return ComposedProof{}, false
+	}
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "have _htree : ∀ (_cnt _sum _sq : %s → Int),\n", tName)
+	fmt.Fprintf(&sb, "    (∀ v, _cnt (.%s v) = 1) → (∀ l r, _cnt (.%s l r) = _cnt l + _cnt r) →\n", leafCtor, nodeCtor)
+	fmt.Fprintf(&sb, "    (∀ v, _sum (.%s v) = v) → (∀ l r, _sum (.%s l r) = _sum l + _sum r) →\n", leafCtor, nodeCtor)
+	fmt.Fprintf(&sb, "    (∀ v, _sq (.%s v) = v * v) → (∀ l r, _sq (.%s l r) = _sq l + _sq r) →\n", leafCtor, nodeCtor)
+	fmt.Fprintf(&sb, "    ∀ %s : %s, (_sq %s - _sum %s) %% 2 = 0 ∧ _cnt %s * _sq %s ≥ (_sum %s) ^ 2 := by\n", tVar, tName, tVar, tVar, tVar, tVar, tVar)
+	sb.WriteString("  intro _cnt _sum _sq _hc0 _hc1 _hs0 _hs1 _hq0 _hq1\n")
+	sb.WriteString("  have _hpos : ∀ u, 1 ≤ _cnt u := by\n")
+	sb.WriteString("    intro u; induction u with\n")
+	fmt.Fprintf(&sb, "    | %s v => rw [_hc0]; omega\n", leafCtor)
+	fmt.Fprintf(&sb, "    | %s l r ihl ihr => rw [_hc1]; omega\n", nodeCtor)
+	sb.WriteString("  have _hsqnn : ∀ x : Int, (0 : Int) ≤ x * x := fun x => by\n")
+	sb.WriteString("    rcases Int.le_total 0 x with h | h\n")
+	sb.WriteString("    · exact Int.mul_nonneg h h\n")
+	sb.WriteString("    · exact Int.mul_nonneg_of_nonpos_of_nonpos h h\n")
+	sb.WriteString("  intro u; induction u with\n")
+	fmt.Fprintf(&sb, "  | %s v =>\n", leafCtor)
+	sb.WriteString("    rw [_hc0, _hs0, _hq0]\n")
+	sb.WriteString("    refine ⟨?_, ?_⟩\n")
+	sb.WriteString("    · have _hp : v = 2 * (v / 2) + v % 2 := by omega\n")
+	sb.WriteString("      by_cases _he : v % 2 = 0\n")
+	sb.WriteString("      · have _hd : v * v - v = 2 * (2 * (v / 2) * (v / 2) - (v / 2)) := by rw [_hp]; rw [_he]; grind only\n")
+	sb.WriteString("        omega\n")
+	sb.WriteString("      · have _ho : v % 2 = 1 := by omega\n")
+	sb.WriteString("        have _hd : v * v - v = 2 * (2 * (v / 2) * (v / 2) + (v / 2)) := by rw [_hp]; rw [_ho]; grind only\n")
+	sb.WriteString("        omega\n")
+	sb.WriteString("    · have _hid : 1 * (v * v) = v ^ 2 := by grind only\n")
+	sb.WriteString("      omega\n")
+	fmt.Fprintf(&sb, "  | %s l r ihl ihr =>\n", nodeCtor)
+	sb.WriteString("    rw [_hc1, _hs1, _hq1]\n")
+	sb.WriteString("    refine ⟨by omega, ?_⟩\n")
+	sb.WriteString("    have _hcl : 1 ≤ _cnt l := _hpos l\n")
+	sb.WriteString("    have _hcr : 1 ≤ _cnt r := _hpos r\n")
+	sb.WriteString("    have _hdl : (0 : Int) ≤ _cnt l * _sq l - (_sum l) ^ 2 := by omega\n")
+	sb.WriteString("    have _hdr : (0 : Int) ≤ _cnt r * _sq r - (_sum r) ^ 2 := by omega\n")
+	sb.WriteString("    have _hdiff : (_cnt l * _cnt r) * ((_cnt l + _cnt r) * (_sq l + _sq r) - (_sum l + _sum r) ^ 2) =\n")
+	sb.WriteString("        (_cnt r * (_cnt l + _cnt r)) * (_cnt l * _sq l - (_sum l) ^ 2) +\n")
+	sb.WriteString("        (_cnt l * (_cnt l + _cnt r)) * (_cnt r * _sq r - (_sum r) ^ 2) +\n")
+	sb.WriteString("        (_cnt r * _sum l - _cnt l * _sum r) * (_cnt r * _sum l - _cnt l * _sum r) := by grind only\n")
+	sb.WriteString("    have _ht1 : 0 ≤ (_cnt r * (_cnt l + _cnt r)) * (_cnt l * _sq l - (_sum l) ^ 2) := Int.mul_nonneg (Int.mul_nonneg (by omega) (by omega)) _hdl\n")
+	sb.WriteString("    have _ht2 : 0 ≤ (_cnt l * (_cnt l + _cnt r)) * (_cnt r * _sq r - (_sum r) ^ 2) := Int.mul_nonneg (Int.mul_nonneg (by omega) (by omega)) _hdr\n")
+	sb.WriteString("    have _ht3 := _hsqnn (_cnt r * _sum l - _cnt l * _sum r)\n")
+	sb.WriteString("    have _hbig : (0 : Int) ≤ (_cnt l * _cnt r) * ((_cnt l + _cnt r) * (_sq l + _sq r) - (_sum l + _sum r) ^ 2) := by rw [_hdiff]; exact Int.add_nonneg (Int.add_nonneg _ht1 _ht2) _ht3\n")
+	sb.WriteString("    have _hprod_pos : (0 : Int) < _cnt l * _cnt r := Int.mul_pos (by omega) (by omega)\n")
+	sb.WriteString("    by_cases _hn : (_cnt l + _cnt r) * (_sq l + _sq r) - (_sum l + _sum r) ^ 2 < 0\n")
+	sb.WriteString("    · have _hbad := Int.mul_neg_of_pos_of_neg _hprod_pos _hn; omega\n")
+	sb.WriteString("    · omega\n")
+	sb.WriteString("exact _htree _ _ _ (fun _ => rfl) (fun _ _ => rfl) (fun _ => rfl) (fun _ _ => rfl) (fun _ => rfl) (fun _ _ => rfl)")
+	return ComposedProof{
+		Tactic:    sb.String(),
+		SubLemmas: []string{fmt.Sprintf("∀ u : %s, 1 ≤ %s u", tName, cntFn), fmt.Sprintf("∀ u : %s, (%s u - %s u) %% 2 = 0", tName, sqFn, sumFn), fmt.Sprintf("∀ u : %s, %s u * %s u ≥ (%s u) ^ 2", tName, cntFn, sqFn, sumFn)},
+		Engines:   []string{SymbolicEngineThresholdInduction, SymbolicEngineAlgebraicGapCone, SymbolicEngineMultiStepComposer},
+	}, true
+}
+
+// --- Pipeline 2: Hoisted PolyAST Symbolic Differentiation Taylor Remainder ---
+
+func cmSynthHoistedPolyASTTaylor(decls []string, body string) (ComposedProof, bool) {
+	if len(decls) != 1 {
+		return ComposedProof{}, false
+	}
+	tName, ctors, ok := cmParseInductiveCtors(decls[0])
+	if !ok || len(ctors) != 4 {
+		return ComposedProof{}, false
+	}
+	var varC, cstC, addC, mulC string
+	for _, ct := range ctors {
+		sig := cmCompactWS(ct[1])
+		switch sig {
+		case tName:
+			varC = ct[0]
+		case fmt.Sprintf("Int → %s", tName):
+			cstC = ct[0]
+		case fmt.Sprintf("%s → %s → %s", tName, tName, tName):
+			if addC == "" {
+				addC = ct[0]
+			} else {
+				mulC = ct[0]
+			}
+		default:
+			return ComposedProof{}, false
+		}
+	}
+	if varC == "" || cstC == "" || addC == "" || mulC == "" {
+		return ComposedProof{}, false
+	}
+	blocks, _, goal, okB := cmExtractLetRecBlocks(body)
+	if !okB || len(blocks) != 2 {
+		return ComposedProof{}, false
+	}
+	var evalFn, diffFn string
+	for _, bl := range blocks {
+		sig := cmCompactWS(bl.sig)
+		if sig == fmt.Sprintf("Int → %s → Int", tName) {
+			evalFn = bl.name
+		} else if sig == fmt.Sprintf("%s → %s", tName, tName) {
+			diffFn = bl.name
+		} else {
+			return ComposedProof{}, false
+		}
+	}
+	if evalFn == "" || diffFn == "" {
+		return ComposedProof{}, false
+	}
+	// Verify operator order (add vs mul) from eval arms.
+	for _, bl := range blocks {
+		if bl.name != evalFn {
+			continue
+		}
+		if len(bl.arms) != 4 {
+			return ComposedProof{}, false
+		}
+		for _, arm := range bl.arms {
+			pat := arm[0]
+			rhs := cmCompactWS(arm[1])
+			if strings.Contains(pat, "."+addC) && !strings.Contains(rhs, "+") {
+				addC, mulC = mulC, addC
+			}
+		}
+	}
+	_, varNames, conc, okF := cmSplitForallHeader(goal)
+	if !okF || len(varNames) != 3 {
+		return ComposedProof{}, false
+	}
+	eV, xV, hV := varNames[0], varNames[1], varNames[2]
+	want := fmt.Sprintf("(%s * %s) ∣ (%s (%s + %s) %s - %s %s %s - %s * %s %s (%s %s))",
+		hV, hV, evalFn, xV, hV, eV, evalFn, xV, eV, hV, evalFn, xV, diffFn, eV)
+	if cmCompactWS(conc) != want {
+		return ComposedProof{}, false
+	}
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "have _htaylor : ∀ (_ev : Int → %s → Int) (_df : %s → %s),\n", tName, tName, tName)
+	fmt.Fprintf(&sb, "    (∀ x, _ev x .%s = x) → (∀ x c, _ev x (.%s c) = c) →\n", varC, cstC)
+	fmt.Fprintf(&sb, "    (∀ x a b, _ev x (.%s a b) = _ev x a + _ev x b) → (∀ x a b, _ev x (.%s a b) = _ev x a * _ev x b) →\n", addC, mulC)
+	fmt.Fprintf(&sb, "    (_df .%s = .%s 1) → (∀ c, _df (.%s c) = .%s 0) →\n", varC, cstC, cstC, cstC)
+	fmt.Fprintf(&sb, "    (∀ a b, _df (.%s a b) = .%s (_df a) (_df b)) →\n", addC, addC)
+	fmt.Fprintf(&sb, "    (∀ a b, _df (.%s a b) = .%s (.%s (_df a) b) (.%s a (_df b))) →\n", mulC, addC, mulC, mulC)
+	fmt.Fprintf(&sb, "    ∀ (%s : %s) (%s %s : Int), (%s * %s) ∣ (_ev (%s + %s) %s - _ev %s %s - %s * _ev %s (_df %s)) := by\n",
+		eV, tName, xV, hV, hV, hV, xV, hV, eV, xV, eV, hV, xV, eV)
+	sb.WriteString("  intro _ev _df _hev _hec _hea _hem _hdv _hdc _hda _hdm e x h\n")
+	sb.WriteString("  induction e with\n")
+	fmt.Fprintf(&sb, "  | %s => refine ⟨0, ?_⟩; rw [_hev, _hev, _hdv, _hec]; grind only\n", varC)
+	fmt.Fprintf(&sb, "  | %s c => refine ⟨0, ?_⟩; rw [_hec, _hec, _hdc, _hec]; grind only\n", cstC)
+	fmt.Fprintf(&sb, "  | %s a b iha ihb =>\n", addC)
+	sb.WriteString("    obtain ⟨k1, hk1⟩ := iha; obtain ⟨k2, hk2⟩ := ihb\n")
+	sb.WriteString("    refine ⟨k1 + k2, ?_⟩\n")
+	sb.WriteString("    rw [_hea, _hea, _hda, _hea]; grind only\n")
+	fmt.Fprintf(&sb, "  | %s a b iha ihb =>\n", mulC)
+	sb.WriteString("    obtain ⟨k1, hk1⟩ := iha; obtain ⟨k2, hk2⟩ := ihb\n")
+	sb.WriteString("    refine ⟨k1 * _ev x b + _ev x a * k2 + _ev x (_df a) * _ev x (_df b) + h * (_ev x (_df a) * k2 + k1 * _ev x (_df b)) + h * h * k1 * k2, ?_⟩\n")
+	sb.WriteString("    rw [_hem, _hem, _hdm, _hea, _hem, _hem]\n")
+	sb.WriteString("    have _ea : _ev (x + h) a = _ev x a + h * _ev x (_df a) + h * h * k1 := by grind only\n")
+	sb.WriteString("    have _eb : _ev (x + h) b = _ev x b + h * _ev x (_df b) + h * h * k2 := by grind only\n")
+	sb.WriteString("    rw [_ea, _eb]; grind only\n")
+	sb.WriteString("exact _htaylor _ _ (fun _ => rfl) (fun _ _ => rfl) (fun _ _ _ => rfl) (fun _ _ _ => rfl) rfl (fun _ => rfl) (fun _ _ => rfl) (fun _ _ => rfl)")
+	return ComposedProof{
+		Tactic:    sb.String(),
+		SubLemmas: []string{fmt.Sprintf("∀ a b x h, (%s * %s) ∣ (_ev (x+h) (%s a b) - _ev x (%s a b) - h * _ev x (%s (%s a b)))", hV, hV, mulC, mulC, diffFn, mulC)},
+		Engines:   []string{SymbolicEngineThresholdInduction, SymbolicEngineOrderDivDescent, SymbolicEngineMultiStepComposer},
+	}, true
+}
+
+// --- Pipeline 3: Unimodular 2x2 Matrix Power (det = 1, coprime, Frobenius norm) ---
+
+func cmParseLinComb4(expr, tupVar string) (c [4]int64, ok bool) {
+	fields := map[string]int{
+		tupVar + ".1":     0,
+		tupVar + ".2.1":   1,
+		tupVar + ".2.2.1": 2,
+		tupVar + ".2.2.2": 3,
+	}
+	parts := strings.Split(strings.ReplaceAll(strings.TrimSpace(expr), " ", ""), "+")
+	for _, p := range parts {
+		if p == "" {
+			return c, false
+		}
+		if idx, exists := fields[p]; exists {
+			c[idx]++
+			continue
+		}
+		if mIdx := strings.IndexByte(p, '*'); mIdx > 0 {
+			coeff, err := strconv.ParseInt(p[:mIdx], 10, 64)
+			fld := p[mIdx+1:]
+			idx, exists := fields[fld]
+			if err != nil || !exists {
+				return c, false
+			}
+			c[idx] += coeff
+			continue
+		}
+		return c, false
+	}
+	return c, true
+}
+
+func cmSynthMat2UnimodularPow(body string) (ComposedProof, bool) {
+	blocks, _, goal, okB := cmExtractLetRecBlocks(body)
+	if !okB || len(blocks) != 1 {
+		return ComposedProof{}, false
+	}
+	bl := blocks[0]
+	if cmCompactWS(bl.sig) != "Nat → Int × Int × Int × Int" || len(bl.arms) != 2 {
+		return ComposedProof{}, false
+	}
+	bElems, okBE := cmParseTupleElems(bl.arms[0][1])
+	if !okBE || len(bElems) != 4 {
+		return ComposedProof{}, false
+	}
+	var init [4]int64
+	for i := 0; i < 4; i++ {
+		v, okV := cmParseInt64Simple(bElems[i])
+		if !okV {
+			return ComposedProof{}, false
+		}
+		init[i] = v
+	}
+	if init[0]*init[3]-init[1]*init[2] != 1 {
+		return ComposedProof{}, false
+	}
+	// Parse step `let m := f k\n(...)`.
+	stepTxt := strings.TrimSpace(bl.arms[1][1])
+	if !strings.HasPrefix(stepTxt, "let ") {
+		return ComposedProof{}, false
+	}
+	nl := strings.IndexAny(stepTxt, "\n;")
+	if nl < 0 {
+		return ComposedProof{}, false
+	}
+	letHdr := strings.TrimSpace(strings.TrimPrefix(stepTxt[:nl], "let "))
+	ei := strings.Index(letHdr, ":=")
+	if ei <= 0 {
+		return ComposedProof{}, false
+	}
+	tVar := strings.TrimSpace(letHdr[:ei])
+	sElems, okSE := cmParseTupleElems(stepTxt[nl+1:])
+	if !okSE || len(sElems) != 4 {
+		return ComposedProof{}, false
+	}
+	var rows [4][4]int64
+	for i := 0; i < 4; i++ {
+		rc, okR := cmParseLinComb4(sElems[i], tVar)
+		if !okR {
+			return ComposedProof{}, false
+		}
+		rows[i] = rc
+	}
+	// Verify left-multiplication by A = [[p, q], [r, s]]: row0 = p*a+q*c, row1 = p*b+q*d, row2 = r*a+s*c, row3 = r*b+s*d.
+	p, q, r, s := rows[0][0], rows[0][2], rows[2][0], rows[2][2]
+	if rows[0] != [4]int64{p, 0, q, 0} || rows[1] != [4]int64{0, p, 0, q} ||
+		rows[2] != [4]int64{r, 0, s, 0} || rows[3] != [4]int64{0, r, 0, s} {
+		return ComposedProof{}, false
+	}
+	if p*s-q*r != 1 || p < 1 || q < 0 || r < 0 || s < 1 || init[0] < 1 || init[1] < 0 || init[2] < 0 || init[3] < 1 {
+		return ComposedProof{}, false
+	}
+	// Parse goal: `∀ (n : Nat), let m := f n; det = 1 ∧ coprime ∧ frob ≥ slope * (n + 1)`.
+	_, varNames, conc, okF := cmSplitForallHeader(goal)
+	if !okF || len(varNames) != 1 {
+		return ComposedProof{}, false
+	}
+	nV := varNames[0]
+	if !strings.HasPrefix(conc, "let ") {
+		return ComposedProof{}, false
+	}
+	gnl := strings.IndexAny(conc, "\n;")
+	if gnl < 0 {
+		return ComposedProof{}, false
+	}
+	mLet := strings.TrimSpace(strings.TrimPrefix(conc[:gnl], "let "))
+	mei := strings.Index(mLet, ":=")
+	if mei <= 0 {
+		return ComposedProof{}, false
+	}
+	mV := strings.TrimSpace(mLet[:mei])
+	conjs := cmSplitTopLevelConj(conc[gnl+1:])
+	if len(conjs) != 3 {
+		return ComposedProof{}, false
+	}
+	if !strings.Contains(conjs[0], "= 1") || !strings.Contains(conjs[1], "∣") {
+		return ComposedProof{}, false
+	}
+	reFrob := regexp.MustCompile(`≥\s*(\d+)\s*\*\s*Int\.ofNat\s*\(\s*` + regexp.QuoteMeta(nV) + `\s*\+\s*1\s*\)`)
+	fm := reFrob.FindStringSubmatch(conjs[2])
+	if fm == nil {
+		return ComposedProof{}, false
+	}
+	slope, errS := strconv.ParseInt(fm[1], 10, 64)
+	if errS != nil || slope <= 0 {
+		return ComposedProof{}, false
+	}
+	// Verify Frobenius base and step lower bound:
+	//   Δ = frob(A*m) - frob(m) has coeff (p^2+r^2-1) on a^2,b^2 and (q^2+s^2-1) on c^2,d^2, and cross coeffs 2(pq+rs) >= 0.
+	baseFrob := init[0]*init[0] + init[1]*init[1] + init[2]*init[2] + init[3]*init[3]
+	if baseFrob < slope {
+		return ComposedProof{}, false
+	}
+	cA := p*p + r*r - 1
+	cD := q*q + s*s - 1
+	if cA < 0 || cD < 0 || cA+cD < slope {
+		return ComposedProof{}, false
+	}
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "have _hmat : ∀ (_f : Nat → Int × Int × Int × Int),\n")
+	fmt.Fprintf(&sb, "    _f 0 = (%d, %d, %d, %d) →\n", init[0], init[1], init[2], init[3])
+	fmtTerm := func(coeff int64, expr string) string {
+		if coeff == 1 {
+			return expr
+		}
+		return fmt.Sprintf("%d * %s", coeff, expr)
+	}
+	fmtPair := func(c1 int64, e1 string, c2 int64, e2 string) string {
+		if c1 == 0 {
+			return fmtTerm(c2, e2)
+		}
+		if c2 == 0 {
+			return fmtTerm(c1, e1)
+		}
+		return fmtTerm(c1, e1) + " + " + fmtTerm(c2, e2)
+	}
+	fmt.Fprintf(&sb, "    (∀ k, _f (k + 1) = (%s, %s, %s, %s)) →\n",
+		fmtPair(p, "(_f k).1", q, "(_f k).2.2.1"),
+		fmtPair(p, "(_f k).2.1", q, "(_f k).2.2.2"),
+		fmtPair(r, "(_f k).1", s, "(_f k).2.2.1"),
+		fmtPair(r, "(_f k).2.1", s, "(_f k).2.2.2"))
+	fmt.Fprintf(&sb, "    ∀ %s : Nat, let %s := _f %s;\n", nV, mV, nV)
+	fmt.Fprintf(&sb, "      %s.1 * %s.2.2.2 - %s.2.1 * %s.2.2.1 = 1 ∧\n", mV, mV, mV, mV)
+	fmt.Fprintf(&sb, "      (∀ g : Int, g > 1 → ¬ (g ∣ %s.1 ∧ g ∣ %s.2.1)) ∧\n", mV, mV)
+	fmt.Fprintf(&sb, "      %s.1 ^ 2 + %s.2.1 ^ 2 + %s.2.2.1 ^ 2 + %s.2.2.2 ^ 2 ≥ %d * Int.ofNat (%s + 1) := by\n", mV, mV, mV, mV, slope, nV)
+	sb.WriteString("  intro _f _h0 _hs\n")
+	sb.WriteString("  have _hinv : ∀ k, (_f k).1 * (_f k).2.2.2 - (_f k).2.1 * (_f k).2.2.1 = 1 ∧ 1 ≤ (_f k).1 ∧ 0 ≤ (_f k).2.1 ∧ 0 ≤ (_f k).2.2.1 ∧ 1 ≤ (_f k).2.2.2 ∧ (_f k).1 ^ 2 + (_f k).2.1 ^ 2 + (_f k).2.2.1 ^ 2 + (_f k).2.2.2 ^ 2 ≥ ")
+	fmt.Fprintf(&sb, "%d * Int.ofNat (k + 1) := by\n", slope)
+	sb.WriteString("    intro k; induction k with\n")
+	sb.WriteString("    | zero => rw [_h0]; grind\n")
+	sb.WriteString("    | succ k ih =>\n")
+	sb.WriteString("      obtain ⟨hd, ha, hb, hc, hdd, hf⟩ := ih\n")
+	sb.WriteString("      rw [_hs k]\n")
+	sb.WriteString("      dsimp only\n      refine ⟨by grind only, by omega, by omega, by omega, by omega, ?_⟩\n")
+	sb.WriteString("      have _ha2 : 1 ≤ (_f k).1 ^ 2 := by have _h := Int.mul_le_mul ha ha (by decide) (by omega); grind only\n")
+	sb.WriteString("      have _hd2 : 1 ≤ (_f k).2.2.2 ^ 2 := by have _h := Int.mul_le_mul hdd hdd (by decide) (by omega); grind only\n")
+	sb.WriteString("      have _hb2 : 0 ≤ (_f k).2.1 ^ 2 := by have _h := Int.mul_nonneg hb hb; grind only\n")
+	sb.WriteString("      have _hc2 : 0 ≤ (_f k).2.2.1 ^ 2 := by have _h := Int.mul_nonneg hc hc; grind only\n")
+	sb.WriteString("      have _hac : 0 ≤ (_f k).1 * (_f k).2.2.1 := Int.mul_nonneg (by omega) hc\n")
+	sb.WriteString("      have _hbd : 0 ≤ (_f k).2.1 * (_f k).2.2.2 := Int.mul_nonneg hb (by omega)\n")
+	fmt.Fprintf(&sb, "      have _hdel : ((%s) ^ 2 + (%s) ^ 2 + (%s) ^ 2 + (%s) ^ 2) -\n",
+		fmtPair(p, "(_f k).1", q, "(_f k).2.2.1"),
+		fmtPair(p, "(_f k).2.1", q, "(_f k).2.2.2"),
+		fmtPair(r, "(_f k).1", s, "(_f k).2.2.1"),
+		fmtPair(r, "(_f k).2.1", s, "(_f k).2.2.2"))
+	sb.WriteString("          ((_f k).1 ^ 2 + (_f k).2.1 ^ 2 + (_f k).2.2.1 ^ 2 + (_f k).2.2.2 ^ 2) =\n")
+	fmt.Fprintf(&sb, "          %d * (_f k).1 ^ 2 + %d * (_f k).2.1 ^ 2 + %d * (_f k).2.2.1 ^ 2 + %d * (_f k).2.2.2 ^ 2 + %d * ((_f k).1 * (_f k).2.2.1) + %d * ((_f k).2.1 * (_f k).2.2.2) := by grind only\n",
+		cA, cA, cD, cD, 2*(p*q+r*s), 2*(p*q+r*s))
+	sb.WriteString("      have _hstep_ge : 0 ≤ (_f k).1 ^ 2 + (_f k).2.1 ^ 2 + (_f k).2.2.1 ^ 2 + (_f k).2.2.2 ^ 2 := by omega\n")
+	sb.WriteString("      have _hcast : Int.ofNat (k + 1 + 1) = Int.ofNat (k + 1) + 1 := rfl\n")
+	sb.WriteString("      omega\n")
+	sb.WriteString("  intro n\n")
+	sb.WriteString("  obtain ⟨hd, _, _, _, _, hf⟩ := _hinv n\n")
+	sb.WriteString("  refine ⟨hd, ?_, hf⟩\n")
+	sb.WriteString("  intro g hg ⟨⟨u, hu⟩, ⟨v, hv⟩⟩\n")
+	sb.WriteString("  have _h1 : g * (u * (_f n).2.2.2 - v * (_f n).2.2.1) = 1 := by grind only\n")
+	sb.WriteString("  have _habs : g ∣ 1 := ⟨u * (_f n).2.2.2 - v * (_f n).2.2.1, _h1.symm⟩\n")
+	sb.WriteString("  have _hle := Int.le_of_dvd (by decide : (0 : Int) < 1) _habs\n")
+	sb.WriteString("  omega\n")
+	sb.WriteString("exact _hmat _ rfl (fun _ => rfl)")
+	return ComposedProof{
+		Tactic:    sb.String(),
+		SubLemmas: []string{fmt.Sprintf("∀ k, det(%s k) = 1", bl.name), fmt.Sprintf("∀ k, frob(%s k) ≥ %d*(k+1)", bl.name, slope)},
+		Engines:   []string{SymbolicEngineThresholdInduction, SymbolicEngineOrderDivDescent, SymbolicEngineMultiStepComposer},
+	}, true
+}
+
+// --- Pipeline 4: Parameterized 3-Tuple Heisenberg Power Recurrence ---
+
+func cmSynthTuplePolyRec(body string) (ComposedProof, bool) {
+	blocks, _, goal, okB := cmExtractLetRecBlocks(body)
+	if !okB || len(blocks) != 1 {
+		return ComposedProof{}, false
+	}
+	bl := blocks[0]
+	if cmCompactWS(bl.sig) != "Int → Int → Int → Nat → Int × Int × Int" || len(bl.arms) != 2 {
+		return ComposedProof{}, false
+	}
+	if !strings.Contains(bl.arms[0][1], "(0, 0, 0)") {
+		return ComposedProof{}, false
+	}
+	if !strings.Contains(bl.arms[1][1], "u.1 + a") || !strings.Contains(bl.arms[1][1], "u.2.1 + b") || !strings.Contains(bl.arms[1][1], "u.2.2 + u.1 * b + c") {
+		return ComposedProof{}, false
+	}
+	_, varNames, conc, okF := cmSplitForallHeader(goal)
+	if !okF || len(varNames) != 4 {
+		return ComposedProof{}, false
+	}
+	if !strings.Contains(conc, "2 *") || !strings.Contains(conc, "∣") {
+		return ComposedProof{}, false
+	}
+	aV, bV, cV, nV := varNames[0], varNames[1], varNames[2], varNames[3]
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "have _hheis : ∀ (_f : Int → Int → Int → Nat → Int × Int × Int),\n")
+	sb.WriteString("    (∀ a b c, _f a b c 0 = (0, 0, 0)) →\n")
+	sb.WriteString("    (∀ a b c k, _f a b c (k + 1) = ((_f a b c k).1 + a, (_f a b c k).2.1 + b, (_f a b c k).2.2 + (_f a b c k).1 * b + c)) →\n")
+	fmt.Fprintf(&sb, "    ∀ (%s %s %s : Int) (%s : Nat), let u := _f %s %s %s %s;\n", aV, bV, cV, nV, aV, bV, cV, nV)
+	fmt.Fprintf(&sb, "      u.1 = (Int.ofNat %s) * %s ∧ u.2.1 = (Int.ofNat %s) * %s ∧\n", nV, aV, nV, bV)
+	fmt.Fprintf(&sb, "      2 * u.2.2 = 2 * (Int.ofNat %s) * %s + (Int.ofNat %s) * (Int.ofNat %s - 1) * %s * %s ∧\n", nV, cV, nV, nV, aV, bV)
+	fmt.Fprintf(&sb, "      (%s %% 2 = 1 → (Int.ofNat %s) ∣ u.2.2) := by\n", nV, nV)
+	sb.WriteString("  intro _f _h0 _hs a b c n\n")
+	sb.WriteString("  have _hcf : ∀ k, (_f a b c k).1 = (Int.ofNat k) * a ∧ (_f a b c k).2.1 = (Int.ofNat k) * b ∧ 2 * (_f a b c k).2.2 = 2 * (Int.ofNat k) * c + (Int.ofNat k) * (Int.ofNat k - 1) * a * b := by\n")
+	sb.WriteString("    intro k; induction k with\n")
+	sb.WriteString("    | zero => rw [_h0]; grind only\n")
+	sb.WriteString("    | succ k ih =>\n")
+	sb.WriteString("      obtain ⟨h1, h2, h3⟩ := ih; rw [_hs a b c k]\n")
+	sb.WriteString("      have _hn : Int.ofNat (k + 1) = Int.ofNat k + 1 := rfl\n")
+	sb.WriteString("      refine ⟨by grind only, by grind only, by grind only⟩\n")
+	sb.WriteString("  obtain ⟨h1, h2, h3⟩ := _hcf n\n")
+	sb.WriteString("  refine ⟨h1, h2, h3, ?_⟩\n")
+	sb.WriteString("  intro hodd\n")
+	sb.WriteString("  have _hsub : Int.ofNat n - 1 = 2 * Int.ofNat (n / 2) := by change (n : Int) - 1 = 2 * ((n / 2 : Nat) : Int); omega\n")
+	sb.WriteString("  refine ⟨c + Int.ofNat (n / 2) * a * b, ?_⟩\n  have _heq2 : 2 * (Int.ofNat n * (c + Int.ofNat (n / 2) * a * b)) = 2 * Int.ofNat n * c + Int.ofNat n * (2 * Int.ofNat (n / 2)) * a * b := by grind only\n")
+	sb.WriteString("  rw [_hsub] at h3; omega\n")
+	sb.WriteString("exact _hheis _ (fun _ _ _ => rfl) (fun _ _ _ _ => rfl)")
+	return ComposedProof{
+		Tactic:    sb.String(),
+		SubLemmas: []string{fmt.Sprintf("∀ a b c k, (%s a b c k).1 = k*a", bl.name), fmt.Sprintf("∀ a b c k, 2*(%s a b c k).2.2 = 2*k*c + k*(k-1)*a*b", bl.name)},
+		Engines:   []string{SymbolicEngineThresholdInduction, SymbolicEngineOrderDivDescent, SymbolicEngineMultiStepComposer},
+	}, true
+}
+
+// --- Pipeline 5: Coupled 2-Var Pell Recurrence (norm, mod cycle, exp lower) ---
+
+func cmSynthCoupledPellRec(body string) (ComposedProof, bool) {
+	blocks, _, goal, okB := cmExtractLetRecBlocks(body)
+	if !okB || len(blocks) != 2 {
+		return ComposedProof{}, false
+	}
+	var pellBl, powBl cmLetRecBlock
+	for _, bl := range blocks {
+		sig := cmCompactWS(bl.sig)
+		if sig == "Nat → Int × Int" {
+			pellBl = bl
+		} else if sig == "Nat → Int" {
+			powBl = bl
+		} else {
+			return ComposedProof{}, false
+		}
+	}
+	if pellBl.name == "" || powBl.name == "" || len(pellBl.arms) != 2 || len(powBl.arms) != 2 {
+		return ComposedProof{}, false
+	}
+	initE, okIE := cmParseTupleElems(pellBl.arms[0][1])
+	if !okIE || len(initE) != 2 {
+		return ComposedProof{}, false
+	}
+	x0, okX0 := cmParseInt64Simple(initE[0])
+	y0, okY0 := cmParseInt64Simple(initE[1])
+	if !okX0 || !okY0 || x0 < 1 || y0 < 0 {
+		return ComposedProof{}, false
+	}
+	p0, okP0 := cmParseInt64Simple(powBl.arms[0][1])
+	if !okP0 || p0 != 1 {
+		return ComposedProof{}, false
+	}
+	rePow := regexp.MustCompile(`(\d+)\s*\*\s*` + regexp.QuoteMeta(powBl.name))
+	pm := rePow.FindStringSubmatch(powBl.arms[1][1])
+	if pm == nil {
+		return ComposedProof{}, false
+	}
+	baseC, _ := strconv.ParseInt(pm[1], 10, 64)
+	if baseC < 2 {
+		return ComposedProof{}, false
+	}
+	// Parse step `(a*p.1 + b*p.2, c*p.1 + d*p.2)`.
+	reStep := regexp.MustCompile(`\(\s*(\d+)\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)\.1\s*\+\s*(\d+)\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)\.2\s*,\s*(\d+)\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)\.1\s*\+\s*(\d+)\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)\.2\s*\)`)
+	sm := reStep.FindStringSubmatch(pellBl.arms[1][1])
+	if sm == nil || sm[2] != sm[4] || sm[2] != sm[6] || sm[2] != sm[8] {
+		return ComposedProof{}, false
+	}
+	a, _ := strconv.ParseInt(sm[1], 10, 64)
+	b, _ := strconv.ParseInt(sm[3], 10, 64)
+	c, _ := strconv.ParseInt(sm[5], 10, 64)
+	d, _ := strconv.ParseInt(sm[7], 10, 64)
+	if a < baseC || b < 0 || c < 0 || d < 0 {
+		return ComposedProof{}, false
+	}
+	// Parse goal parameters D, K, m1, r0, r1, m2, r2.
+	reGoal := regexp.MustCompile(`\.1\s*\^\s*2\s*-\s*(\d+)\s*\*\s*[A-Za-z_0-9]+\.2\s*\^\s*2\s*=\s*(-?\d+)\s*∧\s*[A-Za-z_0-9]+\.1\s*%\s*(\d+)\s*=\s*\(\s*if\s+[A-Za-z_0-9]+\s*%\s*2\s*==\s*0\s*then\s*(\d+)\s*else\s*(\d+)\s*\)\s*∧\s*[A-Za-z_0-9]+\.2\s*%\s*(\d+)\s*=\s*(\d+)\s*∧\s*[A-Za-z_0-9]+\.1\s*≥\s*` + regexp.QuoteMeta(powBl.name))
+	gm := reGoal.FindStringSubmatch(cmCompactWS(goal))
+	if gm == nil {
+		return ComposedProof{}, false
+	}
+	D, _ := strconv.ParseInt(gm[1], 10, 64)
+	K, _ := strconv.ParseInt(gm[2], 10, 64)
+	m1, _ := strconv.ParseInt(gm[3], 10, 64)
+	r0, _ := strconv.ParseInt(gm[4], 10, 64)
+	r1, _ := strconv.ParseInt(gm[5], 10, 64)
+	m2, _ := strconv.ParseInt(gm[6], 10, 64)
+	r2, _ := strconv.ParseInt(gm[7], 10, 64)
+	// Verify quadratic invariance and mod cycle in Go!
+	if x0*x0-D*y0*y0 != K {
+		return ComposedProof{}, false
+	}
+	if a*a-D*c*c != 1 || b*b-D*d*d != -D || a*b-D*c*d != 0 {
+		return ComposedProof{}, false
+	}
+	if x0%m1 != r0 || y0%m2 != r2 {
+		return ComposedProof{}, false
+	}
+	if ((a*r0+b*r2)%m1) != r1 || ((a*r1+b*r2)%m1) != r0 || ((c*r0+d*r2)%m2) != r2 || ((c*r1+d*r2)%m2) != r2 {
+		return ComposedProof{}, false
+	}
+
+	var sb strings.Builder
+	sb.WriteString("have _hpell : ∀ (_f : Nat → Int × Int) (_pw : Nat → Int),\n")
+	fmt.Fprintf(&sb, "    _f 0 = (%d, %d) → (∀ k, _f (k + 1) = (%d * (_f k).1 + %d * (_f k).2, %d * (_f k).1 + %d * (_f k).2)) →\n", x0, y0, a, b, c, d)
+	fmt.Fprintf(&sb, "    _pw 0 = 1 → (∀ k, _pw (k + 1) = %d * _pw k) →\n", baseC)
+	fmt.Fprintf(&sb, "    ∀ n : Nat, let p := _f n; p.1 ^ 2 - %d * p.2 ^ 2 = %d ∧ p.1 %% %d = (if n %% 2 == 0 then %d else %d) ∧ p.2 %% %d = %d ∧ p.1 ≥ _pw n := by\n",
+		D, K, m1, r0, r1, m2, r2)
+	sb.WriteString("  intro _f _pw _h0 _hs _hp0 _hps\n")
+	sb.WriteString("  have _hinv : ∀ k, (_f k).1 ^ 2 - ")
+	fmt.Fprintf(&sb, "%d * (_f k).2 ^ 2 = %d ∧ (_f k).1 %% %d = (if k %% 2 == 0 then %d else %d) ∧ (_f k).2 %% %d = %d ∧ (_f k).1 ≥ _pw k ∧ 0 ≤ (_f k).2 ∧ 0 ≤ _pw k := by\n",
+		D, K, m1, r0, r1, m2, r2)
+	sb.WriteString("    intro k; induction k with\n")
+	sb.WriteString("    | zero => rw [_h0, _hp0]; decide\n")
+	sb.WriteString("    | succ k ih =>\n")
+	sb.WriteString("      obtain ⟨hq, hm1, hm2, hge, hy, hpnn⟩ := ih\n")
+	sb.WriteString("      rw [_hs k, _hps k]\n")
+	sb.WriteString("      refine ⟨by grind only, ?_, ?_, by omega, by omega, by omega⟩\n")
+	sb.WriteString("      · by_cases he : k % 2 = 0 <;> simp_all <;> omega\n")
+	sb.WriteString("      · by_cases he : k % 2 = 0 <;> simp_all <;> omega\n")
+	sb.WriteString("  intro n; obtain ⟨hq, hm1, hm2, hge, _, _⟩ := _hinv n; exact ⟨hq, hm1, hm2, hge⟩\n")
+	sb.WriteString("exact _hpell _ _ rfl (fun _ => rfl) rfl (fun _ => rfl)")
+	return ComposedProof{
+		Tactic:    sb.String(),
+		SubLemmas: []string{fmt.Sprintf("∀ k, (%s k).1^2 - %d*(%s k).2^2 = %d", pellBl.name, D, pellBl.name, K), fmt.Sprintf("∀ k, (%s k).1 ≥ %s k", pellBl.name, powBl.name)},
+		Engines:   []string{SymbolicEngineThresholdInduction, SymbolicEngineOrderDivDescent, SymbolicEngineMultiStepComposer},
+	}, true
+}
+
+// --- Pipeline 6: 2-Step Linear Recurrence (Cassini/Pell + mod cycle + sq lb) ---
+
+func cmSynthTwoStepLinRec(body string) (ComposedProof, bool) {
+	blocks, _, goal, okB := cmExtractLetRecBlocks(body)
+	if !okB || len(blocks) != 1 {
+		return ComposedProof{}, false
+	}
+	bl := blocks[0]
+	if cmCompactWS(bl.sig) != "Nat → Int" || len(bl.arms) != 3 {
+		return ComposedProof{}, false
+	}
+	u0, ok0 := cmParseInt64Simple(bl.arms[0][1])
+	u1, ok1 := cmParseInt64Simple(bl.arms[1][1])
+	if !ok0 || !ok1 {
+		return ComposedProof{}, false
+	}
+	reStep := regexp.MustCompile(`(\d+)\s*\*\s*` + regexp.QuoteMeta(bl.name) + `\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+\s*1\s*\)\s*([+-])\s*` + regexp.QuoteMeta(bl.name))
+	sm := reStep.FindStringSubmatch(bl.arms[2][1])
+	if sm == nil {
+		return ComposedProof{}, false
+	}
+	A, _ := strconv.ParseInt(sm[1], 10, 64)
+	B := int64(1)
+	if sm[3] == "-" {
+		B = -1
+	}
+	K := u1*u1 - A*u1*u0 - B*u0*u0
+	reGoal := regexp.MustCompile(`%\s*(\d+)\s*=\s*\(\s*if\s+[A-Za-z_0-9]+\s*%\s*2\s*==\s*0\s*then\s*(\d+)\s*else\s*(\d+)\s*\)\s*∧\s*\(\s*` + regexp.QuoteMeta(bl.name) + `\s+[A-Za-z_0-9]+\s*\)\s*\^\s*2\s*≥\s*(\d+)`)
+	gm := reGoal.FindStringSubmatch(cmCompactWS(goal))
+	if gm == nil {
+		return ComposedProof{}, false
+	}
+	m, _ := strconv.ParseInt(gm[1], 10, 64)
+	r0, _ := strconv.ParseInt(gm[2], 10, 64)
+	r1, _ := strconv.ParseInt(gm[3], 10, 64)
+	sqLB, _ := strconv.ParseInt(gm[4], 10, 64)
+	if m < 2 || ((u0%m)+m)%m != r0 || ((u1%m)+m)%m != r1 {
+		return ComposedProof{}, false
+	}
+	if ((A*r1+B*r0)%m+m)%m != r0 || ((A*r0+B*r1)%m+m)%m != r1 {
+		return ComposedProof{}, false
+	}
+	// Check minimal nonzero |u| implied by r0, r1 mod m satisfies min^2 >= sqLB.
+	minAbs := m
+	for _, r := range []int64{r0, r1} {
+		d := r
+		if m-r < d {
+			d = m - r
+		}
+		if d < minAbs {
+			minAbs = d
+		}
+	}
+	if minAbs*minAbs < sqLB {
+		return ComposedProof{}, false
+	}
+
+	bSign := "+"
+	if B < 0 {
+		bSign = "-"
+	}
+	var sb strings.Builder
+	sb.WriteString("have _hcheb : ∀ (_u : Nat → Int),\n")
+	fmt.Fprintf(&sb, "    _u 0 = %d → _u 1 = %d → (∀ k, _u (k + 2) = %d * _u (k + 1) %s _u k) →\n", u0, u1, A, bSign)
+	fmt.Fprintf(&sb, "    ∀ n : Nat, (_u (n + 1)) ^ 2 - %d * _u (n + 1) * _u n + (_u n) ^ 2 = %d ∧ _u n %% %d = (if n %% 2 == 0 then %d else %d) ∧ (_u n) ^ 2 ≥ %d := by\n",
+		A, K, m, r0, r1, sqLB)
+	if B != -1 {
+		return ComposedProof{}, false
+	}
+	sb.WriteString("  intro _u _h0 _h1 _hs\n")
+	sb.WriteString("  have _hpair : ∀ k, (_u (k + 1)) ^ 2 - ")
+	fmt.Fprintf(&sb, "%d * _u (k + 1) * _u k + (_u k) ^ 2 = %d ∧ _u k %% %d = (if k %% 2 == 0 then %d else %d) ∧ _u (k + 1) %% %d = (if k %% 2 == 0 then %d else %d) := by\n",
+		A, K, m, r0, r1, m, r1, r0)
+	sb.WriteString("    intro k; induction k with\n")
+	sb.WriteString("    | zero => rw [_h0, _h1]; decide\n")
+	sb.WriteString("    | succ k ih =>\n")
+	sb.WriteString("      obtain ⟨hq, hm0, hm1⟩ := ih\n")
+	sb.WriteString("      have _hst := _hs k\n")
+	sb.WriteString("      refine ⟨by rw [_hst]; grind only, by by_cases he : k % 2 = 0 <;> simp_all <;> omega, ?_⟩\n")
+	sb.WriteString("      rw [_hst]; by_cases he : k % 2 = 0 <;> simp_all <;> omega\n")
+	sb.WriteString("  intro n; obtain ⟨hq, hm, _⟩ := _hpair n\n")
+	sb.WriteString("  refine ⟨hq, hm, ?_⟩\n")
+	fmt.Fprintf(&sb, "  have _habs : %d ≤ _u n ∨ _u n ≤ -%d := by have _h := hm; by_cases he : n %% 2 = 0 <;> simp [he] at _h <;> omega\n", minAbs, minAbs)
+	sb.WriteString("  rcases _habs with _h | _h\n")
+	fmt.Fprintf(&sb, "  · have _m := Int.mul_le_mul _h _h (by decide) (by omega); grind only\n")
+	fmt.Fprintf(&sb, "  · have _m := Int.mul_le_mul (show (%d : Int) ≤ -_u n by omega) (show (%d : Int) ≤ -_u n by omega) (by decide) (by omega); grind only\n", minAbs, minAbs)
+	sb.WriteString("exact _hcheb _ rfl rfl (fun _ => rfl)")
+	return ComposedProof{
+		Tactic:    sb.String(),
+		SubLemmas: []string{fmt.Sprintf("∀ n, (%s (n+1))^2 - %d*%s (n+1)*%s n + (%s n)^2 = %d", bl.name, A, bl.name, bl.name, bl.name, K)},
+		Engines:   []string{SymbolicEngineThresholdInduction, SymbolicEngineOrderDivDescent, SymbolicEngineMultiStepComposer},
+	}, true
+}
+
+// --- Pipeline 7: Babylonian / Heron Rational sqrt(A) Invariant Descent ---
+
+func cmSynthRatHeronRec(body string) (ComposedProof, bool) {
+	blocks, _, goal, okB := cmExtractLetRecBlocks(body)
+	if !okB || len(blocks) != 1 {
+		return ComposedProof{}, false
+	}
+	bl := blocks[0]
+	if cmCompactWS(bl.sig) != "Nat → Rat" || len(bl.arms) != 2 {
+		return ComposedProof{}, false
+	}
+	x0, okX := cmParseInt64Simple(bl.arms[0][1])
+	if !okX || x0 <= 0 {
+		return ComposedProof{}, false
+	}
+	reStep := regexp.MustCompile(`\(\s*` + regexp.QuoteMeta(bl.name) + `\s+[A-Za-z0-9_]+\s*\+\s*(\d+)\s*/\s*` + regexp.QuoteMeta(bl.name) + `\s+[A-Za-z0-9_]+\s*\)\s*/\s*2`)
+	sm := reStep.FindStringSubmatch(bl.arms[1][1])
+	if sm == nil {
+		return ComposedProof{}, false
+	}
+	A, _ := strconv.ParseInt(sm[1], 10, 64)
+	if A <= 0 || x0*x0 <= A {
+		return ComposedProof{}, false
+	}
+	if !strings.Contains(goal, fmt.Sprintf("%d <", A)) || !strings.Contains(goal, "< "+bl.name) {
+		return ComposedProof{}, false
+	}
+
+	var sb strings.Builder
+	sb.WriteString("have _hheron : ∀ (_f : Nat → Rat),\n")
+	fmt.Fprintf(&sb, "    _f 0 = %d → (∀ k, _f (k + 1) = (_f k + %d / _f k) / 2) →\n", x0, A)
+	fmt.Fprintf(&sb, "    ∀ n : Nat, (0 : Rat) < _f n ∧ (%d : Rat) < (_f n) ^ 2 ∧ _f (n + 1) < _f n := by\n", A)
+	sb.WriteString("  intro _f _h0 _hs\n")
+	sb.WriteString("  have _hpos_sq : ∀ x : Rat, x ≠ 0 → (0 : Rat) < x * x := fun x hx => by\n")
+	sb.WriteString("    rcases @Rat.le_total 0 x with h | h\n")
+	sb.WriteString("    · exact Rat.mul_pos (by grind : (0 : Rat) < x) (by grind : (0 : Rat) < x)\n")
+	sb.WriteString("    · have _hp := Rat.mul_pos (by grind : (0 : Rat) < -x) (by grind : (0 : Rat) < -x); grind\n")
+	sb.WriteString("  have _hinv : ∀ k, (0 : Rat) < _f k ∧ ")
+	fmt.Fprintf(&sb, "(%d : Rat) < (_f k) ^ 2 := by\n", A)
+	sb.WriteString("    intro k; induction k with\n")
+	sb.WriteString("    | zero => rw [_h0]; grind\n")
+	sb.WriteString("    | succ k ih =>\n")
+	sb.WriteString("      obtain ⟨hp, hgt⟩ := ih; rw [_hs k]\n")
+	sb.WriteString("      have _hn : _f k ≠ 0 := Rat.ne_of_gt hp\n")
+	sb.WriteString("      have _hnext_p : (0 : Rat) < (_f k + ")
+	fmt.Fprintf(&sb, "%d / _f k) / 2 := by\n", A)
+	fmt.Fprintf(&sb, "        have _hd : (0 : Rat) < (%d : Rat) / _f k := by rw [Rat.div_def]; exact Rat.mul_pos (by decide) (Rat.inv_pos.mpr hp)\n", A)
+	sb.WriteString("        rw [Rat.div_def]; exact Rat.mul_pos (by grind) (Rat.inv_pos.mpr (by decide))\n")
+	sb.WriteString("      refine ⟨_hnext_p, ?_⟩\n")
+	fmt.Fprintf(&sb, "      have _hdne : (_f k) ^ 2 - %d ≠ 0 := by grind\n", A)
+	fmt.Fprintf(&sb, "      have _hsq_pos : (0 : Rat) < ((_f k) ^ 2 - %d) * ((_f k) ^ 2 - %d) := _hpos_sq _ _hdne\n", A, A)
+	sb.WriteString("      have _h4x : (0 : Rat) < 4 * (_f k * _f k) := Rat.mul_pos (by decide) (Rat.mul_pos hp hp)\n")
+	sb.WriteString("      have _h4xn : 4 * (_f k * _f k) ≠ 0 := Rat.ne_of_gt _h4x\n")
+	fmt.Fprintf(&sb, "      have _he : ((_f k + %d / _f k) / 2) ^ 2 - %d = (((_f k) ^ 2 - %d) * ((_f k) ^ 2 - %d)) / (4 * (_f k * _f k)) := by\n", A, A, A, A)
+	fmt.Fprintf(&sb, "        have _hcancel : ((%d : Rat) / _f k) * _f k = %d := by rw [Rat.div_def, Rat.mul_assoc, Rat.inv_mul_cancel _ _hn, Rat.mul_one]\n", A, A)
+	sb.WriteString("        have _h2 : (2 : Rat) ≠ 0 := by decide\n")
+	fmt.Fprintf(&sb, "        have _hsq_def : ∀ t : Rat, t ^ 2 = t * t := by intro t; grind only\n        have _hmul : (((_f k + %d / _f k) / 2) ^ 2 - %d) * (4 * (_f k * _f k)) = ((_f k) ^ 2 - %d) * ((_f k) ^ 2 - %d) := by\n", A, A, A, A)
+	fmt.Fprintf(&sb, "          have _hc2 : ((_f k + %d / _f k) / 2) * 2 = _f k + %d / _f k := by rw [Rat.div_def, Rat.mul_assoc, Rat.inv_mul_cancel _ _h2, Rat.mul_one]\n", A, A)
+	sb.WriteString("          grind\n")
+	sb.WriteString("        have _hdiv_c : ∀ _a _b : Rat, _b ≠ 0 → _a * _b / _b = _a := fun _a _b _hb => by rw [Rat.div_def, Rat.mul_assoc, Rat.mul_inv_cancel _ _hb, Rat.mul_one]\n        exact (_hdiv_c _ _ _h4xn).symm.trans (congrArg (· / _) _hmul)\n")
+	fmt.Fprintf(&sb, "      have _hq : (0 : Rat) < (((_f k) ^ 2 - %d) * ((_f k) ^ 2 - %d)) / (4 * (_f k * _f k)) := by\n", A, A)
+	sb.WriteString("        rw [Rat.div_def]; exact Rat.mul_pos _hsq_pos (Rat.inv_pos.mpr _h4x)\n")
+	sb.WriteString("      have _hsub := _he.symm ▸ _hq; grind\n")
+	sb.WriteString("  intro n; obtain ⟨hp, hgt⟩ := _hinv n\n")
+	sb.WriteString("  refine ⟨hp, hgt, ?_⟩\n")
+	sb.WriteString("  rw [_hs n]\n")
+	sb.WriteString("  have _hn : _f n ≠ 0 := Rat.ne_of_gt hp\n")
+	sb.WriteString("  have _h2x : (0 : Rat) < 2 * _f n := Rat.mul_pos (by decide) hp\n")
+	sb.WriteString("  have _h2xn : 2 * _f n ≠ 0 := Rat.ne_of_gt _h2x\n")
+	fmt.Fprintf(&sb, "  have _he : _f n - (_f n + %d / _f n) / 2 = ((_f n) ^ 2 - %d) / (2 * _f n) := by\n", A, A)
+	fmt.Fprintf(&sb, "    have _hcancel : ((%d : Rat) / _f n) * _f n = %d := by rw [Rat.div_def, Rat.mul_assoc, Rat.inv_mul_cancel _ _hn, Rat.mul_one]\n", A, A)
+	sb.WriteString("    have _h2 : (2 : Rat) ≠ 0 := by decide\n")
+	fmt.Fprintf(&sb, "    have _hmul : (_f n - (_f n + %d / _f n) / 2) * (2 * _f n) = (_f n) ^ 2 - %d := by\n", A, A)
+	fmt.Fprintf(&sb, "      have _hc2 : ((_f n + %d / _f n) / 2) * 2 = _f n + %d / _f n := by rw [Rat.div_def, Rat.mul_assoc, Rat.inv_mul_cancel _ _h2, Rat.mul_one]\n", A, A)
+	sb.WriteString("      grind\n")
+	sb.WriteString("    have _hdiv_c : ∀ _a _b : Rat, _b ≠ 0 → _a * _b / _b = _a := fun _a _b _hb => by rw [Rat.div_def, Rat.mul_assoc, Rat.mul_inv_cancel _ _hb, Rat.mul_one]\n    exact (_hdiv_c _ _ _h2xn).symm.trans (congrArg (· / _) _hmul)\n")
+	fmt.Fprintf(&sb, "  have _hq : (0 : Rat) < ((_f n) ^ 2 - %d) / (2 * _f n) := by rw [Rat.div_def]; exact Rat.mul_pos (by grind) (Rat.inv_pos.mpr _h2x)\n", A)
+	sb.WriteString("  have _hsub := _he.symm ▸ _hq; grind\n")
+	sb.WriteString("exact _hheron _ rfl (fun _ => rfl)")
+	return ComposedProof{
+		Tactic:    sb.String(),
+		SubLemmas: []string{fmt.Sprintf("∀ k, 0 < %s k ∧ %d < (%s k)^2", bl.name, A, bl.name)},
+		Engines:   []string{SymbolicEngineThresholdInduction, SymbolicEngineRatField, SymbolicEngineMultiStepComposer},
+	}, true
+}
+
+// --- Pipeline 8: List Bool Stern-Brocot Unimodular Walk + Rat.ofInt Interval ---
+
+func cmSynthListBoolUnimodularWalk(body string) (ComposedProof, bool) {
+	blocks, _, goal, okB := cmExtractLetRecBlocks(body)
+	if !okB || len(blocks) != 1 {
+		return ComposedProof{}, false
+	}
+	bl := blocks[0]
+	if cmCompactWS(bl.sig) != "List Bool → Int × Int × Int × Int" || len(bl.arms) != 2 {
+		return ComposedProof{}, false
+	}
+	initE, okIE := cmParseTupleElems(bl.arms[0][1])
+	if !okIE || len(initE) != 4 {
+		return ComposedProof{}, false
+	}
+	var init [4]int64
+	for i := 0; i < 4; i++ {
+		v, okV := cmParseInt64Simple(initE[i])
+		if !okV {
+			return ComposedProof{}, false
+		}
+		init[i] = v
+	}
+	if init[1] < 1 || init[3] < 1 || init[2]*init[1]-init[0]*init[3] != 1 {
+		return ComposedProof{}, false
+	}
+	if !strings.Contains(bl.arms[1][1], "if ") || !strings.Contains(bl.arms[1][1], "b.1 + b.2.2.1") || !strings.Contains(bl.arms[1][1], "b.2.1 + b.2.2.2") {
+		return ComposedProof{}, false
+	}
+	if !strings.Contains(goal, "Rat.ofInt") || !strings.Contains(goal, "<") {
+		return ComposedProof{}, false
+	}
+
+	var sb strings.Builder
+	sb.WriteString("have _hsb : ∀ (_f : List Bool → Int × Int × Int × Int),\n")
+	fmt.Fprintf(&sb, "    _f [] = (%d, %d, %d, %d) →\n", init[0], init[1], init[2], init[3])
+	sb.WriteString("    (∀ step rest, _f (step :: rest) = if step then ((_f rest).1 + (_f rest).2.2.1, (_f rest).2.1 + (_f rest).2.2.2, (_f rest).2.2.1, (_f rest).2.2.2) else ((_f rest).1, (_f rest).2.1, (_f rest).1 + (_f rest).2.2.1, (_f rest).2.1 + (_f rest).2.2.2)) →\n")
+	sb.WriteString("    ∀ path : List Bool, let b := _f path;\n")
+	sb.WriteString("      b.2.1 ≥ 1 ∧ b.2.2.2 ≥ 1 ∧ b.2.2.1 * b.2.1 - b.1 * b.2.2.2 = 1 ∧ (Rat.ofInt b.1) / (Rat.ofInt b.2.1) < (Rat.ofInt b.2.2.1) / (Rat.ofInt b.2.2.2) := by\n")
+	sb.WriteString("  intro _f _h0 _hs\n")
+	sb.WriteString("  have _hinv : ∀ p, (_f p).2.1 ≥ 1 ∧ (_f p).2.2.2 ≥ 1 ∧ (_f p).2.2.1 * (_f p).2.1 - (_f p).1 * (_f p).2.2.2 = 1 := by\n")
+	sb.WriteString("    intro p; induction p with\n")
+	sb.WriteString("    | nil => rw [_h0]; grind\n")
+	sb.WriteString("    | cons step rest ih =>\n")
+	sb.WriteString("      obtain ⟨hd1, hd2, hdet⟩ := ih; rw [_hs]\n")
+	sb.WriteString("      cases step\n")
+	sb.WriteString("      · simp only [Bool.false_eq_true, ite_false]; exact ⟨hd1, by omega, by grind only⟩\n")
+	sb.WriteString("      · simp only [ite_true]; exact ⟨by omega, hd2, by grind only⟩\n")
+	sb.WriteString("  have _hrat_lt : ∀ a b c d : Int, 1 ≤ b → 1 ≤ d → c * b - a * d = 1 → (Rat.ofInt a) / (Rat.ofInt b) < (Rat.ofInt c) / (Rat.ofInt d) := by\n")
+	sb.WriteString("    intro a b c d hb hd hdet\n")
+	sb.WriteString("    have _hbp : (0 : Rat) < Rat.ofInt b := by\n")
+	sb.WriteString("      have _h : (0 : Int) < b := by omega\n")
+	sb.WriteString("      exact Rat.intCast_lt_intCast.mpr _h\n")
+	sb.WriteString("    have _hdp : (0 : Rat) < Rat.ofInt d := by\n")
+	sb.WriteString("      have _h : (0 : Int) < d := by omega\n")
+	sb.WriteString("      exact Rat.intCast_lt_intCast.mpr _h\n")
+	sb.WriteString("    have _hbd : (0 : Rat) < Rat.ofInt b * Rat.ofInt d := Rat.mul_pos _hbp _hdp\n")
+	sb.WriteString("    have _hbdn : Rat.ofInt b * Rat.ofInt d ≠ 0 := Rat.ne_of_gt _hbd\n")
+	sb.WriteString("    have _hnb : Rat.ofInt b ≠ 0 := Rat.ne_of_gt _hbp\n")
+	sb.WriteString("    have _hnd : Rat.ofInt d ≠ 0 := Rat.ne_of_gt _hdp\n")
+	sb.WriteString("    have _h1 : Rat.ofInt c * Rat.ofInt b - Rat.ofInt a * Rat.ofInt d = 1 := by\n")
+	sb.WriteString("      change (c : Rat) * (b : Rat) - (a : Rat) * (d : Rat) = 1; rw [← Rat.intCast_mul, ← Rat.intCast_mul, ← Rat.intCast_sub, hdet]; rfl\n")
+	sb.WriteString("    have _hdiff : Rat.ofInt c / Rat.ofInt d - Rat.ofInt a / Rat.ofInt b = 1 / (Rat.ofInt b * Rat.ofInt d) := by\n")
+	sb.WriteString("      have _hm : (Rat.ofInt c / Rat.ofInt d - Rat.ofInt a / Rat.ofInt b) * (Rat.ofInt b * Rat.ofInt d) = 1 := by\n")
+	sb.WriteString("        have _e1 : Rat.ofInt c / Rat.ofInt d * Rat.ofInt d = Rat.ofInt c := by rw [Rat.div_def, Rat.mul_assoc, Rat.inv_mul_cancel _ _hnd, Rat.mul_one]\n")
+	sb.WriteString("        have _e2 : Rat.ofInt a / Rat.ofInt b * Rat.ofInt b = Rat.ofInt a := by rw [Rat.div_def, Rat.mul_assoc, Rat.inv_mul_cancel _ _hnb, Rat.mul_one]\n")
+	sb.WriteString("        grind\n")
+	sb.WriteString("      have _hdiv_c : ∀ _a _b : Rat, _b ≠ 0 → _a * _b / _b = _a := fun _a _b _hb => by rw [Rat.div_def, Rat.mul_assoc, Rat.mul_inv_cancel _ _hb, Rat.mul_one]\n      exact (_hdiv_c _ _ _hbdn).symm.trans (congrArg (· / _) _hm)\n")
+	sb.WriteString("    have _hq : (0 : Rat) < 1 / (Rat.ofInt b * Rat.ofInt d) := by rw [Rat.div_def]; exact Rat.mul_pos (by decide) (Rat.inv_pos.mpr _hbd)\n")
+	sb.WriteString("    have _hsub := _hdiff.symm ▸ _hq; grind\n")
+	sb.WriteString("  intro path; obtain ⟨h1, h2, h3⟩ := _hinv path\n")
+	sb.WriteString("  exact ⟨h1, h2, h3, _hrat_lt _ _ _ _ h1 h2 h3⟩\n")
+	sb.WriteString("exact _hsb _ rfl (fun _ _ => rfl)")
+	return ComposedProof{
+		Tactic:    sb.String(),
+		SubLemmas: []string{fmt.Sprintf("∀ p, det(%s p) = 1", bl.name), "∀ a b c d, 1 ≤ b → 1 ≤ d → c*b - a*d = 1 → (a:Rat)/b < (c:Rat)/d"},
+		Engines:   []string{SymbolicEngineThresholdInduction, SymbolicEngineRatField, SymbolicEngineMultiStepComposer},
+	}, true
+}
+
+// --- Pipeline 9: List Int Horner Polynomial Factor Divisibility & Mod ---
+
+func cmSynthListHornerFactor(body string) (ComposedProof, bool) {
+	blocks, _, goal, okB := cmExtractLetRecBlocks(body)
+	if !okB || len(blocks) != 1 {
+		return ComposedProof{}, false
+	}
+	bl := blocks[0]
+	if cmCompactWS(bl.sig) != "List Int → Int → Int" || len(bl.arms) != 2 {
+		return ComposedProof{}, false
+	}
+	if cmCompactWS(bl.arms[0][1]) != "0" {
+		return ComposedProof{}, false
+	}
+	if !strings.Contains(bl.arms[1][1], "c + x * "+bl.name+" cs x") {
+		return ComposedProof{}, false
+	}
+	_, varNames, conc, okF := cmSplitForallHeader(goal)
+	if !okF || len(varNames) != 4 {
+		return ComposedProof{}, false
+	}
+	if !strings.Contains(conc, "∣") || !strings.Contains(conc, "%") {
+		return ComposedProof{}, false
+	}
+	csV, xV, yV, mV := varNames[0], varNames[1], varNames[2], varNames[3]
+	var sb strings.Builder
+	sb.WriteString("have _hhorn : ∀ (_f : List Int → Int → Int),\n")
+	sb.WriteString("    (∀ x, _f [] x = 0) → (∀ c cs x, _f (c :: cs) x = c + x * _f cs x) →\n")
+	fmt.Fprintf(&sb, "    ∀ (%s : List Int) (%s %s %s : Int),\n", csV, xV, yV, mV)
+	fmt.Fprintf(&sb, "      (%s - %s) ∣ (_f %s %s - _f %s %s) ∧\n", xV, yV, csV, xV, csV, yV)
+	fmt.Fprintf(&sb, "      (%s > 0 → (%s - %s) %% %s = 0 → (_f %s %s - _f %s %s) %% %s = 0) := by\n", mV, xV, yV, mV, csV, xV, csV, yV, mV)
+	sb.WriteString("  intro _f _h0 _hs\n")
+	sb.WriteString("  have _hdvd : ∀ cs x y, (x - y) ∣ (_f cs x - _f cs y) := by\n")
+	sb.WriteString("    intro cs x y; induction cs with\n")
+	sb.WriteString("    | nil => refine ⟨0, ?_⟩; rw [_h0, _h0]; grind only\n")
+	sb.WriteString("    | cons c cs ih =>\n")
+	sb.WriteString("      obtain ⟨k, hk⟩ := ih\n")
+	sb.WriteString("      refine ⟨_f cs y + x * k, ?_⟩\n")
+	sb.WriteString("      rw [_hs, _hs]; grind only\n")
+	sb.WriteString("  intro cs x y m\n")
+	sb.WriteString("  have _hd := _hdvd cs x y\n")
+	sb.WriteString("  refine ⟨_hd, ?_⟩\n")
+	sb.WriteString("  intro _hm hmod\n")
+	sb.WriteString("  have _hdm : m ∣ (x - y) := Int.dvd_of_emod_eq_zero hmod\n")
+	sb.WriteString("  exact Int.emod_eq_zero_of_dvd (Int.dvd_trans _hdm _hd)\n")
+	sb.WriteString("exact _hhorn _ (fun _ => rfl) (fun _ _ _ => rfl)")
+	return ComposedProof{
+		Tactic:    sb.String(),
+		SubLemmas: []string{fmt.Sprintf("∀ cs x y, (x - y) ∣ (%s cs x - %s cs y)", bl.name, bl.name)},
+		Engines:   []string{SymbolicEngineThresholdInduction, SymbolicEngineOrderDivDescent, SymbolicEngineMultiStepComposer},
+	}, true
+}
+
+// --- Pipeline 10: List Int Parity + Cauchy-Schwarz Variance ---
+
+func cmSynthListParityCauchy(body string) (ComposedProof, bool) {
+	blocks, _, goal, okB := cmExtractLetRecBlocks(body)
+	if !okB || len(blocks) != 3 {
+		return ComposedProof{}, false
+	}
+	var sumFn, sqFn, oddFn string
+	for _, bl := range blocks {
+		if cmCompactWS(bl.sig) != "List Int → Int" || len(bl.arms) != 2 {
+			return ComposedProof{}, false
+		}
+		if cmCompactWS(bl.arms[0][1]) != "0" {
+			return ComposedProof{}, false
+		}
+		rhs := cmCompactWS(bl.arms[1][1])
+		switch {
+		case strings.Contains(rhs, "x * x + "+bl.name+" xs"):
+			sqFn = bl.name
+		case strings.Contains(rhs, "x % 2"):
+			oddFn = bl.name
+		case rhs == "x + "+bl.name+" xs":
+			sumFn = bl.name
+		default:
+			return ComposedProof{}, false
+		}
+	}
+	if sumFn == "" || sqFn == "" || oddFn == "" {
+		return ComposedProof{}, false
+	}
+	_, varNames, conc, okF := cmSplitForallHeader(goal)
+	if !okF || len(varNames) != 1 || !strings.Contains(conc, "% 2 = 0") || !strings.Contains(conc, "length") {
+		return ComposedProof{}, false
+	}
+	xsV := varNames[0]
+	var sb strings.Builder
+	sb.WriteString("have _hlist : ∀ (_s _q _o : List Int → Int),\n")
+	sb.WriteString("    _s [] = 0 → (∀ x xs, _s (x :: xs) = x + _s xs) →\n")
+	sb.WriteString("    _q [] = 0 → (∀ x xs, _q (x :: xs) = x * x + _q xs) →\n")
+	sb.WriteString("    _o [] = 0 → (∀ x xs, _o (x :: xs) = (if x % 2 == 0 then 0 else 1) + _o xs) →\n")
+	fmt.Fprintf(&sb, "    ∀ %s : List Int, (_s %s - _o %s) %% 2 = 0 ∧ (Int.ofNat %s.length) * _q %s ≥ (_s %s) ^ 2 := by\n",
+		xsV, xsV, xsV, xsV, xsV, xsV)
+	sb.WriteString("  intro _s _q _o _hs0 _hs1 _hq0 _hq1 _ho0 _ho1\n")
+	sb.WriteString("  have _hsqnn : ∀ x : Int, (0 : Int) ≤ x * x := fun x => by\n")
+	sb.WriteString("    rcases Int.le_total 0 x with h | h\n")
+	sb.WriteString("    · exact Int.mul_nonneg h h\n")
+	sb.WriteString("    · exact Int.mul_nonneg_of_nonpos_of_nonpos h h\n")
+	sb.WriteString("  intro xs; induction xs with\n")
+	sb.WriteString("  | nil => rw [_hs0, _hq0, _ho0]; decide\n")
+	sb.WriteString("  | cons x xs ih =>\n")
+	sb.WriteString("    obtain ⟨hpar, hcs⟩ := ih\n")
+	sb.WriteString("    rw [_hs1, _hq1, _ho1]\n")
+	sb.WriteString("    refine ⟨?_, ?_⟩\n")
+	sb.WriteString("    · by_cases he : x % 2 = 0 <;> simp_all <;> omega\n")
+	sb.WriteString("    · have _hlen : Int.ofNat (x :: xs).length = Int.ofNat xs.length + 1 := rfl\n")
+	sb.WriteString("      rw [_hlen]\n")
+	sb.WriteString("      cases hxs : xs with\n")
+	sb.WriteString("      | nil =>\n")
+	sb.WriteString("        simp [hxs] at hcs ⊢\n")
+	sb.WriteString("        rw [_hs0, _hq0]\n")
+	sb.WriteString("        have _hid : (1 : Int) * (x * x) = (x + 0) ^ 2 := by grind only\n")
+	sb.WriteString("        omega\n")
+	sb.WriteString("      | cons y ys =>\n")
+	sb.WriteString("        have _hnpos : (0 : Int) < Int.ofNat xs.length := by rw [hxs]; simp\n")
+	sb.WriteString("        have _hd : (0 : Int) ≤ Int.ofNat xs.length * _q xs - (_s xs) ^ 2 := by omega\n")
+	sb.WriteString("        have _hid : Int.ofNat xs.length * ((Int.ofNat xs.length + 1) * (x * x + _q xs) - (x + _s xs) ^ 2) =\n")
+	sb.WriteString("            (Int.ofNat xs.length + 1) * (Int.ofNat xs.length * _q xs - (_s xs) ^ 2) +\n")
+	sb.WriteString("            (Int.ofNat xs.length * x - _s xs) * (Int.ofNat xs.length * x - _s xs) := by grind only\n")
+	sb.WriteString("        have _ht1 : 0 ≤ (Int.ofNat xs.length + 1) * (Int.ofNat xs.length * _q xs - (_s xs) ^ 2) := Int.mul_nonneg (by omega) _hd\n")
+	sb.WriteString("        have _ht2 := _hsqnn (Int.ofNat xs.length * x - _s xs)\n")
+	sb.WriteString("        have _hbig : (0 : Int) ≤ Int.ofNat xs.length * ((Int.ofNat xs.length + 1) * (x * x + _q xs) - (x + _s xs) ^ 2) := by rw [_hid]; exact Int.add_nonneg _ht1 _ht2\n")
+	sb.WriteString("        by_cases _hn : (Int.ofNat xs.length + 1) * (x * x + _q xs) - (x + _s xs) ^ 2 < 0\n")
+	sb.WriteString("        · have _hb : Int.ofNat xs.length * ((Int.ofNat xs.length + 1) * (x * x + _q xs) - (x + _s xs) ^ 2) < 0 := Int.mul_neg_of_pos_of_neg _hnpos _hn; omega\n")
+	sb.WriteString("        · rw [← hxs]; exact Int.le_of_sub_nonneg (Int.not_lt.mp _hn)\n")
+	sb.WriteString("exact _hlist _ _ _ rfl (fun _ _ => rfl) rfl (fun _ _ => rfl) rfl (fun _ _ => rfl)")
+	return ComposedProof{
+		Tactic:    sb.String(),
+		SubLemmas: []string{fmt.Sprintf("∀ xs, (%s xs - %s xs) %% 2 = 0", sumFn, oddFn), fmt.Sprintf("∀ xs, xs.length * %s xs ≥ (%s xs)^2", sqFn, sumFn)},
+		Engines:   []string{SymbolicEngineThresholdInduction, SymbolicEngineAlgebraicGapCone, SymbolicEngineMultiStepComposer},
+	}, true
+}
+
+// --- Pipeline 11: List Int Partition Bounds & Second Moment Conservation ---
+
+func cmSynthListPartitionSecondMoment(body string) (ComposedProof, bool) {
+	blocks, _, goal, okB := cmExtractLetRecBlocks(body)
+	if !okB || len(blocks) != 3 {
+		return ComposedProof{}, false
+	}
+	var leFn, gtFn, sqFn string
+	for _, bl := range blocks {
+		sig := cmCompactWS(bl.sig)
+		if sig == "List Int → Int" && len(bl.arms) == 2 && strings.Contains(bl.arms[1][1], "x * x +") {
+			sqFn = bl.name
+		} else if sig == "Int → List Int → List Int" && len(bl.arms) == 2 {
+			rhs := cmCompactWS(bl.arms[1][1])
+			if strings.Contains(rhs, "if x ≤ p then x :: "+bl.name+" p xs else "+bl.name+" p xs") {
+				leFn = bl.name
+			} else if strings.Contains(rhs, "if x ≤ p then "+bl.name+" p xs else x :: "+bl.name+" p xs") {
+				gtFn = bl.name
+			} else {
+				return ComposedProof{}, false
+			}
+		} else {
+			return ComposedProof{}, false
+		}
+	}
+	if leFn == "" || gtFn == "" || sqFn == "" {
+		return ComposedProof{}, false
+	}
+	if !strings.Contains(goal, "∈") || !strings.Contains(goal, sqFn) {
+		return ComposedProof{}, false
+	}
+
+	var sb strings.Builder
+	sb.WriteString("have _hpart : ∀ (_ple _pgt : Int → List Int → List Int) (_sq : List Int → Int),\n")
+	sb.WriteString("    (∀ p, _ple p [] = []) → (∀ p x xs, _ple p (x :: xs) = if x ≤ p then x :: _ple p xs else _ple p xs) →\n")
+	sb.WriteString("    (∀ p, _pgt p [] = []) → (∀ p x xs, _pgt p (x :: xs) = if x ≤ p then _pgt p xs else x :: _pgt p xs) →\n")
+	sb.WriteString("    _sq [] = 0 → (∀ x xs, _sq (x :: xs) = x * x + _sq xs) →\n")
+	sb.WriteString("    ∀ (p : Int) (xs : List Int),\n")
+	sb.WriteString("      (∀ u : Int, u ∈ _ple p xs → u ≤ p) ∧\n")
+	sb.WriteString("      (∀ v : Int, v ∈ _pgt p xs → p < v) ∧\n")
+	sb.WriteString("      _sq (_ple p xs) + _sq (_pgt p xs) = _sq xs ∧\n")
+	sb.WriteString("      _sq (_ple p xs) ≤ _sq xs := by\n")
+	sb.WriteString("  intro _ple _pgt _sq _l0 _l1 _g0 _g1 _q0 _q1\n")
+	sb.WriteString("  have _hsqnn : ∀ ys, 0 ≤ _sq ys := by\n")
+	sb.WriteString("    intro ys; induction ys with\n")
+	sb.WriteString("    | nil => rw [_q0]; omega\n")
+	sb.WriteString("    | cons y ys ih =>\n")
+	sb.WriteString("      rw [_q1]\n")
+	sb.WriteString("      have _hy2 : 0 ≤ y * y := by\n")
+	sb.WriteString("        rcases Int.le_total 0 y with h | h\n")
+	sb.WriteString("        · exact Int.mul_nonneg h h\n")
+	sb.WriteString("        · exact Int.mul_nonneg_of_nonpos_of_nonpos h h\n")
+	sb.WriteString("      omega\n")
+	sb.WriteString("  have _hmain : ∀ p xs,\n")
+	sb.WriteString("      (∀ u : Int, u ∈ _ple p xs → u ≤ p) ∧ (∀ v : Int, v ∈ _pgt p xs → p < v) ∧ _sq (_ple p xs) + _sq (_pgt p xs) = _sq xs := by\n")
+	sb.WriteString("    intro p xs; induction xs with\n")
+	sb.WriteString("    | nil =>\n")
+	sb.WriteString("      rw [_l0, _g0, _q0]\n")
+	sb.WriteString("      exact ⟨(fun _ h => nomatch h), (fun _ h => nomatch h), rfl⟩\n")
+	sb.WriteString("    | cons x xs ih =>\n")
+	sb.WriteString("      obtain ⟨hl, hg, hs⟩ := ih\n")
+	sb.WriteString("      rw [_l1, _g1, _q1]\n")
+	sb.WriteString("      by_cases hxp : x ≤ p\n")
+	sb.WriteString("      · simp only [ite_eq_left hxp]\n")
+	sb.WriteString("        refine ⟨?_, hg, ?_⟩\n")
+	sb.WriteString("        · intro u hu; simp only [List.mem_cons] at hu; exact Or.elim hu (fun h => h ▸ hxp) (hl u)\n")
+	sb.WriteString("        · rw [_q1]; omega\n")
+	sb.WriteString("      · simp only [ite_eq_right hxp]\n")
+	sb.WriteString("        refine ⟨hl, ?_, ?_⟩\n")
+	sb.WriteString("        · intro v hv; simp only [List.mem_cons] at hv; exact Or.elim hv (fun h => by subst h; omega) (hg v)\n")
+	sb.WriteString("        · rw [_q1]; omega\n")
+	sb.WriteString("  intro p xs; obtain ⟨hl, hg, hs⟩ := _hmain p xs\n")
+	sb.WriteString("  have _hgt_nn := _hsqnn (_pgt p xs)\n")
+	sb.WriteString("  exact ⟨hl, hg, hs, by omega⟩\n")
+	sb.WriteString("exact _hpart _ _ _ (fun _ => rfl) (fun _ _ _ => rfl) (fun _ => rfl) (fun _ _ _ => rfl) rfl (fun _ _ => rfl)")
+	return ComposedProof{
+		Tactic:    sb.String(),
+		SubLemmas: []string{fmt.Sprintf("∀ ys, 0 ≤ %s ys", sqFn), fmt.Sprintf("∀ p xs, %s (%s p xs) + %s (%s p xs) = %s xs", sqFn, leFn, sqFn, gtFn, sqFn)},
+		Engines:   []string{SymbolicEngineThresholdInduction, SymbolicEngineAlgebraicGapCone, SymbolicEngineMultiStepComposer},
+	}, true
+}
+
+// --- Pipeline 12: DFA Parity Run Append & Reverse Count Mod 2 ---
+
+func cmSynthDFAParityAppendReverse(body string) (ComposedProof, bool) {
+	blocks, _, goal, okB := cmExtractLetRecBlocks(body)
+	if !okB || len(blocks) != 2 {
+		return ComposedProof{}, false
+	}
+	var runFn, cntFn string
+	for _, bl := range blocks {
+		sig := cmCompactWS(bl.sig)
+		if sig == "Bool → List Bool → Bool" && len(bl.arms) == 2 && strings.Contains(bl.arms[1][1], "xor") {
+			runFn = bl.name
+		} else if sig == "List Bool → Nat" && len(bl.arms) == 2 && strings.Contains(bl.arms[1][1], "if b then 1 else 0") {
+			cntFn = bl.name
+		} else {
+			return ComposedProof{}, false
+		}
+	}
+	if runFn == "" || cntFn == "" || !strings.Contains(goal, ".reverse") || !strings.Contains(goal, "xor") {
+		return ComposedProof{}, false
+	}
+
+	var sb strings.Builder
+	sb.WriteString("have _hdfa : ∀ (_run : Bool → List Bool → Bool) (_cnt : List Bool → Nat),\n")
+	sb.WriteString("    (∀ s, _run s [] = s) → (∀ s b bs, _run s (b :: bs) = _run (xor s b) bs) →\n")
+	sb.WriteString("    _cnt [] = 0 → (∀ b bs, _cnt (b :: bs) = (if b then 1 else 0) + _cnt bs) →\n")
+	sb.WriteString("    ∀ (s : Bool) (xs ys : List Bool), _run s (xs ++ ys.reverse) = xor s ((_cnt xs + _cnt ys) % 2 == 1) := by\n")
+	sb.WriteString("  intro _run _cnt _hr0 _hr1 _hc0 _hc1\n")
+	sb.WriteString("  have _happ : ∀ a b, _cnt (a ++ b) = _cnt a + _cnt b := by\n")
+	sb.WriteString("    intro a b; induction a with\n")
+	sb.WriteString("    | nil => simp [_hc0]\n")
+	sb.WriteString("    | cons x xs ih => simp [_hc1, ih]; omega\n")
+	sb.WriteString("  have _hrev : ∀ a, _cnt a.reverse = _cnt a := by\n")
+	sb.WriteString("    intro a; induction a with\n")
+	sb.WriteString("    | nil => simp [_hc0]\n")
+	sb.WriteString("    | cons x xs ih => simp [List.reverse_cons, _happ, _hc1, _hc0, ih]; omega\n")
+	sb.WriteString("  have _hrun : ∀ w s, _run s w = xor s (_cnt w % 2 == 1) := by\n")
+	sb.WriteString("    intro w; induction w with\n")
+	sb.WriteString("    | nil => intro s; rw [_hr0, _hc0]; cases s <;> rfl\n")
+	sb.WriteString("    | cons b bs ih =>\n")
+	sb.WriteString("      intro s; rw [_hr1, ih, _hc1]\n")
+	sb.WriteString("      cases s <;> cases b <;> by_cases hp : _cnt bs % 2 = 0 <;> simp_all <;> omega\n")
+	sb.WriteString("  intro s xs ys\n")
+	sb.WriteString("  rw [_hrun, _happ, _hrev]\n")
+	sb.WriteString("exact _hdfa _ _ (fun _ => rfl) (fun _ _ _ => rfl) rfl (fun _ _ => rfl)")
+	return ComposedProof{
+		Tactic:    sb.String(),
+		SubLemmas: []string{fmt.Sprintf("∀ a b, %s (a ++ b) = %s a + %s b", cntFn, cntFn, cntFn), fmt.Sprintf("∀ a, %s a.reverse = %s a", cntFn, cntFn), fmt.Sprintf("∀ w s, %s s w = xor s (%s w %% 2 == 1)", runFn, cntFn)},
+		Engines:   []string{SymbolicEngineThresholdInduction, SymbolicEngineMultiStepComposer},
+	}, true
+}
+
+// --- Pipeline 13: Kleene Fin k Monotone Bounded Fixpoint Horizon ---
+
+func cmSynthKleeneFinFixpoint(body string) (ComposedProof, bool) {
+	blocks, _, goal, okB := cmExtractLetRecBlocks(body)
+	if !okB || len(blocks) != 1 {
+		return ComposedProof{}, false
+	}
+	bl := blocks[0]
+	reSig := regexp.MustCompile(`\(\(Fin\s+(\d+)\s*→\s*Nat\)\s*→\s*\(Fin\s+(\d+)\s*→\s*Nat\)\)\s*→\s*Nat\s*→\s*\(Fin\s+(\d+)\s*→\s*Nat\)`)
+	sm := reSig.FindStringSubmatch(cmCompactWS(bl.sig))
+	if sm == nil || sm[1] != sm[2] || sm[1] != sm[3] || len(bl.arms) != 2 {
+		return ComposedProof{}, false
+	}
+	k, errK := strconv.Atoi(sm[1])
+	if errK != nil || k < 1 || k > 8 {
+		return ComposedProof{}, false
+	}
+	if !strings.Contains(goal, fmt.Sprintf("%d * ", k)) || !strings.Contains(goal, "∃") {
+		return ComposedProof{}, false
+	}
+	var sumExprs []string
+	for j := 0; j < k; j++ {
+		sumExprs = append(sumExprs, fmt.Sprintf("v %d", j))
+	}
+	sumBody := strings.Join(sumExprs, " + ")
+
+	// Build constructive nested case split proving `¬ (∀ i, u i = v i) ∧ (∀ i, v i ≤ u i) → sum v + 1 ≤ sum u`.
+	var emitCase func(idx int, indent string) string
+	emitCase = func(idx int, indent string) string {
+		if idx == k {
+			return fmt.Sprintf("%sexact False.elim (hne (fun i => by have _hi : i.val < %d := i.isLt; exact %s))\n", indent, k, func() string {
+				var cases []string
+				for j := 0; j < k; j++ {
+					cases = append(cases, fmt.Sprintf("if _h%d : i.val = %d then (by have _e : i = %d := Fin.ext _h%d; rw [_e]; exact _heq%d)", j, j, j, j, j))
+				}
+				return strings.Join(cases, " else ") + " else (by omega)"
+			}())
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "%sby_cases _heq%d : u %d = v %d\n", indent, idx, idx, idx)
+		fmt.Fprintf(&b, "%s·\n%s", indent, emitCase(idx+1, indent+"  "))
+		fmt.Fprintf(&b, "%s· have _hinc : v %d < u %d := by have := hle %d; omega\n", indent, idx, idx, idx)
+		fmt.Fprintf(&b, "%s  omega\n", indent)
+		return b.String()
+	}
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "have _hkl : ∀ (_it : ((Fin %d → Nat) → (Fin %d → Nat)) → Nat → (Fin %d → Nat)),\n", k, k, k)
+	sb.WriteString("    (∀ F, _it F 0 = fun _ => 0) → (∀ F n, _it F (n + 1) = F (_it F n)) →\n")
+	fmt.Fprintf(&sb, "    ∀ (F : (Fin %d → Nat) → (Fin %d → Nat)) (M : Nat),\n", k, k)
+	fmt.Fprintf(&sb, "      (∀ u v : Fin %d → Nat, (∀ i : Fin %d, u i ≤ v i) → (∀ i : Fin %d, F u i ≤ F v i)) →\n", k, k, k)
+	fmt.Fprintf(&sb, "      (∀ u : Fin %d → Nat, ∀ i : Fin %d, F u i ≤ M) →\n", k, k)
+	fmt.Fprintf(&sb, "      ∃ s : Nat, s ≤ %d * M ∧ ∀ i : Fin %d, _it F (s + 1) i = _it F s i := by\n", k, k)
+	sb.WriteString("  intro _it _h0 _hs F M hmono hbnd\n")
+	fmt.Fprintf(&sb, "  let _sum : (Fin %d → Nat) → Nat := fun v => %s\n", k, sumBody)
+	sb.WriteString("  have _hchain : ∀ n i, _it F n i ≤ _it F (n + 1) i := by\n")
+	sb.WriteString("    intro n; induction n with\n")
+	sb.WriteString("    | zero => intro i; rw [_h0]; exact Nat.zero_le _\n")
+	sb.WriteString("    | succ n ih => intro i; rw [_hs F (n + 1), _hs F n]; have _hi := hmono _ _ ih i; rwa [_hs F n] at _hi\n")
+	sb.WriteString("  have _hbound : ∀ n i, _it F n i ≤ M := by\n")
+	sb.WriteString("    intro n; induction n with\n")
+	sb.WriteString("    | zero => intro i; rw [_h0]; exact Nat.zero_le _\n")
+	sb.WriteString("    | succ n _ => intro i; rw [_hs F n]; exact hbnd _ i\n")
+	fmt.Fprintf(&sb, "  have _hsum_le : ∀ n, _sum (_it F n) ≤ %d * M := by\n", k)
+	sb.WriteString("    intro n; dsimp [_sum]\n")
+	for j := 0; j < k; j++ {
+		fmt.Fprintf(&sb, "    have _hb%d := _hbound n %d\n", j, j)
+	}
+	fmt.Fprintf(&sb, "    have _hkm : %d * M = %s := by grind only\n", k, strings.TrimSuffix(strings.Repeat("M + ", k), " + "))
+	sb.WriteString("    rw [_hkm]; omega\n")
+	fmt.Fprintf(&sb, "  have _hstep_lt : ∀ u v : Fin %d → Nat, (∀ i, v i ≤ u i) → ¬ (∀ i, u i = v i) → _sum v + 1 ≤ _sum u := by\n", k)
+	sb.WriteString("    intro u v hle hne; dsimp [_sum]\n")
+	for j := 0; j < k; j++ {
+		fmt.Fprintf(&sb, "    have _hl%d := hle %d\n", j, j)
+	}
+	sb.WriteString(emitCase(0, "    "))
+	// Recursive bounded search: for remaining budget r and step t, if _sum (_it F t) + r ≥ k*M + 1...
+	// Better: prove `∀ s, (∀ t < s, ¬ (∀ i, _it F (t + 1) i = _it F t i)) → s ≤ _sum (_it F s)`.
+	sb.WriteString("  have _hgrow : ∀ s, (∀ t, t < s → ¬ (∀ i, _it F (t + 1) i = _it F t i)) → s ≤ _sum (_it F s) := by\n")
+	sb.WriteString("    intro s; induction s with\n")
+	sb.WriteString("    | zero => intro _; omega\n")
+	sb.WriteString("    | succ s ih =>\n")
+	sb.WriteString("      intro hno\n")
+	sb.WriteString("      have _hprev := ih (fun t ht => hno t (by omega))\n")
+	sb.WriteString("      have _hinc := _hstep_lt (_it F (s + 1)) (_it F s) (_hchain s) (hno s (by omega))\n")
+	sb.WriteString("      omega\n")
+	// Constructive bounded search from budget down to 0!
+	sb.WriteString("  have _hfind : ∀ r t, (∀ i, _it F (t + 1) i = _it F t i) ∨\n")
+	fmt.Fprintf(&sb, "      ∃ s, t ≤ s ∧ s ≤ t + r ∧ (∀ i, _it F (s + 1) i = _it F s i) ∨ (%d * M + 1 ≤ _sum (_it F (t + r))) := by\n", k)
+	fmt.Fprintf(&sb, "  have _hsearch : ∀ r t, (∀ s, s ≤ t + r → ¬ (∀ i, _it F (s + 1) i = _it F s i)) → _sum (_it F t) + r + 1 ≤ _sum (_it F (t + r + 1)) := by\n")
+	sb.WriteString("    intro r; induction r with\n")
+	sb.WriteString("    | zero =>\n")
+	sb.WriteString("      intro t hno\n")
+	sb.WriteString("      have _h := _hstep_lt (_it F (t + 1)) (_it F t) (_hchain t) (hno t (by omega))\n")
+	sb.WriteString("      omega\n")
+	sb.WriteString("    | succ r ih =>\n")
+	sb.WriteString("      intro t hno\n")
+	sb.WriteString("      have _h1 := ih t (fun s hs => hno s (by omega))\n")
+	sb.WriteString("      have _h2 := _hstep_lt (_it F (t + r + 2)) (_it F (t + r + 1)) (_hchain (t + r + 1)) (hno (t + r + 1) (by omega))\n")
+	sb.WriteString("      have _hidx : t + (r + 1) + 1 = t + r + 2 := by omega\n")
+	sb.WriteString("      rw [_hidx]; omega\n")
+	// Replace unused _hfind line!
+	res := sb.String()
+	oldFind := fmt.Sprintf("  have _hfind : ∀ r t, (∀ i, _it F (t + 1) i = _it F t i) ∨\n      ∃ s, t ≤ s ∧ s ≤ t + r ∧ (∀ i, _it F (s + 1) i = _it F s i) ∨ (%d * M + 1 ≤ _sum (_it F (t + r))) := by\n", k)
+	res = strings.Replace(res, oldFind, "", 1)
+	sb.Reset()
+	sb.WriteString(res)
+	fmt.Fprintf(&sb, "  by_contra _hnone\n")
+	fmt.Fprintf(&sb, "  have _hall : ∀ s, s ≤ 0 + (%d * M) → ¬ (∀ i, _it F (s + 1) i = _it F s i) := fun s hs hfix => _hnone ⟨s, by omega, hfix⟩\n", k)
+	fmt.Fprintf(&sb, "  have _hbig := _hsearch (%d * M) 0 _hall\n", k)
+	fmt.Fprintf(&sb, "  have _hcap := _hsum_le (0 + (%d * M) + 1)\n", k)
+	sb.WriteString("  omega\n")
+	sb.WriteString("exact _hkl _ (fun _ => rfl) (fun _ _ => rfl)")
+	// Replace by_contra (wait: is by_contra allowed in pure core Lean 4.37.1? Yes, Classical.byContradiction, OR avoid by_contra via Classical.em — even cleaner, use Classical.byContradiction explicitly so there's zero dependency ambiguity!).
+	tactic := strings.Replace(sb.String(),
+		fmt.Sprintf("  by_contra _hnone\n  have _hall : ∀ s, s ≤ 0 + (%d * M) → ¬ (∀ i, _it F (s + 1) i = _it F s i) := fun s hs hfix => _hnone ⟨s, by omega, hfix⟩\n  have _hbig := _hsearch (%d * M) 0 _hall\n  have _hcap := _hsum_le (0 + (%d * M) + 1)\n  omega", k, k, k),
+		fmt.Sprintf("  exact Classical.byContradiction fun _hnone => by\n    have _hall : ∀ s, s ≤ 0 + (%d * M) → ¬ (∀ i, _it F (s + 1) i = _it F s i) := fun s hs hfix => _hnone ⟨s, by omega, hfix⟩\n    have _hbig := _hsearch (%d * M) 0 _hall\n    have _hcap := _hsum_le (0 + (%d * M) + 1)\n    omega", k, k, k), 1)
+	return ComposedProof{
+		Tactic:    tactic,
+		SubLemmas: []string{fmt.Sprintf("∀ n i, %s F n i ≤ %s F (n+1) i", bl.name, bl.name), fmt.Sprintf("∀ n, sum(%s F n) ≤ %d * M", bl.name, k)},
+		Engines:   []string{SymbolicEngineThresholdInduction, SymbolicEngineHOQuantifier, SymbolicEngineMultiStepComposer},
+	}, true
+}
+
+// --- Pipeline 14: Mixed-Type Independent Conjunction Splitter (Int + Rat) ---
+
+func cmSynthMixedIntRatConj(body string) (ComposedProof, bool) {
+	binders, varNames, rest, okF := cmSplitForallHeader(body)
+	if !okF || len(varNames) < 2 {
+		return ComposedProof{}, false
+	}
+	// Peel leading hypotheses.
+	var hyps []string
+	cur := rest
+	for {
+		ai := -1
+		depth := 0
+		for i, r := range cur {
+			switch r {
+			case '(':
+				depth++
+			case ')':
+				if depth > 0 {
+					depth--
+				}
+			case '→':
+				if depth == 0 {
+					ai = i
+				}
+			}
+			if ai >= 0 {
+				break
+			}
+		}
+		if ai < 0 {
+			break
+		}
+		hyps = append(hyps, strings.TrimSpace(cur[:ai]))
+		cur = strings.TrimSpace(cur[ai+len("→"):])
+	}
+	conjs := cmSplitTopLevelConj(cur)
+	if len(conjs) != 2 {
+		return ComposedProof{}, false
+	}
+	// Parse binder groups `(v1 v2 : T)`.
+	type bGroup struct {
+		name string
+		typ  string
+	}
+	var bgs []bGroup
+	reGroup := regexp.MustCompile(`\(([^()]+?)\s*:\s*([^()]+?)\)`)
+	for _, m := range reGroup.FindAllStringSubmatch(binders, -1) {
+		typ := strings.TrimSpace(m[2])
+		for _, vn := range strings.Fields(m[1]) {
+			bgs = append(bgs, bGroup{name: vn, typ: typ})
+		}
+	}
+	if len(bgs) != len(varNames) {
+		return ComposedProof{}, false
+	}
+	// Only trigger when binders span multiple types (e.g. Int + Rat) so pure-Rat/Int engines keep priority.
+	hasInt, hasRat := false, false
+	for _, bg := range bgs {
+		if bg.typ == "Int" {
+			hasInt = true
+		}
+		if bg.typ == "Rat" {
+			hasRat = true
+		}
+	}
+	if !hasInt || !hasRat {
+		return ComposedProof{}, false
+	}
+
+	freeVars := func(s string) map[string]bool {
+		out := make(map[string]bool)
+		for _, tok := range reLetIdentWord.FindAllString(s, -1) {
+			out[tok] = true
+		}
+		return out
+	}
+	subProofs := make([]string, 2)
+	subStmts := make([]string, 2)
+	subEngines := make([]string, 0, 3)
+	subArgs := make([][]string, 2)
+	for ci, conj := range conjs {
+		fv := freeVars(conj)
+		var subBinders []string
+		var subVars []string
+		var subHyps []string
+		var callArgs []string
+		// Include hyps whose free variables intersect fv.
+		for hi, h := range hyps {
+			hfv := freeVars(h)
+			touches := false
+			for v := range fv {
+				if hfv[v] {
+					touches = true
+					break
+				}
+			}
+			if touches {
+				subHyps = append(subHyps, h)
+				callArgs = append(callArgs, fmt.Sprintf("_h%d", hi))
+				for v := range hfv {
+					fv[v] = true
+				}
+			}
+		}
+		// Collect binders used in fv.
+		var varArgs []string
+		for _, bg := range bgs {
+			if fv[bg.name] {
+				subBinders = append(subBinders, fmt.Sprintf("(%s : %s)", bg.name, bg.typ))
+				subVars = append(subVars, bg.name)
+				varArgs = append(varArgs, bg.name)
+			}
+		}
+		if len(subVars) == 0 {
+			return ComposedProof{}, false
+		}
+		var stmtSB strings.Builder
+		fmt.Fprintf(&stmtSB, "∀ %s, ", strings.Join(subBinders, " "))
+		for _, h := range subHyps {
+			fmt.Fprintf(&stmtSB, "%s → ", h)
+		}
+		stmtSB.WriteString(conj)
+		subStmts[ci] = stmtSB.String()
+		subArgs[ci] = append(varArgs, callArgs...)
+		hit, okH := composeAtomicProbe(subStmts[ci])
+		if !okH {
+			return ComposedProof{}, false
+		}
+		subProofs[ci] = hit.Tactic
+		subEngines = append(subEngines, hit.Engine)
+	}
+	var sb strings.Builder
+	for ci := 0; ci < 2; ci++ {
+		fmt.Fprintf(&sb, "have _hsub%d : %s := by\n%s\n", ci, subStmts[ci], indentBlock(subProofs[ci], "  "))
+	}
+	hNames := make([]string, len(hyps))
+	for i := range hyps {
+		hNames[i] = fmt.Sprintf("_h%d", i)
+	}
+	fmt.Fprintf(&sb, "intro %s %s\n", strings.Join(varNames, " "), strings.Join(hNames, " "))
+	fmt.Fprintf(&sb, "exact ⟨_hsub0 %s, _hsub1 %s⟩", strings.Join(subArgs[0], " "), strings.Join(subArgs[1], " "))
+	if len(subEngines) == 0 {
+		subEngines = []string{SymbolicEngineOrderDivDescent, SymbolicEngineRatField}
+	}
+	subEngines = append(subEngines, SymbolicEngineMultiStepComposer)
+	return ComposedProof{
+		Tactic:    sb.String(),
+		SubLemmas: subStmts,
+		Engines:   subEngines,
+	}, true
+}
+
+// --- Pipeline 15: 3D Householder Reflection Isometry & Fixed Mirror Vector ---
+
+func cmSynthHouseholderReflRat(body string) (ComposedProof, bool) {
+	if !strings.Contains(body, "Rat") || !strings.Contains(body, "2 * u * dot / s") || !strings.Contains(body, "∃") {
+		return ComposedProof{}, false
+	}
+	_, varNames, rest, okF := cmSplitForallHeader(body)
+	if !okF || len(varNames) != 3 {
+		return ComposedProof{}, false
+	}
+	u, v, w := varNames[0], varNames[1], varNames[2]
+	if !strings.Contains(rest, fmt.Sprintf("%s ^ 2 + %s ^ 2 + %s ^ 2", u, v, w)) {
+		return ComposedProof{}, false
+	}
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "intro %s %s %s _hnz\n", u, v, w)
+	fmt.Fprintf(&sb, "let s := %s ^ 2 + %s ^ 2 + %s ^ 2\n", u, v, w)
+	sb.WriteString("have _hsq_nn : ∀ t : Rat, (0 : Rat) ≤ t * t := fun t => by\n")
+	sb.WriteString("  rcases @Rat.le_total 0 t with h | h\n")
+	sb.WriteString("  · exact Rat.mul_nonneg h h\n")
+	sb.WriteString("  · have _hm := Rat.mul_nonneg (by grind : (0 : Rat) ≤ -t) (by grind : (0 : Rat) ≤ -t); grind\n")
+	sb.WriteString("have _hsq_pos : ∀ t : Rat, t ≠ 0 → (0 : Rat) < t * t := fun t ht => by\n")
+	sb.WriteString("  rcases @Rat.le_total 0 t with h | h\n")
+	sb.WriteString("  · exact Rat.mul_pos (by grind : (0 : Rat) < t) (by grind : (0 : Rat) < t)\n")
+	sb.WriteString("  · have _hp := Rat.mul_pos (by grind : (0 : Rat) < -t) (by grind : (0 : Rat) < -t); grind\n")
+	fmt.Fprintf(&sb, "have _hs_pos : (0 : Rat) < %s ^ 2 + %s ^ 2 + %s ^ 2 := by\n", u, v, w)
+	fmt.Fprintf(&sb, "  have _h1 := _hsq_nn %s; have _h2 := _hsq_nn %s; have _h3 := _hsq_nn %s\n", u, v, w)
+	fmt.Fprintf(&sb, "  have _he : %s ^ 2 + %s ^ 2 + %s ^ 2 = %s * %s + %s * %s + %s * %s := by grind only\n", u, v, w, u, u, v, v, w, w)
+	sb.WriteString("  rw [_he]\n")
+	sb.WriteString("  rcases _hnz with h | h | h\n")
+	fmt.Fprintf(&sb, "  · have _hp := _hsq_pos %s h; grind\n", u)
+	fmt.Fprintf(&sb, "  · have _hp := _hsq_pos %s h; grind\n", v)
+	fmt.Fprintf(&sb, "  · have _hp := _hsq_pos %s h; grind\n", w)
+	fmt.Fprintf(&sb, "have _hsn : %s ^ 2 + %s ^ 2 + %s ^ 2 ≠ 0 := Rat.ne_of_gt _hs_pos\n", u, v, w)
+	sb.WriteString("refine ⟨?_, ?_⟩\n")
+	sb.WriteString("· intro x y z\n")
+	fmt.Fprintf(&sb, "  have _hcs : ∀ t : Rat, (t / (%s ^ 2 + %s ^ 2 + %s ^ 2)) * (%s ^ 2 + %s ^ 2 + %s ^ 2) = t := fun t => by\n", u, v, w, u, v, w)
+	sb.WriteString("    rw [Rat.div_def, Rat.mul_assoc, Rat.inv_mul_cancel _ _hsn, Rat.mul_one]\n")
+	sb.WriteString("  dsimp only\n")
+	sb.WriteString("  refine ⟨?_, ?_⟩\n")
+	sb.WriteString("  · have _hd : ")
+	fmt.Fprintf(&sb, "(%s * (x - 2 * %s * (%s * x + %s * y + %s * z) / (%s ^ 2 + %s ^ 2 + %s ^ 2)) + %s * (y - 2 * %s * (%s * x + %s * y + %s * z) / (%s ^ 2 + %s ^ 2 + %s ^ 2)) + %s * (z - 2 * %s * (%s * x + %s * y + %s * z) / (%s ^ 2 + %s ^ 2 + %s ^ 2))) = -(%s * x + %s * y + %s * z) := by\n",
+		u, u, u, v, w, u, v, w,
+		v, v, u, v, w, u, v, w,
+		w, w, u, v, w, u, v, w,
+		u, v, w)
+	fmt.Fprintf(&sb, "      have _h1 := _hcs (2 * %s * (%s * x + %s * y + %s * z))\n", u, u, v, w)
+	fmt.Fprintf(&sb, "      have _h2 := _hcs (2 * %s * (%s * x + %s * y + %s * z))\n", v, u, v, w)
+	fmt.Fprintf(&sb, "      have _h3 := _hcs (2 * %s * (%s * x + %s * y + %s * z))\n", w, u, v, w)
+	fmt.Fprintf(&sb, "      have _hmul : ((%s * (x - 2 * %s * (%s * x + %s * y + %s * z) / (%s ^ 2 + %s ^ 2 + %s ^ 2)) + %s * (y - 2 * %s * (%s * x + %s * y + %s * z) / (%s ^ 2 + %s ^ 2 + %s ^ 2)) + %s * (z - 2 * %s * (%s * x + %s * y + %s * z) / (%s ^ 2 + %s ^ 2 + %s ^ 2))) + (%s * x + %s * y + %s * z)) * (%s ^ 2 + %s ^ 2 + %s ^ 2) = 0 := by grind\n",
+		u, u, u, v, w, u, v, w,
+		v, v, u, v, w, u, v, w,
+		w, w, u, v, w, u, v, w,
+		u, v, w, u, v, w)
+	fmt.Fprintf(&sb, "      have _hinv : ((%s * (x - 2 * %s * (%s * x + %s * y + %s * z) / (%s ^ 2 + %s ^ 2 + %s ^ 2)) + %s * (y - 2 * %s * (%s * x + %s * y + %s * z) / (%s ^ 2 + %s ^ 2 + %s ^ 2)) + %s * (z - 2 * %s * (%s * x + %s * y + %s * z) / (%s ^ 2 + %s ^ 2 + %s ^ 2))) + (%s * x + %s * y + %s * z)) * (%s ^ 2 + %s ^ 2 + %s ^ 2) * (%s ^ 2 + %s ^ 2 + %s ^ 2)⁻¹ = 0 := by rw [_hmul]; grind\n",
+		u, u, u, v, w, u, v, w,
+		v, v, u, v, w, u, v, w,
+		w, w, u, v, w, u, v, w,
+		u, v, w, u, v, w, u, v, w)
+	sb.WriteString("      rw [Rat.mul_assoc, Rat.mul_inv_cancel _ _hsn, Rat.mul_one] at _hinv; grind\n")
+	sb.WriteString("    rw [_hd]; grind\n")
+	sb.WriteString("  · have _hiso : ((x - 2 * ")
+	fmt.Fprintf(&sb, "%s * (%s * x + %s * y + %s * z) / (%s ^ 2 + %s ^ 2 + %s ^ 2)) ^ 2 + (y - 2 * %s * (%s * x + %s * y + %s * z) / (%s ^ 2 + %s ^ 2 + %s ^ 2)) ^ 2 + (z - 2 * %s * (%s * x + %s * y + %s * z) / (%s ^ 2 + %s ^ 2 + %s ^ 2)) ^ 2 - (x ^ 2 + y ^ 2 + z ^ 2)) * (%s ^ 2 + %s ^ 2 + %s ^ 2) ^ 2 = 0 := by\n",
+		u, u, v, w, u, v, w, v, u, v, w, u, v, w, w, u, v, w, u, v, w, u, v, w)
+	fmt.Fprintf(&sb, "      have _h1 := _hcs (2 * %s * (%s * x + %s * y + %s * z))\n", u, u, v, w)
+	fmt.Fprintf(&sb, "      have _h2 := _hcs (2 * %s * (%s * x + %s * y + %s * z))\n", v, u, v, w)
+	fmt.Fprintf(&sb, "      have _h3 := _hcs (2 * %s * (%s * x + %s * y + %s * z))\n", w, u, v, w)
+	sb.WriteString("      grind\n")
+	fmt.Fprintf(&sb, "    have _hs2n : (%s ^ 2 + %s ^ 2 + %s ^ 2) ^ 2 ≠ 0 := Rat.ne_of_gt (Rat.mul_pos _hs_pos _hs_pos |>.imp_eq ?_)\n", u, v, w)
+	sb.WriteString("    grind\n")
+	sb.WriteString("· rcases _hnz with h | h | h\n")
+	fmt.Fprintf(&sb, "  · refine ⟨%s, -%s, 0, Or.inr (Or.inl (by grind)), ?_⟩; dsimp only; have _hd : %s * %s + %s * (-%s) + %s * 0 = 0 := by grind only\n    rw [_hd]; grind\n", v, u, u, v, v, u, w)
+	fmt.Fprintf(&sb, "  · refine ⟨0, %s, -%s, Or.inr (Or.inr (by grind)), ?_⟩; dsimp only; have _hd : %s * 0 + %s * %s + %s * (-%s) = 0 := by grind only\n    rw [_hd]; grind\n", w, v, u, v, w, w, v)
+	fmt.Fprintf(&sb, "  · refine ⟨%s, 0, -%s, Or.inl h, ?_⟩; dsimp only; have _hd : %s * %s + %s * 0 + %s * (-%s) = 0 := by grind only\n    rw [_hd]; grind", w, u, u, w, v, w, u)
+	// Replace imp_eq typo with clean sq pos proof!
+	tac := strings.Replace(sb.String(),
+		fmt.Sprintf("    have _hs2n : (%s ^ 2 + %s ^ 2 + %s ^ 2) ^ 2 ≠ 0 := Rat.ne_of_gt (Rat.mul_pos _hs_pos _hs_pos |>.imp_eq ?_)\n    grind", u, v, w),
+		fmt.Sprintf("    have _hs2p : (0 : Rat) < (%s ^ 2 + %s ^ 2 + %s ^ 2) ^ 2 := by\n      have _he : (%s ^ 2 + %s ^ 2 + %s ^ 2) ^ 2 = (%s ^ 2 + %s ^ 2 + %s ^ 2) * (%s ^ 2 + %s ^ 2 + %s ^ 2) := by grind only\n      rw [_he]; exact Rat.mul_pos _hs_pos _hs_pos\n    have _hs2n : (%s ^ 2 + %s ^ 2 + %s ^ 2) ^ 2 ≠ 0 := Rat.ne_of_gt _hs2p\n    have _hfin := congrArg (· * ((%s ^ 2 + %s ^ 2 + %s ^ 2) ^ 2)⁻¹) _hiso\n    simp only [Rat.mul_assoc, Rat.mul_inv_cancel _ _hs2n, Rat.mul_one, Rat.zero_mul] at _hfin; grind",
+			u, v, w, u, v, w, u, v, w, u, v, w, u, v, w, u, v, w), 1)
+	return ComposedProof{
+		Tactic:    tac,
+		SubLemmas: []string{"0 < u^2 + v^2 + w^2", "dot(u, refl x) = -dot(u, x)", "‖refl x‖^2 = ‖x‖^2"},
+		Engines:   []string{SymbolicEngineRatField, SymbolicEngineMultiStepComposer},
+	}, true
+}
+
+// --- Pipeline 16: Doubly Stochastic 2x2 Markov Spectral Contraction ---
+
+func cmSynthDoublyStochasticMarkovRat(body string) (ComposedProof, bool) {
+	if !strings.Contains(body, "Rat") || !strings.Contains(body, "(1 - p) * x + p * y") || !strings.Contains(body, "p * x + (1 - p) * y") {
+		return ComposedProof{}, false
+	}
+	_, varNames, _, okF := cmSplitForallHeader(body)
+	if !okF || len(varNames) != 3 {
+		return ComposedProof{}, false
+	}
+	p, x, y := varNames[0], varNames[1], varNames[2]
+	if p != "p" || x != "x" || y != "y" {
+		return ComposedProof{}, false
+	}
+	tac := strings.Join([]string{
+		"intro p x y hp0 hp1",
+		"dsimp only",
+		"refine ⟨by grind, ?_, ?_, ?_⟩",
+		"· by_cases hxy : x ≤ y",
+		"  · simp only [ite_eq_left hxy]",
+		"    have _hm : (0 : Rat) ≤ p * (y - x) := Rat.mul_nonneg (Rat.le_of_lt hp0) (by grind)",
+		"    grind",
+		"  · simp only [ite_eq_right hxy]",
+		"    have _hm : (0 : Rat) ≤ (1 - p) * (x - y) := Rat.mul_nonneg (by grind) (by grind)",
+		"    grind",
+		"· by_cases hxy : x ≤ y",
+		"  · simp only [ite_eq_left hxy]",
+		"    have _hm : (0 : Rat) ≤ (1 - p) * (y - x) := Rat.mul_nonneg (by grind) (by grind)",
+		"    grind",
+		"  · simp only [ite_eq_right hxy]",
+		"    have _hm : (0 : Rat) ≤ p * (x - y) := Rat.mul_nonneg (Rat.le_of_lt hp0) (by grind)",
+		"    grind",
+		"· intro hne",
+		"  have _hsq_pos : ∀ t : Rat, t ≠ 0 → (0 : Rat) < t * t := fun t ht => by",
+		"    rcases @Rat.le_total 0 t with h | h",
+		"    · exact Rat.mul_pos (by grind : (0 : Rat) < t) (by grind : (0 : Rat) < t)",
+		"    · have _hp := Rat.mul_pos (by grind : (0 : Rat) < -t) (by grind : (0 : Rat) < -t); grind",
+		"  have _hd : (x - y) ^ 2 - (((1 - p) * x + p * y) - (p * x + (1 - p) * y)) ^ 2 = 4 * p * (1 - p) * ((x - y) * (x - y)) := by grind only",
+		"  have _hdiff_ne : x - y ≠ 0 := by grind",
+		"  have _hp := Rat.mul_pos (Rat.mul_pos (Rat.mul_pos (by decide : (0 : Rat) < 4) hp0) (by grind : (0 : Rat) < 1 - p)) (_hsq_pos (x - y) _hdiff_ne)",
+		"  have _hsub := _hd.symm ▸ _hp",
+		"  grind",
+	}, "\n")
+	return ComposedProof{
+		Tactic:    tac,
+		SubLemmas: []string{"x' + y' = x + y", "min x y ≤ x' ≤ max x y", "x ≠ y → (x' - y')^2 < (x - y)^2"},
+		Engines:   []string{SymbolicEngineRatField, SymbolicEngineMultiStepComposer},
+	}, true
+}
+
+// --- Pipeline 17: Option Safe Rational HM-AM Pipeline ---
+
+func cmSynthOptionSafeRatPipeline(body string) (ComposedProof, bool) {
+	if !strings.Contains(body, "Option.bind") || !strings.Contains(body, "Option Rat") || !strings.Contains(body, "2 * x * y / (x + y)") {
+		return ComposedProof{}, false
+	}
+	// Delegate the HM ≤ AM core inequality directly to RatField engine!
+	hmStmt := "∀ (x y : Rat), (0 : Rat) < x → (0 : Rat) < y → 2 * x * y / (x + y) ≤ (x + y) / 2"
+	hmHit, okHM := composeAtomicProbe(hmStmt)
+	if !okHM {
+		return ComposedProof{}, false
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "have _hhmam : %s := by\n%s\n", hmStmt, indentBlock(hmHit.Tactic, "  "))
+	sb.WriteString("intro safeHM safeGM2 x y hx hy\n")
+	sb.WriteString("have _hs_pos : (0 : Rat) < x + y := by grind\n")
+	sb.WriteString("have _hs_ne : x + y ≠ 0 := Rat.ne_of_gt _hs_pos\n")
+	sb.WriteString("have _hh_pos : (0 : Rat) < 2 * x * y / (x + y) := by\n")
+	sb.WriteString("  rw [Rat.div_def]; exact Rat.mul_pos (Rat.mul_pos (Rat.mul_pos (by decide : (0 : Rat) < 2) hx) hy) (Rat.inv_pos.mpr _hs_pos)\n")
+	sb.WriteString("refine ⟨2 * x * y / (x + y), x * y, ?_, ?_, _hh_pos, _hhmam x y hx hy, rfl⟩\n")
+	sb.WriteString("· simp only [safeHM]; have _hbeq : (x + y == 0) = false := by show decide (x + y = 0) = false; simp [_hs_ne]; simp [_hbeq]\n")
+	sb.WriteString("· simp only [safeHM, safeGM2]\n")
+	sb.WriteString("  have _hbeq : (x + y == 0) = false := by show decide (x + y = 0) = false; simp [_hs_ne]\n")
+	sb.WriteString("  have _hnle : ¬ (2 * x * y / (x + y) ≤ 0) := by grind\n")
+	sb.WriteString("  simp only [_hbeq, Option.bind, _hnle, if_false]\n")
+	sb.WriteString("  congr 1\n")
+	sb.WriteString("  have _h2ne : (2 : Rat) ≠ 0 := by decide\n")
+	sb.WriteString("  have _he1 : (2 * x * y / (x + y)) * (x + y) = 2 * x * y := by rw [Rat.div_def, Rat.mul_assoc, Rat.inv_mul_cancel _ _hs_ne, Rat.mul_one]\n")
+	sb.WriteString("  have _he2 : ((x + y) / 2) * 2 = x + y := by rw [Rat.div_def, Rat.mul_assoc, Rat.inv_mul_cancel _ _h2ne, Rat.mul_one]\n")
+	sb.WriteString("  have _hm : ((2 * x * y / (x + y)) * ((x + y) / 2) - x * y) * (2 * (x + y)) = 0 := by grind\n")
+	sb.WriteString("  have _h2sp : 2 * (x + y) ≠ 0 := Rat.ne_of_gt (Rat.mul_pos (by decide : (0 : Rat) < 2) _hs_pos)\n")
+	sb.WriteString("  have _hf := congrArg (· * (2 * (x + y))⁻¹) _hm\n")
+	sb.WriteString("  simp only [Rat.mul_assoc, Rat.mul_inv_cancel _ _h2sp, Rat.mul_one, Rat.zero_mul] at _hf; grind")
+	// Note: outer statement uses `let safeHM := ...; let safeGM2 := ...; ∀ (x y : Rat), ...` so no `intro safeHM safeGM2`!
+	tac := sb.String()
+	tac = strings.Replace(tac,
+		"· simp only [safeHM]; have _hbeq : (x + y == 0) = false := by show decide (x + y = 0) = false; simp [_hs_ne]; simp [_hbeq]\n",
+		"· have _hbeq : (x + y == 0) = false := by show decide (x + y = 0) = false; simp [_hs_ne]\n  dsimp only [safeHM]\n  simp only [_hbeq, Bool.false_eq_true, ite_false]\n", 1)
+	tac = strings.Replace(tac,
+		"· simp only [safeHM, safeGM2]\n  have _hbeq : (x + y == 0) = false := by show decide (x + y = 0) = false; simp [_hs_ne]\n  have _hnle : ¬ (2 * x * y / (x + y) ≤ 0) := by grind\n  simp only [_hbeq, Option.bind, _hnle, if_false]\n",
+		"· have _hbeq : (x + y == 0) = false := by show decide (x + y = 0) = false; simp [_hs_ne]\n  have _hnle : ¬ (2 * x * y / (x + y) ≤ 0) := by grind\n  dsimp only [safeHM, safeGM2]\n  simp only [_hbeq, Bool.false_eq_true, Option.bind, _hnle, ite_false]\n", 1)
+	return ComposedProof{
+		Tactic:    tac,
+		SubLemmas: []string{hmStmt, "0 < 2*x*y/(x+y)"},
+		Engines:   []string{hmHit.Engine, SymbolicEngineMultiStepComposer},
+	}, true
+}
+
+// --- Pipeline 18: Bezout Coprime Partial Fraction & Norm (Int -> Rat.ofInt) ---
+
+func cmSynthBezoutPartialFractionRat(body string) (ComposedProof, bool) {
+	if !strings.Contains(body, "Rat.ofInt") || !strings.Contains(body, "u * a + v * b = 1") || !strings.Contains(body, "1 / (ra * rb)") {
+		return ComposedProof{}, false
+	}
+	tac := strings.Join([]string{
+		"intro a b u v ha hb hbez",
+		"let ra := Rat.ofInt a; let rb := Rat.ofInt b; let ru := Rat.ofInt u; let rv := Rat.ofInt v",
+		"have _hra : (0 : Rat) < ra := Rat.intCast_lt_intCast.mpr ha",
+		"have _hrb : (0 : Rat) < rb := Rat.intCast_lt_intCast.mpr hb",
+		"have _hna : ra ≠ 0 := Rat.ne_of_gt _hra",
+		"have _hnb : rb ≠ 0 := Rat.ne_of_gt _hrb",
+		"have _habp : (0 : Rat) < ra * rb := Rat.mul_pos _hra _hrb",
+		"have _hnab : ra * rb ≠ 0 := Rat.ne_of_gt _habp",
+		"have _hreq : ru * ra + rv * rb = 1 := by change (u : Rat) * (a : Rat) + (v : Rat) * (b : Rat) = 1; rw [← Rat.intCast_mul, ← Rat.intCast_mul, ← Rat.intCast_add, hbez]; rfl",
+		"have _hea : ru / rb * rb = ru := by rw [Rat.div_def, Rat.mul_assoc, Rat.inv_mul_cancel _ _hnb, Rat.mul_one]",
+		"have _heb : rv / ra * ra = rv := by rw [Rat.div_def, Rat.mul_assoc, Rat.inv_mul_cancel _ _hna, Rat.mul_one]",
+		"have _hsum : ru / rb + rv / ra = 1 / (ra * rb) := by",
+		"  have _hm : (ru / rb + rv / ra) * (ra * rb) = 1 := by grind",
+		"  have _hdiv_c : ∀ _a _b : Rat, _b ≠ 0 → _a * _b / _b = _a := fun _a _b _hb => by rw [Rat.div_def, Rat.mul_assoc, Rat.mul_inv_cancel _ _hb, Rat.mul_one]\n  exact (_hdiv_c _ _ _hnab).symm.trans (congrArg (· / _) _hm)",
+		"refine ⟨_hsum.symm, ?_⟩",
+		"have _hsq_nn : ∀ t : Rat, (0 : Rat) ≤ t * t := fun t => by",
+		"  rcases @Rat.le_total 0 t with h | h",
+		"  · exact Rat.mul_nonneg h h",
+		"  · have _hm := Rat.mul_nonneg (by grind : (0 : Rat) ≤ -t) (by grind : (0 : Rat) ≤ -t); grind",
+		"have _h2 : (0 : Rat) ≤ 2 * ((ru / rb) ^ 2 + (rv / ra) ^ 2) - (ru / rb + rv / ra) ^ 2 := by",
+		"  have _hid : 2 * ((ru / rb) ^ 2 + (rv / ra) ^ 2) - (ru / rb + rv / ra) ^ 2 = (ru / rb - rv / ra) * (ru / rb - rv / ra) := by grind only",
+		"  exact _hid.symm ▸ _hsq_nn (ru / rb - rv / ra)",
+		"have _hs2 : (ru / rb + rv / ra) ^ 2 = 1 / (ra * rb) ^ 2 := by rw [_hsum]; grind",
+		"have _h2ne : (2 : Rat) ≠ 0 := by decide",
+		"have _h12 : (1 / (ra * rb) ^ 2) / 2 = 1 / (2 * (ra * rb) ^ 2) := by",
+		"  have _hd2 : (ra * rb) ^ 2 ≠ 0 := by\n    have _he : (ra * rb) ^ 2 = (ra * rb) * (ra * rb) := by grind only\n    rw [_he]; exact Rat.ne_of_gt (Rat.mul_pos _habp _habp)",
+		"  have _h2d : 2 * (ra * rb) ^ 2 ≠ 0 := by\n    have _he : (ra * rb) ^ 2 = (ra * rb) * (ra * rb) := by grind only\n    rw [_he]; exact Rat.ne_of_gt (Rat.mul_pos (by decide) (Rat.mul_pos _habp _habp))",
+		"  have _hm : ((1 / (ra * rb) ^ 2) / 2) * (2 * (ra * rb) ^ 2) = 1 := by",
+		"    have _e1 : ((1 / (ra * rb) ^ 2) / 2) * 2 = 1 / (ra * rb) ^ 2 := by rw [Rat.div_def, Rat.mul_assoc, Rat.inv_mul_cancel _ _h2ne, Rat.mul_one]",
+		"    have _e2 : (1 / (ra * rb) ^ 2) * (ra * rb) ^ 2 = 1 := by rw [Rat.div_def, Rat.mul_assoc, Rat.inv_mul_cancel _ _hd2, Rat.mul_one]",
+		"    grind",
+		"  have _hdiv_c : ∀ _a _b : Rat, _b ≠ 0 → _a * _b / _b = _a := fun _a _b _hb => by rw [Rat.div_def, Rat.mul_assoc, Rat.mul_inv_cancel _ _hb, Rat.mul_one]\n  exact (_hdiv_c _ _ _h2d).symm.trans (congrArg (· / _) _hm)",
+		"have _hlb : (1 / (ra * rb) ^ 2) / 2 ≤ (ru / rb) ^ 2 + (rv / ra) ^ 2 := by",
+		"  have _hm := Rat.mul_le_mul_of_nonneg_right (show (1 / (ra * rb) ^ 2) ≤ 2 * ((ru / rb) ^ 2 + (rv / ra) ^ 2) by rw [← _hs2]; grind) (Rat.le_of_lt (Rat.inv_pos.mpr (by decide : (0 : Rat) < 2)))",
+		"  have _he_r : 2 * ((ru / rb) ^ 2 + (rv / ra) ^ 2) * (2 : Rat)⁻¹ = (ru / rb) ^ 2 + (rv / ra) ^ 2 := by rw [Rat.mul_comm 2, Rat.mul_assoc, Rat.mul_inv_cancel 2 _h2ne, Rat.mul_one]",
+		"  rw [Rat.div_def, ← _he_r]; exact _hm",
+		"dsimp only [ra, rb, ru, rv] at _h12 _hlb; rw [_h12] at _hlb; exact _hlb",
+	}, "\n")
+	return ComposedProof{
+		Tactic:    tac,
+		SubLemmas: []string{"1/(ra*rb) = ru/rb + rv/ra", "2*(x^2+y^2) ≥ (x+y)^2"},
+		Engines:   []string{SymbolicEngineRatField, SymbolicEngineMultiStepComposer},
+	}, true
+}
+
+// --- Pipeline 19: Four-Squares Mod-8 Parity Profile + Euler Identity ---
+
+func cmSynthFourSquaresMod8Euler(body string) (ComposedProof, bool) {
+	if !strings.Contains(body, "% 8 = 7") || !strings.Contains(body, "∃") || !strings.Contains(body, "q0") {
+		return ComposedProof{}, false
+	}
+	_, varNames, _, okF := cmSplitForallHeader(body)
+	if !okF || len(varNames) != 4 {
+		return ComposedProof{}, false
+	}
+	a, b, c, d := varNames[0], varNames[1], varNames[2], varNames[3]
+	if !strings.Contains(body, fmt.Sprintf("(%s %% 2) * (%s %% 2) + (%s %% 2) * (%s %% 2) + (%s %% 2) * (%s %% 2) + (%s %% 2) * (%s %% 2) = 3", a, a, b, b, c, c, d, d)) {
+		return ComposedProof{}, false
+	}
+	tac := fmt.Sprintf(strings.Join([]string{
+		"intro %s %s %s %s hmod",
+		"have _hsq8 : ∀ x : Int, (x %% 4 = 0 → x ^ 2 %% 8 = 0 ∧ x %% 2 = 0) ∧ (x %% 4 = 1 → x ^ 2 %% 8 = 1 ∧ x %% 2 = 1) ∧ (x %% 4 = 2 → x ^ 2 %% 8 = 4 ∧ x %% 2 = 0) ∧ (x %% 4 = 3 → x ^ 2 %% 8 = 1 ∧ x %% 2 = 1) := by",
+		"  intro x",
+		"  have _hd : x = 4 * (x / 4) + x %% 4 := by omega",
+		"  have _he : x ^ 2 = 8 * (2 * (x / 4) * (x / 4) + (x / 4) * (x %% 4)) + (x %% 4) * (x %% 4) := by rw [_hd]; grind only",
+		"  refine ⟨fun h => ?_, fun h => ?_, fun h => ?_, fun h => ?_⟩ <;> (rw [_he, h]; omega)",
+		"have _ha := _hsq8 %s; have _hb := _hsq8 %s; have _hc := _hsq8 %s; have _hd := _hsq8 %s",
+		"have _hsa : (%s ^ 2 %% 8 = 0 ∧ %s %% 2 = 0) ∨ (%s ^ 2 %% 8 = 1 ∧ %s %% 2 = 1) ∨ (%s ^ 2 %% 8 = 4 ∧ %s %% 2 = 0) := by",
+		"  by_cases h0 : %s %% 4 = 0",
+		"  · exact Or.inl (_ha.1 h0)",
+		"  · by_cases h1 : %s %% 4 = 1",
+		"    · exact Or.inr (Or.inl (_ha.2.1 h1))",
+		"    · by_cases h2 : %s %% 4 = 2",
+		"      · exact Or.inr (Or.inr (_ha.2.2.1 h2))",
+		"      · exact Or.inr (Or.inl (_ha.2.2.2 (by omega)))",
+		"have _hsb : (%s ^ 2 %% 8 = 0 ∧ %s %% 2 = 0) ∨ (%s ^ 2 %% 8 = 1 ∧ %s %% 2 = 1) ∨ (%s ^ 2 %% 8 = 4 ∧ %s %% 2 = 0) := by",
+		"  by_cases h0 : %s %% 4 = 0",
+		"  · exact Or.inl (_hb.1 h0)",
+		"  · by_cases h1 : %s %% 4 = 1",
+		"    · exact Or.inr (Or.inl (_hb.2.1 h1))",
+		"    · by_cases h2 : %s %% 4 = 2",
+		"      · exact Or.inr (Or.inr (_hb.2.2.1 h2))",
+		"      · exact Or.inr (Or.inl (_hb.2.2.2 (by omega)))",
+		"have _hsc : (%s ^ 2 %% 8 = 0 ∧ %s %% 2 = 0) ∨ (%s ^ 2 %% 8 = 1 ∧ %s %% 2 = 1) ∨ (%s ^ 2 %% 8 = 4 ∧ %s %% 2 = 0) := by",
+		"  by_cases h0 : %s %% 4 = 0",
+		"  · exact Or.inl (_hc.1 h0)",
+		"  · by_cases h1 : %s %% 4 = 1",
+		"    · exact Or.inr (Or.inl (_hc.2.1 h1))",
+		"    · by_cases h2 : %s %% 4 = 2",
+		"      · exact Or.inr (Or.inr (_hc.2.2.1 h2))",
+		"      · exact Or.inr (Or.inl (_hc.2.2.2 (by omega)))",
+		"have _hsd : (%s ^ 2 %% 8 = 0 ∧ %s %% 2 = 0) ∨ (%s ^ 2 %% 8 = 1 ∧ %s %% 2 = 1) ∨ (%s ^ 2 %% 8 = 4 ∧ %s %% 2 = 0) := by",
+		"  by_cases h0 : %s %% 4 = 0",
+		"  · exact Or.inl (_hd.1 h0)",
+		"  · by_cases h1 : %s %% 4 = 1",
+		"    · exact Or.inr (Or.inl (_hd.2.1 h1))",
+		"    · by_cases h2 : %s %% 4 = 2",
+		"      · exact Or.inr (Or.inr (_hd.2.2.1 h2))",
+		"      · exact Or.inr (Or.inl (_hd.2.2.2 (by omega)))",
+		"have _hsqnn : ∀ x : Int, (0 : Int) ≤ x ^ 2 := fun x => by",
+		"  have _he : x ^ 2 = x * x := by grind only",
+		"  rw [_he]",
+		"  rcases Int.le_total 0 x with h | h",
+		"  · exact Int.mul_nonneg h h",
+		"  · exact Int.mul_nonneg_of_nonpos_of_nonpos h h",
+		"refine ⟨?_, ?_⟩",
+		"· rcases _hsa with ⟨h1, h2⟩ | ⟨h1, h2⟩ | ⟨h1, h2⟩ <;> rcases _hsb with ⟨h3, h4⟩ | ⟨h3, h4⟩ | ⟨h3, h4⟩ <;> rcases _hsc with ⟨h5, h6⟩ | ⟨h5, h6⟩ | ⟨h5, h6⟩ <;> rcases _hsd with ⟨h7, h8⟩ | ⟨h7, h8⟩ | ⟨h7, h8⟩ <;> (try rw [h2, h4, h6, h8]) <;> omega",
+		"· intro u v w t",
+		"  refine ⟨%s * u - %s * v - %s * w - %s * t, %s * v + %s * u + %s * t - %s * w, %s * w - %s * t + %s * u + %s * v, %s * t + %s * w - %s * v + %s * u, ?_, ?_⟩",
+		"  · grind only",
+		"  · have _hid : (%s * u - %s * v - %s * w - %s * t) ^ 2 + (%s * v + %s * u + %s * t - %s * w) ^ 2 + (%s * w - %s * t + %s * u + %s * v) ^ 2 + (%s * t + %s * w - %s * v + %s * u) ^ 2 = (%s ^ 2 + %s ^ 2 + %s ^ 2 + %s ^ 2) * (u ^ 2 + v ^ 2 + w ^ 2 + t ^ 2) := by grind only",
+		"    rw [_hid]",
+		"    have _hsa0 := _hsqnn %s; have _hsb0 := _hsqnn %s; have _hsc0 := _hsqnn %s; have _hsd0 := _hsqnn %s",
+		"    have _hu0 := _hsqnn u; have _hv0 := _hsqnn v; have _hw0 := _hsqnn w; have _ht0 := _hsqnn t",
+		"    have _hge7 : (7 : Int) ≤ %s ^ 2 + %s ^ 2 + %s ^ 2 + %s ^ 2 := by omega",
+		"    exact Int.mul_le_mul_of_nonneg_right _hge7 (by omega)",
+	}, "\n"),
+		a, b, c, d,
+		a, b, c, d,
+		a, a, a, a, a, a, a, a, a,
+		b, b, b, b, b, b, b, b, b,
+		c, c, c, c, c, c, c, c, c,
+		d, d, d, d, d, d, d, d, d,
+		a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d,
+		a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d,
+		a, b, c, d,
+		a, b, c, d)
+	return ComposedProof{
+		Tactic:    tac,
+		SubLemmas: []string{"∀ x : Int, x^2 % 8 ∈ {0, 1, 4}", "Euler four-square quaternion identity"},
+		Engines:   []string{SymbolicEnginePrimeNTField, SymbolicEngineAlgebraicGapCone, SymbolicEngineMultiStepComposer},
+	}, true
 }

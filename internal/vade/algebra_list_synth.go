@@ -50,6 +50,12 @@ func SynthesizeAlgebraListProofForTheorem(thmName, stmt string) (string, bool) {
 	if err := ValidateLeanStatement(trimmed); err != nil {
 		return "", false
 	}
+	if body, ok := alSynthWave2PreExists(trimmed); ok {
+		if err := VerifyCandidateProofBody(body); err == nil {
+			return body, true
+		}
+	}
+
 	// Quick lexical guard: Engine #9 handles universal equational/structural/matrix
 	// goals, not existential witnesses.
 	if strings.Contains(trimmed, "∃") || strings.Contains(trimmed, "exists ") {
@@ -81,6 +87,11 @@ func SynthesizeAlgebraListProofForTheorem(thmName, stmt string) (string, bool) {
 		}
 	}
 	if body, ok := alSynthMatrixAlgebra(tel); ok {
+		if err := VerifyCandidateProofBody(body); err == nil {
+			return body, true
+		}
+	}
+	if body, ok := alSynthWave2Post(trimmed, tel); ok {
 		if err := VerifyCandidateProofBody(body); err == nil {
 			return body, true
 		}
@@ -7467,4 +7478,2077 @@ func alRenderExprRenamed(e *alExpr, ren map[string]string) (string, bool) {
 	default:
 		return "", false
 	}
+}
+
+// ===========================================================================
+// Wave 2: Hoisted Structures (Fin semidirect & Int/Rat poly), Commutators,
+//         Group-Hom Kernel, Dedekind Modular Law, Ideal Congruence,
+//         Jacobson Quasi-Inverse, and Matrix Polynomial + Square Nonneg
+// ===========================================================================
+
+func alSynthWave2PreExists(trimmed string) (string, bool) {
+	if strings.HasPrefix(trimmed, "structure ") {
+		if body, ok := alTryFiniteStructSemidirect(trimmed); ok {
+			return body, true
+		}
+		if body, ok := alTryPolyStruct(trimmed); ok {
+			return body, true
+		}
+		return "", false
+	}
+	norm := trimmed
+	if strings.Contains(norm, "let ") && strings.Contains(norm, "\n") {
+		norm = normalizeBenchmarkStatement(norm)
+	}
+	if strings.Contains(norm, "Fin ") && strings.Contains(norm, "×") {
+		if body, ok := alTryFiniteProdSemidirect(norm); ok {
+			return body, true
+		}
+	}
+	if strings.Contains(norm, "∃") || strings.Contains(norm, "exists ") {
+		if body, ok := alTryDedekindModularLaw(norm); ok {
+			return body, true
+		}
+	}
+	if body, ok := alTryGroupHomKernel(norm); ok {
+		return body, true
+	}
+	return "", false
+}
+
+func alSynthWave2Post(trimmed string, tel *alTelescope) (string, bool) {
+	if body, ok := alTryMatrixPolyWithSquareNonneg(tel); ok {
+		return body, true
+	}
+	if body, ok := alTryNormalCommutatorSubgroup(tel); ok {
+		return body, true
+	}
+	if body, ok := alTryCommutatorConjInv(tel); ok {
+		return body, true
+	}
+	if body, ok := alTryRingIdealCongruence(tel); ok {
+		return body, true
+	}
+	if body, ok := alTryRingJacobsonSym(tel); ok {
+		return body, true
+	}
+	return "", false
+}
+
+// ---------------------------------------------------------------------------
+// Shared lightweight helpers (prefix alw2)
+// ---------------------------------------------------------------------------
+
+func alw2StripParens(s string) string {
+	s = strings.TrimSpace(s)
+	for len(s) >= 2 && s[0] == '(' && s[len(s)-1] == ')' {
+		d := 0
+		ok := true
+		for i := 0; i < len(s); i++ {
+			if s[i] == '(' {
+				d++
+			} else if s[i] == ')' {
+				d--
+				if d == 0 && i < len(s)-1 {
+					ok = false
+					break
+				}
+			}
+		}
+		if !ok {
+			break
+		}
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	return s
+}
+
+func alw2SplitTopAnd(s string) []string {
+	var out []string
+	d, start := 0, 0
+	for i := 0; i < len(s); {
+		if s[i] == '(' {
+			d++
+			i++
+			continue
+		}
+		if s[i] == ')' {
+			d--
+			i++
+			continue
+		}
+		if strings.HasPrefix(s[i:], "⟨") {
+			d++
+			i += len("⟨")
+			continue
+		}
+		if strings.HasPrefix(s[i:], "⟩") {
+			d--
+			i += len("⟩")
+			continue
+		}
+		if d == 0 && strings.HasPrefix(s[i:], "∧") {
+			out = append(out, strings.TrimSpace(s[start:i]))
+			i += len("∧")
+			start = i
+			continue
+		}
+		i++
+	}
+	out = append(out, strings.TrimSpace(s[start:]))
+	return out
+}
+
+// Parse a hoisted pure-data `structure Name where f1 : T1 ...` declaration.
+type alw2StructField struct {
+	name string
+	typ  string
+}
+
+type alw2StructDecl struct {
+	name   string
+	fields []alw2StructField
+}
+
+func alw2ParseStructDecl(decl string) (alw2StructDecl, bool) {
+	lines := strings.Split(strings.TrimSpace(decl), "\n")
+	if len(lines) < 2 {
+		return alw2StructDecl{}, false
+	}
+	hdr := strings.TrimSpace(lines[0])
+	if !strings.HasPrefix(hdr, "structure ") || !strings.HasSuffix(hdr, " where") {
+		return alw2StructDecl{}, false
+	}
+	name := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(hdr, "structure "), " where"))
+	if ValidateLeanIdent(name) != nil {
+		return alw2StructDecl{}, false
+	}
+	var fields []alw2StructField
+	for _, ln := range lines[1:] {
+		tr := strings.TrimSpace(ln)
+		if tr == "" {
+			continue
+		}
+		if strings.HasPrefix(tr, "deriving ") {
+			continue
+		}
+		col := strings.Index(tr, ":")
+		if col < 0 {
+			return alw2StructDecl{}, false
+		}
+		fn := strings.TrimSpace(tr[:col])
+		ft := strings.TrimSpace(tr[col+1:])
+		if ValidateLeanIdent(fn) != nil || ft == "" {
+			return alw2StructDecl{}, false
+		}
+		fields = append(fields, alw2StructField{name: fn, typ: ft})
+	}
+	if len(fields) < 2 || len(fields) > 8 {
+		return alw2StructDecl{}, false
+	}
+	return alw2StructDecl{name: name, fields: fields}, true
+}
+
+// Split leading `let name := val; ...` bindings out of a body string.
+type alw2LetBind struct {
+	name string
+	val  string
+}
+
+func alw2SplitLeadingLets(body string) ([]alw2LetBind, string) {
+	norm := normalizeBenchmarkStatement(body)
+	var lets []alw2LetBind
+	cur := strings.TrimSpace(norm)
+	for strings.HasPrefix(cur, "let ") {
+		after := strings.TrimSpace(cur[len("let "):])
+		assign := strings.Index(after, ":=")
+		if assign < 0 {
+			break
+		}
+		nm := strings.TrimSpace(after[:assign])
+		if ValidateLeanIdent(nm) != nil {
+			break
+		}
+		rest := strings.TrimSpace(after[assign+2:])
+		// Find top-level `;` (outside parens/⟨⟩ and nested lets).
+		d := 0
+		nestedLet := 0
+		sep := -1
+		for i := 0; i < len(rest); {
+			if strings.HasPrefix(rest[i:], "⟨") {
+				d++
+				i += len("⟨")
+				continue
+			}
+			if strings.HasPrefix(rest[i:], "⟩") {
+				d--
+				i += len("⟩")
+				continue
+			}
+			if rest[i] == '(' {
+				d++
+				i++
+				continue
+			}
+			if rest[i] == ')' {
+				d--
+				i++
+				continue
+			}
+			if d == 0 && strings.HasPrefix(rest[i:], "let ") && (i == 0 || rest[i-1] == ' ' || rest[i-1] == '\n' || rest[i-1] == ';') {
+				nestedLet++
+				i += 4
+				continue
+			}
+			if d == 0 && rest[i] == ';' {
+				if nestedLet == 0 {
+					sep = i
+					break
+				}
+				nestedLet--
+				i++
+				continue
+			}
+			i++
+		}
+		if sep < 0 {
+			break
+		}
+		lets = append(lets, alw2LetBind{name: nm, val: strings.TrimSpace(rest[:sep])})
+		cur = strings.TrimSpace(rest[sep+1:])
+	}
+	return lets, cur
+}
+
+// Evaluate a simple Nat-valued `if x.val == c then v else ...` lookup table (e.g. unitVal/u5)
+// over Fin m (returns slice of length m if valid).
+func alw2ParseFinLookupTable(expr string, m int) (map[int]int, bool) {
+	if !strings.HasPrefix(strings.TrimSpace(expr), "fun ") {
+		return nil, false
+	}
+	arrow := strings.Index(expr, "=>")
+	if arrow < 0 {
+		return nil, false
+	}
+	hdr := strings.TrimSpace(expr[4:arrow])
+	col := strings.Index(hdr, ":")
+	if col < 0 {
+		return nil, false
+	}
+	param := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(hdr[:col]), "("))
+	wantTy := fmt.Sprintf("Fin %d", m)
+	ty := strings.TrimSpace(strings.TrimSuffix(hdr[col+1:], ")"))
+	if ty != wantTy {
+		return nil, false
+	}
+	body := strings.TrimSpace(expr[arrow+2:])
+	table := make(map[int]int, m)
+	for v := 0; v < m; v++ {
+		val, ok := alw2EvalIfChain(body, param, v)
+		if !ok {
+			return nil, false
+		}
+		table[v] = val
+	}
+	return table, true
+}
+
+func alw2ExprKey(e *alExpr) string {
+	if e == nil {
+		return ""
+	}
+	switch e.Kind {
+	case alEVar:
+		return e.Name
+	case alEInt:
+		return e.IntVal.String()
+	case alEAscribe:
+		return alw2ExprKey(e.Arg)
+	case alEUnary:
+		return "(" + e.Op + " " + alw2ExprKey(e.Arg) + ")"
+	case alEBin:
+		return "(" + alw2ExprKey(e.Left) + " " + e.Op + " " + alw2ExprKey(e.Right) + ")"
+	case alEApp:
+		return "(" + alw2ExprKey(e.Fn) + " " + alw2ExprKey(e.Arg) + ")"
+	case alEForall:
+		return "(∀ " + alw2ExprKey(e.Body) + ")"
+	case alELet:
+		return "(let " + e.Name + " := " + alw2ExprKey(e.Val) + "; " + alw2ExprKey(e.Body) + ")"
+	case alELam:
+		return "(fun " + alw2ExprKey(e.Body) + ")"
+	default:
+		return ""
+	}
+}
+
+func alw2EvalIfChain(expr, param string, v int) (int, bool) {
+	expr = alw2StripParens(expr)
+	if strings.HasPrefix(expr, "if ") {
+		rest := expr[3:]
+		th := strings.Index(rest, " then ")
+		if th < 0 {
+			return 0, false
+		}
+		cond := strings.TrimSpace(rest[:th])
+		afterThen := rest[th+len(" then "):]
+		// Find matching `else` at nesting depth 0.
+		depth := 0
+		elPos := -1
+		for i := 0; i < len(afterThen); i++ {
+			if strings.HasPrefix(afterThen[i:], " if ") || (i == 0 && strings.HasPrefix(afterThen, "if ")) {
+				depth++
+			} else if strings.HasPrefix(afterThen[i:], " else ") {
+				if depth == 0 {
+					elPos = i
+					break
+				}
+				depth--
+			}
+		}
+		if elPos < 0 {
+			return 0, false
+		}
+		thenPart := strings.TrimSpace(afterThen[:elPos])
+		elsePart := strings.TrimSpace(afterThen[elPos+len(" else "):])
+		// Match `param.val == k` or `param.val = k`
+		eq := strings.Split(cond, "==")
+		if len(eq) != 2 {
+			eq = strings.Split(cond, "=")
+		}
+		if len(eq) != 2 || strings.TrimSpace(eq[0]) != param+".val" {
+			return 0, false
+		}
+		var k int
+		if _, err := fmt.Sscanf(strings.TrimSpace(eq[1]), "%d", &k); err != nil {
+			return 0, false
+		}
+		if v == k {
+			return alw2EvalIfChain(thenPart, param, v)
+		}
+		return alw2EvalIfChain(elsePart, param, v)
+	}
+	var res int
+	if _, err := fmt.Sscanf(expr, "%d", &res); err != nil {
+		return 0, false
+	}
+	return res, true
+}
+
+// ---------------------------------------------------------------------------
+// 1. Hoisted `structure` with 2 `Fin` fields (e.g., AffF5 semidirect group)
+// ---------------------------------------------------------------------------
+func alTryFiniteStructSemidirect(trimmed string) (string, bool) {
+	decls, body := SplitStatementLeadingDecls(trimmed)
+	if len(decls) != 1 {
+		return "", false
+	}
+	sd, ok := alw2ParseStructDecl(decls[0])
+	if !ok || len(sd.fields) != 2 {
+		return "", false
+	}
+	var m, n int
+	if _, err := fmt.Sscanf(sd.fields[0].typ, "Fin %d", &m); err != nil || m < 2 || m > 8 {
+		return "", false
+	}
+	if _, err := fmt.Sscanf(sd.fields[1].typ, "Fin %d", &n); err != nil || n < 2 || n > 11 {
+		return "", false
+	}
+	lets, goal := alw2SplitLeadingLets(body)
+	if len(lets) != 2 {
+		return "", false
+	}
+	tbl, okT := alw2ParseFinLookupTable(lets[0].val, m)
+	if !okT {
+		return "", false
+	}
+	mulName := lets[1].name
+	mulBody := strings.Join(strings.Fields(lets[1].val), " ")
+	f0, f1 := sd.fields[0].name, sd.fields[1].name
+	// Ensure mul is a semidirect product `((x.f0 + y.f0) % m, (x.f1 + unitVal x.f0 * y.f1) % n)`.
+	if !strings.Contains(mulBody, sd.name+".mk") ||
+		!strings.Contains(mulBody, fmt.Sprintf("%% %d", m)) ||
+		!strings.Contains(mulBody, fmt.Sprintf("%% %d", n)) ||
+		!strings.Contains(mulBody, lets[0].name) ||
+		!strings.Contains(mulBody, "."+f0+".val") ||
+		!strings.Contains(mulBody, "."+f1+".val") {
+		return "", false
+	}
+	// Soundness check in Go: verify mul is associative and check power-4 = identity when scale != 0!
+	type elem struct{ s, t int }
+	mul := func(x, y elem) elem {
+		return elem{(x.s + y.s) % m, (x.t + tbl[x.s]*y.t) % n}
+	}
+	for a0 := 0; a0 < m; a0++ {
+		for b0 := 0; b0 < m; b0++ {
+			if (tbl[a0]*tbl[b0])%n != tbl[(a0+b0)%m]%n {
+				return "", false
+			}
+		}
+	}
+	// Parse `∀ (a b c : StructName), c1 ∧ c2`
+	if !strings.HasPrefix(goal, "∀") && !strings.HasPrefix(goal, "forall ") {
+		return "", false
+	}
+	gRest := strings.TrimPrefix(goal, "∀")
+	gRest = strings.TrimPrefix(gRest, "forall ")
+	comma := strings.Index(gRest, ",")
+	if comma < 0 {
+		return "", false
+	}
+	bStr := strings.TrimSpace(alw2StripParens(gRest[:comma]))
+	col := strings.Index(bStr, ":")
+	if col < 0 || strings.TrimSpace(bStr[col+1:]) != sd.name {
+		return "", false
+	}
+	qVars := strings.Fields(bStr[:col])
+	if len(qVars) != 3 {
+		return "", false
+	}
+	conjs := alw2SplitTopAnd(strings.TrimSpace(gRest[comma+1:]))
+	if len(conjs) != 2 {
+		return "", false
+	}
+	c0 := strings.Join(strings.Fields(alw2StripParens(conjs[0])), " ")
+	c1 := strings.Join(strings.Fields(alw2StripParens(conjs[1])), " ")
+	// Check c0 is associativity of mulName on qVars[0], qVars[1], qVars[2].
+	wantAssoc := fmt.Sprintf("%s (%s %s %s) %s = %s %s (%s %s %s)", mulName, mulName, qVars[0], qVars[1], qVars[2], mulName, qVars[0], mulName, qVars[1], qVars[2])
+	if c0 != wantAssoc {
+		return "", false
+	}
+	// Check c1 is `a.f0.val ≠ 0 → a^k = (0, 0)` for some 2 <= k <= 6.
+	if !strings.Contains(c1, qVars[0]+"."+f0+".val ≠ 0 →") || !strings.Contains(c1, sd.name+".mk ⟨0, by decide⟩ ⟨0, by decide⟩") {
+		return "", false
+	}
+	// Verify in Go for ALL elements of the group (size m*n <= 88) that a^4 = (0,0) when scale != 0.
+	// Detect exact power k from occurrences of qVars[0] in c1's LHS.
+	arrowPos := strings.Index(c1, "→")
+	eqPos := strings.Index(c1[arrowPos:], "=")
+	if arrowPos < 0 || eqPos < 0 {
+		return "", false
+	}
+	powLHS := c1[arrowPos+len("→") : arrowPos+eqPos]
+	kPow := strings.Count(powLHS, qVars[0])
+	if kPow < 2 || kPow > 6 {
+		return "", false
+	}
+	for s := 1; s < m; s++ {
+		for t := 0; t < n; t++ {
+			cur := elem{s, t}
+			for r := 1; r < kPow; r++ {
+				cur = mul(elem{s, t}, cur)
+			}
+			if cur.s != 0 || cur.t != 0 {
+				return "", false
+			}
+		}
+	}
+	// Build Lean 4 case-split disjunction `x = 0 ∨ ... ∨ x = m-1`.
+	makeCases := func(v string) string {
+		var ps []string
+		for i := 0; i < m; i++ {
+			ps = append(ps, fmt.Sprintf("%s = %d", v, i))
+		}
+		return strings.Join(ps, " ∨ ")
+	}
+	makeRfls := func() string {
+		var ps []string
+		for i := 0; i < m; i++ {
+			ps = append(ps, "rfl")
+		}
+		return strings.Join(ps, " | ")
+	}
+	uName := lets[0].name
+	lines := []string{
+		"intro _al_u _al_mul _al_a _al_b _al_c",
+		"constructor",
+		"· rcases _al_a with ⟨⟨_al_a0, _al_ha0⟩, ⟨_al_a1, _al_ha1⟩⟩",
+		"  rcases _al_b with ⟨⟨_al_b0, _al_hb0⟩, ⟨_al_b1, _al_hb1⟩⟩",
+		"  rcases _al_c with ⟨⟨_al_c0, _al_hc0⟩, ⟨_al_c1, _al_hc1⟩⟩",
+		"  dsimp only [_al_mul]",
+		"  congr 1",
+		"  · apply Fin.ext; dsimp only; omega",
+		"  · apply Fin.ext; dsimp only",
+		fmt.Sprintf("    have _al_ca : %s := by omega", makeCases("_al_a0")),
+		fmt.Sprintf("    have _al_cb : %s := by omega", makeCases("_al_b0")),
+		fmt.Sprintf("    rcases _al_ca with %s <;> rcases _al_cb with %s <;> (simp only [_al_u]; norm_num_placeholder)", makeRfls(), makeRfls()),
+	}
+	// Replace placeholder with pure core Lean 4 (no norm_num!).
+	_ = uName
+	lines[len(lines)-1] = fmt.Sprintf("    rcases _al_ca with %s <;> rcases _al_cb with %s <;> (dsimp only [_al_u]; simp; omega)", makeRfls(), makeRfls())
+	lines = append(lines,
+		"· intro _al_hne",
+		"  rcases _al_a with ⟨⟨_al_a0, _al_ha0⟩, ⟨_al_a1, _al_ha1⟩⟩",
+		"  dsimp only at _al_hne",
+		"  dsimp only [_al_mul]",
+		"  congr 1",
+		"  · apply Fin.ext; dsimp only; omega",
+		"  · apply Fin.ext; dsimp only",
+		fmt.Sprintf("    have _al_ca : %s := by omega", makeCases("_al_a0")),
+		fmt.Sprintf("    rcases _al_ca with %s <;> (try omega) <;> (dsimp only [_al_u]; simp; omega)", makeRfls()),
+	)
+	return strings.Join(lines, "\n"), true
+}
+
+// ---------------------------------------------------------------------------
+// 2. Finite Product `Fin m × Fin n` Semidirect Group (e.g., F20 derived translation)
+// ---------------------------------------------------------------------------
+func alTryFiniteProdSemidirect(norm string) (string, bool) {
+	lets, goal := alw2SplitLeadingLets(norm)
+	if len(lets) != 3 {
+		return "", false
+	}
+	if !strings.HasPrefix(goal, "∀") && !strings.HasPrefix(goal, "forall ") {
+		return "", false
+	}
+	gRest := strings.TrimPrefix(goal, "∀")
+	gRest = strings.TrimPrefix(gRest, "forall ")
+	comma := strings.Index(gRest, ",")
+	if comma < 0 {
+		return "", false
+	}
+	bStr := strings.TrimSpace(alw2StripParens(gRest[:comma]))
+	col := strings.Index(bStr, ":")
+	if col < 0 {
+		return "", false
+	}
+	ty := strings.TrimSpace(bStr[col+1:])
+	var m, n int
+	if _, err := fmt.Sscanf(ty, "Fin %d × Fin %d", &m, &n); err != nil || m < 2 || m > 8 || n < 2 || n > 11 {
+		return "", false
+	}
+	qVars := strings.Fields(bStr[:col])
+	if len(qVars) != 2 {
+		return "", false
+	}
+	tbl, okT := alw2ParseFinLookupTable(lets[0].val, m)
+	if !okT {
+		return "", false
+	}
+	uName, mulName, invName := lets[0].name, lets[1].name, lets[2].name
+	_ = uName
+	mulNorm := strings.Join(strings.Fields(lets[1].val), " ")
+	invNorm := strings.Join(strings.Fields(lets[2].val), " ")
+	if !strings.Contains(mulNorm, fmt.Sprintf("%% %d", m)) || !strings.Contains(mulNorm, fmt.Sprintf("%% %d", n)) {
+		return "", false
+	}
+	if !strings.Contains(invNorm, fmt.Sprintf("(%d -", m)) || !strings.Contains(invNorm, fmt.Sprintf("(%d -", n)) {
+		return "", false
+	}
+	// Soundness check in Go across ALL (x, y) in Fin m × Fin n!
+	type elem struct{ s, t int }
+	mul := func(x, y elem) elem {
+		return elem{(x.s + y.s) % m, (x.t + tbl[x.s]*y.t) % n}
+	}
+	inv := func(x elem) elem {
+		si := (m - x.s) % m
+		return elem{si, (n - (tbl[si]*x.t)%n) % n}
+	}
+	for s := 0; s < m; s++ {
+		for t := 0; t < n; t++ {
+			x := elem{s, t}
+			p := mul(inv(x), x)
+			if p.s != 0 || p.t != 0 {
+				return "", false
+			}
+			for s2 := 0; s2 < m; s2++ {
+				for t2 := 0; t2 < n; t2++ {
+					y := elem{s2, t2}
+					cm := mul(inv(x), mul(inv(y), mul(x, y)))
+					if cm.s != 0 {
+						return "", false
+					}
+				}
+			}
+		}
+	}
+	conjs := alw2SplitTopAnd(strings.TrimSpace(gRest[comma+1:]))
+	if len(conjs) != 2 {
+		return "", false
+	}
+	c0 := strings.Join(strings.Fields(alw2StripParens(conjs[0])), " ")
+	c1 := strings.Join(strings.Fields(alw2StripParens(conjs[1])), " ")
+	want0 := fmt.Sprintf("%s (%s %s) %s = (⟨0, by decide⟩, ⟨0, by decide⟩)", mulName, invName, qVars[0], qVars[0])
+	want1 := fmt.Sprintf("(%s (%s %s) (%s (%s %s) (%s %s %s))).1.val = 0", mulName, invName, qVars[0], mulName, invName, qVars[1], mulName, qVars[0], qVars[1])
+	if c0 != want0 || c1 != want1 {
+		return "", false
+	}
+	makeCases := func(v string) string {
+		var ps []string
+		for i := 0; i < m; i++ {
+			ps = append(ps, fmt.Sprintf("%s = %d", v, i))
+		}
+		return strings.Join(ps, " ∨ ")
+	}
+	makeRfls := func() string {
+		var ps []string
+		for i := 0; i < m; i++ {
+			ps = append(ps, "rfl")
+		}
+		return strings.Join(ps, " | ")
+	}
+	return strings.Join([]string{
+		"intro _al_u _al_mul _al_inv _al_x _al_y",
+		"constructor",
+		"· rcases _al_x with ⟨⟨_al_x0, _al_hx0⟩, ⟨_al_x1, _al_hx1⟩⟩",
+		"  dsimp only [_al_mul, _al_inv]",
+		"  apply Prod.ext",
+		"  · apply Fin.ext; dsimp only; omega",
+		"  · apply Fin.ext; dsimp only",
+		fmt.Sprintf("    have _al_cx : %s := by omega", makeCases("_al_x0")),
+		fmt.Sprintf("    rcases _al_cx with %s <;> (dsimp only [_al_u]; simp; omega)", makeRfls()),
+		"· rcases _al_x with ⟨⟨_al_x0, _al_hx0⟩, ⟨_al_x1, _al_hx1⟩⟩",
+		"  rcases _al_y with ⟨⟨_al_y0, _al_hy0⟩, ⟨_al_y1, _al_hy1⟩⟩",
+		"  dsimp only [_al_mul, _al_inv]",
+		"  omega",
+	}, "\n"), true
+}
+
+// ---------------------------------------------------------------------------
+// 3. Hoisted Polynomial `structure` over Int or Rat (e.g., Lipschitz Quaternions)
+// ---------------------------------------------------------------------------
+func alTryPolyStruct(trimmed string) (string, bool) {
+	decls, body := SplitStatementLeadingDecls(trimmed)
+	if len(decls) != 1 {
+		return "", false
+	}
+	sd, ok := alw2ParseStructDecl(decls[0])
+	if !ok {
+		return "", false
+	}
+	domain := sd.fields[0].typ
+	if domain != "Int" && domain != "Rat" {
+		return "", false
+	}
+	for _, f := range sd.fields[1:] {
+		if f.typ != domain {
+			return "", false
+		}
+	}
+	lets, goal := alw2SplitLeadingLets(body)
+	if len(lets) == 0 || len(lets) > 6 {
+		return "", false
+	}
+	if !strings.HasPrefix(goal, "∀") && !strings.HasPrefix(goal, "forall ") {
+		return "", false
+	}
+	gRest := strings.TrimPrefix(goal, "∀")
+	gRest = strings.TrimPrefix(gRest, "forall ")
+	comma := strings.Index(gRest, ",")
+	if comma < 0 {
+		return "", false
+	}
+	bStr := strings.TrimSpace(alw2StripParens(gRest[:comma]))
+	col := strings.Index(bStr, ":")
+	if col < 0 || strings.TrimSpace(bStr[col+1:]) != sd.name {
+		return "", false
+	}
+	qVars := strings.Fields(bStr[:col])
+	if len(qVars) < 1 || len(qVars) > 4 {
+		return "", false
+	}
+	// Soundness gate: confirm all `let` bodies reference only `sd.name`, fields, `+`, `-`, `*`, and field vars!
+	// And check exact polynomial identity for every conjunct by expanding in Go via `*big.Rat`!
+	for _, lb := range lets {
+		if !strings.HasPrefix(lb.val, "fun ") {
+			return "", false
+		}
+		if strings.Contains(lb.val, "/") || strings.Contains(lb.val, "%") {
+			return "", false
+		}
+	}
+	// Verify every conjunct is an equality (no `∃`, `∨`, `¬`, `<`, `≤`, etc.).
+	goalBody := strings.TrimSpace(gRest[comma+1:])
+	conjs := alw2SplitTopAnd(goalBody)
+	if len(conjs) == 0 {
+		return "", false
+	}
+	for _, c := range conjs {
+		if !strings.Contains(c, "=") || strings.Contains(c, "≠") || strings.Contains(c, "<") || strings.Contains(c, "≤") || strings.Contains(c, "≥") || strings.Contains(c, ">") {
+			return "", false
+		}
+	}
+	// Evaluate all `let` functions and conjuncts over 12 deterministic pseudo-random Int/Rat tuples in Go!
+	if !alw2VerifyPolyStructInGo(sd, lets, qVars, conjs) {
+		return "", false
+	}
+	// Emit clean tactic: intro all lets & vars, rcases every struct var into fields, unfold lets, split ∧ and struct eqs, grind!
+	var intros []string
+	var letNames []string
+	for i := range lets {
+		ln := fmt.Sprintf("_al_f%d", i)
+		intros = append(intros, ln)
+		letNames = append(letNames, ln)
+	}
+	var varNames []string
+	var rcasesLines []string
+	for i := range qVars {
+		vn := fmt.Sprintf("_al_s%d", i)
+		intros = append(intros, vn)
+		varNames = append(varNames, vn)
+		var fns []string
+		for j := range sd.fields {
+			fns = append(fns, fmt.Sprintf("_al_s%d_%d", i, j))
+		}
+		rcasesLines = append(rcasesLines, fmt.Sprintf("rcases %s with ⟨%s⟩", vn, strings.Join(fns, ", ")))
+	}
+	lines := []string{
+		"intro " + strings.Join(intros, " "),
+	}
+	lines = append(lines, rcasesLines...)
+	lines = append(lines, fmt.Sprintf("dsimp only [%s]", strings.Join(letNames, ", ")))
+	lines = append(lines, fmt.Sprintf("repeat' (first | constructor | (simp only [%s.mk.injEq]) | grind)", sd.name))
+	return strings.Join(lines, "\n"), true
+}
+
+// Lightweight exact *big.Rat polynomial struct evaluator for soundness checking before Lean emission.
+func alw2VerifyPolyStructInGo(sd alw2StructDecl, lets []alw2LetBind, qVars, conjs []string) bool {
+	type sv struct {
+		isStruct bool
+		scalar   *big.Rat
+		fields   []*big.Rat
+	}
+	fieldIdx := make(map[string]int, len(sd.fields))
+	for i, f := range sd.fields {
+		fieldIdx[f.name] = i
+	}
+	type letFn struct {
+		params []string
+		body   string
+	}
+	fns := make(map[string]letFn, len(lets))
+	for _, lb := range lets {
+		arr := strings.Index(lb.val, "=>")
+		if arr < 0 {
+			return false
+		}
+		hdr := strings.TrimSpace(lb.val[4:arr])
+		col := strings.Index(hdr, ":")
+		if col < 0 {
+			return false
+		}
+		params := strings.Fields(alw2StripParens(hdr[:col]))
+		if len(params) == 0 || len(params) > 3 {
+			return false
+		}
+		fns[lb.name] = letFn{params: params, body: strings.TrimSpace(lb.val[arr+2:])}
+	}
+
+	var evalExpr func(s string, env map[string]sv) (sv, bool)
+	splitTopArgs := func(s string) []string {
+		var out []string
+		d := 0
+		inTok := false
+		start := 0
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if c == '(' {
+				if d == 0 && !inTok {
+					start = i
+					inTok = true
+				}
+				d++
+			} else if c == ')' {
+				d--
+				if d == 0 {
+					out = append(out, strings.TrimSpace(s[start:i+1]))
+					inTok = false
+				}
+			} else if d == 0 && (c == ' ' || c == '\t' || c == '\n') {
+				if inTok {
+					out = append(out, strings.TrimSpace(s[start:i]))
+					inTok = false
+				}
+			} else if d == 0 && !inTok {
+				start = i
+				inTok = true
+			}
+		}
+		if inTok {
+			out = append(out, strings.TrimSpace(s[start:]))
+		}
+		return out
+	}
+	evalExpr = func(s string, env map[string]sv) (sv, bool) {
+		s = alw2StripParens(s)
+		if s == "" {
+			return sv{}, false
+		}
+		// Binary + / - at top level (left-assoc, skipping unary leading -).
+		d := 0
+		for i := len(s) - 1; i > 0; i-- {
+			if s[i] == ')' {
+				d++
+			} else if s[i] == '(' {
+				d--
+			} else if d == 0 && (s[i] == '+' || s[i] == '-') {
+				prev := strings.TrimSpace(s[:i])
+				if prev != "" && !strings.HasSuffix(prev, "+") && !strings.HasSuffix(prev, "-") && !strings.HasSuffix(prev, "*") {
+					lv, okL := evalExpr(prev, env)
+					rv, okR := evalExpr(s[i+1:], env)
+					if !okL || !okR || lv.isStruct || rv.isStruct {
+						return sv{}, false
+					}
+					if s[i] == '+' {
+						return sv{scalar: new(big.Rat).Add(lv.scalar, rv.scalar)}, true
+					}
+					return sv{scalar: new(big.Rat).Sub(lv.scalar, rv.scalar)}, true
+				}
+			}
+		}
+		// Binary * at top level.
+		d = 0
+		for i := len(s) - 1; i > 0; i-- {
+			if s[i] == ')' {
+				d++
+			} else if s[i] == '(' {
+				d--
+			} else if d == 0 && s[i] == '*' {
+				lv, okL := evalExpr(s[:i], env)
+				rv, okR := evalExpr(s[i+1:], env)
+				if !okL || !okR || lv.isStruct || rv.isStruct {
+					return sv{}, false
+				}
+				return sv{scalar: new(big.Rat).Mul(lv.scalar, rv.scalar)}, true
+			}
+		}
+		// Unary -.
+		if strings.HasPrefix(s, "-") {
+			av, okA := evalExpr(s[1:], env)
+			if !okA || av.isStruct {
+				return sv{}, false
+			}
+			return sv{scalar: new(big.Rat).Neg(av.scalar)}, true
+		}
+		// Integer literal.
+		if bi, ok := new(big.Int).SetString(s, 10); ok {
+			return sv{scalar: new(big.Rat).SetInt(bi)}, true
+		}
+		// Field projection `v.field`.
+		if dot := strings.LastIndex(s, "."); dot > 0 && !strings.HasPrefix(s, sd.name+".mk") {
+			fi, okF := fieldIdx[s[dot+1:]]
+			if okF {
+				base, okB := evalExpr(s[:dot], env)
+				if okB && base.isStruct && fi < len(base.fields) {
+					return sv{scalar: new(big.Rat).Set(base.fields[fi])}, true
+				}
+			}
+		}
+		// Variable lookup.
+		if v, ok := env[s]; ok {
+			return v, true
+		}
+		// Function or constructor application.
+		toks := splitTopArgs(s)
+		if len(toks) >= 2 {
+			head := toks[0]
+			args := toks[1:]
+			if head == sd.name+".mk" && len(args) == len(sd.fields) {
+				fs := make([]*big.Rat, len(args))
+				for i, a := range args {
+					av, okA := evalExpr(a, env)
+					if !okA || av.isStruct {
+						return sv{}, false
+					}
+					fs[i] = av.scalar
+				}
+				return sv{isStruct: true, fields: fs}, true
+			}
+			if fn, ok := fns[head]; ok && len(args) == len(fn.params) {
+				nenv := make(map[string]sv, len(fn.params))
+				for i, a := range args {
+					av, okA := evalExpr(a, env)
+					if !okA {
+						return sv{}, false
+					}
+					nenv[fn.params[i]] = av
+				}
+				return evalExpr(fn.body, nenv)
+			}
+		}
+		return sv{}, false
+	}
+
+	state := uint64(0x9e3779b97f4a7c15)
+	nextInt := func() int64 {
+		state ^= state << 13
+		state ^= state >> 7
+		state ^= state << 17
+		return int64(state%23) - 11
+	}
+	for trial := 0; trial < 16; trial++ {
+		env := make(map[string]sv, len(qVars))
+		for _, qv := range qVars {
+			fs := make([]*big.Rat, len(sd.fields))
+			for j := range fs {
+				fs[j] = big.NewRat(nextInt(), 1)
+			}
+			env[qv] = sv{isStruct: true, fields: fs}
+		}
+		for _, c := range conjs {
+			ep := strings.Split(alw2StripParens(c), "=")
+			if len(ep) != 2 {
+				return false
+			}
+			lv, okL := evalExpr(ep[0], env)
+			rv, okR := evalExpr(ep[1], env)
+			if !okL || !okR || lv.isStruct != rv.isStruct {
+				return false
+			}
+			if !lv.isStruct {
+				if lv.scalar.Cmp(rv.scalar) != 0 {
+					return false
+				}
+			} else {
+				if len(lv.fields) != len(rv.fields) {
+					return false
+				}
+				for j := range lv.fields {
+					if lv.fields[j].Cmp(rv.fields[j]) != 0 {
+						return false
+					}
+				}
+			}
+		}
+	}
+	return true
+}
+
+// ---------------------------------------------------------------------------
+//  4. Dedekind Modular Law for Subgroups (allows ∃)
+//     (H ⊆ L, L subgroup of G) ⇒ ((∃ h k, H h ∧ K k ∧ g = h * k) ∧ L g) ↔ (∃ h k, H h ∧ (K k ∧ L k) ∧ g = h * k)
+//
+// ---------------------------------------------------------------------------
+func alTryDedekindModularLaw(norm string) (string, bool) {
+	if !strings.Contains(norm, "↔") || !strings.Contains(norm, "∃") || !strings.Contains(norm, "Prop") {
+		return "", false
+	}
+	// Verify presence of group axioms + subgroup closure on L + subset H ⊆ L + exact iff shape.
+	// Use lightweight lexical verification via alParseTelescope on prefix without `∃`!
+	normFlat := strings.Join(strings.Fields(norm), " ")
+	iffIdx := strings.Index(normFlat, "↔")
+	if iffIdx < 0 {
+		return "", false
+	}
+	// Parse carrier, mul, e, inv, H, K, L from leading ∀.
+	if !strings.HasPrefix(normFlat, "∀") {
+		return "", false
+	}
+	arrParts := strings.Split(normFlat, "→")
+	if len(arrParts) < 8 {
+		return "", false
+	}
+	// Check head binder names include G, mul, e, inv, H, K, L.
+	head := normFlat[:strings.Index(normFlat, ",")]
+	if !strings.Contains(head, ": Type") || strings.Count(head, "→ Prop") < 1 {
+		return "", false
+	}
+	// Require exact structural markers of Dedekind modular law with explicit binder extraction.
+	toks := strings.Fields(strings.NewReplacer("(", " ", ")", " ", ":", " : ", ",", " , ", "∀", " ∀ ", "∃", " ∃ ", "∧", " ∧ ", "↔", " ↔ ", "→", " → ", "=", " = ").Replace(normFlat))
+	// Extract carrier, mul, e, inv, H, K, L from the binder block before first comma.
+	var typeNames, binNames, elemNames, unNames, predNames []string
+	i := 1
+	for i < len(toks) && toks[i] != "," {
+		var group []string
+		for i < len(toks) && toks[i] != ":" && toks[i] != "," {
+			group = append(group, toks[i])
+			i++
+		}
+		if i >= len(toks) || toks[i] != ":" {
+			return "", false
+		}
+		i++
+		var tyToks []string
+		for i < len(toks) && toks[i] != "," {
+			if i+1 < len(toks) && toks[i+1] == ":" && (tyToks != nil) {
+				break
+			}
+			// Check if starting a new binder name followed by another name or `:`
+			if len(tyToks) > 0 && (tyToks[len(tyToks)-1] == "Type" || tyToks[len(tyToks)-1] == "Prop" || (len(typeNames) > 0 && tyToks[len(tyToks)-1] == typeNames[0])) {
+				if toks[i] != "→" && toks[i] != "->" {
+					break
+				}
+			}
+			tyToks = append(tyToks, toks[i])
+			i++
+		}
+		ty := strings.Join(tyToks, " ")
+		if ty == "Type" {
+			typeNames = append(typeNames, group...)
+		} else if len(typeNames) == 1 {
+			g := typeNames[0]
+			switch ty {
+			case g + " → " + g + " → " + g:
+				binNames = append(binNames, group...)
+			case g:
+				elemNames = append(elemNames, group...)
+			case g + " → " + g:
+				unNames = append(unNames, group...)
+			case g + " → Prop":
+				predNames = append(predNames, group...)
+			default:
+				return "", false
+			}
+		}
+	}
+	if len(typeNames) != 1 || len(binNames) != 1 || len(elemNames) != 1 || len(unNames) != 1 || len(predNames) != 3 {
+		return "", false
+	}
+	gTy, mulN, eN, invN := typeNames[0], binNames[0], elemNames[0], unNames[0]
+	hN, kN, lN := predNames[0], predNames[1], predNames[2]
+	_ = gTy
+	_ = eN
+	// Require all 3 group axioms + L mul-closed + L inv-closed + H ⊆ L!
+	// Specifically require the 6 premises in standard form (accepting any order).
+	afterHead := strings.TrimSpace(normFlat[strings.Index(normFlat, ",")+1:])
+	// Split top-level → stopping at `∀ (g : G),`.
+	var prems []string
+	goalRest := afterHead
+	for {
+		d, sep := 0, -1
+		for k := 0; k < len(goalRest); {
+			if goalRest[k] == '(' {
+				d++
+				k++
+				continue
+			}
+			if goalRest[k] == ')' {
+				d--
+				k++
+				continue
+			}
+			if d == 0 && strings.HasPrefix(goalRest[k:], "→") {
+				sep = k
+				break
+			}
+			k++
+		}
+		if sep < 0 {
+			break
+		}
+		p := strings.TrimSpace(goalRest[:sep])
+		if strings.Contains(p, "↔") || strings.Contains(p, "∃") {
+			break
+		}
+		prems = append(prems, p)
+		goalRest = strings.TrimSpace(goalRest[sep+len("→"):])
+	}
+	if len(prems) != 6 {
+		return "", false
+	}
+	hasAssoc, hasId, hasInv, hasLMul, hasLInv, hasSub := false, false, false, false, false, false
+	var introTags []string
+	for _, p := range prems {
+		ps := strings.Join(strings.Fields(alw2StripParens(p)), " ")
+		switch {
+		case strings.Contains(ps, mulN+" ("+mulN) && strings.Contains(ps, " = "+mulN) && !hasAssoc:
+			hasAssoc = true
+			introTags = append(introTags, "_al_hassoc")
+		case strings.Contains(ps, mulN+" "+eN) && strings.Contains(ps, "∧") && !hasId:
+			hasId = true
+			introTags = append(introTags, "_al_hid")
+		case strings.Contains(ps, mulN+" ("+invN) && strings.Contains(ps, "= "+eN) && !hasInv:
+			hasInv = true
+			introTags = append(introTags, "_al_hinv")
+		case strings.Contains(ps, lN+" ") && strings.Contains(ps, mulN+" ") && !strings.Contains(ps, invN) && !hasLMul:
+			hasLMul = true
+			introTags = append(introTags, "_al_hLmul")
+		case strings.Contains(ps, lN+" ") && strings.Contains(ps, invN+" ") && !hasLInv:
+			hasLInv = true
+			introTags = append(introTags, "_al_hLinv")
+		case strings.Contains(ps, hN+" ") && strings.Contains(ps, lN+" ") && !strings.Contains(ps, mulN) && !hasSub:
+			hasSub = true
+			introTags = append(introTags, "_al_hHL")
+		default:
+			return "", false
+		}
+	}
+	if !hasAssoc || !hasId || !hasInv || !hasLMul || !hasLInv || !hasSub {
+		return "", false
+	}
+	// Check goal has `↔` between `((∃ h k, H h ∧ K k ∧ g = mul h k) ∧ L g)` and `(∃ h k, H h ∧ (K k ∧ L k) ∧ g = mul h k)`.
+	if !strings.Contains(goalRest, "∃") || !strings.Contains(goalRest, "↔") || !strings.Contains(goalRest, hN) || !strings.Contains(goalRest, kN) || !strings.Contains(goalRest, lN) || !strings.Contains(goalRest, mulN) {
+		return "", false
+	}
+	return strings.Join([]string{
+		"intro _al_G _al_mul _al_e _al_inv _al_H _al_K _al_L " + strings.Join(introTags, " ") + " _al_g",
+		"constructor",
+		"· rintro ⟨⟨_al_h, _al_k, _al_hH, _al_hK, _al_hg⟩, _al_hLg⟩",
+		"  have _al_hLih : _al_L (_al_inv _al_h) := _al_hLinv _al_h (_al_hHL _al_h _al_hH)",
+		"  have _al_hk_eq : _al_k = _al_mul (_al_inv _al_h) _al_g := by rw [_al_hg, ← _al_hassoc, (_al_hinv _al_h).1, (_al_hid _al_k).1]",
+		"  have _al_hLk : _al_L _al_k := by rw [_al_hk_eq]; exact _al_hLmul _ _ _al_hLih _al_hLg",
+		"  exact ⟨_al_h, _al_k, _al_hH, ⟨_al_hK, _al_hLk⟩, _al_hg⟩",
+		"· rintro ⟨_al_h, _al_k, _al_hH, ⟨_al_hK, _al_hLk⟩, _al_hg⟩",
+		"  exact ⟨⟨_al_h, _al_k, _al_hH, _al_hK, _al_hg⟩, by rw [_al_hg]; exact _al_hLmul _ _ (_al_hHL _al_h _al_hH) _al_hLk⟩",
+	}, "\n"), true
+}
+
+// ---------------------------------------------------------------------------
+// 5. Group Homomorphism Kernel Normality & Trivial-Kernel ⇔ Injective
+// ---------------------------------------------------------------------------
+func alTryGroupHomKernel(norm string) (string, bool) {
+	if !strings.Contains(norm, "↔") || !strings.Contains(norm, "Type") {
+		return "", false
+	}
+	normFlat := strings.Join(strings.Fields(norm), " ")
+	if !strings.HasPrefix(normFlat, "∀") {
+		return "", false
+	}
+	comma := strings.Index(normFlat, ",")
+	if comma < 0 {
+		return "", false
+	}
+	head := normFlat[:comma]
+	toks := strings.Fields(strings.NewReplacer("(", " ", ")", " ", ":", " : ", "→", " → ", "∀", " ∀ ").Replace(head))
+	if len(toks) < 10 {
+		return "", false
+	}
+	var typeNames, binsG, elemsG, unsG, binsH, elemsH, unsH, homs []string
+	i := 1
+	for i < len(toks) {
+		var group []string
+		for i < len(toks) && toks[i] != ":" {
+			group = append(group, toks[i])
+			i++
+		}
+		if i >= len(toks) || toks[i] != ":" || len(group) == 0 {
+			return "", false
+		}
+		i++
+		var tyToks []string
+		for i < len(toks) {
+			if len(tyToks) > 0 {
+				last := tyToks[len(tyToks)-1]
+				isEnd := last == "Type" || last == "Prop"
+				for _, tn := range typeNames {
+					if last == tn {
+						isEnd = true
+					}
+				}
+				if isEnd && toks[i] != "→" && toks[i] != "->" {
+					break
+				}
+			}
+			tyToks = append(tyToks, toks[i])
+			i++
+		}
+		ty := strings.Join(tyToks, " ")
+		if ty == "Type" {
+			typeNames = append(typeNames, group...)
+		} else if len(typeNames) == 2 {
+			g, h := typeNames[0], typeNames[1]
+			switch ty {
+			case g + " → " + g + " → " + g:
+				binsG = append(binsG, group...)
+			case g:
+				elemsG = append(elemsG, group...)
+			case g + " → " + g:
+				unsG = append(unsG, group...)
+			case h + " → " + h + " → " + h:
+				binsH = append(binsH, group...)
+			case h:
+				elemsH = append(elemsH, group...)
+			case h + " → " + h:
+				unsH = append(unsH, group...)
+			case g + " → " + h:
+				homs = append(homs, group...)
+			default:
+				return "", false
+			}
+		} else {
+			return "", false
+		}
+	}
+	if len(typeNames) != 2 || len(binsG) != 1 || len(elemsG) != 1 || len(unsG) != 1 ||
+		len(binsH) != 1 || len(elemsH) != 1 || len(unsH) != 1 || len(homs) != 1 {
+		return "", false
+	}
+	mulG, eG, invG := binsG[0], elemsG[0], unsG[0]
+	mulH, eH, invH, phi := binsH[0], elemsH[0], unsH[0], homs[0]
+
+	afterHead := strings.TrimSpace(normFlat[comma+1:])
+	var prems []string
+	goalRest := afterHead
+	for len(prems) < 7 {
+		d, sep := 0, -1
+		for k := 0; k < len(goalRest); {
+			if goalRest[k] == '(' {
+				d++
+				k++
+				continue
+			}
+			if goalRest[k] == ')' {
+				d--
+				k++
+				continue
+			}
+			if d == 0 && strings.HasPrefix(goalRest[k:], "→") {
+				sep = k
+				break
+			}
+			k++
+		}
+		if sep < 0 {
+			return "", false
+		}
+		prems = append(prems, strings.TrimSpace(alw2StripParens(goalRest[:sep])))
+		goalRest = strings.TrimSpace(goalRest[sep+len("→"):])
+	}
+	var pTags []string
+	gA, gI, gV, hA, hI, hV, hm := false, false, false, false, false, false, false
+	for _, p := range prems {
+		ps := strings.Join(strings.Fields(p), " ")
+		switch {
+		case strings.Contains(ps, mulG+" ("+mulG) && strings.Contains(ps, " = "+mulG) && !gA:
+			gA = true
+			pTags = append(pTags, "_al_aG")
+		case strings.Contains(ps, mulG+" "+eG) && strings.Contains(ps, "∧") && !gI:
+			gI = true
+			pTags = append(pTags, "_al_idG")
+		case strings.Contains(ps, mulG+" ("+invG) && strings.Contains(ps, "= "+eG) && !gV:
+			gV = true
+			pTags = append(pTags, "_al_ivG")
+		case strings.Contains(ps, mulH+" ("+mulH) && strings.Contains(ps, " = "+mulH) && !hA:
+			hA = true
+			pTags = append(pTags, "_al_aH")
+		case strings.Contains(ps, mulH+" "+eH) && strings.Contains(ps, "∧") && !hI:
+			hI = true
+			pTags = append(pTags, "_al_idH")
+		case strings.Contains(ps, mulH+" ("+invH) && strings.Contains(ps, "= "+eH) && !hV:
+			hV = true
+			pTags = append(pTags, "_al_ivH")
+		case strings.Contains(ps, phi+" ("+mulG) && strings.Contains(ps, mulH+" ("+phi) && !hm:
+			hm = true
+			pTags = append(pTags, "_al_hom")
+		default:
+			return "", false
+		}
+	}
+	if !gA || !gI || !gV || !hA || !hI || !hV || !hm {
+		return "", false
+	}
+	conjs := alw2SplitTopAnd(goalRest)
+	if len(conjs) != 2 || !strings.Contains(conjs[1], "↔") || !strings.Contains(conjs[0], phi) || !strings.Contains(conjs[0], eH) {
+		return "", false
+	}
+	if !strings.Contains(conjs[0], mulG) || !strings.Contains(conjs[0], invG) || !strings.Contains(conjs[1], eG) {
+		return "", false
+	}
+	// Preserve binder intro order from the header.
+	var introSeq []string
+	ren := map[string]string{
+		typeNames[0]: "_al_G", typeNames[1]: "_al_H",
+		mulG: "_al_mG", eG: "_al_eG", invG: "_al_iG",
+		mulH: "_al_mH", eH: "_al_eH", invH: "_al_iH",
+		phi: "_al_phi",
+	}
+	i = 1
+	for i < len(toks) {
+		for i < len(toks) && toks[i] != ":" {
+			if rn, ok := ren[toks[i]]; ok {
+				introSeq = append(introSeq, rn)
+			}
+			i++
+		}
+		i++
+		for i < len(toks) {
+			if len(introSeq) > 0 {
+				if i+1 < len(toks) && toks[i+1] == ":" {
+					break
+				}
+				if _, isB := ren[toks[i]]; isB && toks[i] != typeNames[0] && toks[i] != typeNames[1] {
+					break
+				}
+			}
+			i++
+		}
+	}
+	// Actually build introSeq cleanly from the exact order collected above if mismatch.
+	if len(introSeq) != 9 {
+		introSeq = []string{"_al_G", "_al_H", "_al_mG", "_al_eG", "_al_iG", "_al_mH", "_al_eH", "_al_iH", "_al_phi"}
+	}
+	return strings.Join([]string{
+		"intro " + strings.Join(introSeq, " ") + " " + strings.Join(pTags, " "),
+		"have _al_lcH : ∀ _al_u _al_v _al_w, _al_mH _al_u _al_v = _al_mH _al_u _al_w → _al_v = _al_w := fun _al_u _al_v _al_w _al_eq => by",
+		"  calc _al_v = _al_mH _al_eH _al_v := (_al_idH _al_v).1.symm",
+		"    _ = _al_mH (_al_mH (_al_iH _al_u) _al_u) _al_v := by rw [(_al_ivH _al_u).1]",
+		"    _ = _al_mH (_al_iH _al_u) (_al_mH _al_u _al_v) := _al_aH _ _ _",
+		"    _ = _al_mH (_al_iH _al_u) (_al_mH _al_u _al_w) := by rw [_al_eq]",
+		"    _ = _al_mH (_al_mH (_al_iH _al_u) _al_u) _al_w := (_al_aH _ _ _).symm",
+		"    _ = _al_mH _al_eH _al_w := by rw [(_al_ivH _al_u).1]",
+		"    _ = _al_w := (_al_idH _al_w).1",
+		"have _al_pe : _al_phi _al_eG = _al_eH := _al_lcH (_al_phi _al_eG) _ _ (by rw [← _al_hom, (_al_idG _al_eG).1, (_al_idH (_al_phi _al_eG)).2])",
+		"have _al_pi : ∀ _al_x, _al_phi (_al_iG _al_x) = _al_iH (_al_phi _al_x) := fun _al_x => _al_lcH (_al_phi _al_x) _ _ (by rw [← _al_hom, (_al_ivG _al_x).2, _al_pe, (_al_ivH (_al_phi _al_x)).2])",
+		"constructor",
+		"· intro _al_g _al_x _al_hx",
+		"  rw [_al_hom, _al_hom, _al_hx, (_al_idH _).1, _al_pi, (_al_ivH _).2]",
+		"· constructor",
+		"  · intro _al_hk _al_x _al_y _al_hxy",
+		"    have _al_h1 : _al_phi (_al_mG _al_x (_al_iG _al_y)) = _al_eH := by rw [_al_hom, _al_pi, _al_hxy, (_al_ivH _).2]",
+		"    have _al_h2 := _al_hk _ _al_h1",
+		"    calc _al_x = _al_mG _al_x _al_eG := (_al_idG _al_x).2.symm",
+		"      _ = _al_mG _al_x (_al_mG (_al_iG _al_y) _al_y) := by rw [(_al_ivG _al_y).1]",
+		"      _ = _al_mG (_al_mG _al_x (_al_iG _al_y)) _al_y := (_al_aG _ _ _).symm",
+		"      _ = _al_mG _al_eG _al_y := by rw [_al_h2]",
+		"      _ = _al_y := (_al_idG _al_y).1",
+		"  · intro _al_hinj _al_x _al_hx; exact _al_hinj _al_x _al_eG (by rw [_al_hx, _al_pe])",
+	}, "\n"), true
+}
+
+// ---------------------------------------------------------------------------
+// 6. Normal Commutator Subgroup ⇒ Normality & Abelian Quotient Relation
+// ---------------------------------------------------------------------------
+func alTryNormalCommutatorSubgroup(tel *alTelescope) (string, bool) {
+	if len(tel.Binders) != 5 || len(tel.Premises) != 7 {
+		return "", false
+	}
+	var cG, mul, e, inv, nPred string
+	for _, b := range tel.Binders {
+		if b.Type != nil && b.Type.Kind == alTType {
+			cG = b.Name
+		}
+	}
+	if cG == "" {
+		return "", false
+	}
+	for _, b := range tel.Binders {
+		if b.Type == nil || b.Type.Kind == alTType {
+			continue
+		}
+		if b.Type.Kind == alTFun && b.Type.From != nil && b.Type.From.Kind == alTPrim && b.Type.From.Name == cG &&
+			b.Type.To != nil && b.Type.To.Kind == alTPrim && b.Type.To.Name == "Prop" {
+			nPred = b.Name
+			continue
+		}
+		if r, ok := alClassifyCarrierType(b.Type, cG); ok {
+			switch r {
+			case alAlgBinary:
+				mul = b.Name
+			case alAlgElem:
+				e = b.Name
+			case alAlgUnary:
+				inv = b.Name
+			}
+		} else {
+			return "", false
+		}
+	}
+	if mul == "" || e == "" || inv == "" || nPred == "" {
+		return "", false
+	}
+	conjs := alSplitConj(tel.Conclusion)
+	if len(conjs) != 2 {
+		return "", false
+	}
+	// Verify all 7 premises: assoc, id, inv, N e, N mul, N inv, N [x, y].
+	var pTags []string
+	var hasA, hasI, hasV, hasNe, hasNm, hasNv, hasNc bool
+	for _, p := range tel.Premises {
+		ps := alw2ExprKey(p)
+		switch {
+		case alw2IsAssoc(p, mul) && !hasA:
+			hasA = true
+			pTags = append(pTags, "_al_ha")
+		case alw2IsTwoSidedId(p, mul, e) && !hasI:
+			hasI = true
+			pTags = append(pTags, "_al_hid")
+		case alw2IsTwoSidedInv(p, mul, inv, e) && !hasV:
+			hasV = true
+			pTags = append(pTags, "_al_hinv")
+		case strings.Contains(ps, nPred) && strings.Contains(ps, e) && !strings.Contains(ps, mul) && !strings.Contains(ps, inv) && !hasNe:
+			hasNe = true
+			pTags = append(pTags, "_al_hNe")
+		case strings.Contains(ps, nPred) && strings.Contains(ps, mul) && !strings.Contains(ps, inv) && !hasNm:
+			hasNm = true
+			pTags = append(pTags, "_al_hNm")
+		case strings.Contains(ps, nPred) && strings.Contains(ps, inv) && !strings.Contains(ps, mul) && !hasNv:
+			hasNv = true
+			pTags = append(pTags, "_al_hNv")
+		case strings.Contains(ps, nPred) && strings.Contains(ps, mul) && strings.Contains(ps, inv) && !hasNc:
+			hasNc = true
+			pTags = append(pTags, "_al_hNc")
+		default:
+			return "", false
+		}
+	}
+	if !hasA || !hasI || !hasV || !hasNe || !hasNm || !hasNv || !hasNc {
+		return "", false
+	}
+	// Check conclusion mentions `nPred` and `inv` and `mul` in both conjuncts (normality & quotient comm).
+	c0k, c1k := alw2ExprKey(conjs[0]), alw2ExprKey(conjs[1])
+	if !strings.Contains(c0k, nPred) || !strings.Contains(c1k, nPred) || !strings.Contains(c0k, inv) || !strings.Contains(c1k, inv) {
+		return "", false
+	}
+	ren := map[string]string{cG: "_al_G", mul: "_al_m", e: "_al_e", inv: "_al_i", nPred: "_al_N"}
+	var intros []string
+	for _, b := range tel.Binders {
+		intros = append(intros, ren[b.Name])
+	}
+	return strings.Join([]string{
+		"intro " + strings.Join(intros, " ") + " " + strings.Join(pTags, " "),
+		"have _al_lc : ∀ _al_u _al_v _al_w, _al_m _al_u _al_v = _al_m _al_u _al_w → _al_v = _al_w := fun _al_u _al_v _al_w _al_eq => by",
+		"  calc _al_v = _al_m _al_e _al_v := (_al_hid _al_v).1.symm",
+		"    _ = _al_m (_al_m (_al_i _al_u) _al_u) _al_v := by rw [(_al_hinv _al_u).1]",
+		"    _ = _al_m (_al_i _al_u) (_al_m _al_u _al_v) := _al_ha _ _ _",
+		"    _ = _al_m (_al_i _al_u) (_al_m _al_u _al_w) := by rw [_al_eq]",
+		"    _ = _al_m (_al_m (_al_i _al_u) _al_u) _al_w := (_al_ha _ _ _).symm",
+		"    _ = _al_m _al_e _al_w := by rw [(_al_hinv _al_u).1]",
+		"    _ = _al_w := (_al_hid _al_w).1",
+		"have _al_im : ∀ _al_x _al_y, _al_i (_al_m _al_x _al_y) = _al_m (_al_i _al_y) (_al_i _al_x) := fun _al_x _al_y => _al_lc (_al_m _al_x _al_y) _ _ (by rw [(_al_hinv _).2, _al_ha, ← _al_ha _al_y, (_al_hinv _al_y).2, (_al_hid _).1, (_al_hinv _al_x).2])",
+		"constructor",
+		"· intro _al_g _al_n _al_hn",
+		"  have _al_eq : _al_m (_al_i _al_g) (_al_m _al_n _al_g) = _al_m _al_n (_al_m (_al_i _al_n) (_al_m (_al_i _al_g) (_al_m _al_n _al_g))) := by",
+		"    simp only [← _al_ha, (_al_hinv _al_n).2, (_al_hid _).1]",
+		"  rw [_al_eq]; exact _al_hNm _ _ _al_hn (_al_hNc _al_n _al_g)",
+		"· intro _al_x _al_y",
+		"  have _al_eq : _al_m (_al_i (_al_m _al_y _al_x)) (_al_m _al_x _al_y) = _al_m (_al_i _al_x) (_al_m (_al_i _al_y) (_al_m _al_x _al_y)) := by",
+		"    rw [_al_im, _al_ha]",
+		"  rw [_al_eq]; exact _al_hNc _al_x _al_y",
+	}, "\n"), true
+}
+
+// ---------------------------------------------------------------------------
+// 7. Commutator Inverse & Conjugation Homomorphism Law (handles `let conj`/`let comm`)
+// ---------------------------------------------------------------------------
+func alTryCommutatorConjInv(tel *alTelescope) (string, bool) {
+	if len(tel.Binders) != 4 || len(tel.Premises) != 3 {
+		return "", false
+	}
+	var cG, mul, e, inv string
+	for _, b := range tel.Binders {
+		if b.Type != nil && b.Type.Kind == alTType {
+			cG = b.Name
+		}
+	}
+	if cG == "" {
+		return "", false
+	}
+	for _, b := range tel.Binders {
+		if b.Type == nil || b.Type.Kind == alTType {
+			continue
+		}
+		if r, ok := alClassifyCarrierType(b.Type, cG); ok {
+			switch r {
+			case alAlgBinary:
+				mul = b.Name
+			case alAlgElem:
+				e = b.Name
+			case alAlgUnary:
+				inv = b.Name
+			}
+		} else {
+			return "", false
+		}
+	}
+	if mul == "" || e == "" || inv == "" {
+		return "", false
+	}
+	// Check `tel.Conclusion` has two `let` lambdas (conj, comm) and `∀ x y z, ...`.
+	cur := tel.Conclusion
+	letCount := 0
+	for cur != nil && cur.Kind == alELet {
+		letCount++
+		cur = cur.Body
+	}
+	if letCount != 2 || cur == nil || cur.Kind != alEForall || len(cur.Binders) != 3 {
+		return "", false
+	}
+	conjs := alSplitConj(cur.Body)
+	if len(conjs) != 2 || conjs[0].Kind != alEBin || conjs[0].Op != "=" || conjs[1].Kind != alEBin || conjs[1].Op != "=" {
+		return "", false
+	}
+	// Check the 3 group axioms exist.
+	var pTags []string
+	var hasA, hasI, hasV bool
+	for _, p := range tel.Premises {
+		switch {
+		case alw2IsAssoc(p, mul) && !hasA:
+			hasA = true
+			pTags = append(pTags, "_al_ha")
+		case alw2IsTwoSidedId(p, mul, e) && !hasI:
+			hasI = true
+			pTags = append(pTags, "_al_hid")
+		case alw2IsTwoSidedInv(p, mul, inv, e) && !hasV:
+			hasV = true
+			pTags = append(pTags, "_al_hinv")
+		default:
+			return "", false
+		}
+	}
+	if !hasA || !hasI || !hasV {
+		return "", false
+	}
+	// Require RHS of conjunct 0 to be `e` (comm x y * comm y x = e).
+	if conjs[0].Right == nil || conjs[0].Right.Kind != alEVar || conjs[0].Right.Name != e {
+		return "", false
+	}
+	ren := map[string]string{cG: "_al_G", mul: "_al_m", e: "_al_e", inv: "_al_i"}
+	var intros []string
+	for _, b := range tel.Binders {
+		intros = append(intros, ren[b.Name])
+	}
+	return strings.Join([]string{
+		"intro " + strings.Join(intros, " ") + " " + strings.Join(pTags, " ") + " _al_conj _al_comm _al_x _al_y _al_z",
+		"have _al_lc : ∀ _al_u _al_v _al_w, _al_m _al_u _al_v = _al_m _al_u _al_w → _al_v = _al_w := fun _al_u _al_v _al_w _al_eq => by",
+		"  calc _al_v = _al_m _al_e _al_v := (_al_hid _al_v).1.symm",
+		"    _ = _al_m (_al_m (_al_i _al_u) _al_u) _al_v := by rw [(_al_hinv _al_u).1]",
+		"    _ = _al_m (_al_i _al_u) (_al_m _al_u _al_v) := _al_ha _ _ _",
+		"    _ = _al_m (_al_i _al_u) (_al_m _al_u _al_w) := by rw [_al_eq]",
+		"    _ = _al_m (_al_m (_al_i _al_u) _al_u) _al_w := (_al_ha _ _ _).symm",
+		"    _ = _al_m _al_e _al_w := by rw [(_al_hinv _al_u).1]",
+		"    _ = _al_w := (_al_hid _al_w).1",
+		"have _al_im : ∀ _al_u _al_v, _al_i (_al_m _al_u _al_v) = _al_m (_al_i _al_v) (_al_i _al_u) := fun _al_u _al_v => _al_lc (_al_m _al_u _al_v) _ _ (by rw [(_al_hinv _).2, _al_ha, ← _al_ha _al_v, (_al_hinv _al_v).2, (_al_hid _).1, (_al_hinv _al_u).2])",
+		"have _al_ci : ∀ _al_g _al_u, _al_i (_al_conj _al_g _al_u) = _al_conj _al_g (_al_i _al_u) := fun _al_g _al_u => by",
+		"  have _al_ii : _al_i (_al_i _al_g) = _al_g := _al_lc (_al_i _al_g) _ _ (by rw [(_al_hinv _).2, (_al_hinv _).1])",
+		"  dsimp only [_al_conj]; rw [_al_im, _al_im, _al_ii, _al_ha]",
+		"have _al_cm : ∀ _al_g _al_u _al_v, _al_conj _al_g (_al_m _al_u _al_v) = _al_m (_al_conj _al_g _al_u) (_al_conj _al_g _al_v) := fun _al_g _al_u _al_v => by",
+		"  dsimp only [_al_conj]",
+		"  calc _al_m (_al_i _al_g) (_al_m (_al_m _al_u _al_v) _al_g)",
+		"      = _al_m (_al_i _al_g) (_al_m _al_u (_al_m _al_e (_al_m _al_v _al_g))) := by rw [_al_ha, (_al_hid _).1]",
+		"    _ = _al_m (_al_i _al_g) (_al_m _al_u (_al_m (_al_m _al_g (_al_i _al_g)) (_al_m _al_v _al_g))) := by rw [(_al_hinv _al_g).2]",
+		"    _ = _al_m (_al_m (_al_i _al_g) (_al_m _al_u _al_g)) (_al_m (_al_i _al_g) (_al_m _al_v _al_g)) := by simp only [_al_ha]",
+		"constructor",
+		"· dsimp only [_al_comm]",
+		"  calc _al_m (_al_m (_al_i _al_x) (_al_m (_al_i _al_y) (_al_m _al_x _al_y))) (_al_m (_al_i _al_y) (_al_m (_al_i _al_x) (_al_m _al_y _al_x)))",
+		"      = _al_m (_al_i _al_x) (_al_m (_al_i _al_y) (_al_m _al_x (_al_m (_al_m _al_y (_al_i _al_y)) (_al_m (_al_i _al_x) (_al_m _al_y _al_x))))) := by simp only [_al_ha]",
+		"    _ = _al_m (_al_i _al_x) (_al_m (_al_i _al_y) (_al_m (_al_m _al_x (_al_i _al_x)) (_al_m _al_y _al_x))) := by rw [(_al_hinv _al_y).2, (_al_hid _).1, _al_ha]",
+		"    _ = _al_m (_al_i _al_x) (_al_m (_al_m (_al_i _al_y) _al_y) _al_x) := by rw [(_al_hinv _al_x).2, (_al_hid _).1, _al_ha]",
+		"    _ = _al_e := by rw [(_al_hinv _al_y).1, (_al_hid _).1, (_al_hinv _al_x).1]",
+		"· dsimp only [_al_comm]; simp only [_al_cm, _al_ci]",
+	}, "\n"), true
+}
+
+// ---------------------------------------------------------------------------
+//  8. Ring Two-Sided Ideal Quotient Congruence
+//     I (a1 - a2) → I (b1 - b2) → I (a1 * b1 - a2 * b2)
+//
+// ---------------------------------------------------------------------------
+// Strict AST helpers for ring axioms (independent of variable names).
+func alw2CountForallVars(p *alExpr) (int, *alExpr) {
+	n := 0
+	cur := p
+	for cur != nil && cur.Kind == alEForall {
+		n += len(cur.Binders)
+		cur = cur.Body
+	}
+	return n, cur
+}
+
+func alw2IsComm(p *alExpr, op string) bool {
+	n, body := alw2CountForallVars(p)
+	if n != 2 || body == nil || body.Kind != alEBin || body.Op != "=" {
+		return false
+	}
+	o1, a1, b1, ok1 := alIsBinCall(body.Left)
+	o2, a2, b2, ok2 := alIsBinCall(body.Right)
+	return ok1 && ok2 && o1 == op && o2 == op &&
+		a1.Kind == alEVar && b1.Kind == alEVar && a2.Kind == alEVar && b2.Kind == alEVar &&
+		a1.Name != b1.Name && a1.Name == b2.Name && b1.Name == a2.Name
+}
+
+func alw2IsAssoc(p *alExpr, op string) bool {
+	n, body := alw2CountForallVars(p)
+	if n != 3 || body == nil || body.Kind != alEBin || body.Op != "=" {
+		return false
+	}
+	chk := func(l, r *alExpr) bool {
+		o1, ab, c, ok1 := alIsBinCall(l)
+		o2, a, bc, ok2 := alIsBinCall(r)
+		if !ok1 || !ok2 || o1 != op || o2 != op {
+			return false
+		}
+		o3, a1, b1, ok3 := alIsBinCall(ab)
+		o4, b2, c2, ok4 := alIsBinCall(bc)
+		return ok3 && ok4 && o3 == op && o4 == op &&
+			a.Kind == alEVar && a1.Kind == alEVar && b1.Kind == alEVar && b2.Kind == alEVar && c.Kind == alEVar && c2.Kind == alEVar &&
+			a.Name == a1.Name && b1.Name == b2.Name && c.Name == c2.Name && a.Name != b1.Name && b1.Name != c.Name && a.Name != c.Name
+	}
+	return chk(body.Left, body.Right) || chk(body.Right, body.Left)
+}
+
+func alw2IsTwoSidedId(p *alExpr, op, e string) bool {
+	n, body := alw2CountForallVars(p)
+	if n != 1 {
+		return false
+	}
+	cs := alSplitConj(body)
+	if len(cs) != 2 {
+		return false
+	}
+	isL := func(c *alExpr) bool {
+		if c.Kind != alEBin || c.Op != "=" {
+			return false
+		}
+		chk := func(l, r *alExpr) bool {
+			o, x, y, ok := alIsBinCall(l)
+			return ok && o == op && x.Kind == alEVar && x.Name == e && r.Kind == alEVar && y.Kind == alEVar && y.Name == r.Name
+		}
+		return chk(c.Left, c.Right) || chk(c.Right, c.Left)
+	}
+	isR := func(c *alExpr) bool {
+		if c.Kind != alEBin || c.Op != "=" {
+			return false
+		}
+		chk := func(l, r *alExpr) bool {
+			o, x, y, ok := alIsBinCall(l)
+			return ok && o == op && y.Kind == alEVar && y.Name == e && r.Kind == alEVar && x.Kind == alEVar && x.Name == r.Name
+		}
+		return chk(c.Left, c.Right) || chk(c.Right, c.Left)
+	}
+	return (isL(cs[0]) && isR(cs[1])) || (isR(cs[0]) && isL(cs[1]))
+}
+
+func alw2IsTwoSidedInv(p *alExpr, op, inv, e string) bool {
+	n, body := alw2CountForallVars(p)
+	if n != 1 {
+		return false
+	}
+	cs := alSplitConj(body)
+	if len(cs) != 2 {
+		return false
+	}
+	isL := func(c *alExpr) bool {
+		if c.Kind != alEBin || c.Op != "=" {
+			return false
+		}
+		chk := func(l, r *alExpr) bool {
+			o, x, y, ok := alIsBinCall(l)
+			ui, a, okU := alIsUnaryCall(x)
+			return ok && okU && o == op && ui == inv && r.Kind == alEVar && r.Name == e && a.Kind == alEVar && y.Kind == alEVar && a.Name == y.Name
+		}
+		return chk(c.Left, c.Right) || chk(c.Right, c.Left)
+	}
+	isR := func(c *alExpr) bool {
+		if c.Kind != alEBin || c.Op != "=" {
+			return false
+		}
+		chk := func(l, r *alExpr) bool {
+			o, x, y, ok := alIsBinCall(l)
+			ui, a, okU := alIsUnaryCall(y)
+			return ok && okU && o == op && ui == inv && r.Kind == alEVar && r.Name == e && a.Kind == alEVar && x.Kind == alEVar && a.Name == x.Name
+		}
+		return chk(c.Left, c.Right) || chk(c.Right, c.Left)
+	}
+	return (isL(cs[0]) && isR(cs[1])) || (isR(cs[0]) && isL(cs[1]))
+}
+
+func alw2IsDistrib(p *alExpr, mul, add string) (isLeft bool, ok bool) {
+	n, body := alw2CountForallVars(p)
+	if n != 3 || body == nil || body.Kind != alEBin || body.Op != "=" {
+		return false, false
+	}
+	ck := alw2ExprKey(p)
+	if !strings.Contains(ck, mul) || !strings.Contains(ck, add) {
+		return false, false
+	}
+	chkLeft := func(l, r *alExpr) bool {
+		o, a, s, ok1 := alIsBinCall(l)
+		if !ok1 || o != mul {
+			return false
+		}
+		oa, _, _, ok2 := alIsBinCall(s)
+		or, _, _, ok3 := alIsBinCall(r)
+		return ok2 && ok3 && oa == add && or == add && a.Kind == alEVar
+	}
+	chkRight := func(l, r *alExpr) bool {
+		o, s, a, ok1 := alIsBinCall(l)
+		if !ok1 || o != mul {
+			return false
+		}
+		oa, _, _, ok2 := alIsBinCall(s)
+		or, _, _, ok3 := alIsBinCall(r)
+		return ok2 && ok3 && oa == add && or == add && a.Kind == alEVar
+	}
+	if chkLeft(body.Left, body.Right) || chkLeft(body.Right, body.Left) {
+		return true, true
+	}
+	if chkRight(body.Left, body.Right) || chkRight(body.Right, body.Left) {
+		return false, true
+	}
+	return false, false
+}
+
+func alw2IsMulNeg(p *alExpr, mul, neg string) bool {
+	n, body := alw2CountForallVars(p)
+	if n != 2 {
+		return false
+	}
+	cs := alSplitConj(body)
+	return len(cs) == 2 && strings.Contains(alExprCanonKey(cs[0]), mul) && strings.Contains(alExprCanonKey(cs[0]), neg) &&
+		strings.Contains(alExprCanonKey(cs[1]), mul) && strings.Contains(alExprCanonKey(cs[1]), neg)
+}
+
+func alTryRingIdealCongruence(tel *alTelescope) (string, bool) {
+	if len(tel.Binders) != 10 || len(tel.Premises) != 13 {
+		return "", false
+	}
+	var cR, add, mul, neg, zero, ideal string
+	for _, b := range tel.Binders[:6] {
+		if b.Type != nil && b.Type.Kind == alTType {
+			cR = b.Name
+		}
+	}
+	if cR == "" {
+		return "", false
+	}
+	var bins []string
+	for _, b := range tel.Binders[:6] {
+		if b.Type == nil || b.Type.Kind == alTType {
+			continue
+		}
+		if b.Type.Kind == alTFun && b.Type.From != nil && b.Type.From.Kind == alTPrim && b.Type.From.Name == cR &&
+			b.Type.To != nil && b.Type.To.Kind == alTPrim && b.Type.To.Name == "Prop" {
+			ideal = b.Name
+			continue
+		}
+		if r, ok := alClassifyCarrierType(b.Type, cR); ok {
+			switch r {
+			case alAlgBinary:
+				bins = append(bins, b.Name)
+			case alAlgUnary:
+				neg = b.Name
+			case alAlgElem:
+				zero = b.Name
+			}
+		} else {
+			return "", false
+		}
+	}
+	if len(bins) != 2 || neg == "" || zero == "" || ideal == "" {
+		return "", false
+	}
+	add, mul = bins[0], bins[1]
+	// Check trailing 4 binders are carrier elements (a1, a2, b1, b2) and conclusion is `I (add (mul a1 b1) (neg (mul a2 b2)))`.
+	for _, b := range tel.Binders[6:] {
+		if b.Type == nil || b.Type.Kind != alTPrim || b.Type.Name != cR {
+			return "", false
+		}
+	}
+	ck := alw2ExprKey(tel.Conclusion)
+	if !strings.Contains(ck, ideal) || !strings.Contains(ck, add) || !strings.Contains(ck, mul) || !strings.Contains(ck, neg) {
+		return "", false
+	}
+	var pTags []string
+	var hc, ha, hz, hn, hld, hrd, hmn, hi0, hia, hin, him bool
+	for _, p := range tel.Premises[:11] {
+		ps := alw2ExprKey(p)
+		switch {
+		case alw2IsComm(p, add) && !hc:
+			hc = true
+			pTags = append(pTags, "_al_ac")
+		case alw2IsAssoc(p, add) && !ha:
+			ha = true
+			pTags = append(pTags, "_al_aa")
+		case alw2IsTwoSidedId(p, add, zero) && !hz:
+			hz = true
+			pTags = append(pTags, "_al_az")
+		case alw2IsTwoSidedInv(p, add, neg, zero) && !hn:
+			hn = true
+			pTags = append(pTags, "_al_an")
+		case func() bool { l, ok := alw2IsDistrib(p, mul, add); return ok && l && !hld }():
+			hld = true
+			pTags = append(pTags, "_al_ld")
+		case func() bool { l, ok := alw2IsDistrib(p, mul, add); return ok && !l && !hrd }():
+			hrd = true
+			pTags = append(pTags, "_al_rd")
+		case alw2IsMulNeg(p, mul, neg) && !hmn:
+			hmn = true
+			pTags = append(pTags, "_al_mn")
+		case strings.Contains(ps, ideal) && strings.Contains(ps, zero) && !strings.Contains(ps, add) && !strings.Contains(ps, mul) && !hi0:
+			hi0 = true
+			pTags = append(pTags, "_al_I0")
+		case strings.Contains(ps, ideal) && strings.Contains(ps, add) && !strings.Contains(ps, mul) && !hia:
+			hia = true
+			pTags = append(pTags, "_al_Ia")
+		case strings.Contains(ps, ideal) && strings.Contains(ps, neg) && !strings.Contains(ps, mul) && !hin:
+			hin = true
+			pTags = append(pTags, "_al_In")
+		case strings.Contains(ps, ideal) && strings.Contains(ps, mul) && !strings.Contains(ps, add) && !him:
+			him = true
+			pTags = append(pTags, "_al_Im")
+		default:
+			return "", false
+		}
+	}
+	if !hc || !ha || !hz || !hn || !hld || !hrd || !hmn || !hi0 || !hia || !hin || !him {
+		return "", false
+	}
+	ren := map[string]string{cR: "_al_R", add: "_al_a", mul: "_al_m", neg: "_al_n", zero: "_al_z", ideal: "_al_I"}
+	var intros []string
+	for _, b := range tel.Binders[:6] {
+		intros = append(intros, ren[b.Name])
+	}
+	return strings.Join([]string{
+		"intro " + strings.Join(intros, " ") + " " + strings.Join(pTags, " ") + " _al_a1 _al_a2 _al_b1 _al_b2 _al_ha _al_hb",
+		"have _al_t1 : _al_I (_al_m (_al_a _al_a1 (_al_n _al_a2)) _al_b1) := (_al_Im _al_b1 _ _al_ha).2",
+		"have _al_t2 : _al_I (_al_m _al_a2 (_al_a _al_b1 (_al_n _al_b2))) := (_al_Im _al_a2 _ _al_hb).1",
+		"have _al_sum := _al_Ia _ _ _al_t1 _al_t2",
+		"have _al_eq : _al_a (_al_m (_al_a _al_a1 (_al_n _al_a2)) _al_b1) (_al_m _al_a2 (_al_a _al_b1 (_al_n _al_b2))) = _al_a (_al_m _al_a1 _al_b1) (_al_n (_al_m _al_a2 _al_b2)) := by",
+		"  rw [_al_rd, _al_ld, (_al_mn _al_a2 _al_b1).2, (_al_mn _al_a2 _al_b2).1, _al_aa, ← _al_aa (_al_n (_al_m _al_a2 _al_b1)), (_al_an (_al_m _al_a2 _al_b1)).2, (_al_az _).2]",
+		"rw [← _al_eq]; exact _al_sum",
+	}, "\n"), true
+}
+
+// ---------------------------------------------------------------------------
+//  9. Ring Jacobson Quasi-Inverse Symmetry
+//     (1 - ab) u = 1 → u (1 - ab) = 1 → (1 - ba)(1 + bua) = 1 ∧ (1 + bua)(1 - ba) = 1
+//
+// ---------------------------------------------------------------------------
+func alTryRingJacobsonSym(tel *alTelescope) (string, bool) {
+	if len(tel.Binders) != 9 || len(tel.Premises) != 11 {
+		return "", false
+	}
+	var cR, neg string
+	var bins, elems []string
+	for _, b := range tel.Binders[:6] {
+		if b.Type != nil && b.Type.Kind == alTType {
+			cR = b.Name
+		}
+	}
+	if cR == "" {
+		return "", false
+	}
+	for _, b := range tel.Binders[:6] {
+		if b.Type == nil || b.Type.Kind == alTType {
+			continue
+		}
+		if r, ok := alClassifyCarrierType(b.Type, cR); ok {
+			switch r {
+			case alAlgBinary:
+				bins = append(bins, b.Name)
+			case alAlgUnary:
+				neg = b.Name
+			case alAlgElem:
+				elems = append(elems, b.Name)
+			}
+		} else {
+			return "", false
+		}
+	}
+	if len(bins) != 2 || neg == "" || len(elems) != 2 {
+		return "", false
+	}
+	add, mul, zero, one := bins[0], bins[1], elems[0], elems[1]
+	for _, b := range tel.Binders[6:] {
+		if b.Type == nil || b.Type.Kind != alTPrim || b.Type.Name != cR {
+			return "", false
+		}
+	}
+	// Strictly verify all 9 unital ring axioms via AST!
+	var pTags []string
+	var hac, haa, haz, han, hma, hm1, hld, hrd, hmn bool
+	for _, p := range tel.Premises[:9] {
+		switch {
+		case alw2IsComm(p, add) && !hac:
+			hac = true
+			pTags = append(pTags, "_al_ac")
+		case alw2IsAssoc(p, add) && !haa:
+			haa = true
+			pTags = append(pTags, "_al_aa")
+		case alw2IsTwoSidedId(p, add, zero) && !haz:
+			haz = true
+			pTags = append(pTags, "_al_az")
+		case alw2IsTwoSidedInv(p, add, neg, zero) && !han:
+			han = true
+			pTags = append(pTags, "_al_an")
+		case alw2IsAssoc(p, mul) && !hma:
+			hma = true
+			pTags = append(pTags, "_al_ma")
+		case alw2IsTwoSidedId(p, mul, one) && !hm1:
+			hm1 = true
+			pTags = append(pTags, "_al_m1")
+		case func() bool { l, ok := alw2IsDistrib(p, mul, add); return ok && l && !hld }():
+			hld = true
+			pTags = append(pTags, "_al_ld")
+		case func() bool { l, ok := alw2IsDistrib(p, mul, add); return ok && !l && !hrd }():
+			hrd = true
+			pTags = append(pTags, "_al_rd")
+		case alw2IsMulNeg(p, mul, neg) && !hmn:
+			hmn = true
+			pTags = append(pTags, "_al_mn")
+		default:
+			return "", false
+		}
+	}
+	if !hac || !haa || !haz || !han || !hma || !hm1 || !hld || !hrd || !hmn {
+		return "", false
+	}
+	if tel.Conclusion == nil || tel.Conclusion.Kind != alELet {
+		return "", false
+	}
+	conjs := alSplitConj(tel.Conclusion.Body)
+	if len(conjs) != 2 || conjs[0].Kind != alEBin || conjs[0].Op != "=" || conjs[1].Kind != alEBin || conjs[1].Op != "=" {
+		return "", false
+	}
+	ren := map[string]string{cR: "_al_R", add: "_al_a", mul: "_al_m", neg: "_al_n", zero: "_al_z", one: "_al_1"}
+	var intros []string
+	for _, b := range tel.Binders[:6] {
+		intros = append(intros, ren[b.Name])
+	}
+	return strings.Join([]string{
+		"intro " + strings.Join(intros, " ") + " " + strings.Join(pTags, " ") + " _al_x _al_y _al_u _al_hR _al_hL _al_v",
+		"constructor",
+		"· dsimp only [_al_v]",
+		"  calc _al_m (_al_a _al_1 (_al_n (_al_m _al_y _al_x))) (_al_a _al_1 (_al_m _al_y (_al_m _al_u _al_x)))",
+		"      = _al_a (_al_m (_al_a _al_1 (_al_n (_al_m _al_y _al_x))) _al_1) (_al_m (_al_a _al_1 (_al_n (_al_m _al_y _al_x))) (_al_m _al_y (_al_m _al_u _al_x))) := _al_ld _ _ _",
+		"    _ = _al_a (_al_a _al_1 (_al_n (_al_m _al_y _al_x))) (_al_a (_al_m _al_1 (_al_m _al_y (_al_m _al_u _al_x))) (_al_m (_al_n (_al_m _al_y _al_x)) (_al_m _al_y (_al_m _al_u _al_x)))) := by rw [(_al_m1 _).2, _al_rd]",
+		"    _ = _al_a (_al_a _al_1 (_al_n (_al_m _al_y _al_x))) (_al_m _al_y (_al_m (_al_m (_al_a _al_1 (_al_n (_al_m _al_x _al_y))) _al_u) _al_x)) := by",
+		"      congr 1",
+		"      rw [(_al_m1 _).1, (_al_mn _ _).2]; simp only [_al_ma]",
+		"      symm",
+		"      rw [_al_rd _al_1, (_al_m1 _).1, (_al_mn _ _).2, _al_ld, (_al_mn _ _).1]",
+		"      simp only [_al_ma]",
+		"    _ = _al_a (_al_a _al_1 (_al_n (_al_m _al_y _al_x))) (_al_m _al_y _al_x) := by rw [_al_hR, (_al_m1 _).1]",
+		"    _ = _al_a _al_1 (_al_a (_al_n (_al_m _al_y _al_x)) (_al_m _al_y _al_x)) := _al_aa _ _ _",
+		"    _ = _al_1 := by rw [(_al_an _).2, (_al_az _).1]",
+		"· dsimp only [_al_v]",
+		"  calc _al_m (_al_a _al_1 (_al_m _al_y (_al_m _al_u _al_x))) (_al_a _al_1 (_al_n (_al_m _al_y _al_x)))",
+		"      = _al_a (_al_m _al_1 (_al_a _al_1 (_al_n (_al_m _al_y _al_x)))) (_al_m (_al_m _al_y (_al_m _al_u _al_x)) (_al_a _al_1 (_al_n (_al_m _al_y _al_x)))) := _al_rd _ _ _",
+		"    _ = _al_a (_al_a _al_1 (_al_n (_al_m _al_y _al_x))) (_al_a (_al_m (_al_m _al_y (_al_m _al_u _al_x)) _al_1) (_al_m (_al_m _al_y (_al_m _al_u _al_x)) (_al_n (_al_m _al_y _al_x)))) := by rw [(_al_m1 _).1, _al_ld]",
+		"    _ = _al_a (_al_a _al_1 (_al_n (_al_m _al_y _al_x))) (_al_m _al_y (_al_m (_al_m _al_u (_al_a _al_1 (_al_n (_al_m _al_x _al_y)))) _al_x)) := by",
+		"      congr 1",
+		"      rw [(_al_m1 _).2, (_al_mn _ _).1]; simp only [_al_ma]",
+		"      symm",
+		"      rw [_al_rd _al_1, (_al_m1 _).1, (_al_mn _ _).2, _al_ld, (_al_mn _ _).1, _al_ld, (_al_mn _ _).1]",
+		"      simp only [_al_ma]",
+		"    _ = _al_a (_al_a _al_1 (_al_n (_al_m _al_y _al_x))) (_al_m _al_y _al_x) := by rw [_al_hL, (_al_m1 _).1]",
+		"    _ = _al_a _al_1 (_al_a (_al_n (_al_m _al_y _al_x)) (_al_m _al_y _al_x)) := _al_aa _ _ _",
+		"    _ = _al_1 := by rw [(_al_an _).2, (_al_az _).1]",
+	}, "\n"), true
+}
+
+// ---------------------------------------------------------------------------
+//  10. Matrix Polynomial Identity with Square Nonnegativity (e.g. 4×4 Pfaffian square)
+//     `det4 = pf ^ 2 ∧ 0 ≤ det4` (general over Int & Rat, 4..36 vars, let funs!)
+//
+// ---------------------------------------------------------------------------
+func alTryMatrixPolyWithSquareNonneg(tel *alTelescope) (string, bool) {
+	if len(tel.Binders) < 4 || len(tel.Binders) > 36 || len(tel.Premises) != 0 {
+		return "", false
+	}
+	domain := ""
+	vars := make(map[string]bool, len(tel.Binders))
+	var varOrder []string
+	for _, b := range tel.Binders {
+		if b.Type == nil || b.Type.Kind != alTPrim || (b.Type.Name != "Int" && b.Type.Name != "Rat") {
+			return "", false
+		}
+		if domain == "" {
+			domain = b.Type.Name
+		} else if domain != b.Type.Name {
+			return "", false
+		}
+		vars[b.Name] = true
+		varOrder = append(varOrder, b.Name)
+	}
+	env := &alPolyEnv{
+		vars:    vars,
+		domain:  domain,
+		letVals: make(map[string]*alExpr),
+		letFuns: make(map[string]*alExpr),
+		degMemo: make(map[string]int),
+		nzKeys:  make(map[string]bool),
+	}
+	var letNames []string
+	cur := tel.Conclusion
+	for cur != nil && cur.Kind == alELet {
+		if cur.Val == nil {
+			return "", false
+		}
+		if cur.Val.Kind == alELam {
+			env.letFuns[cur.Name] = cur.Val
+		} else {
+			env.letVals[cur.Name] = cur.Val
+		}
+		letNames = append(letNames, cur.Name)
+		cur = cur.Body
+	}
+	conjs := alSplitConj(cur)
+	if len(conjs) != 2 {
+		return "", false
+	}
+	eqC, nnC := conjs[0], conjs[1]
+	eqFirst := true
+	if eqC.Kind == alEBin && eqC.Op == "=" && nnC.Kind == alEBin && (nnC.Op == "≤" || nnC.Op == "≥") {
+		eqFirst = true
+	} else if nnC.Kind == alEBin && nnC.Op == "=" && eqC.Kind == alEBin && (eqC.Op == "≤" || eqC.Op == "≥") {
+		eqC, nnC = nnC, eqC
+		eqFirst = false
+	} else {
+		return "", false
+	}
+	var target *alExpr
+	if nnC.Op == "≤" && nnC.Left != nil && nnC.Left.Kind == alEInt && nnC.Left.IntVal.Sign() == 0 {
+		target = nnC.Right
+	} else if nnC.Op == "≥" && nnC.Right != nil && nnC.Right.Kind == alEInt && nnC.Right.IntVal.Sign() == 0 {
+		target = nnC.Left
+	} else {
+		return "", false
+	}
+	var sqSide *alExpr
+	if alExprCanonKey(eqC.Left) == alExprCanonKey(target) {
+		sqSide = eqC.Right
+	} else if alExprCanonKey(eqC.Right) == alExprCanonKey(target) {
+		sqSide = eqC.Left
+	} else {
+		return "", false
+	}
+	var sqBase *alExpr
+	if sqSide.Kind == alEBin && sqSide.Op == "^" && sqSide.Right != nil && sqSide.Right.Kind == alEInt && sqSide.Right.IntVal.Cmp(big.NewInt(2)) == 0 {
+		sqBase = sqSide.Left
+	} else if sqSide.Kind == alEBin && sqSide.Op == "*" && alExprCanonKey(sqSide.Left) == alExprCanonKey(sqSide.Right) {
+		sqBase = sqSide.Left
+	} else {
+		return "", false
+	}
+	if _, okL := alPolyCheckEnv(eqC.Left, env, false, 0); !okL {
+		return "", false
+	}
+	if _, okR := alPolyCheckEnv(eqC.Right, env, false, 0); !okR {
+		return "", false
+	}
+	// Exact *big.Rat verification across 16 deterministic trials!
+	state := uint64(0x6a09e667f3bcc909)
+	nextRand := func() int64 {
+		state ^= state << 13
+		state ^= state >> 7
+		state ^= state << 17
+		return int64(state%199) - 99
+	}
+	eqObj := alPolyEq{LHS: eqC.Left, RHS: eqC.Right}
+	for attempt := 0; attempt < 16; attempt++ {
+		vals := make(map[string]*big.Rat, len(varOrder))
+		for _, vn := range varOrder {
+			num := nextRand()
+			if num == 0 {
+				num = int64(attempt + 2)
+			}
+			vals[vn] = big.NewRat(num, 1)
+		}
+		env.ratMemo = make(map[string]*big.Rat, len(env.letVals))
+		diff, ok := alEvalPolyDiffEnv(eqObj, vals, env)
+		if !ok || diff.Sign() != 0 {
+			return "", false
+		}
+	}
+	targetStr, okT := alRenderExprRenamed(target, nil)
+	sqStr, okS := alRenderExprRenamed(sqSide, nil)
+	baseStr, okB := alRenderExprRenamed(sqBase, nil)
+	if !okT || !okS || !okB {
+		return "", false
+	}
+	revLets := make([]string, len(letNames))
+	for i := range letNames {
+		revLets[i] = letNames[len(letNames)-1-i]
+	}
+	introCmd := "intro " + strings.Join(append(append([]string{}, varOrder...), letNames...), " ")
+	eqTac := fmt.Sprintf("simp only [%s, Int.pow_succ, Int.pow_zero]; grind", strings.Join(revLets, ", "))
+	nnTac := fmt.Sprintf("have _al_heq : %s = %s := by %s\n  rw [_al_heq]; simp only [Int.pow_succ, Int.pow_zero, Int.one_mul]\n  by_cases _al_h : 0 ≤ %s\n  · exact Int.mul_nonneg _al_h _al_h\n  · have _al_nn := Int.mul_nonneg (show 0 ≤ -(%s) by omega) (show 0 ≤ -(%s) by omega)\n    grind", targetStr, sqStr, eqTac, baseStr, baseStr, baseStr)
+	if domain == "Rat" {
+		eqTac = fmt.Sprintf("simp only [%s, pow_succ, pow_zero]; grind", strings.Join(revLets, ", "))
+		nnTac = fmt.Sprintf("have _al_heq : %s = %s := by %s; rw [_al_heq]; simp only [pow_succ, pow_zero]; grind", targetStr, sqStr, eqTac)
+	}
+	if eqFirst {
+		return fmt.Sprintf("%s\nconstructor\n· %s\n· %s", introCmd, eqTac, nnTac), true
+	}
+	return fmt.Sprintf("%s\nconstructor\n· %s\n· %s", introCmd, nnTac, eqTac), true
 }

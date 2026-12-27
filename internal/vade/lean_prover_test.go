@@ -226,6 +226,252 @@ func TestLeanProverAntiCheatingGuards(t *testing.T) {
 	}
 }
 
+func TestVerifyLeanAxiomOutputMultiline(t *testing.T) {
+	longSym := "comp_babylonian_heron_sqrt2_exact_rational_termination_refuted"
+	wantLong := "'" + longSym + "' depends on axioms: [propext, Classical.choice, Quot.sound]"
+
+	validCases := []struct {
+		name string
+		sym  string
+		out  string
+		want string
+	}{
+		{
+			name: "wrapped_after_commas_long_symbol",
+			sym:  longSym,
+			out:  "'" + longSym + "' depends on axioms: [propext,\n Classical.choice,\n Quot.sound]",
+			want: wantLong,
+		},
+		{
+			name: "wrapped_with_crlf_and_trailing_newline",
+			sym:  longSym,
+			out:  "'" + longSym + "' depends on axioms: [propext,\r\n  Classical.choice,\r\n  Quot.sound]\r\n",
+			want: wantLong,
+		},
+		{
+			name: "wrapped_after_colon_before_bracket",
+			sym:  longSym,
+			out:  "'" + longSym + "' depends on axioms:\n [propext, Classical.choice, Quot.sound]",
+			want: wantLong,
+		},
+		{
+			name: "wrapped_after_colon_and_inside_brackets",
+			sym:  longSym,
+			out:  "'" + longSym + "' depends on axioms:\n\t[\n  propext,\n  Classical.choice,\n  Quot.sound\n]",
+			want: wantLong,
+		},
+		{
+			name: "wrapped_before_comma",
+			sym:  "t1",
+			out:  "'t1' depends on axioms: [propext\n , Quot.sound]",
+			want: "'t1' depends on axioms: [propext, Quot.sound]",
+		},
+		{
+			name: "qualified_symbol_wrapped",
+			sym:  "Noether.Rado.thm_exact",
+			out:  "'Noether.Rado.thm_exact' depends on axioms: [propext,\n Quot.sound]",
+			want: "'Noether.Rado.thm_exact' depends on axioms: [propext, Quot.sound]",
+		},
+		{
+			name: "single_line_zero_axioms_trailing_newline",
+			sym:  "t1",
+			out:  "'t1' does not depend on any axioms\n",
+			want: "'t1' does not depend on any axioms",
+		},
+		{
+			name: "single_line_normalizes_comma_spacing",
+			sym:  "t1",
+			out:  "'t1' depends on axioms: [propext,Quot.sound]",
+			want: "'t1' depends on axioms: [propext, Quot.sound]",
+		},
+	}
+	for _, tc := range validCases {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			got, err := VerifyLeanAxiomOutput(tc.out, tc.sym)
+			if err != nil {
+				t.Fatalf("VerifyLeanAxiomOutput rejected valid input:\n%s\nerr: %v", tc.out, err)
+			}
+			if got != tc.want {
+				t.Fatalf("VerifyLeanAxiomOutput got %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name string
+		sym  string
+		out  string
+	}{
+		{
+			name: "wrapped_with_sorryAx",
+			sym:  longSym,
+			out:  "'" + longSym + "' depends on axioms: [propext,\n sorryAx,\n Quot.sound]",
+		},
+		{
+			name: "wrapped_with_ofReduceBool",
+			sym:  "t1",
+			out:  "'t1' depends on axioms: [propext,\n Lean.ofReduceBool]",
+		},
+		{
+			name: "wrapped_with_trustCompiler",
+			sym:  "t1",
+			out:  "'t1' depends on axioms: [propext,\n Classical.choice,\n Lean.trustCompiler]",
+		},
+		{
+			name: "wrapped_with_custom_axiom",
+			sym:  "t1",
+			out:  "'t1' depends on axioms: [propext,\n myCustomAxiom]",
+		},
+		{
+			name: "extra_line_after_closing_bracket",
+			sym:  longSym,
+			out:  "'" + longSym + "' depends on axioms: [propext,\n Classical.choice,\n Quot.sound]\n't1' does not depend on any axioms",
+		},
+		{
+			name: "trailing_text_after_closing_bracket",
+			sym:  "t1",
+			out:  "'t1' depends on axioms: [propext,\n Quot.sound] extra",
+		},
+		{
+			name: "info_line_after_closing_bracket",
+			sym:  "t1",
+			out:  "'t1' depends on axioms: [propext]\ninfo: extra",
+		},
+		{
+			name: "warning_line_before_sym",
+			sym:  longSym,
+			out:  "warning: unused variable\n'" + longSym + "' depends on axioms: [propext,\n Classical.choice,\n Quot.sound]",
+		},
+		{
+			name: "error_line_before_zero_axioms",
+			sym:  "t1",
+			out:  "error: failed\n't1' does not depend on any axioms",
+		},
+		{
+			name: "text_before_sym_same_line",
+			sym:  "t1",
+			out:  "info: 't1' depends on axioms: [propext]",
+		},
+		{
+			name: "second_statement_with_brackets",
+			sym:  "t1",
+			out:  "'t1' depends on axioms: [propext]\n't1' depends on axioms: [Quot.sound]",
+		},
+		{
+			name: "newline_inside_zero_axioms_phrase",
+			sym:  "t1",
+			out:  "'t1' does not\ndepend on any axioms",
+		},
+		{
+			name: "newline_inside_depends_phrase",
+			sym:  "t1",
+			out:  "'t1' depends on\naxioms: [propext]",
+		},
+		{
+			name: "newline_before_depends",
+			sym:  "t1",
+			out:  "'t1'\ndepends on axioms: [propext]",
+		},
+		{
+			name: "missing_space_or_newline_after_colon",
+			sym:  "t1",
+			out:  "'t1' depends on axioms:[propext]",
+		},
+		{
+			name: "empty_brackets",
+			sym:  "t1",
+			out:  "'t1' depends on axioms: []",
+		},
+		{
+			name: "whitespace_only_brackets",
+			sym:  "t1",
+			out:  "'t1' depends on axioms: [\n  \t\n]",
+		},
+		{
+			name: "trailing_comma_inline",
+			sym:  "t1",
+			out:  "'t1' depends on axioms: [propext,]",
+		},
+		{
+			name: "trailing_comma_multiline",
+			sym:  "t1",
+			out:  "'t1' depends on axioms: [propext,\n Classical.choice,\n]",
+		},
+		{
+			name: "leading_comma",
+			sym:  "t1",
+			out:  "'t1' depends on axioms: [, propext]",
+		},
+		{
+			name: "double_comma",
+			sym:  "t1",
+			out:  "'t1' depends on axioms: [propext,, Quot.sound]",
+		},
+		{
+			name: "missing_closing_bracket",
+			sym:  "t1",
+			out:  "'t1' depends on axioms: [propext,\n Classical.choice",
+		},
+		{
+			name: "missing_opening_bracket",
+			sym:  "t1",
+			out:  "'t1' depends on axioms: propext, Quot.sound]",
+		},
+		{
+			name: "only_opening_bracket",
+			sym:  "t1",
+			out:  "'t1' depends on axioms: [",
+		},
+		{
+			name: "nested_brackets",
+			sym:  "t1",
+			out:  "'t1' depends on axioms: [[propext]]",
+		},
+		{
+			name: "missing_comma_across_lines",
+			sym:  "t1",
+			out:  "'t1' depends on axioms: [propext\n Classical.choice]",
+		},
+		{
+			name: "newline_inside_axiom_name",
+			sym:  "t1",
+			out:  "'t1' depends on axioms: [Classical.\nchoice]",
+		},
+		{
+			name: "bare_cr_control_char",
+			sym:  "t1",
+			out:  "'t1' depends on axioms: [propext,\r Classical.choice]",
+		},
+		{
+			name: "null_byte_control_char",
+			sym:  "t1",
+			out:  "'t1' depends on axioms: [propext]\x00",
+		},
+		{
+			name: "non_breaking_space_inside_list",
+			sym:  "t1",
+			out:  "'t1' depends on axioms: [propext,\u00a0Quot.sound]",
+		},
+		{
+			name: "wrong_symbol_wrapped",
+			sym:  "t1",
+			out:  "'t2' depends on axioms: [propext,\n Quot.sound]",
+		},
+		{
+			name: "comment_inside_wrapped_list",
+			sym:  "t1",
+			out:  "'t1' depends on axioms: [propext, -- ok\n Quot.sound]",
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			if got, err := VerifyLeanAxiomOutput(tc.out, tc.sym); err == nil {
+				t.Fatalf("VerifyLeanAxiomOutput unexpectedly accepted %q as %q", tc.out, got)
+			}
+		})
+	}
+}
+
 func TestLemmaLibraryPersistence(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "lemmas.jsonl")
@@ -481,5 +727,138 @@ func TestLeanProverMultilineAndArityAgnosticLadder(t *testing.T) {
 				t.Fatalf("unexpected non-standard axioms for %s: %s", tc.name, out.Axioms)
 			}
 		})
+	}
+}
+
+func TestHoistedDeclsAndByWitnessGuards(t *testing.T) {
+	// SplitStatementLeadingDecls leaves plain statements untouched.
+	plain := "∀ n : Nat, n = n"
+	if decls, body := SplitStatementLeadingDecls(plain); len(decls) != 0 || body != plain {
+		t.Fatalf("expected (nil, plain), got (%v, %q)", decls, body)
+	}
+
+	validStmts := []string{
+		"inductive Tree where\n  | leaf : Int → Tree\n  | node : Tree → Tree → Tree\n  deriving Repr, DecidableEq, BEq\n∀ (t : Tree), t = t",
+		"inductive A where\n  | a0 : A\ninductive B where\n  | b0 : A → B\n∀ (b : B), b = b",
+		"structure Quat where\n  w : Int\n  x : Int\n  deriving Repr, DecidableEq\n∀ (q : Quat), q.w = q.w",
+		"∀ (x : Fin 4), (⟨(x.val + 1) % 4, Nat.mod_lt _ (by decide)⟩ : Fin 4).val < 4",
+		"∀ (x : Fin 5), (if h : x.val < 4 then (⟨x.val + 1, by omega⟩ : Fin 5) else ⟨4, by decide⟩).val < 5",
+		"∀ (G : Fin 3 → Fin 3 → Bool), G ⟨0, by decide⟩ ⟨1, by decide⟩ = G ⟨0, by decide⟩ ⟨1, by decide⟩",
+	}
+	for _, stmt := range validStmts {
+		if err := ValidateLeanStatement(stmt); err != nil {
+			t.Errorf("ValidateLeanStatement rejected valid statement:\n%s\nerr: %v", stmt, err)
+		}
+	}
+
+	// Adversarial rejections for hoisted decls and `by` witnesses.
+	badStmts := []string{
+		// Only declarations, no body.
+		"inductive OnlyDecl where\n  | c : OnlyDecl",
+		// Empty inductive / structure.
+		"inductive EmptyInd where\n  deriving Repr\nTrue",
+		"structure EmptyStr where\n  deriving Repr\nTrue",
+		// Mid-statement inductive / structure.
+		"∀ n : Nat, n = n\ninductive LateInd where\n  | c : LateInd",
+		"let x := 1; structure LateStr where\n  a : Nat\nTrue",
+		// Forbidden deriving classes.
+		"inductive BadDer where\n  | c : Nat → BadDer\n  deriving Inhabited\nTrue",
+		"inductive BadDer2 where\n  | c : Nat → BadDer2\n  deriving Repr, Nonempty\nTrue",
+		// Smuggling inside inductive / structure declarations.
+		"structure BadDefault where\n  x : Nat := 0\nTrue",
+		"structure BadProofField where\n  h : True := by trivial\nTrue",
+		"structure BadExtends extends Nat where\n  x : Nat\nTrue",
+		"inductive BadAxiom where\n  | c : Nat → BadAxiom\n  axiom evil : False\nTrue",
+		"inductive BadUnsafe where\n  | c : unsafe Nat → BadUnsafe\nTrue",
+		"inductive BadPartial where\n  | c : partial Nat → BadPartial\nTrue",
+		"inductive BadImpl where\n  | c : implemented_by Nat → BadImpl\nTrue",
+		"inductive BadExtern where\n  | c : extern Nat → BadExtern\nTrue",
+		"inductive BadOpaque where\n  | c : opaque Nat → BadOpaque\nTrue",
+		"inductive BadDef where\n  | c : Nat → BadDef\n  def f : Nat\nTrue",
+		"inductive BadThm where\n  | c : Nat → BadThm\n  theorem evil : False\nTrue",
+		"inductive BadInst where\n  | c : Nat → BadInst\n  instance : Repr BadInst\nTrue",
+		"inductive BadClass where\n  | c : Nat → BadClass\n  class Foo\nTrue",
+		"inductive BadEx where\n  | c : Nat → BadEx\n  example : True\nTrue",
+		"inductive BadBy where\n  | c : (⟨0, by decide⟩ : Fin 1) → BadBy\nTrue",
+		"inductive BadSorry where\n  | c : sorry → BadSorry\nTrue",
+		"inductive BadAdmit where\n  | c : admit → BadAdmit\nTrue",
+		"inductive BadNative where\n  | c : native_decide → BadNative\nTrue",
+		"inductive BadEval where\n  | c : Nat → BadEval\n  #eval 1\nTrue",
+		"inductive BadCheck where\n  | c : Nat → BadCheck\n  #check Nat\nTrue",
+		"inductive BadQual.Name where\n  | c : Nat → BadQual.Name\nTrue",
+		"inductive BadCtor where\n  | sub.c : BadCtor\nTrue",
+		// Trailing line after deriving (with and without blank line).
+		"inductive AfterDer where\n  | a : AfterDer\n  deriving Repr\n  | b : AfterDer\nTrue",
+		"inductive AfterDerBlank where\n  | a : AfterDerBlank\n  deriving Repr\n\n  | b : AfterDerBlank\nTrue",
+		// Global attributes and modifier/module keywords in hoisted declarations / body.
+		"structure BadAttr where\n  x : Nat\n  @[simp] y : Nat\nTrue",
+		"inductive BadAttrInd where\n  | @[simp] c : BadAttrInd\nTrue",
+		"structure BadPriv where\n  private x : Nat\nTrue",
+		"structure BadProt where\n  protected x : Nat\nTrue",
+		"structure BadBodyExtends where\n  x : Nat\n  extends Nat\nTrue",
+		"inductive BadMutual where\n  | c : mutual Nat → BadMutual\nTrue",
+		"inductive BadUniv where\n  | c : universe Nat → BadUniv\nTrue",
+		"inductive BadUnivs where\n  | c : universes Nat → BadUnivs\nTrue",
+		"mutual\n∀ n : Nat, n = n",
+		// Disallowed `by` forms.
+		"∀ (x : Fin 3), x = ⟨0, by sorry⟩",
+		"∀ (x : Fin 3), x = ⟨0, by admit⟩",
+		"∀ (x : Fin 3), x = ⟨0, by native_decide⟩",
+		"∀ (x : Fin 3), x = ⟨0, by simp⟩",
+		"∀ (x : Fin 3), x = ⟨0, by grind⟩",
+		"∀ (x : Fin 3), x = ⟨0, by decide; exact rfl⟩",
+		"∀ (x : Fin 3), x = ⟨0, by omega := 1⟩",
+		"∀ (x : Fin 3), x = ⟨0, by decide, 1⟩",
+		"∀ (x : Fin 3), Nat.mod_lt x.val (by decide; exact x.pos) = Nat.mod_lt x.val (by decide)",
+		"let x : 1 = 1 := (by decide); x = x",
+		"let x : True := by omega; x",
+		"∀ (x : Fin 3), x = (by decide)",
+		"∀ (x : Fin 3), x = 0, by decide⟩",
+		"∀ (x : Fin 3), x = ⟨0, by decide)",
+	}
+	for _, stmt := range badStmts {
+		if err := ValidateLeanStatement(stmt); err == nil {
+			t.Errorf("ValidateLeanStatement unexpectedly ACCEPTED adversarial statement:\n%s", stmt)
+		}
+	}
+}
+
+func TestHoistedDeclsLeanCollisionIsolation(t *testing.T) {
+	leanBin := findLeanBinary(t)
+	dir := t.TempDir()
+
+	stmt1 := "inductive Tree where\n  | leaf : Int → Tree\n  | node : Tree → Tree → Tree\n  deriving Repr, DecidableEq\nlet rec leaves : Tree → Nat\n  | .leaf _ => 1\n  | .node l r => leaves l + leaves r\n∀ (t : Tree), 1 ≤ leaves t"
+	stmt2 := "inductive Tree where\n  | empty : Tree\n  | branch : Tree → Tree → Tree\nlet rec size : Tree → Nat\n  | .empty => 0\n  | .branch l r => 1 + size l + size r\n∀ (t : Tree), size t = size t"
+	stmtRef := "inductive Tree where\n  | leaf : Int → Tree\n  | node : Tree → Tree → Tree\nlet rec leaves : Tree → Nat\n  | .leaf _ => 1\n  | .node l r => leaves l + leaves r\n∀ (t : Tree), leaves t = 0"
+
+	for _, s := range []string{stmt1, stmt2, stmtRef} {
+		if err := ValidateLeanStatement(s); err != nil {
+			t.Fatalf("ValidateLeanStatement failed: %v", err)
+		}
+	}
+
+	proof1 := "intro t\ninduction t with\n| leaf _ => exact Nat.le_refl 1\n| node l r ihl ihr =>\n  change 1 ≤ tree_one__stmt.leaves l + tree_one__stmt.leaves r\n  omega"
+	proof2 := "intro t\nrfl"
+	proofRef := "intro h\nhave h1 := h (.leaf 0)\nchange tree_refuted__stmt.leaves (.leaf 0) = 0 at h1\nsimp [tree_refuted__stmt.leaves] at h1"
+
+	src := RenderTheoremWithHoistedDecls("tree_one", stmt1, proof1, false) + "\n" +
+		RenderTheoremWithHoistedDecls("tree_two", stmt2, proof2, false) + "\n" +
+		RenderTheoremWithHoistedDecls("tree_refuted", stmtRef, proofRef, true)
+
+	p := filepath.Join(dir, "colliding_trees.lean")
+	if err := os.WriteFile(p, []byte(src), 0o644); err != nil {
+		t.Fatalf("write lean file: %v", err)
+	}
+	if err := VerifyLeanPurity(p); err != nil {
+		t.Fatalf("VerifyLeanPurity failed: %v", err)
+	}
+	for _, sym := range []string{"tree_one", "tree_two", "tree_refuted"} {
+		axLine, err := RunLeanCheck(leanBin, p, sym)
+		if err != nil {
+			t.Fatalf("RunLeanCheck(%s) failed: %v", sym, err)
+		}
+		if strings.Contains(axLine, "sorryAx") || strings.Contains(axLine, "ofReduceBool") || strings.Contains(axLine, "trustCompiler") {
+			t.Fatalf("unexpected axioms for %s: %s", sym, axLine)
+		}
 	}
 }

@@ -407,6 +407,242 @@ func statementContainsLetRec(stmt string) bool {
 	return reLetRecKeyword.MatchString(stmt)
 }
 
+var (
+	allowedDerivingClasses = map[string]bool{
+		"Repr":        true,
+		"DecidableEq": true,
+		"BEq":         true,
+	}
+	reDerivingLine = regexp.MustCompile(`\Aderiving\s+[A-Za-z_][A-Za-z0-9_]*(\s*,\s*[A-Za-z_][A-Za-z0-9_]*)*\z`)
+)
+
+// SplitStatementLeadingDecls extracts leading pure-data `inductive ... where`
+// and `structure ... where` declarations from a Lean 4 theorem statement.
+// When stmt has no leading `inductive` or `structure` declarations, it returns
+// (nil, stmt) unchanged. Each extracted declaration preserves its relative
+// indentation dedented to column 0.
+func SplitStatementLeadingDecls(stmt string) (decls []string, body string) {
+	norm := strings.ReplaceAll(stmt, "\r\n", "\n")
+	norm = strings.ReplaceAll(norm, "\r", "\n")
+	lines := strings.Split(norm, "\n")
+
+	i := 0
+	for i < len(lines) && strings.TrimSpace(lines[i]) == "" {
+		i++
+	}
+	if i >= len(lines) {
+		return nil, stmt
+	}
+	firstTrim := strings.TrimSpace(lines[i])
+	if !strings.HasPrefix(firstTrim, "inductive ") && !strings.HasPrefix(firstTrim, "structure ") {
+		return nil, stmt
+	}
+
+	for i < len(lines) {
+		for i < len(lines) && strings.TrimSpace(lines[i]) == "" {
+			i++
+		}
+		if i >= len(lines) {
+			break
+		}
+		trimmed := strings.TrimSpace(lines[i])
+		isInductive := strings.HasPrefix(trimmed, "inductive ")
+		isStructure := strings.HasPrefix(trimmed, "structure ")
+		if !isInductive && !isStructure {
+			break
+		}
+
+		headerIndent := leadingIndentWidth(lines[i])
+		declLines := []string{strings.TrimRight(lines[i], " \t")}
+		i++
+		sawDeriving := false
+
+		for i < len(lines) {
+			raw := lines[i]
+			t := strings.TrimSpace(raw)
+			if t == "" {
+				// Peek ahead to check whether the declaration continues after blank lines.
+				peek := i + 1
+				for peek < len(lines) && strings.TrimSpace(lines[peek]) == "" {
+					peek++
+				}
+				if peek >= len(lines) {
+					i = peek
+					break
+				}
+				pt := strings.TrimSpace(lines[peek])
+				pIndent := leadingIndentWidth(lines[peek])
+				if (!sawDeriving && (strings.HasPrefix(pt, "deriving ") || (isInductive && strings.HasPrefix(pt, "|")) || pIndent > headerIndent)) ||
+					(sawDeriving && strings.HasPrefix(pt, "|")) {
+					i = peek
+					continue
+				}
+				i = peek
+				break
+			}
+			if sawDeriving && !strings.HasPrefix(t, "|") {
+				break
+			}
+			indent := leadingIndentWidth(raw)
+			if strings.HasPrefix(t, "deriving ") {
+				declLines = append(declLines, strings.TrimRight(raw, " \t"))
+				sawDeriving = true
+				i++
+				continue
+			}
+			if isInductive && strings.HasPrefix(t, "|") {
+				declLines = append(declLines, strings.TrimRight(raw, " \t"))
+				i++
+				continue
+			}
+			if indent > headerIndent {
+				declLines = append(declLines, strings.TrimRight(raw, " \t"))
+				i++
+				continue
+			}
+			break
+		}
+
+		for j := range declLines {
+			declLines[j] = stripIndentWidth(declLines[j], headerIndent)
+		}
+		decls = append(decls, strings.Join(declLines, "\n"))
+	}
+
+	if len(decls) == 0 {
+		return nil, stmt
+	}
+	body = normalizeLayoutSensitiveStatement(lines[i:])
+	return decls, body
+}
+
+var forbiddenDeclTokens = map[string]bool{
+	"mutual":    true,
+	"extends":   true,
+	"private":   true,
+	"protected": true,
+	"universe":  true,
+	"universes": true,
+}
+
+// validatePureDataDecl enforces that a hoisted leading `inductive` or `structure`
+// declaration is strictly pure data: no tactic `by`, no `:=` defaults/proofs, no `;`,
+// no `@` attributes, no smuggling keywords, at least one constructor/field, and
+// optional `deriving` restricted to {Repr, DecidableEq, BEq}.
+func validatePureDataDecl(decl string) error {
+	if strings.ContainsRune(decl, '@') {
+		return errors.New("forbidden `@` attribute in leading declaration")
+	}
+	lines := strings.Split(decl, "\n")
+	if len(lines) == 0 {
+		return errors.New("empty leading declaration")
+	}
+	header := strings.TrimSpace(lines[0])
+	isInductive := strings.HasPrefix(header, "inductive ")
+	isStructure := strings.HasPrefix(header, "structure ")
+	if !isInductive && !isStructure {
+		return fmt.Errorf("unsupported leading declaration %q", header)
+	}
+	kind := "inductive"
+	if isStructure {
+		kind = "structure"
+	}
+
+	headerToks := tokenizeLeanStatement(header)
+	if len(headerToks) < 3 || headerToks[0].kind != stmtTokWord || headerToks[0].text != kind {
+		return fmt.Errorf("malformed %s declaration header %q", kind, header)
+	}
+	if headerToks[len(headerToks)-1].kind != stmtTokWord || headerToks[len(headerToks)-1].text != "where" {
+		return fmt.Errorf("%s declaration header must end with `where`: %q", kind, header)
+	}
+	typeName := headerToks[1].text
+	if headerToks[1].kind != stmtTokWord || ValidateLeanIdent(typeName) != nil || forbiddenProofTokens[typeName] || forbiddenDeclTokens[typeName] || disallowedLetBinderNames[typeName] {
+		return fmt.Errorf("invalid %s type name %q", kind, typeName)
+	}
+	if len(headerToks) > 2 && headerToks[2].text == "." {
+		return fmt.Errorf("qualified %s type name is forbidden", kind)
+	}
+	for k := 2; k < len(headerToks)-1; k++ {
+		tok := headerToks[k]
+		if tok.kind == stmtTokAssign || tok.kind == stmtTokSemi {
+			return fmt.Errorf("forbidden %q in %s header", tok.text, kind)
+		}
+		if tok.kind == stmtTokWord && (forbiddenProofTokens[tok.text] || forbiddenDeclTokens[tok.text] || tok.text == "by") {
+			return fmt.Errorf("forbidden token %q in %s header", tok.text, kind)
+		}
+	}
+
+	memberCount := 0
+	sawDeriving := false
+	for li := 1; li < len(lines); li++ {
+		t := strings.TrimSpace(lines[li])
+		if t == "" {
+			continue
+		}
+		if sawDeriving {
+			return fmt.Errorf("unexpected trailing line after `deriving` in %s %q", kind, typeName)
+		}
+		if strings.HasPrefix(t, "deriving ") {
+			if !reDerivingLine.MatchString(t) {
+				return fmt.Errorf("malformed `deriving` clause in %s %q: %q", kind, typeName, t)
+			}
+			rhs := strings.TrimSpace(strings.TrimPrefix(t, "deriving"))
+			for _, cls := range strings.Split(rhs, ",") {
+				c := strings.TrimSpace(cls)
+				if !allowedDerivingClasses[c] {
+					return fmt.Errorf("forbidden deriving class %q in %s %q", c, kind, typeName)
+				}
+			}
+			sawDeriving = true
+			continue
+		}
+
+		toks := tokenizeLeanStatement(t)
+		if len(toks) == 0 {
+			continue
+		}
+		for _, tok := range toks {
+			if tok.kind == stmtTokAssign || tok.kind == stmtTokSemi {
+				return fmt.Errorf("forbidden %q in %s %q", tok.text, kind, typeName)
+			}
+			if tok.kind == stmtTokWord && (forbiddenProofTokens[tok.text] || forbiddenDeclTokens[tok.text] || tok.text == "by") {
+				return fmt.Errorf("forbidden token %q in %s %q", tok.text, kind, typeName)
+			}
+		}
+
+		if isInductive {
+			if toks[0].text == "|" {
+				if len(toks) < 2 || toks[1].kind != stmtTokWord || ValidateLeanIdent(toks[1].text) != nil || forbiddenProofTokens[toks[1].text] || forbiddenDeclTokens[toks[1].text] || disallowedLetBinderNames[toks[1].text] {
+					return fmt.Errorf("invalid constructor in inductive %q: %q", typeName, t)
+				}
+				if len(toks) > 2 && toks[2].text == "." {
+					return fmt.Errorf("qualified constructor name is forbidden in inductive %q", typeName)
+				}
+				memberCount++
+			} else if memberCount == 0 {
+				return fmt.Errorf("inductive %q member must start with `|`: %q", typeName, t)
+			}
+		} else {
+			if toks[0].text == "|" {
+				return fmt.Errorf("unexpected `|` constructor in structure %q", typeName)
+			}
+			if len(toks) >= 3 && toks[0].kind == stmtTokWord && toks[1].kind == stmtTokColon {
+				if ValidateLeanIdent(toks[0].text) != nil || forbiddenProofTokens[toks[0].text] || forbiddenDeclTokens[toks[0].text] || disallowedLetBinderNames[toks[0].text] {
+					return fmt.Errorf("invalid field name in structure %q: %q", typeName, t)
+				}
+				memberCount++
+			} else if memberCount == 0 {
+				return fmt.Errorf("structure %q field must be `<name> : <type>`: %q", typeName, t)
+			}
+		}
+	}
+
+	if memberCount == 0 {
+		return fmt.Errorf("%s %q must declare at least one %s", kind, typeName, map[bool]string{true: "constructor", false: "field"}[isInductive])
+	}
+	return nil
+}
+
 // ValidateLeanStatement validates a locked single- or multi-line Lean theorem proposition.
 func ValidateLeanStatement(stmt string) error {
 	norm := strings.ReplaceAll(stmt, "\r\n", "\n")
@@ -439,12 +675,22 @@ func ValidateLeanStatement(stmt string) error {
 	if reLeanPrefix.MatchString(stripped) {
 		return errors.New("forbidden `Lean.` reference in theorem statement")
 	}
-	for _, tok := range reWordToken.FindAllString(stripped, -1) {
-		if forbiddenProofTokens[tok] {
+
+	decls, body := SplitStatementLeadingDecls(stripped)
+	for _, decl := range decls {
+		if err := validatePureDataDecl(decl); err != nil {
+			return err
+		}
+	}
+	if strings.TrimSpace(body) == "" {
+		return errors.New("empty Lean statement body after leading declarations")
+	}
+	for _, tok := range reWordToken.FindAllString(body, -1) {
+		if forbiddenProofTokens[tok] || tok == "mutual" {
 			return fmt.Errorf("forbidden token %q in theorem statement", tok)
 		}
 	}
-	if err := validateLeanLetBindings(stripped); err != nil {
+	if err := validateLeanLetBindings(body); err != nil {
 		return err
 	}
 	return nil
@@ -579,13 +825,59 @@ func isValidLetStartToken(toks []stmtTok, i int) bool {
 	return false
 }
 
-// validateLeanLetBindings rejects standalone tactic keyword `by` and ensures
-// every `:=` token belongs to a well-formed local `let <ident> [binders] [: <type>] := <expr>`
-// binding that has both a non-empty RHS and a following body.
+func isAllowedStatementByToken(toks []stmtTok, i, angleDepth int) bool {
+	if i < 1 || i+2 >= len(toks) {
+		return false
+	}
+	if toks[i+1].kind != stmtTokWord || (toks[i+1].text != "decide" && toks[i+1].text != "omega") {
+		return false
+	}
+	// Form 1: exact parenthesized `(by decide)` or `(by omega)` strictly in
+	// function/constructor argument position (or as a field inside `⟨..., (by ...)⟩`).
+	if toks[i-1].kind == stmtTokOpen && toks[i-1].text == "(" &&
+		toks[i+2].kind == stmtTokClose && toks[i+2].text == ")" {
+		if i < 2 {
+			return false
+		}
+		prev := toks[i-2]
+		if prev.kind == stmtTokClose {
+			return true
+		}
+		if prev.kind == stmtTokWord && !disallowedLetBinderNames[prev.text] && !forbiddenProofTokens[prev.text] {
+			return true
+		}
+		if angleDepth > 0 && prev.text == "," {
+			return true
+		}
+		if prev.kind == stmtTokOther && len(prev.text) > 0 && prev.text[0] >= '0' && prev.text[0] <= '9' {
+			return true
+		}
+		return false
+	}
+	// Form 2: exact final angle-bracket field `⟨..., by decide⟩` or `⟨..., by omega⟩`.
+	if angleDepth > 0 && toks[i-1].text == "," && toks[i+2].text == "⟩" {
+		return true
+	}
+	return false
+}
+
+// validateLeanLetBindings rejects standalone tactic keyword `by` (except narrow
+// safe Fin/bound witnesses `(by decide|omega)` and `⟨..., by decide|omega⟩`) and
+// ensures every `:=` token belongs to a well-formed local
+// `let <ident> [binders] [: <type>] := <expr>` binding with both RHS and body.
 func validateLeanLetBindings(stripped string) error {
 	toks := tokenizeLeanStatement(stripped)
-	for _, t := range toks {
-		if t.kind == stmtTokWord && t.text == "by" {
+	angleDepth := 0
+	for i, t := range toks {
+		switch t.text {
+		case "⟨":
+			angleDepth++
+		case "⟩":
+			if angleDepth > 0 {
+				angleDepth--
+			}
+		}
+		if t.kind == stmtTokWord && t.text == "by" && !isAllowedStatementByToken(toks, i, angleDepth) {
 			return errors.New("forbidden tactic keyword `by` in theorem statement")
 		}
 	}
@@ -756,19 +1048,19 @@ func hasCommentMarkerOutsideStrings(src string) bool {
 }
 
 func checkBalancedDelimiters(s string) error {
-	var stack []byte
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '(', '[', '{':
-			stack = append(stack, s[i])
-		case ')', ']', '}':
+	var stack []rune
+	for _, r := range s {
+		switch r {
+		case '(', '[', '{', '⟨':
+			stack = append(stack, r)
+		case ')', ']', '}', '⟩':
 			if len(stack) == 0 {
-				return fmt.Errorf("unmatched closing delimiter %q", s[i])
+				return fmt.Errorf("unmatched closing delimiter %q", r)
 			}
 			top := stack[len(stack)-1]
 			stack = stack[:len(stack)-1]
-			if (s[i] == ')' && top != '(') || (s[i] == ']' && top != '[') || (s[i] == '}' && top != '{') {
-				return fmt.Errorf("mismatched delimiters %q and %q", top, s[i])
+			if (r == ')' && top != '(') || (r == ']' && top != '[') || (r == '}' && top != '{') || (r == '⟩' && top != '⟨') {
+				return fmt.Errorf("mismatched delimiters %q and %q", top, r)
 			}
 		}
 	}
@@ -811,19 +1103,26 @@ func VerifyCandidateProofBody(body string) error {
 }
 
 // VerifyLeanAxiomOutput strictly audits `#print axioms <axiomSymbol>` stdout.
-// It accepts only a single non-empty line declaring zero axioms or exclusively
-// standard Lean axioms {propext, Classical.choice, Quot.sound}.
+// It accepts only a single zero-axiom line or a single
+// `'sym' depends on axioms: [...]` declaration containing exclusively standard
+// Lean axioms {propext, Classical.choice, Quot.sound}. Line wrapping (newlines
+// plus horizontal whitespace) is permitted only between `depends on axioms:`
+// and `[` or inside `[...]`, and the returned string is normalized to a single
+// canonical line.
 func VerifyLeanAxiomOutput(out, axiomSymbol string) (string, error) {
 	if err := ValidateLeanQualifiedIdent(axiomSymbol); err != nil {
 		return "", fmt.Errorf("invalid axiom symbol %q: %w", axiomSymbol, err)
 	}
 	norm := strings.ReplaceAll(out, "\r\n", "\n")
+	for i := 0; i < len(norm); i++ {
+		b := norm[i]
+		if b < 0x20 && b != '\t' && b != '\n' {
+			return "", fmt.Errorf("forbidden control character 0x%02x in Lean axiom output", b)
+		}
+	}
 	trimmed := strings.TrimSpace(norm)
 	if trimmed == "" {
 		return "", errors.New("empty Lean axiom output (possible #exit bypass)")
-	}
-	if strings.ContainsRune(trimmed, '\n') {
-		return "", fmt.Errorf("expected single-line axiom output, got multiple lines:\n%s", trimmed)
 	}
 
 	noAxioms := fmt.Sprintf("'%s' does not depend on any axioms", axiomSymbol)
@@ -831,23 +1130,40 @@ func VerifyLeanAxiomOutput(out, axiomSymbol string) (string, error) {
 		return trimmed, nil
 	}
 
-	prefix := fmt.Sprintf("'%s' depends on axioms: [", axiomSymbol)
-	if !strings.HasPrefix(trimmed, prefix) || !strings.HasSuffix(trimmed, "]") {
+	prefix := fmt.Sprintf("'%s' depends on axioms:", axiomSymbol)
+	if !strings.HasPrefix(trimmed, prefix) {
+		return "", fmt.Errorf("unexpected Lean axiom output %q", trimmed)
+	}
+	rest := trimmed[len(prefix):]
+	i := 0
+	for i < len(rest) && (rest[i] == ' ' || rest[i] == '\t' || rest[i] == '\n') {
+		i++
+	}
+	if i == 0 || i >= len(rest) || rest[i] != '[' || !strings.HasSuffix(rest, "]") || len(rest) <= i+1 {
 		return "", fmt.Errorf("unexpected Lean axiom output %q", trimmed)
 	}
 
-	inner := strings.TrimSuffix(strings.TrimPrefix(trimmed, prefix), "]")
-	if strings.TrimSpace(inner) == "" {
+	inner := rest[i+1 : len(rest)-1]
+	if strings.ContainsAny(inner, "[]") {
+		return "", fmt.Errorf("malformed brackets in Lean axiom output %q", trimmed)
+	}
+	if strings.Trim(inner, " \t\n") == "" {
 		return "", fmt.Errorf("malformed empty axiom list in %q", trimmed)
 	}
+
 	parts := strings.Split(inner, ",")
+	axioms := make([]string, 0, len(parts))
 	for _, p := range parts {
-		ax := strings.TrimSpace(p)
+		ax := strings.Trim(p, " \t\n")
+		if ax == "" {
+			return "", fmt.Errorf("malformed empty axiom entry in %q", trimmed)
+		}
 		if !allowedAxioms[ax] {
 			return "", fmt.Errorf("forbidden Lean axiom %q in %q", ax, trimmed)
 		}
+		axioms = append(axioms, ax)
 	}
-	return trimmed, nil
+	return fmt.Sprintf("'%s' depends on axioms: [%s]", axiomSymbol, strings.Join(axioms, ", ")), nil
 }
 
 // LeanProposer generates a candidate Lean 4 tactic proof body for conj.
@@ -898,7 +1214,7 @@ func (OfflineTacticProposer) Propose(ctx context.Context, conj LeanConjecture, p
 		}
 	}
 
-	symHit, hasSymHit := SynthesizeSymbolicProof(conj.Statement)
+	symHit, hasSymHit := SynthesizeSymbolicProofForTheorem(conj.Name, conj.Statement)
 	if statementContainsLetRec(conj.Statement) {
 		if alBody, ok := SynthesizeAlgebraListProofForTheorem(conj.Name, conj.Statement); ok {
 			symHit = SymbolicEngineHit{Engine: "algebra_list", Tactic: alBody}
@@ -1147,15 +1463,71 @@ func writeIndentedBody(sb *strings.Builder, body string) {
 	}
 }
 
-func renderLeanTheorem(name, statement, body string) string {
+// RenderTheoremWithHoistedDecls renders a Lean 4 theorem (or negated refutation
+// theorem when negated is true). When statement contains no leading `inductive`
+// or `structure` declarations, output is identical to the standard flat layout
+// (with `abbrev <name>__stmt : Prop :=` whenever `let rec` appears). When leading
+// pure-data declarations are present, they are hoisted inside an isolated
+// `namespace <name>__ctx ... end <name>__ctx` while exporting `_root_.<name>`
+// (and `_root_.<name>__stmt` if `let rec` is used) so colliding ADT/struct names
+// never clash across theorems and `#print axioms <name>` audits the exact symbol.
+func RenderTheoremWithHoistedDecls(name, statement, proofBody string, negated bool) string {
 	normStmt := strings.ReplaceAll(statement, "\r\n", "\n")
+	decls, body := SplitStatementLeadingDecls(normStmt)
 	var sb strings.Builder
+	if len(decls) > 0 {
+		ctxNS := name + "__ctx"
+		fmt.Fprintf(&sb, "namespace %s\n", ctxNS)
+		for _, d := range decls {
+			sb.WriteString(strings.TrimRight(d, " \t\n"))
+			sb.WriteString("\n\n")
+		}
+		targetName := "_root_." + name
+		stmtName := name + "__stmt"
+		stmtRef := "_root_." + stmtName
+		switch {
+		case statementContainsLetRec(body):
+			fmt.Fprintf(&sb, "abbrev %s : Prop :=\n", stmtRef)
+			sb.WriteString(indentLeanBlock(body, "  "))
+			if negated {
+				fmt.Fprintf(&sb, "\ntheorem %s : ¬ (%s) := by\n", targetName, stmtRef)
+			} else {
+				fmt.Fprintf(&sb, "\ntheorem %s : %s := by\n", targetName, stmtRef)
+			}
+		case negated && strings.ContainsRune(body, '\n'):
+			fmt.Fprintf(&sb, "theorem %s :\n  ¬ (\n", targetName)
+			sb.WriteString(indentLeanBlock(body, "    "))
+			sb.WriteString("  )\n  := by\n")
+		case negated:
+			fmt.Fprintf(&sb, "theorem %s : ¬ (%s) := by\n", targetName, body)
+		case strings.ContainsRune(body, '\n'):
+			fmt.Fprintf(&sb, "theorem %s :\n", targetName)
+			sb.WriteString(indentLeanBlock(body, "  "))
+			sb.WriteString("  := by\n")
+		default:
+			fmt.Fprintf(&sb, "theorem %s : %s := by\n", targetName, body)
+		}
+		writeIndentedBody(&sb, proofBody)
+		fmt.Fprintf(&sb, "end %s\n", ctxNS)
+		return sb.String()
+	}
+
 	switch {
 	case statementContainsLetRec(normStmt):
 		stmtName := name + "__stmt"
 		fmt.Fprintf(&sb, "abbrev %s : Prop :=\n", stmtName)
 		sb.WriteString(indentLeanBlock(normStmt, "  "))
-		fmt.Fprintf(&sb, "\ntheorem %s : %s := by\n", name, stmtName)
+		if negated {
+			fmt.Fprintf(&sb, "\ntheorem %s : ¬ (%s) := by\n", name, stmtName)
+		} else {
+			fmt.Fprintf(&sb, "\ntheorem %s : %s := by\n", name, stmtName)
+		}
+	case negated && strings.ContainsRune(normStmt, '\n'):
+		fmt.Fprintf(&sb, "theorem %s :\n  ¬ (\n", name)
+		sb.WriteString(indentLeanBlock(normStmt, "    "))
+		sb.WriteString("  )\n  := by\n")
+	case negated:
+		fmt.Fprintf(&sb, "theorem %s : ¬ (%s) := by\n", name, normStmt)
 	case strings.ContainsRune(normStmt, '\n'):
 		fmt.Fprintf(&sb, "theorem %s :\n", name)
 		sb.WriteString(indentLeanBlock(normStmt, "  "))
@@ -1163,28 +1535,16 @@ func renderLeanTheorem(name, statement, body string) string {
 	default:
 		fmt.Fprintf(&sb, "theorem %s : %s := by\n", name, normStmt)
 	}
-	writeIndentedBody(&sb, body)
+	writeIndentedBody(&sb, proofBody)
 	return sb.String()
 }
 
+func renderLeanTheorem(name, statement, body string) string {
+	return RenderTheoremWithHoistedDecls(name, statement, body, false)
+}
+
 func renderLeanNegatedTheorem(refName, statement, body string) string {
-	normStmt := strings.ReplaceAll(statement, "\r\n", "\n")
-	var sb strings.Builder
-	switch {
-	case statementContainsLetRec(normStmt):
-		stmtName := refName + "__stmt"
-		fmt.Fprintf(&sb, "abbrev %s : Prop :=\n", stmtName)
-		sb.WriteString(indentLeanBlock(normStmt, "  "))
-		fmt.Fprintf(&sb, "\ntheorem %s : ¬ (%s) := by\n", refName, stmtName)
-	case strings.ContainsRune(normStmt, '\n'):
-		fmt.Fprintf(&sb, "theorem %s :\n  ¬ (\n", refName)
-		sb.WriteString(indentLeanBlock(normStmt, "    "))
-		sb.WriteString("  )\n  := by\n")
-	default:
-		fmt.Fprintf(&sb, "theorem %s : ¬ (%s) := by\n", refName, normStmt)
-	}
-	writeIndentedBody(&sb, body)
-	return sb.String()
+	return RenderTheoremWithHoistedDecls(refName, statement, body, true)
 }
 
 func extractUsedLemmas(body string, prior []VerifiedLemma) []string {
@@ -1206,6 +1566,56 @@ func extractUsedLemmas(body string, prior []VerifiedLemma) []string {
 		}
 	}
 	return used
+}
+
+// extractReferencedPrior returns the dependency-closed minimal subset of prior
+// referenced by tokens in stmt or body (preserving insertion order).
+// Because rendered theorems carry no `@[simp]`/`@[grind]` attributes, Lean 4
+// cannot use a prior lemma unless its identifier appears explicitly.
+func extractReferencedPrior(stmt, body string, prior []VerifiedLemma) []VerifiedLemma {
+	if len(prior) == 0 {
+		return nil
+	}
+	indexByName := make(map[string]int, len(prior))
+	for i, l := range prior {
+		indexByName[l.Name] = i
+	}
+	selected := make(map[int]bool)
+	var queue []int
+	addTokensFrom := func(src string, maxIdx int) {
+		cleaned, err := StripLeanComments(strings.ReplaceAll(src, "\r\n", "\n"))
+		if err != nil {
+			cleaned = src
+		}
+		for _, tok := range reWordToken.FindAllString(cleaned, -1) {
+			idx, ok := indexByName[tok]
+			if !ok || selected[idx] {
+				continue
+			}
+			if maxIdx >= 0 && idx >= maxIdx {
+				continue
+			}
+			selected[idx] = true
+			queue = append(queue, idx)
+		}
+	}
+	addTokensFrom(stmt, -1)
+	addTokensFrom(body, -1)
+	if len(queue) == 0 {
+		return nil
+	}
+	for head := 0; head < len(queue); head++ {
+		cur := queue[head]
+		addTokensFrom(prior[cur].Statement, cur)
+		addTokensFrom(prior[cur].ProofBody, cur)
+	}
+	out := make([]VerifiedLemma, 0, len(selected))
+	for i, l := range prior {
+		if selected[i] {
+			out = append(out, l)
+		}
+	}
+	return out
 }
 
 // ProveConjectureLoop proposes, anti-cheat-validates, compiles, and axiom-audits
@@ -1279,12 +1689,6 @@ func ProveConjectureLoop(ctx context.Context, conj LeanConjecture, lib *LemmaLib
 	if membrane == nil {
 		membrane = NewProofMembrane()
 	}
-	var cachedMod, cachedDir string
-	if len(prior) >= 2 && preamble != "" {
-		if mod, dir, cerr := defaultLeanPreambleCache.CompilePreambleContext(ctx, leanBin, preamble); cerr == nil {
-			cachedMod, cachedDir = mod, dir
-		}
-	}
 	var prevErr string
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
@@ -1344,9 +1748,14 @@ func ProveConjectureLoop(ctx context.Context, conj LeanConjecture, lib *LemmaLib
 		}
 
 		thmSrc := renderLeanTheorem(conj.Name, conj.Statement, body)
-		checkSrc := preamble + thmSrc
+		neededPrior := extractReferencedPrior(conj.Statement, body, prior)
+		cachedMod, cachedDir, inlinePrefix, exactFull, cerr := defaultLeanPreambleCache.ResolvePreambleContext(ctx, leanBin, neededPrior, conj.Statement)
+		if cerr != nil {
+			cachedMod, cachedDir, exactFull = "", "", false
+		}
+		checkSrc := inlinePrefix + thmSrc
 		if cachedMod != "" {
-			checkSrc = "import " + cachedMod + "\n\n" + thmSrc
+			checkSrc = "import " + cachedMod + "\n\n" + inlinePrefix + thmSrc
 		}
 		if err := os.WriteFile(leanPath, []byte(checkSrc), 0o644); err != nil {
 			return nil, fmt.Errorf("vade: write %q: %w", leanPath, err)
@@ -1367,17 +1776,15 @@ func ProveConjectureLoop(ctx context.Context, conj LeanConjecture, lib *LemmaLib
 			// the failed attempt into lib and refresh the preamble for the next attempt.
 			var absorbed []string
 			if lib != nil {
-				absorbed = membrane.AbsorbFailedAttemptNutrients(conj, body, lib, obs, leanBin, outDir, preamble, cachedMod, cachedDir)
+				fullMod, fullDir := "", ""
+				if exactFull && len(neededPrior) == len(prior) {
+					fullMod, fullDir = cachedMod, cachedDir
+				}
+				absorbed = membrane.AbsorbFailedAttemptNutrients(conj, body, lib, obs, leanBin, outDir, preamble, fullMod, fullDir)
 			}
 			if len(absorbed) > 0 {
 				prior = SelectRelevantLemmas(conj, lib.All(), conj.MaxContextLemmas)
 				preamble = EnsureCoreDefsFor(PreambleFor(prior), conj.Statement)
-				cachedMod, cachedDir = "", ""
-				if len(prior) >= 2 && preamble != "" {
-					if mod, dir, cerr := defaultLeanPreambleCache.CompilePreambleContext(ctx, leanBin, preamble); cerr == nil {
-						cachedMod, cachedDir = mod, dir
-					}
-				}
 			}
 			stagnant, pivot := membrane.RecordOutcome(body, false, rawErr)
 			if len(absorbed) > 0 {
@@ -1424,7 +1831,8 @@ func ProveConjectureLoop(ctx context.Context, conj LeanConjecture, lib *LemmaLib
 
 		// Persist standalone self-contained .lean artifact on success.
 		if cachedMod != "" {
-			_ = os.WriteFile(leanPath, []byte(preamble+thmSrc), 0o644)
+			standalone := EnsureCoreDefsFor(PreambleFor(neededPrior), conj.Statement) + thmSrc
+			_ = os.WriteFile(leanPath, []byte(standalone), 0o644)
 		}
 
 		membrane.RecordOutcome(body, true, "")
