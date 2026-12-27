@@ -56,6 +56,8 @@ func cmdVADE(args []string) int {
 		return cmdVADELeanLoop(rest)
 	case "lean-dist":
 		return cmdVADELeanDist(rest)
+	case "lean-invent":
+		return cmdVADELeanInvent(rest)
 	case "audit":
 		return cmdVADEAudit(rest)
 	case "status":
@@ -75,7 +77,7 @@ func cmdVADE(args []string) int {
 }
 
 func vadeUsage() {
-	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|audit|status|sink|flashback> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|audit|status|sink|flashback> [flags]")
 	fmt.Fprintln(os.Stderr, "subcommands:")
 	fmt.Fprintln(os.Stderr, "  run                --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  evolve             --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
@@ -93,6 +95,7 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  lean-compress      (--demo-heldout | --trajectories=<trajectories.jsonl>) [--out=discoveries/lean_compress] [--min-utility=0.0] [--max-promoted=8] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-loop          [--demo-eval] [--generations=3] [--workers=4] [--max-calls=2] [--max-nodes=6] [--seed=42] [--out=discoveries/lean_loop] [--lean-bin=lean] [--lake-dir=<dir>] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-dist          [--demo-cluster] [--workers=4] [--lease-ms=15000] [--max-retries=3] [--max-calls=6] [--max-nodes=12] [--seed=42] [--simulate-faults] [--blood-url=<url>] [--blood-room=<id>] [--blood-key=<key>] [--out=discoveries/lean_dist] [--lean-bin=lean] [--lake-dir=<dir>] [--json]")
+	fmt.Fprintln(os.Stderr, "  lean-invent        [--demo-invent] [--min-novelty=0.25] [--min-utility=0.5] [--max-promoted=4] [--max-calls=2] [--seed=42] [--out=discoveries/lean_invent] [--lean-bin=lean] [--lake-dir=<dir>] [--json]")
 	fmt.Fprintln(os.Stderr, "  audit      --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  status     --ledger=<path/ledger.jsonl> [--json]")
 	fmt.Fprintln(os.Stderr, "  sink       --workspace=<dir> [--max-cx=32] [--json]")
@@ -2266,5 +2269,103 @@ func cmdVADELeanDist(args []string) int {
 	fmt.Printf("Queue File:         %s\n", rep.QueueFile)
 	fmt.Printf("Report File:        %s\n", rep.ReportPath)
 	fmt.Printf("Elapsed:            %dms\n", rep.ElapsedMs)
+	return 0
+}
+
+func cmdVADELeanInvent(args []string) int {
+	fs := flag.NewFlagSet("vade lean-invent", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	demoInvent := fs.Bool("demo-invent", true, "run deterministic 8-candidate / 6-goal concept invention fixture")
+	minNovelty := fs.Float64("min-novelty", 0.25, "minimum novelty score required for promotion [0,1]")
+	minUtility := fs.Float64("min-utility", 0.5, "minimum held-out utility score required for promotion")
+	maxPromoted := fs.Int("max-promoted", 4, "maximum number of concepts to promote in one run")
+	maxCalls := fs.Int("max-calls", 2, "equal-compute Lean call budget per held-out goal")
+	seed := fs.Int64("seed", 42, "deterministic seed")
+	outDir := fs.String("out", "discoveries/lean_invent", "output directory for concept registry and reports")
+	leanBinFlag := fs.String("lean-bin", "lean", "path to Lean 4 binary")
+	lakeDir := fs.String("lake-dir", "", "optional pinned Lake/Mathlib workspace")
+	asJSON := fs.Bool("json", false, "output structured JSON report")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *minNovelty < 0 || *minNovelty > 1 {
+		fmt.Fprintln(os.Stderr, "error: --min-novelty must be between 0 and 1")
+		return 2
+	}
+	if *maxPromoted <= 0 {
+		fmt.Fprintln(os.Stderr, "error: --max-promoted must be >= 1")
+		return 2
+	}
+	if *maxCalls <= 0 {
+		fmt.Fprintln(os.Stderr, "error: --max-calls must be >= 1")
+		return 2
+	}
+
+	leanArg := strings.TrimSpace(*leanBinFlag)
+	var leanBin string
+	var err error
+	if leanArg == "" || leanArg == "lean" {
+		leanBin, err = resolveLeanBin("")
+	} else if p, lookErr := exec.LookPath(leanArg); lookErr == nil {
+		leanBin = p
+	} else {
+		leanBin, err = resolveLeanBin(leanArg)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+
+	_ = *demoInvent
+	candidates, heldOut := vade.DefaultConceptInventionFixture()
+
+	opts := vade.ConceptInventOptions{
+		OutDir:      strings.TrimSpace(*outDir),
+		LeanBin:     leanBin,
+		LakeDir:     strings.TrimSpace(*lakeDir),
+		MinNovelty:  *minNovelty,
+		MinUtility:  *minUtility,
+		MaxPromoted: *maxPromoted,
+		MaxCalls:    *maxCalls,
+		Seed:        *seed,
+	}
+
+	rep, err := vade.RunConceptInvention(context.Background(), candidates, heldOut, opts)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error running lean-invent: %v\n", err)
+		return 1
+	}
+
+	if *asJSON {
+		b, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(b))
+		return 0
+	}
+
+	fmt.Printf("Toolchain ID:       %s\n", rep.ToolchainID)
+	fmt.Printf("Invention Summary:  candidates=%d elab=%d filters=%d promoted=%d rejected=%d zero_global_state=%v registry_valid=%v\n",
+		rep.TotalCandidates, rep.PassedElaboration, rep.PassedFilters, rep.PromotedCount, rep.RejectedCount,
+		rep.RejectedLeftZeroGlobalState, rep.RegistryChainValid)
+	fmt.Printf("Held-Out Lift:      baseline=%d/%d -> promoted=%d/%d (delta=+%d, calls: %d -> %d)\n",
+		rep.BaselineHeldOutSolved, rep.TotalHeldOutGoals, rep.PromotedHeldOutSolved, rep.TotalHeldOutGoals,
+		rep.HeldOutSolvedDelta, rep.TotalLeanCallsBaseline, rep.TotalLeanCallsWithPromoted)
+	fmt.Println("CANDIDATE | KIND | STAGE | PROMOTED | NOVELTY | UTILITY | REJECT_CODE | ZERO_STATE")
+	for _, o := range rep.Outcomes {
+		utilStr := "-"
+		if o.Utility != nil {
+			utilStr = fmt.Sprintf("%.2f", o.Utility.UtilityScore)
+		}
+		rej := o.RejectCode
+		if rej == "" {
+			rej = "-"
+		}
+		fmt.Printf("%-24s | %-10s | %-12s | %-8v | %7.2f | %7s | %-18s | %v\n",
+			o.CandidateName, o.Kind, o.StageReached, o.Promoted, o.NoveltyScore, utilStr, rej, o.ZeroGlobalStateVerified)
+	}
+	fmt.Printf("Promoted Concepts:  %s\n", strings.Join(rep.PromotedNames, ", "))
+	fmt.Printf("Registry File:      %s\n", rep.RegistryPath)
+	fmt.Printf("Report JSON:        %s\n", rep.ReportJSONPath)
+	fmt.Printf("Report Markdown:    %s\n", rep.ReportMDPath)
+	fmt.Printf("Elapsed:            %dms\n", rep.WallTimeMs)
 	return 0
 }
