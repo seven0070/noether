@@ -20,6 +20,7 @@ func TestSymbolicEngineNamesOrderAndImmutability(t *testing.T) {
 		"algebra_list",
 		"ho_quantifier",
 		"adt_struct",
+		"analysis_complex",
 		"multi_step_composer",
 	}
 	if len(got) != len(want) {
@@ -259,6 +260,30 @@ func TestSymbolicEngineDispatchesAndProvesAllEightEnginesZeroAI(t *testing.T) {
 			domain:     "quantifier_higher_order",
 		},
 		{
+			name:       "sym_an_harmonic_limit",
+			stmt:       "∀ ε : Rat, 0 < ε → ∃ N : Nat, ∀ n : Nat, N ≤ n → -ε < 1 / ((n : Rat) + 1) - 0 ∧ 1 / ((n : Rat) + 1) - 0 < ε",
+			wantEngine: "analysis_complex",
+			domain:     "epsilon_limits_cauchy",
+		},
+		{
+			name:       "sym_an_deriv_quadratic",
+			stmt:       "∀ (x ε : Rat), 0 < ε → ∃ δ : Rat, 0 < δ ∧ ∀ h : Rat, h ≠ 0 → -δ < h ∧ h < δ → -ε < ((x + h) ^ 2 - x ^ 2) / h - 2 * x ∧ ((x + h) ^ 2 - x ^ 2) / h - 2 * x < ε",
+			wantEngine: "analysis_complex",
+			domain:     "derivatives_convexity_rat",
+		},
+		{
+			name:       "sym_an_complex_reciprocal",
+			stmt:       "∀ (a b : Rat), a ≠ 0 ∨ b ≠ 0 → a * (a / (a ^ 2 + b ^ 2)) - b * (-b / (a ^ 2 + b ^ 2)) = 1 ∧ a * (-b / (a ^ 2 + b ^ 2)) + b * (a / (a ^ 2 + b ^ 2)) = 0",
+			wantEngine: "analysis_complex",
+			domain:     "complex_gaussian_field",
+		},
+		{
+			name:       "sym_an_bitvec_adder_demorgan",
+			stmt:       "∀ (w : Nat) (x y : BitVec w), x + y = (x ^^^ y) + ((x &&& y) <<< 1)",
+			wantEngine: "analysis_complex",
+			domain:     "bitvec_hardware_algebra",
+		},
+		{
 			name:       "sym_comp_conj_prime240_exp_cube",
 			stmt:       "∀ p n : Nat, NoetherPrime p → 7 ≤ p → 10 ≤ n → (p ^ 4) % 240 = 1 ∧ n ^ 3 < 2 ^ n",
 			wantEngine: "multi_step_composer",
@@ -338,6 +363,7 @@ func TestSymbolicEngineAtomicVsComposedRouting(t *testing.T) {
 		{"∀ (α : Type) (xs : List α), List.reverse (List.reverse xs) = xs", SymbolicEngineAlgebraList},
 		{"∀ (L R : Nat → Nat), (∀ (x y : Nat), L x ≤ y ↔ x ≤ R y) → (∀ (x : Nat), x ≤ R (L x))", SymbolicEngineHOQuantifier},
 		{"∀ (α β γ : Type) (m : Option α) (f : α → Option β) (g : β → Option γ), Option.bind (Option.bind m f) g = Option.bind m (fun x => Option.bind (f x) g)", SymbolicEngineADTStruct},
+		{"∀ (w : Nat) (x y : BitVec w), ~~~(x &&& y) = ~~~x ||| ~~~y", SymbolicEngineAnalysis},
 	}
 	for _, tc := range atomicCases {
 		atomHit, atomOK := SynthesizeAtomicSymbolicProof(tc.stmt)
@@ -415,6 +441,11 @@ func TestSymbolicEngineRejectsFalseAndLinearClaims(t *testing.T) {
 			rejects = append(rejects, c.Conjecture.Statement)
 		}
 	}
+	for _, c := range Analysis40Benchmark() {
+		if c.ExpectRefuted {
+			rejects = append(rejects, c.Conjecture.Statement)
+		}
+	}
 	for _, stmt := range rejects {
 		if hit, ok := SynthesizeAtomicSymbolicProof(stmt); ok {
 			t.Fatalf("SynthesizeAtomicSymbolicProof must NOT claim %q, got engine=%q:\n%s", stmt, hit.Engine, hit.Tactic)
@@ -447,6 +478,7 @@ func TestSymbolicEngineTier15TelemetryInEscalatingProposer(t *testing.T) {
 		{Name: "t15_algebra_list", Statement: "∀ (α : Type) (xs : List α), List.reverse (List.reverse xs) = xs", Domain: "structural_lists", MaxAttempts: 1, SkipCounterexample: true},
 		{Name: "t15_ho_quantifier", Statement: "∀ (L R : Nat → Nat), (∀ (x y : Nat), L x ≤ y ↔ x ≤ R y) → (∀ (x : Nat), x ≤ R (L x))", Domain: "quantifier_higher_order", MaxAttempts: 1, SkipCounterexample: true},
 		{Name: "t15_adt_struct", Statement: "∀ (α β γ : Type) (m : Option α) (f : α → Option β) (g : β → Option γ), Option.bind (Option.bind m f) g = Option.bind m (fun x => Option.bind (f x) g)", Domain: "adt_algorithms", MaxAttempts: 1, SkipCounterexample: true},
+		{Name: "t15_analysis_complex", Statement: "∀ (w : Nat) (x y : BitVec w), ~~~(x &&& y) = ~~~x ||| ~~~y", Domain: "bitvec_hardware_algebra", MaxAttempts: 1, SkipCounterexample: true},
 		{Name: "t15_composer", Statement: "∀ p n : Nat, NoetherPrime p → 7 ≤ p → 10 ≤ n → (p ^ 4) % 240 = 1 ∧ n ^ 3 < 2 ^ n", Domain: "cross_domain_conj", MaxAttempts: 1, SkipCounterexample: true},
 	}
 	for _, c := range conjs {
@@ -457,8 +489,8 @@ func TestSymbolicEngineTier15TelemetryInEscalatingProposer(t *testing.T) {
 	}
 
 	st := ep.Stats()
-	if st.OfflineHits != 12 || st.PrimaryCalls != 0 || st.EscalatedCalls != 0 {
-		t.Fatalf("expected OfflineHits=12 Primary=0 Escalated=0, got %+v", st)
+	if st.OfflineHits != 13 || st.PrimaryCalls != 0 || st.EscalatedCalls != 0 {
+		t.Fatalf("expected OfflineHits=13 Primary=0 Escalated=0, got %+v", st)
 	}
 	for _, eng := range SymbolicEngineNames() {
 		if st.SymbolicEngineHits[eng] != 1 {
@@ -496,6 +528,13 @@ func TestBenchmarkResolveSuiteIncludesFrontier30Apex40Compose30AndUniversal40(t 
 	if len(u40) != 40 {
 		t.Fatalf("expected 40 cases in universal40, got %d", len(u40))
 	}
+	an40, err := ResolveBenchmarkSuite("analysis40")
+	if err != nil {
+		t.Fatalf("ResolveBenchmarkSuite(analysis40) failed: %v", err)
+	}
+	if len(an40) != 40 {
+		t.Fatalf("expected 40 cases in analysis40, got %d", len(an40))
+	}
 	m50, err := ResolveBenchmarkSuite("master50")
 	if err != nil || len(m50) != 50 {
 		t.Fatalf("ResolveBenchmarkSuite(master50) got len=%d err=%v", len(m50), err)
@@ -505,7 +544,7 @@ func TestBenchmarkResolveSuiteIncludesFrontier30Apex40Compose30AndUniversal40(t 
 		t.Fatalf("ResolveBenchmarkSuite(olympiad30) got len=%d err=%v", len(oly), err)
 	}
 	all, err := ResolveBenchmarkSuite("all")
-	if err != nil || len(all) < 190 {
+	if err != nil || len(all) < 230 {
 		t.Fatalf("ResolveBenchmarkSuite(all) got len=%d err=%v", len(all), err)
 	}
 	allNames := make(map[string]bool, len(all))
@@ -525,9 +564,14 @@ func TestBenchmarkResolveSuiteIncludesFrontier30Apex40Compose30AndUniversal40(t 
 			t.Fatalf("ResolveBenchmarkSuite(all) missing universal40 case %q", c.Conjecture.Name)
 		}
 	}
+	for _, c := range an40 {
+		if !allNames[c.Conjecture.Name] {
+			t.Fatalf("ResolveBenchmarkSuite(all) missing analysis40 case %q", c.Conjecture.Name)
+		}
+	}
 	if _, err := ResolveBenchmarkSuite("bogus_suite"); err == nil {
 		t.Fatalf("expected error for unknown suite")
-	} else if !strings.Contains(err.Error(), "universal40") || !strings.Contains(err.Error(), "compose30") {
-		t.Fatalf("expected unknown suite error to list universal40 and compose30, got %v", err)
+	} else if !strings.Contains(err.Error(), "analysis40") || !strings.Contains(err.Error(), "universal40") || !strings.Contains(err.Error(), "compose30") {
+		t.Fatalf("expected unknown suite error to list analysis40, universal40, and compose30, got %v", err)
 	}
 }
