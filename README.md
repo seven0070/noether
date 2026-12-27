@@ -1,4 +1,4 @@
-# Noether v23.0
+# Noether v24.0
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
@@ -18,6 +18,57 @@ Every proof, numerical enclosure, simulation, combinatorial search result, and A
 | `UNKNOWN` | 0 | Incomplete, budget exhausted, drift violation, probabilistic-only result (e.g., BPSW `>= 2^64`), or unproved obligation. |
 
 When aggregating obligations into a `cert/v1` or `cert/v2` certificate's `overall_status`, the kernel selects the **weakest** rank (`UNKNOWN` always dominates; `REFUTED` is never hidden behind `PROVED`).
+
+---
+
+## What's New in v24.0 (Stair 43: Twelve Unsolved Open Problems & Cross-Problem Meta-Learner, PR `#82`)
+
+All built with **zero external Go dependencies**, **zero Mathlib**, **zero `sorry`**, **zero custom axioms**, **zero `native_decide`/`Lean.ofReduceBool`/`trustCompiler`**, and the **frozen TCB completely untouched** (`internal/kernel`, `internal/drat`, `internal/sat/rup`, `cmd/noether-verify`, `go.mod`):
+
+### 1. Twelve Genuine Unsolved Open Problems (`OpenFrontierRegistry`, [`internal/vade/open_frontier.go`](internal/vade/open_frontier.go), [`internal/vade/open_frontier_v3.go`](internal/vade/open_frontier_v3.go))
+Expands `OpenFrontierRegistry()` from 9 to **12 genuine unsolved open mathematical problems** formalized in pure core Lean 4.37.1 (zero Mathlib, passing `ValidateLeanStatement` and live Lean 4.37.1 type-checking), ALL strictly remaining **`OPEN_UNSOLVED`**:
+
+- **Existing (v21.0–v23.0)**: `collatz` (`open_collatz_3n_plus_1`), `goldbach` (`open_goldbach_even_ge4`), `legendre` (`open_legendre_prime_between_squares`), `twin_primes` (`open_twin_prime_conjecture`), `odd_perfect` (`open_no_odd_perfect_number`), `brocard` (`open_brocard_brown_numbers`), `erdos_straus` (`open_erdos_straus_4_over_n`), `beal` (`open_beal_conjecture`), `bunyakovsky_sq1` (`open_landau_n_sq_plus_1_primes`).
+- **New in v24.0 (`internal/vade/open_frontier_v3.go`)**:
+  - **`sophie_germain` (`open_sophie_germain_primes`)** — Sophie Germain Primes Conjecture (unsolved since ~1823): 5 universal invariants (`sg_base_2_3_5`, `sg_mod3_eq2`, `sg_mod6_eq5`, safe prime `sg_safe_prime_mod12_eq11`, `sg_not_mod5_eq2`) + 3 expanding milestones (`53 → 107`, `131 → 263`, `251 → 503`) + 3 Lean-refuted false probes.
+  - **`mersenne_primes` (`open_infinitely_many_mersenne_primes`)** — Infinitely Many Mersenne Primes (unsolved since 1644): 5 universal invariants (base primes `M_2..M_7`, infinite composite-exponent divisibility `(2^a - 1) ∣ (2^(ab) - 1)`, odd-exponent & even-mod-3 laws, `mod8=7`) + 3 expanding milestones (`M_7`, `M_13`, `M_17 = 131071` via chunked `Nat.lt_or_ge`+`decide`) + 3 Lean-refuted false probes (incl. `M_11 = 23 · 89`).
+  - **`fermat_composites` (`open_fermat_numbers_composite_ge5`)** — Fermat Number Compositeness for $n \ge 5$ (unsolved since 1640 / Euler 1732): 5 universal invariants (base primes `F_0..F_3`, `mod3=2` for $n \ge 1$, `mod10=7` for $n \ge 2$, Goldbach pairwise-coprime identity `F_n ∣ F_{n+1} - 2`, Euler `641 ∣ F_5`) + repeated-modular-squaring composite proofs for **`F_5` (`641`), `F_6` (`274177`), and the 39-digit `F_7 = 2^128 + 1` (`59649589127497217`, 663ms)** (plus `F_8` at Round 4!) + 3 Lean-refuted false probes (incl. `F_4 = 65537`).
+
+### 2. Cross-Problem Meta-Learner ([`internal/vade/frontier_learner.go`](internal/vade/frontier_learner.go), [`cmd/noether/cmd_vade.go`](cmd/noether/cmd_vade.go))
+- **`LoadSiblingMetaPriors(parentDir, excludeTargetID)`**: Scans hash-chain-verified sibling `frontier_memory.jsonl` directories (rejecting tampered, corrupt, mixed-target, and self directories, deduplicating by canonical target ID), ranks cross-problem empirical path yields via `RankFrontierPaths`, warm-starts cold Round 1 of brand-new problems (without inflating local `ReusedFromMemoryCount`), and yields strictly to local Lean 4 evidence in Round 2+ (falling back to meta-priors only to tie-break unseen kinds).
+- **Config, Report & CLI Wiring**: Adds `MetaPriors` on `FrontierLearnConfig` (auto-loaded in `RunAllFrontierLearning` as each sibling finishes), backwards-compatible `omitempty` `CrossProblemPriorPath` / `CrossProblemSources` / `MetaInsight` fields on `FrontierLearnReport`, and a `PRIORS` column plus `Meta Prior` / `Meta Insight` output in `noether vade lean-learn`.
+
+### 3. Verified Live 12-Problem Multi-Frontier CLI Run (`noether vade lean-learn --target=all --rounds=3 --max-mod-bits=8 --workers=4`, Lean 4.37.1)
+Wall time **`44.155s`**, **`140`** verified artifacts across R1–R3 (`36` rounds: `51` inv + `23` desc + `30` bound = `104` learned + `36` refuted), **`0`** failed, **`0`** duplicates, **`0`** bad axioms (distinct axiom tails: none, `[propext]`, `[propext, Classical.choice, Quot.sound]`), **`0`** hash-chain breaks, all 12 strictly `OPEN_UNSOLVED`, all **`12/12`** `MemoryChainValid = true`, `PRIORS: 0→1→…→11`, `Reused=0` across fresh runs:
+
+| ID | Status | Inv | Desc | Bound | Ref | Total | Reused | Density | Priors | `RecommendedNextPath` | Wall (ms) | Chain |
+|---|---|---:|---:|---:|---:|---:|---:|---|---:|---|---:|---|
+| `collatz` | `OPEN_UNSOLVED` | 3 | 15 | 0 | 3 | 21 | 0 | `237/256` (`92.58%`) | 0 | `congruence_descent` | 7973 | `true` |
+| `goldbach` | `OPEN_UNSOLVED` | 3 | 0 | 3 | 3 | 9 | 0 | `0/1` (`0.00%`) | 1 | `invariant` | 3799 | `true` |
+| `legendre` | `OPEN_UNSOLVED` | 3 | 0 | 3 | 3 | 9 | 0 | `0/1` (`0.00%`) | 2 | `invariant` | 3026 | `true` |
+| `twin_primes` | `OPEN_UNSOLVED` | 4 | 0 | 3 | 3 | 10 | 0 | `0/1` (`0.00%`) | 3 | `invariant` | 2935 | `true` |
+| `odd_perfect` | `OPEN_UNSOLVED` | 5 | 0 | 3 | 3 | 11 | 0 | `0/1` (`0.00%`) | 4 | `invariant` | 3591 | `true` |
+| `brocard` | `OPEN_UNSOLVED` | 6 | 0 | 3 | 3 | 12 | 0 | `0/1` (`0.00%`) | 5 | `invariant` | 2842 | `true` |
+| `erdos_straus` | `OPEN_UNSOLVED` | 2 | 8 | 0 | 3 | 13 | 0 | `59/60` (`98.33%`) | 6 | `congruence_descent` | 2948 | `true` |
+| `beal` | `OPEN_UNSOLVED` | 5 | 0 | 3 | 3 | 11 | 0 | `0/1` (`0.00%`) | 7 | `invariant` | 3891 | `true` |
+| `bunyakovsky_sq1` | `OPEN_UNSOLVED` | 5 | 0 | 3 | 3 | 11 | 0 | `0/1` (`0.00%`) | 8 | `invariant` | 3194 | `true` |
+| `sophie_germain` | `OPEN_UNSOLVED` | 5 | 0 | 3 | 3 | 11 | 0 | `0/1` (`0.00%`) | 9 | `invariant` | 3249 | `true` |
+| `mersenne_primes` | `OPEN_UNSOLVED` | 5 | 0 | 3 | 3 | 11 | 0 | `0/1` (`0.00%`) | 10 | `invariant` | 3331 | `true` |
+| `fermat_composites` | `OPEN_UNSOLVED` | 5 | 0 | 3 | 3 | 11 | 0 | `0/1` (`0.00%`) | 11 | `invariant` | 3208 | `true` |
+| **Total (36 rounds)** | **All `OPEN_UNSOLVED`** | **51** | **23** | **30** | **36** | **140** | **0** | — | **0→11** | **104 learned + 36 refuted** | **`44155`** | **12/12 `true`** |
+
+```bash
+# List all 12 registered unsolved open problems
+noether vade lean-learn --list-open
+
+# Run 3 rounds across all 12 open problems with cross-problem meta-learning
+noether vade lean-learn --target=all --rounds=3 --max-mod-bits=8 --workers=4 --out=discoveries/frontier_all
+
+# Prove F_5 compositeness + Fermat invariants via CLI
+noether vade lean-learn --target=fermat_composites --rounds=1 --out=discoveries/fermat --json
+```
+
+*(Strict scientific honesty: All 12 conjectures remain strictly **`OPEN_UNSOLVED`**. Partial invariants, congruence densities (`Erdős–Straus 59/60 = 98.33%`, `Collatz 237/256 = 92.58%`), and finite checks do **not** prove any full open conjecture. All 9 existing offline benchmark suites remain untouched at **650/650 (100%)** with `0` bad axioms.)*
 
 ---
 

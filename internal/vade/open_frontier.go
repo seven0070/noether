@@ -49,7 +49,9 @@ const (
 )
 
 // OpenFrontierRegistry returns all registered genuine unsolved open problems
-// (Collatz, Goldbach, Legendre, Twin Primes, Odd Perfect Numbers, Brocard).
+// (Collatz, Goldbach, Legendre, Twin Primes, Odd Perfect Numbers, Brocard,
+// Erdos-Straus, Beal, Bunyakovsky n^2+1, Sophie Germain Primes, Mersenne
+// Primes, and Fermat Composites).
 // Every problem carries KnownStatus == "OPEN_UNSOLVED".
 func OpenFrontierRegistry() []OpenProblem {
 	base := []OpenProblem{
@@ -82,12 +84,14 @@ func OpenFrontierRegistry() []OpenProblem {
 		},
 	}
 	base = append(base, ofxExtraOpenProblems()...)
-	return append(base, of2ExtraOpenProblems()...)
+	base = append(base, of2ExtraOpenProblems()...)
+	return append(base, of3ExtraOpenProblems()...)
 }
 
 // ResolveOpenProblem looks up an open problem by ID ("collatz", "goldbach",
 // "legendre", "twin_primes", "odd_perfect", "brocard", "erdos_straus", "beal",
-// "bunyakovsky_sq1") or Lean Name.
+// "bunyakovsky_sq1", "sophie_germain", "mersenne_primes", "fermat_composites")
+// or Lean Name.
 func ResolveOpenProblem(id string) (OpenProblem, error) {
 	needle := strings.TrimSpace(strings.ToLower(id))
 	if needle == "" {
@@ -98,7 +102,7 @@ func ResolveOpenProblem(id string) (OpenProblem, error) {
 			return prob, nil
 		}
 	}
-	return OpenProblem{}, fmt.Errorf("unknown open problem %q (valid: collatz, goldbach, legendre, twin_primes, odd_perfect, brocard, erdos_straus, beal, bunyakovsky_sq1)", id)
+	return OpenProblem{}, fmt.Errorf("unknown open problem %q (valid: collatz, goldbach, legendre, twin_primes, odd_perfect, brocard, erdos_straus, beal, bunyakovsky_sq1, sophie_germain, mersenne_primes, fermat_composites)", id)
 }
 
 // GenerateFrontierRoundSubGoals dynamically generates kernel-verifiable
@@ -142,6 +146,12 @@ func GenerateFrontierRoundSubGoals(
 		return of2GenerateBealRound(round, alreadyLearned, alreadyRefuted)
 	case "bunyakovsky_sq1":
 		return of2GenerateBunyakovskySq1Round(round, alreadyLearned, alreadyRefuted)
+	case "sophie_germain":
+		return of3GenerateSophieGermainRound(round, alreadyLearned, alreadyRefuted)
+	case "mersenne_primes":
+		return of3GenerateMersenneRound(round, alreadyLearned, alreadyRefuted)
+	case "fermat_composites":
+		return of3GenerateFermatRound(round, alreadyLearned, alreadyRefuted)
 	default:
 		return nil, nil
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"strings"
 	"testing"
 
 	"noether/internal/vade"
@@ -44,8 +45,8 @@ func TestVADELeanLearnListOpen(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &probs); err != nil {
 		t.Fatalf("unmarshal --list-open json: %v\nstdout:\n%s", err, out)
 	}
-	if len(probs) != 9 {
-		t.Fatalf("expected 9 registered open problems, got %d", len(probs))
+	if len(probs) != 12 {
+		t.Fatalf("expected 12 registered open problems, got %d", len(probs))
 	}
 
 	seen := make(map[string]bool, len(probs))
@@ -55,7 +56,12 @@ func TestVADELeanLearnListOpen(t *testing.T) {
 			t.Fatalf("open problem %q KnownStatus = %q, want %q", p.ID, p.KnownStatus, vade.FrontierStatusOpenUnsolved)
 		}
 	}
-	for _, wantID := range []string{"collatz", "goldbach", "legendre", "twin_primes", "odd_perfect", "brocard", "erdos_straus", "beal", "bunyakovsky_sq1"} {
+	for _, wantID := range []string{
+		"collatz", "goldbach", "legendre",
+		"twin_primes", "odd_perfect", "brocard",
+		"erdos_straus", "beal", "bunyakovsky_sq1",
+		"sophie_germain", "mersenne_primes", "fermat_composites",
+	} {
 		if !seen[wantID] {
 			t.Fatalf("missing open problem %q in --list-open output", wantID)
 		}
@@ -265,4 +271,78 @@ func TestVADELeanLearnErdosStrausCLI(t *testing.T) {
 		t.Fatalf("MemoryChainValid = false, want true")
 	}
 	assertVADELearnTaxonomyCLI(t, rep)
+}
+
+func TestVADELeanLearnFermatCLI(t *testing.T) {
+	leanBin := findLeanForCLITest(t)
+	outDir := t.TempDir()
+
+	code, out := captureStdoutForVADELearnTest(t, func() int {
+		return cmdVADE([]string{
+			"lean-learn",
+			"--target=fermat_composites",
+			"--rounds=1",
+			"--max-mod-bits=6",
+			"--out=" + outDir,
+			"--lean-bin=" + leanBin,
+			"--workers=2",
+			"--json",
+		})
+	})
+	if code != 0 {
+		t.Fatalf("lean-learn --target=fermat_composites exit=%d, want 0", code)
+	}
+
+	var rep vade.FrontierLearnReport
+	if err := json.Unmarshal([]byte(out), &rep); err != nil {
+		t.Fatalf("unmarshal fermat_composites report: %v\nstdout:\n%s", err, out)
+	}
+	if rep.TargetID != "fermat_composites" {
+		t.Fatalf("TargetID = %q, want %q", rep.TargetID, "fermat_composites")
+	}
+	if rep.TargetStatus != vade.FrontierStatusOpenUnsolved {
+		t.Fatalf("TargetStatus = %q, want %q", rep.TargetStatus, vade.FrontierStatusOpenUnsolved)
+	}
+	if rep.RoundsCompleted != 1 {
+		t.Fatalf("RoundsCompleted = %d, want 1", rep.RoundsCompleted)
+	}
+	if rep.TotalLearnedTheorems <= 0 {
+		t.Fatalf("TotalLearnedTheorems = %d, want > 0", rep.TotalLearnedTheorems)
+	}
+	if rep.TotalRefutedHypotheses <= 0 {
+		t.Fatalf("TotalRefutedHypotheses = %d, want > 0", rep.TotalRefutedHypotheses)
+	}
+	if !rep.MemoryChainValid {
+		t.Fatalf("MemoryChainValid = false, want true")
+	}
+	assertVADELearnTaxonomyCLI(t, rep)
+
+	mem, err := vade.LoadFrontierMemory(rep.MemoryFile)
+	if err != nil {
+		t.Fatalf("LoadFrontierMemory(fermat_composites): %v", err)
+	}
+	foundF5Composite := false
+	forbidden := []string{"sorryAx", "ofReduceBool", "trustCompiler", "admit"}
+	for _, e := range mem.Entries {
+		if e.RecordType == vade.FrontierRecordRoundSnapshot {
+			continue
+		}
+		if !e.VerifiedByLean || strings.TrimSpace(e.Axioms) == "" {
+			t.Fatalf("entry %s missing Lean verification or axioms", e.Name)
+		}
+		for _, bad := range forbidden {
+			if strings.Contains(e.Axioms, bad) {
+				t.Fatalf("entry %s contains forbidden axiom %q in %q", e.Name, bad, e.Axioms)
+			}
+		}
+		if e.RecordType == vade.FrontierRecordLearnedTheorem &&
+			strings.Contains(e.Statement, "2 ^ (2 ^ 5) + 1") &&
+			strings.Contains(e.Statement, "¬") &&
+			strings.Contains(e.Statement, "isPrime") {
+			foundF5Composite = true
+		}
+	}
+	if !foundF5Composite {
+		t.Fatalf("expected Lean-verified theorem proving F_5 (2 ^ (2 ^ 5) + 1) is composite in %s", rep.MemoryFile)
+	}
 }

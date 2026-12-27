@@ -113,13 +113,14 @@ type FrontierMemoryStore struct {
 
 // FrontierLearnConfig configures a multi-round persistent frontier learning run.
 type FrontierLearnConfig struct {
-	TargetID           string `json:"target_id"`
-	Rounds             int    `json:"rounds"`
-	MaxModBits         int    `json:"max_mod_bits"`
-	OutDir             string `json:"out_dir"`
-	LeanBin            string `json:"lean_bin"`
-	Workers            int    `json:"workers"`
-	AttemptTargetFirst bool   `json:"attempt_target_first"`
+	TargetID           string              `json:"target_id"`
+	Rounds             int                 `json:"rounds"`
+	MaxModBits         int                 `json:"max_mod_bits"`
+	OutDir             string              `json:"out_dir"`
+	LeanBin            string              `json:"lean_bin"`
+	Workers            int                 `json:"workers"`
+	AttemptTargetFirst bool                `json:"attempt_target_first"`
+	MetaPriors         []StrategyPathStats `json:"meta_priors,omitempty"`
 }
 
 // DefaultFrontierLearnConfig returns a safe, honest default configuration for a learning run.
@@ -185,6 +186,9 @@ type FrontierLearnReport struct {
 	PathStats              []StrategyPathStats   `json:"path_stats"`
 	RecommendedNextPath    string                `json:"recommended_next_path"`
 	PathSelectionReason    string                `json:"path_selection_reason"`
+	CrossProblemPriorPath  string                `json:"cross_problem_prior_path,omitempty"`
+	CrossProblemSources    int                   `json:"cross_problem_sources,omitempty"`
+	MetaInsight            string                `json:"meta_insight,omitempty"`
 	RoundHistory           []RoundSummary        `json:"round_history"`
 	MemoryFile             string                `json:"memory_file"`
 	MemoryChainValid       bool                  `json:"memory_chain_valid"`
@@ -640,6 +644,204 @@ func flFormatPathSelectionReason(ranked []StrategyPathStats) (string, string) {
 	)
 }
 
+// LoadSiblingMetaPriors scans sibling subdirectories in parentDir for
+// hash-chain-verified frontier_memory.jsonl files belonging to other open
+// problems (excluding excludeTargetID). Invalid, tampered, missing, or empty
+// sibling directories are silently skipped. It returns the aggregated
+// RankFrontierPaths ranking across all verified contributing sibling problems
+// and the count of distinct verified sibling problems contributing.
+func LoadSiblingMetaPriors(parentDir, excludeTargetID string) ([]StrategyPathStats, int, error) {
+	if strings.TrimSpace(parentDir) == "" {
+		return []StrategyPathStats{}, 0, nil
+	}
+	entries, err := os.ReadDir(parentDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []StrategyPathStats{}, 0, nil
+		}
+		return nil, 0, fmt.Errorf("read sibling meta-prior dir %q: %w", parentDir, err)
+	}
+
+	excludeID := strings.TrimSpace(strings.ToLower(excludeTargetID))
+	if excludeID != "" {
+		if p, rErr := ResolveOpenProblem(excludeTargetID); rErr == nil {
+			excludeID = strings.ToLower(p.ID)
+		}
+	}
+
+	byKind := make(map[string]*StrategyPathStats)
+	seenTargets := make(map[string]bool)
+	sources := 0
+
+	for _, de := range entries {
+		if !de.IsDir() {
+			continue
+		}
+		memPath := filepath.Join(parentDir, de.Name(), flMemoryFilename)
+		mem, lErr := LoadFrontierMemory(memPath)
+		if lErr != nil || !mem.ChainValid {
+			continue
+		}
+
+		sibTargetID := ""
+		mixedTargets := false
+		for _, e := range mem.Entries {
+			tid := strings.TrimSpace(e.TargetID)
+			if tid == "" {
+				continue
+			}
+			if sibTargetID == "" {
+				sibTargetID = tid
+			} else if !strings.EqualFold(sibTargetID, tid) {
+				mixedTargets = true
+				break
+			}
+		}
+		if mixedTargets || sibTargetID == "" {
+			continue
+		}
+
+		sibKey := strings.ToLower(sibTargetID)
+		if excludeID != "" && sibKey == excludeID {
+			continue
+		}
+		if seenTargets[sibKey] {
+			continue
+		}
+
+		sibStats := flBuildPathStats(mem, nil, nil)
+		if len(sibStats) == 0 {
+			continue
+		}
+
+		seenTargets[sibKey] = true
+		sources++
+		for _, ss := range sibStats {
+			agg, ok := byKind[ss.Kind]
+			if !ok {
+				agg = &StrategyPathStats{Kind: ss.Kind}
+				byKind[ss.Kind] = agg
+			}
+			agg.Attempted += ss.Attempted
+			agg.Verified += ss.Verified
+			agg.Failed += ss.Failed
+			if ss.DensityGainPct > 0 {
+				agg.DensityGainPct += ss.DensityGainPct
+			}
+			if ss.TotalElapsedMs > 0 {
+				agg.TotalElapsedMs += ss.TotalElapsedMs
+			}
+		}
+	}
+
+	if len(byKind) == 0 || sources == 0 {
+		return []StrategyPathStats{}, 0, nil
+	}
+	raw := make([]StrategyPathStats, 0, len(byKind))
+	for _, st := range byKind {
+		if st.DensityGainPct > 0 {
+			st.DensityGainPct = math.Round(st.DensityGainPct*1e6) / 1e6
+		}
+		raw = append(raw, *st)
+	}
+	return RankFrontierPaths(raw), sources, nil
+}
+
+// flReorderSubGoalsWithPriors orders sub-goals for the current round. When
+// hasLocalVerified is false (cold start) and metaPriors are available, it uses
+// metaPriors to order sub-goals and returns true. Once local verified telemetry
+// exists, localRanked strictly governs ordering while metaPriors break ties
+// only among locally unseen strategy kinds.
+func flReorderSubGoalsWithPriors(subGoals []FrontierSubGoal, hasLocalVerified bool, localRanked, metaPriors []StrategyPathStats) bool {
+	if len(subGoals) <= 1 {
+		return !hasLocalVerified && len(metaPriors) > 0
+	}
+	if !hasLocalVerified {
+		if len(metaPriors) == 0 {
+			return false
+		}
+		flReorderSubGoalsByPathRank(subGoals, metaPriors)
+		return true
+	}
+	if len(localRanked) == 0 {
+		return false
+	}
+	if len(metaPriors) == 0 {
+		flReorderSubGoalsByPathRank(subGoals, localRanked)
+		return false
+	}
+
+	localRank := make(map[string]int, len(localRanked))
+	for i, st := range localRanked {
+		localRank[st.Kind] = i
+	}
+	metaRank := make(map[string]int, len(metaPriors))
+	for i, st := range metaPriors {
+		metaRank[st.Kind] = i
+	}
+	localFallback := len(localRanked)
+	metaFallback := len(metaPriors)
+
+	sort.SliceStable(subGoals, func(i, j int) bool {
+		li, lok := localRank[subGoals[i].Kind]
+		if !lok {
+			li = localFallback
+		}
+		lj, ljk := localRank[subGoals[j].Kind]
+		if !ljk {
+			lj = localFallback
+		}
+		if li != lj {
+			return li < lj
+		}
+		mi, mok := metaRank[subGoals[i].Kind]
+		if !mok {
+			mi = metaFallback
+		}
+		mj, mjk := metaRank[subGoals[j].Kind]
+		if !mjk {
+			mj = metaFallback
+		}
+		return mi < mj
+	})
+	return false
+}
+
+func flFormatMetaInsight(priorPath string, sources int, warmStarted bool, warmStartRound int, localTop string) string {
+	if priorPath == "" || sources <= 0 {
+		return ""
+	}
+	noun := "problems"
+	if sources == 1 {
+		noun = "problem"
+	}
+	if warmStarted {
+		if localTop != "" && localTop != priorPath {
+			return fmt.Sprintf(
+				"Warm-started Round %d from %d sibling %s (prior=%s); local Lean evidence shifted priority to %s.",
+				warmStartRound, sources, noun, priorPath, localTop,
+			)
+		}
+		if localTop != "" {
+			return fmt.Sprintf(
+				"Warm-started Round %d from %d sibling %s (prior=%s); local Lean evidence confirmed %s.",
+				warmStartRound, sources, noun, priorPath, localTop,
+			)
+		}
+		return fmt.Sprintf(
+			"Warm-started Round %d from %d sibling %s (prior=%s).",
+			warmStartRound, sources, noun, priorPath,
+		)
+	}
+	if localTop != "" {
+		return fmt.Sprintf(
+			"Local Lean evidence governed ordering (%s); %d sibling %s supplied fallback prior %s for unseen kinds.",
+			localTop, sources, noun, priorPath,
+		)
+	}
+	return fmt.Sprintf("Loaded meta-prior %s from %d sibling %s.", priorPath, sources, noun)
+}
+
 func flResolveLeanBin(leanBin string) (string, error) {
 	if trimmed := strings.TrimSpace(leanBin); trimmed != "" {
 		if p, err := exec.LookPath(trimmed); err == nil {
@@ -895,6 +1097,23 @@ func RunFrontierLearning(ctx context.Context, cfg FrontierLearnConfig) (*Frontie
 		targetStatus = flAttemptMainTarget(ctx, leanBin, workDir, prob)
 	}
 
+	var metaPriors []StrategyPathStats
+	crossProblemPriorPath := ""
+	crossProblemSources := 0
+	if len(cfg.MetaPriors) > 0 {
+		metaPriors = RankFrontierPaths(cfg.MetaPriors)
+		if len(metaPriors) > 0 {
+			crossProblemPriorPath = metaPriors[0].Kind
+			if _, sibCount, sibErr := LoadSiblingMetaPriors(filepath.Dir(cfg.OutDir), prob.ID); sibErr == nil && sibCount > 0 {
+				crossProblemSources = sibCount
+			} else {
+				crossProblemSources = 1
+			}
+		}
+	}
+	warmStartedFromMeta := false
+	warmStartRound := 0
+
 	roundHistory := make([]RoundSummary, 0, rounds)
 	var latestObstructions []FrontierObstruction
 	failedByKind := make(map[string]int)
@@ -933,11 +1152,15 @@ func RunFrontierLearning(ctx context.Context, cfg FrontierLearnConfig) (*Frontie
 			subGoals = append(subGoals, sg)
 		}
 
-		// Adaptive path selection: rank strategies from already-verified memory
-		// (including prior runs loaded from frontier_memory.jsonl) and execute
-		// the highest-yielding learned path first.
-		if priorRanked := flBuildPathStats(mem, failedByKind, failedElapsedByKind); len(priorRanked) > 0 {
-			flReorderSubGoalsByPathRank(subGoals, priorRanked)
+		// Adaptive path selection: on cold start (0 verified local entries),
+		// warm-start Round 1 ordering from cross-problem meta-priors if supplied.
+		// Once this problem has its own Lean-verified telemetry, strictly trust
+		// local PathStats and use meta-priors only to tie-break unseen kinds.
+		hasLocalVerified := len(mem.LearnedByName)+len(mem.RefutedByName) > 0
+		priorRanked := flBuildPathStats(mem, failedByKind, failedElapsedByKind)
+		if flReorderSubGoalsWithPriors(subGoals, hasLocalVerified, priorRanked, metaPriors) && !warmStartedFromMeta {
+			warmStartedFromMeta = true
+			warmStartRound = effectiveRound
 		}
 
 		outcomes := flRunSubGoalBatch(ctx, leanBin, workDir, subGoals, workers)
@@ -1055,6 +1278,7 @@ func RunFrontierLearning(ctx context.Context, cfg FrontierLearnConfig) (*Frontie
 
 	pathStats := flBuildPathStats(reloaded, failedByKind, failedElapsedByKind)
 	recommendedPath, pathReason := flFormatPathSelectionReason(pathStats)
+	metaInsight := flFormatMetaInsight(crossProblemPriorPath, crossProblemSources, warmStartedFromMeta, warmStartRound, recommendedPath)
 
 	sampleObs := latestObstructions
 	if len(sampleObs) > flMaxSampleObstruct {
@@ -1084,6 +1308,9 @@ func RunFrontierLearning(ctx context.Context, cfg FrontierLearnConfig) (*Frontie
 		PathStats:              pathStats,
 		RecommendedNextPath:    recommendedPath,
 		PathSelectionReason:    pathReason,
+		CrossProblemPriorPath:  crossProblemPriorPath,
+		CrossProblemSources:    crossProblemSources,
+		MetaInsight:            metaInsight,
 		RoundHistory:           roundHistory,
 		MemoryFile:             memPath,
 		MemoryChainValid:       reloaded.ChainValid,
@@ -1105,6 +1332,8 @@ func RunFrontierLearning(ctx context.Context, cfg FrontierLearnConfig) (*Frontie
 // RunAllFrontierLearning executes RunFrontierLearning cleanly for every open
 // problem in OpenFrontierRegistry, isolating each problem's hash-chained
 // frontier_memory.jsonl and frontier_report.json inside <baseCfg.OutDir>/<prob.ID>.
+// As each problem completes, later problems automatically warm-start from the
+// verified empirical strategy yields of earlier siblings via LoadSiblingMetaPriors.
 func RunAllFrontierLearning(ctx context.Context, baseCfg FrontierLearnConfig) ([]*FrontierLearnReport, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1121,6 +1350,11 @@ func RunAllFrontierLearning(ctx context.Context, baseCfg FrontierLearnConfig) ([
 		cfg := baseCfg
 		cfg.TargetID = prob.ID
 		cfg.OutDir = filepath.Join(baseCfg.OutDir, prob.ID)
+		if len(cfg.MetaPriors) == 0 {
+			if priors, _, pErr := LoadSiblingMetaPriors(baseCfg.OutDir, prob.ID); pErr == nil && len(priors) > 0 {
+				cfg.MetaPriors = priors
+			}
+		}
 		rep, err := RunFrontierLearning(ctx, cfg)
 		if err != nil {
 			return nil, fmt.Errorf("frontier learning %s: %w", prob.ID, err)
