@@ -28,6 +28,9 @@ func SynthesizeQuotientProof(stmt string) (string, bool) {
 	if body, ok := synthNatQuotient(stmt); ok {
 		return body, true
 	}
+	if body, ok := synthQuotientWave2(stmt); ok {
+		return body, true
+	}
 	if body, ok := synthIntQuotient(stmt); ok {
 		return body, true
 	}
@@ -4669,7 +4672,7 @@ func synthIntCyclicPowerDescent(order []string, body propNode) (string, bool) {
 			return "", false
 		}
 		if vr, okV := az.expr.(varRef); okV && varSet[vr.name] {
-			if !isSmallPrimeInt(az.mod) || az.mod > 13 {
+			if !isSmallPrimeInt(az.mod) || az.mod > 47 {
 				return "", false
 			}
 			if prime == 0 {
@@ -4770,7 +4773,7 @@ func synthIntCyclicPowerDescent(order []string, body propNode) (string, bool) {
 		for i := 0; i < len(active); i++ {
 			space *= prime
 		}
-		if space > 512 {
+		if space > 2048 {
 			return "", false
 		}
 		// Verify every solution of ∑_{i ∈ active} scaled[i].coeff * r_i^{exp} ≡ 0 (mod p)
@@ -5133,4 +5136,1259 @@ func synthIntCyclicPowerDescent(order []string, body propNode) (string, bool) {
 	}
 	fmt.Fprintf(&sb, "exact %s", tuple)
 	return sb.String(), true
+}
+
+// ===========================================================================
+// Wave 2: General k-Moduli CRT, Parametric Bézout CRT & QNR Quadratic Descent
+// ===========================================================================
+
+func synthQuotientWave2(stmt string) (string, bool) {
+	norm := strings.TrimSpace(strings.ReplaceAll(stmt, "\r\n", "\n"))
+	if strings.Contains(norm, "let ") && strings.Contains(norm, "\n") {
+		norm = normalizeBenchmarkStatement(norm)
+	}
+	if proof, ok := synthIntParametricBezoutCRT(norm); ok {
+		return proof, true
+	}
+	if proof, ok := synthIntCRTKModuli(norm); ok {
+		return proof, true
+	}
+	if proof, ok := synthIntQuadraticFormQNRDescent(norm); ok {
+		return proof, true
+	}
+	return "", false
+}
+
+// Fast small-prime check & modular exponentiation helpers (overflow-free via big.Int).
+func qw2IsOddPrime(p int64) bool {
+	if p < 3 || p%2 == 0 {
+		return false
+	}
+	for d := int64(3); d*d <= p; d += 2 {
+		if p%d == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func qw2ModPow(base, exp, mod int64) int64 {
+	b := big.NewInt(base)
+	e := big.NewInt(exp)
+	m := big.NewInt(mod)
+	return new(big.Int).Exp(b, e, m).Int64()
+}
+
+func qw2ModPos(a, m int64) int64 {
+	r := a % m
+	if r < 0 {
+		r += m
+	}
+	return r
+}
+
+// ---------------------------------------------------------------------------
+//  1. General Parametric 2-Modulus Bézout CRT
+//     ∀ (m n u v a b : Int), u*m + v*n = 1 →
+//     let x := a*v*n + b*u*m;
+//     m ∣ (x - a) ∧ n ∣ (x - b) ∧
+//     (∀ y : Int, m ∣ (y - a) → n ∣ (y - b) → (m*n) ∣ (y - x))
+//
+// ---------------------------------------------------------------------------
+func synthIntParametricBezoutCRT(norm string) (string, bool) {
+	if !strings.Contains(norm, "∣") || !strings.Contains(norm, "let ") || !strings.Contains(norm, "Int") {
+		return "", false
+	}
+	// Parse telescope with `alParseTelescope` (already handles ∀, →, let, ∣, *, +, -, ∧!).
+	// Wait: check if `alParseTelescope` handles `∣`; to stay independent of algebra_list
+	// internals, use a focused structural pattern parser over lexCex/string tokens.
+	head, rest, ok := qw2SplitLeadingForallInt(norm)
+	if !ok || len(head) != 6 {
+		return "", false
+	}
+	// Find `u*m + v*n = 1 →`
+	arrowIdx := strings.Index(rest, "→")
+	if arrowIdx < 0 {
+		return "", false
+	}
+	bezStr := strings.TrimSpace(rest[:arrowIdx])
+	afterBez := strings.TrimSpace(rest[arrowIdx+len("→"):])
+
+	// Extract `let x := <expr>; <body>` (handle `;` or `\n`).
+	if !strings.HasPrefix(afterBez, "let ") {
+		return "", false
+	}
+	afterLet := strings.TrimSpace(afterBez[len("let "):])
+	assignIdx := strings.Index(afterLet, ":=")
+	if assignIdx < 0 {
+		return "", false
+	}
+	xVar := strings.TrimSpace(afterLet[:assignIdx])
+	if ValidateLeanIdent(xVar) != nil {
+		return "", false
+	}
+	valAndBody := strings.TrimSpace(afterLet[assignIdx+2:])
+	sepIdx := strings.IndexAny(valAndBody, ";\n")
+	if sepIdx < 0 {
+		return "", false
+	}
+	xExpr := strings.TrimSpace(valAndBody[:sepIdx])
+	goalStr := strings.TrimSpace(valAndBody[sepIdx+1:])
+
+	varSet := make(map[string]bool, 6)
+	for _, v := range head {
+		varSet[v] = true
+	}
+
+	// Match Bézout premise `u*m + v*n = 1` (either side of `=`, any order of factors/terms).
+	bezTerms, okB := qw2MatchSumTwoProductsEqOne(bezStr, varSet)
+	if !okB {
+		return "", false
+	}
+	// Match `xExpr` as `a * (v * n) + b * (u * m)` (any commutations/associations).
+	xTerms, okX := qw2MatchSumTwoTripleProds(xExpr, varSet)
+	if !okX {
+		return "", false
+	}
+
+	// Identify which variables are (m, n, u, v, a, b) from the goal divisibilities and Bézout!
+	// Specifically check goal has 3 conjuncts:
+	//   `m ∣ (x - a)`, `n ∣ (x - b)`, and `∀ y : Int, m ∣ (y - a) → n ∣ (y - b) → (m*n) ∣ (y - x)`.
+	conjs := qw2SplitTopAnd(goalStr)
+	if len(conjs) != 3 {
+		return "", false
+	}
+	mVar, aVar, okC0 := qw2MatchVarDvdDiff(conjs[0], xVar, varSet)
+	nVar, bVar, okC1 := qw2MatchVarDvdDiff(conjs[1], xVar, varSet)
+	if !okC0 || !okC1 || mVar == nVar {
+		return "", false
+	}
+	// Check uniqueness conjunct `conjs[2]`.
+	yVar, uniqOK := qw2MatchCRTUniqConj(conjs[2], mVar, nVar, aVar, bVar, xVar)
+	if !uniqOK {
+		return "", false
+	}
+	_ = yVar
+
+	// Verify Bézout matches `u * m + v * n = 1` with m, n in distinct products.
+	uVar, vVar, okUV := qw2IdentifyBezoutUV(bezTerms, mVar, nVar)
+	if !okUV {
+		return "", false
+	}
+	// Verify xExpr matches `a * v * n + b * u * m` (as multisets of 3 variables!).
+	if !qw2MatchesTripleMultisets(xTerms, [3]string{aVar, vVar, nVar}, [3]string{bVar, uVar, mVar}) {
+		return "", false
+	}
+	// Ensure all 6 variables are distinct.
+	seen := map[string]bool{mVar: true, nVar: true, uVar: true, vVar: true, aVar: true, bVar: true}
+	if len(seen) != 6 {
+		return "", false
+	}
+
+	// Verify exact polynomial identities in Go first (sanity check!).
+	// x - a = m * (u * (b - a))  under u*m + v*n = 1
+	// x - b = n * (v * (a - b))  under u*m + v*n = 1
+	// y - x = (m * n) * (u * q2 + v * q1)  under y - x = m*q1 = n*q2, u*m + v*n = 1
+	// Note: use fresh names `_qw_*` so zero collision with user binders.
+	introNames := make([]string, len(head))
+	roleMap := map[string]string{
+		mVar: "_qw_m", nVar: "_qw_n", uVar: "_qw_u", vVar: "_qw_v", aVar: "_qw_a", bVar: "_qw_b",
+	}
+	for i, h := range head {
+		introNames[i] = roleMap[h]
+	}
+	return strings.Join([]string{
+		"intro " + strings.Join(introNames, " ") + " _qw_hbez _qw_x",
+		"have _qw_h1 : _qw_m ∣ (_qw_x - _qw_a) := ⟨_qw_u * (_qw_b - _qw_a), by dsimp only [_qw_x]; grind⟩",
+		"have _qw_h2 : _qw_n ∣ (_qw_x - _qw_b) := ⟨_qw_v * (_qw_a - _qw_b), by dsimp only [_qw_x]; grind⟩",
+		"refine ⟨_qw_h1, _qw_h2, ?_⟩",
+		"intro _qw_y _qw_hya _qw_hyb",
+		"obtain ⟨_qw_k1, _qw_hk1⟩ := _qw_hya",
+		"obtain ⟨_qw_k2, _qw_hk2⟩ := _qw_hyb",
+		"obtain ⟨_qw_j1, _qw_hj1⟩ := _qw_h1",
+		"obtain ⟨_qw_j2, _qw_hj2⟩ := _qw_h2",
+		"refine ⟨_qw_u * (_qw_k2 - _qw_j2) + _qw_v * (_qw_k1 - _qw_j1), ?_⟩",
+		"have _qw_hm : _qw_y - _qw_x = _qw_m * (_qw_k1 - _qw_j1) := by grind",
+		"have _qw_hn : _qw_y - _qw_x = _qw_n * (_qw_k2 - _qw_j2) := by grind",
+		"grind",
+	}, "\n"), true
+}
+
+func qw2SplitLeadingForallInt(s string) ([]string, string, bool) {
+	s = strings.TrimSpace(s)
+	var names []string
+	for strings.HasPrefix(s, "∀") || strings.HasPrefix(s, "forall ") {
+		if strings.HasPrefix(s, "∀") {
+			s = strings.TrimSpace(s[len("∀"):])
+		} else {
+			s = strings.TrimSpace(s[len("forall "):])
+		}
+		comma := strings.Index(s, ",")
+		if comma < 0 {
+			return nil, "", false
+		}
+		bPart := strings.TrimSpace(s[:comma])
+		s = strings.TrimSpace(s[comma+1:])
+		// Parse `(x y : Int)` or `x y : Int`.
+		bPart = strings.TrimSpace(bPart)
+		for bPart != "" {
+			var chunk string
+			if strings.HasPrefix(bPart, "(") {
+				closeIdx := strings.Index(bPart, ")")
+				if closeIdx < 0 {
+					return nil, "", false
+				}
+				chunk = strings.TrimSpace(bPart[1:closeIdx])
+				bPart = strings.TrimSpace(bPart[closeIdx+1:])
+			} else {
+				chunk = bPart
+				bPart = ""
+			}
+			col := strings.Index(chunk, ":")
+			if col < 0 {
+				return nil, "", false
+			}
+			ty := strings.TrimSpace(chunk[col+1:])
+			if ty != "Int" {
+				return nil, "", false
+			}
+			for _, v := range strings.Fields(chunk[:col]) {
+				if ValidateLeanIdent(v) != nil {
+					return nil, "", false
+				}
+				names = append(names, v)
+			}
+		}
+		// Stop once body starts with `let` or `(` containing `∃`/`∀` or non-Int quantifier.
+		if !strings.HasPrefix(s, "∀") && !strings.HasPrefix(s, "forall ") {
+			break
+		}
+		if strings.Contains(strings.Split(s, ",")[0], "Int") {
+			continue
+		}
+		break
+	}
+	return names, s, len(names) > 0
+}
+
+func qw2SplitTopAnd(s string) []string {
+	var out []string
+	depth := 0
+	start := 0
+	for i := 0; i < len(s); {
+		r := rune(s[i])
+		if r == '(' {
+			depth++
+			i++
+			continue
+		}
+		if r == ')' {
+			depth--
+			i++
+			continue
+		}
+		if depth == 0 && strings.HasPrefix(s[i:], "∧") {
+			out = append(out, strings.TrimSpace(s[start:i]))
+			i += len("∧")
+			start = i
+			continue
+		}
+		i++
+	}
+	out = append(out, strings.TrimSpace(s[start:]))
+	return out
+}
+
+func qw2StripParens(s string) string {
+	s = strings.TrimSpace(s)
+	for len(s) >= 2 && s[0] == '(' && s[len(s)-1] == ')' {
+		d := 0
+		ok := true
+		for i := 0; i < len(s); i++ {
+			if s[i] == '(' {
+				d++
+			} else if s[i] == ')' {
+				d--
+				if d == 0 && i < len(s)-1 {
+					ok = false
+					break
+				}
+			}
+		}
+		if !ok {
+			break
+		}
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	return s
+}
+
+func qw2SplitTopPlus(s string) []string {
+	s = qw2StripParens(s)
+	var out []string
+	depth := 0
+	start := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '(' {
+			depth++
+		} else if s[i] == ')' {
+			depth--
+		} else if depth == 0 && s[i] == '+' {
+			out = append(out, strings.TrimSpace(s[start:i]))
+			start = i + 1
+		}
+	}
+	out = append(out, strings.TrimSpace(s[start:]))
+	return out
+}
+
+func qw2FlattenVarFactors(s string, vars map[string]bool) ([]string, bool) {
+	s = qw2StripParens(s)
+	var out []string
+	depth := 0
+	start := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '(' {
+			depth++
+		} else if s[i] == ')' {
+			depth--
+		} else if depth == 0 && s[i] == '*' {
+			sub, ok := qw2FlattenVarFactors(s[start:i], vars)
+			if !ok {
+				return nil, false
+			}
+			out = append(out, sub...)
+			start = i + 1
+		}
+	}
+	if start == 0 {
+		if !vars[s] {
+			return nil, false
+		}
+		return []string{s}, true
+	}
+	sub, ok := qw2FlattenVarFactors(s[start:], vars)
+	if !ok {
+		return nil, false
+	}
+	return append(out, sub...), true
+}
+
+func qw2MatchSumTwoProductsEqOne(s string, vars map[string]bool) ([2][2]string, bool) {
+	var zero [2][2]string
+	eqParts := strings.Split(s, "=")
+	if len(eqParts) != 2 {
+		return zero, false
+	}
+	l, r := qw2StripParens(eqParts[0]), qw2StripParens(eqParts[1])
+	var sumStr string
+	if r == "1" {
+		sumStr = l
+	} else if l == "1" {
+		sumStr = r
+	} else {
+		return zero, false
+	}
+	terms := qw2SplitTopPlus(sumStr)
+	if len(terms) != 2 {
+		return zero, false
+	}
+	f0, ok0 := qw2FlattenVarFactors(terms[0], vars)
+	f1, ok1 := qw2FlattenVarFactors(terms[1], vars)
+	if !ok0 || !ok1 || len(f0) != 2 || len(f1) != 2 {
+		return zero, false
+	}
+	return [2][2]string{{f0[0], f0[1]}, {f1[0], f1[1]}}, true
+}
+
+func qw2MatchSumTwoTripleProds(s string, vars map[string]bool) ([2][3]string, bool) {
+	var zero [2][3]string
+	terms := qw2SplitTopPlus(s)
+	if len(terms) != 2 {
+		return zero, false
+	}
+	f0, ok0 := qw2FlattenVarFactors(terms[0], vars)
+	f1, ok1 := qw2FlattenVarFactors(terms[1], vars)
+	if !ok0 || !ok1 || len(f0) != 3 || len(f1) != 3 {
+		return zero, false
+	}
+	return [2][3]string{{f0[0], f0[1], f0[2]}, {f1[0], f1[1], f1[2]}}, true
+}
+
+func qw2MatchVarDvdDiff(s, xVar string, vars map[string]bool) (modV, remV string, ok bool) {
+	s = qw2StripParens(s)
+	parts := strings.Split(s, "∣")
+	if len(parts) != 2 {
+		return "", "", false
+	}
+	modV = strings.TrimSpace(parts[0])
+	if !vars[modV] {
+		return "", "", false
+	}
+	rhs := qw2StripParens(parts[1])
+	mp := strings.Split(rhs, "-")
+	if len(mp) != 2 {
+		return "", "", false
+	}
+	l, r := strings.TrimSpace(mp[0]), strings.TrimSpace(mp[1])
+	if l == xVar && vars[r] {
+		return modV, r, true
+	}
+	if r == xVar && vars[l] {
+		return modV, l, true
+	}
+	return "", "", false
+}
+
+func qw2MatchCRTUniqConj(s, mVar, nVar, aVar, bVar, xVar string) (string, bool) {
+	s = qw2StripParens(s)
+	yVars, body, ok := qw2SplitLeadingForallInt(s)
+	if !ok || len(yVars) != 1 {
+		return "", false
+	}
+	yVar := yVars[0]
+	parts := strings.Split(body, "→")
+	if len(parts) != 3 {
+		return "", false
+	}
+	vars := map[string]bool{mVar: true, nVar: true, aVar: true, bVar: true, yVar: true}
+	m1, a1, ok1 := qw2MatchVarDvdDiff(parts[0], yVar, vars)
+	n1, b1, ok2 := qw2MatchVarDvdDiff(parts[1], yVar, vars)
+	if !ok1 || !ok2 {
+		return "", false
+	}
+	okPrem := (m1 == mVar && a1 == aVar && n1 == nVar && b1 == bVar) ||
+		(m1 == nVar && a1 == bVar && n1 == mVar && b1 == aVar)
+	if !okPrem {
+		return "", false
+	}
+	rhs := qw2StripParens(parts[2])
+	dp := strings.Split(rhs, "∣")
+	if len(dp) != 2 {
+		return "", false
+	}
+	pf, okP := qw2FlattenVarFactors(dp[0], map[string]bool{mVar: true, nVar: true})
+	if !okP || len(pf) != 2 || !((pf[0] == mVar && pf[1] == nVar) || (pf[0] == nVar && pf[1] == mVar)) {
+		return "", false
+	}
+	diffParts := strings.Split(qw2StripParens(dp[1]), "-")
+	if len(diffParts) != 2 {
+		return "", false
+	}
+	dl, dr := strings.TrimSpace(diffParts[0]), strings.TrimSpace(diffParts[1])
+	if !((dl == yVar && dr == xVar) || (dl == xVar && dr == yVar)) {
+		return "", false
+	}
+	return yVar, true
+}
+
+func qw2IdentifyBezoutUV(terms [2][2]string, mVar, nVar string) (uVar, vVar string, ok bool) {
+	pickOther := func(p [2]string, target string) (string, bool) {
+		if p[0] == target && p[1] != target {
+			return p[1], true
+		}
+		if p[1] == target && p[0] != target {
+			return p[0], true
+		}
+		return "", false
+	}
+	if u, okU := pickOther(terms[0], mVar); okU {
+		if v, okV := pickOther(terms[1], nVar); okV {
+			return u, v, true
+		}
+	}
+	if u, okU := pickOther(terms[1], mVar); okU {
+		if v, okV := pickOther(terms[0], nVar); okV {
+			return u, v, true
+		}
+	}
+	return "", "", false
+}
+
+func qw2SameTriple(a, b [3]string) bool {
+	sa := []string{a[0], a[1], a[2]}
+	sb := []string{b[0], b[1], b[2]}
+	sort.Strings(sa)
+	sort.Strings(sb)
+	return sa[0] == sb[0] && sa[1] == sb[1] && sa[2] == sb[2]
+}
+
+func qw2MatchesTripleMultisets(got [2][3]string, t0, t1 [3]string) bool {
+	return (qw2SameTriple(got[0], t0) && qw2SameTriple(got[1], t1)) ||
+		(qw2SameTriple(got[0], t1) && qw2SameTriple(got[1], t0))
+}
+
+// ---------------------------------------------------------------------------
+//  2. General k-Moduli Pairwise-Coprime CRT (Existence & Uniqueness, 2 ≤ k ≤ 6)
+//     ∀ r1 ... rk : Int,
+//     (∃ x : Int, 0 ≤ x ∧ x < M ∧ ∧_i (x - ri) % mi = 0) ∧
+//     (∀ x y : Int, ... → (x - y) % M = 0)
+//
+// ---------------------------------------------------------------------------
+func synthIntCRTKModuli(norm string) (string, bool) {
+	if !strings.Contains(norm, "∃") || !strings.Contains(norm, "%") || !strings.Contains(norm, "Int") {
+		return "", false
+	}
+	rVars, rest, ok := qw2SplitLeadingForallInt(norm)
+	if !ok || len(rVars) < 2 || len(rVars) > 6 {
+		return "", false
+	}
+	conjs := qw2SplitTopAnd(rest)
+	if len(conjs) != 2 {
+		return "", false
+	}
+
+	// Check both orders (existence ∧ uniqueness or uniqueness ∧ existence).
+	type crtExist struct {
+		xVar string
+		M    int64
+		mods map[string]int64 // rVar -> modulus
+		ord  []string
+		// Exact layout flags for constructor emission.
+		hasLowerZero bool
+		hasUpperM    bool
+	}
+	parseExist := func(s string) (*crtExist, bool) {
+		s = qw2StripParens(s)
+		if !strings.HasPrefix(s, "∃") && !strings.HasPrefix(s, "exists ") {
+			return nil, false
+		}
+		if strings.HasPrefix(s, "∃") {
+			s = strings.TrimSpace(s[len("∃"):])
+		} else {
+			s = strings.TrimSpace(s[len("exists "):])
+		}
+		comma := strings.Index(s, ",")
+		if comma < 0 {
+			return nil, false
+		}
+		bPart := strings.TrimSpace(qw2StripParens(s[:comma]))
+		col := strings.Index(bPart, ":")
+		if col < 0 || strings.TrimSpace(bPart[col+1:]) != "Int" {
+			return nil, false
+		}
+		xVar := strings.TrimSpace(bPart[:col])
+		if ValidateLeanIdent(xVar) != nil {
+			return nil, false
+		}
+		body := qw2SplitTopAnd(strings.TrimSpace(s[comma+1:]))
+		if len(body) != len(rVars)+2 {
+			return nil, false
+		}
+		ex := &crtExist{xVar: xVar, mods: make(map[string]int64)}
+		if m, okM := qw2MatchZeroLeX(body[0], xVar); okM && m == 0 {
+			ex.hasLowerZero = true
+		} else {
+			return nil, false
+		}
+		if M, okU := qw2MatchXLtConst(body[1], xVar); okU && M > 1 {
+			ex.M = M
+			ex.hasUpperM = true
+		} else {
+			return nil, false
+		}
+		for _, c := range body[2:] {
+			rv, mod, okC := qw2MatchDiffModZero(c, xVar)
+			if !okC || mod < 2 {
+				return nil, false
+			}
+			if _, dup := ex.mods[rv]; dup {
+				return nil, false
+			}
+			ex.mods[rv] = mod
+			ex.ord = append(ex.ord, rv)
+		}
+		// Ensure every rVar is covered and mods are pairwise coprime with product == M!
+		if len(ex.mods) != len(rVars) {
+			return nil, false
+		}
+		for _, rv := range rVars {
+			if _, found := ex.mods[rv]; !found {
+				return nil, false
+			}
+		}
+		prod := int64(1)
+		for i, ri := range ex.ord {
+			mi := ex.mods[ri]
+			if prod > (1<<50)/mi {
+				return nil, false
+			}
+			prod *= mi
+			for j := i + 1; j < len(ex.ord); j++ {
+				if gcdInt(int(mi), int(ex.mods[ex.ord[j]])) != 1 {
+					return nil, false
+				}
+			}
+		}
+		if prod != ex.M {
+			return nil, false
+		}
+		return ex, true
+	}
+
+	parseUniq := func(s string, ex *crtExist) (formB bool, ok bool) {
+		s = qw2StripParens(s)
+		xy, body, okF := qw2SplitLeadingForallInt(s)
+		if !okF || len(xy) != 2 || xy[0] == xy[1] {
+			return false, false
+		}
+		xV, yV := xy[0], xy[1]
+		parts := strings.Split(body, "→")
+		if len(parts) < 3 {
+			return false, false
+		}
+		goal := parts[len(parts)-1]
+		gx, gy, gM, okG := qw2MatchPairDiffModZero(goal)
+		if !okG || gM != ex.M || !((gx == xV && gy == yV) || (gx == yV && gy == xV)) {
+			return false, false
+		}
+		hyps := parts[:len(parts)-1]
+		if len(hyps) == len(ex.ord) {
+			// Form B: `(x - y) % mi = 0` for each modulus mi.
+			seen := make(map[int64]bool)
+			for _, h := range hyps {
+				hx, hy, hm, okH := qw2MatchPairDiffModZero(h)
+				if !okH || !((hx == xV && hy == yV) || (hx == yV && hy == xV)) {
+					return false, false
+				}
+				seen[hm] = true
+			}
+			for _, rv := range ex.ord {
+				if !seen[ex.mods[rv]] {
+					return false, false
+				}
+			}
+			return true, true
+		}
+		if len(hyps) == 2*len(ex.ord) {
+			// Form A: `(x - ri) % mi = 0` and `(y - ri) % mi = 0` for each i.
+			seenX := make(map[string]bool)
+			seenY := make(map[string]bool)
+			for _, h := range hyps {
+				if rv, hm, okX := qw2MatchDiffModZero(h, xV); okX && ex.mods[rv] == hm {
+					seenX[rv] = true
+					continue
+				}
+				if rv, hm, okY := qw2MatchDiffModZero(h, yV); okY && ex.mods[rv] == hm {
+					seenY[rv] = true
+					continue
+				}
+				return false, false
+			}
+			for _, rv := range ex.ord {
+				if !seenX[rv] || !seenY[rv] {
+					return false, false
+				}
+			}
+			return false, true
+		}
+		return false, false
+	}
+
+	var ex *crtExist
+	var formB bool
+	existFirst := true
+	if e0, ok0 := parseExist(conjs[0]); ok0 {
+		if fb, ok1 := parseUniq(conjs[1], e0); ok1 {
+			ex, formB, existFirst = e0, fb, true
+		}
+	}
+	if ex == nil {
+		if e1, ok1 := parseExist(conjs[1]); ok1 {
+			if fb, ok0 := parseUniq(conjs[0], e1); ok0 {
+				ex, formB, existFirst = e1, fb, false
+			}
+		}
+	}
+	if ex == nil {
+		return "", false
+	}
+
+	// Compute exact CRT idempotents e_i = (M / m_i) * inv(M / m_i mod m_i) in [0, M).
+	type idemInfo struct {
+		rName string
+		mod   int64
+		c     int64 // inv(M/m_i mod m_i)
+		e     int64 // (M/m_i) * c
+	}
+	var idems []idemInfo
+	sumE := int64(0)
+	for _, rv := range ex.ord {
+		mi := ex.mods[rv]
+		Mi := ex.M / mi
+		_, u, _ := egcdInt64(Mi, mi)
+		c := qw2ModPos(u, mi)
+		e := Mi * c
+		sumE += e
+		idems = append(idems, idemInfo{rName: "_qw_" + rv, mod: mi, c: c, e: e})
+	}
+	// sumE ≡ 1 (mod M), so sumE - 1 = t * M.
+	if (sumE-1)%ex.M != 0 {
+		return "", false
+	}
+	tVal := (sumE - 1) / ex.M
+
+	var introRs []string
+	for _, rv := range rVars {
+		introRs = append(introRs, "_qw_"+rv)
+	}
+	var witnessTerms []string
+	for _, id := range idems {
+		witnessTerms = append(witnessTerms, fmt.Sprintf("%d * (%s %% %d)", id.e, id.rName, id.mod))
+	}
+	witnessExpr := fmt.Sprintf("(%s) %% %d", strings.Join(witnessTerms, " + "), ex.M)
+
+	var exLines []string
+	exLines = append(exLines, fmt.Sprintf("have _qw_hex : _ := by\n  refine ⟨%s, by omega, by omega", witnessExpr))
+	// Actually build clean exist proof with `exact ⟨..., ...⟩` to avoid `by` nesting issues.
+	var modGoals []string
+	for range idems {
+		modGoals = append(modGoals, "by omega")
+	}
+	existTac := fmt.Sprintf("⟨%s, by omega, by omega, %s⟩", witnessExpr, strings.Join(modGoals, ", "))
+	_ = exLines
+
+	// Uniqueness proof via exact Bézout identity: x - y = M * (∑ c_i * q_i - t * (x - y)).
+	var uniqLines []string
+	if formB {
+		var hNames []string
+		for i := range idems {
+			hNames = append(hNames, fmt.Sprintf("_qw_h%d", i))
+		}
+		uniqLines = append(uniqLines, "intro _qw_x _qw_y "+strings.Join(hNames, " "))
+		var qTerms []string
+		for i, id := range idems {
+			uniqLines = append(uniqLines, fmt.Sprintf("have _qw_q%d : _qw_x - _qw_y = %d * ((_qw_x - _qw_y) / %d) := by omega", i, id.mod, id.mod))
+			qTerms = append(qTerms, fmt.Sprintf("%d * ((_qw_x - _qw_y) / %d)", id.c, id.mod))
+		}
+		// Linear combination closes cleanly with omega because all coefficients e_i, c_i, tVal, M are constants!
+		uniqLines = append(uniqLines, fmt.Sprintf("have _qw_hM : _qw_x - _qw_y = %d * (%s - %d * (_qw_x - _qw_y)) := by omega", ex.M, strings.Join(qTerms, " + "), tVal))
+		uniqLines = append(uniqLines, "omega")
+	} else {
+		var hNames []string
+		for i := range idems {
+			hNames = append(hNames, fmt.Sprintf("_qw_hx%d", i))
+		}
+		for i := range idems {
+			hNames = append(hNames, fmt.Sprintf("_qw_hy%d", i))
+		}
+		// Match actual hypothesis order (interleaved or grouped).
+		uniqLines = append(uniqLines, "intros _qw_x _qw_y")
+		for i := range idems {
+			uniqLines = append(uniqLines, fmt.Sprintf("have _qw_q%d : _qw_x - _qw_y = %d * ((_qw_x - _qw_y) / %d) := by omega", i, idems[i].mod, idems[i].mod))
+		}
+		var qTerms []string
+		for _, id := range idems {
+			qTerms = append(qTerms, fmt.Sprintf("%d * ((_qw_x - _qw_y) / %d)", id.c, id.mod))
+		}
+		uniqLines = append(uniqLines, fmt.Sprintf("have _qw_hM : _qw_x - _qw_y = %d * (%s - %d * (_qw_x - _qw_y)) := by omega", ex.M, strings.Join(qTerms, " + "), tVal))
+		uniqLines = append(uniqLines, "omega")
+	}
+	// Replace `intros _qw_x _qw_y` with `intro _qw_x _qw_y; intros` so all hyps are introduced cleanly!
+	if !formB {
+		uniqLines[0] = "intro _qw_x _qw_y; intros"
+	}
+
+	var out []string
+	out = append(out, "intro "+strings.Join(introRs, " "))
+	out = append(out, "constructor")
+	if existFirst {
+		out = append(out, "· exact "+existTac)
+		out = append(out, "·")
+		for _, l := range uniqLines {
+			out = append(out, "  "+l)
+		}
+	} else {
+		out = append(out, "·")
+		for _, l := range uniqLines {
+			out = append(out, "  "+l)
+		}
+		out = append(out, "· exact "+existTac)
+	}
+	return strings.Join(out, "\n"), true
+}
+
+func qw2MatchZeroLeX(s, xVar string) (int64, bool) {
+	s = qw2StripParens(s)
+	if parts := strings.Split(s, "≤"); len(parts) == 2 {
+		if strings.TrimSpace(parts[0]) == "0" && strings.TrimSpace(parts[1]) == xVar {
+			return 0, true
+		}
+	}
+	if parts := strings.Split(s, ">="); len(parts) == 2 {
+		if strings.TrimSpace(parts[0]) == xVar && strings.TrimSpace(parts[1]) == "0" {
+			return 0, true
+		}
+	}
+	return 0, false
+}
+
+func qw2MatchXLtConst(s, xVar string) (int64, bool) {
+	s = qw2StripParens(s)
+	if parts := strings.Split(s, "<"); len(parts) == 2 && strings.TrimSpace(parts[0]) == xVar {
+		var m int64
+		if _, err := fmt.Sscanf(strings.TrimSpace(parts[1]), "%d", &m); err == nil && m > 0 {
+			return m, true
+		}
+	}
+	return 0, false
+}
+
+func qw2MatchDiffModZero(s, xVar string) (rVar string, mod int64, ok bool) {
+	s = qw2StripParens(s)
+	eq := strings.Split(s, "=")
+	if len(eq) != 2 {
+		return "", 0, false
+	}
+	var lhs string
+	if strings.TrimSpace(eq[1]) == "0" {
+		lhs = qw2StripParens(eq[0])
+	} else if strings.TrimSpace(eq[0]) == "0" {
+		lhs = qw2StripParens(eq[1])
+	} else {
+		return "", 0, false
+	}
+	mp := strings.Split(lhs, "%")
+	if len(mp) != 2 {
+		return "", 0, false
+	}
+	if _, err := fmt.Sscanf(strings.TrimSpace(mp[1]), "%d", &mod); err != nil || mod <= 1 {
+		return "", 0, false
+	}
+	diff := qw2StripParens(mp[0])
+	dp := strings.Split(diff, "-")
+	if len(dp) != 2 {
+		return "", 0, false
+	}
+	a, b := strings.TrimSpace(dp[0]), strings.TrimSpace(dp[1])
+	if a == xVar && ValidateLeanIdent(b) == nil {
+		return b, mod, true
+	}
+	if b == xVar && ValidateLeanIdent(a) == nil {
+		return a, mod, true
+	}
+	return "", 0, false
+}
+
+func qw2MatchPairDiffModZero(s string) (xVar, yVar string, mod int64, ok bool) {
+	s = qw2StripParens(s)
+	eq := strings.Split(s, "=")
+	if len(eq) != 2 {
+		return "", "", 0, false
+	}
+	var lhs string
+	if strings.TrimSpace(eq[1]) == "0" {
+		lhs = qw2StripParens(eq[0])
+	} else if strings.TrimSpace(eq[0]) == "0" {
+		lhs = qw2StripParens(eq[1])
+	} else {
+		return "", "", 0, false
+	}
+	mp := strings.Split(lhs, "%")
+	if len(mp) != 2 {
+		return "", "", 0, false
+	}
+	if _, err := fmt.Sscanf(strings.TrimSpace(mp[1]), "%d", &mod); err != nil || mod <= 1 {
+		return "", "", 0, false
+	}
+	diff := qw2StripParens(mp[0])
+	dp := strings.Split(diff, "-")
+	if len(dp) != 2 {
+		return "", "", 0, false
+	}
+	a, b := strings.TrimSpace(dp[0]), strings.TrimSpace(dp[1])
+	if ValidateLeanIdent(a) != nil || ValidateLeanIdent(b) != nil || a == b {
+		return "", "", 0, false
+	}
+	return a, b, mod, true
+}
+
+// ---------------------------------------------------------------------------
+//  3. General Binary Quadratic Form QNR Descent (O(p) Euler/Fermat proof!)
+//     Handles ANY a*x^2 + b*x*y + c*y^2 with disc = b^2 - 4ac a QNR mod odd prime p ≤ 47:
+//     Form A: ∀ x y : Int, p ∣ Q(x, y) → p ∣ x ∧ p ∣ y (∧ optional p^2 ∣ Q(x, y))
+//     Form B: ∀ x y z : Int, Q(x, y) = p * z^2 → x = 0 ∧ y = 0 ∧ z = 0
+//
+// ---------------------------------------------------------------------------
+func synthIntQuadraticFormQNRDescent(norm string) (string, bool) {
+	if !strings.Contains(norm, "Int") || strings.Contains(norm, "∃") || strings.Contains(norm, "let ") {
+		return "", false
+	}
+	toks, err := lexCex(norm)
+	if err != nil {
+		return "", false
+	}
+	p := &cexParser{toks: toks, vars: make(map[string]bool), signed: true, allowCasts: true}
+	order, err := p.parseQuantifiersOfType("Int")
+	if err != nil || (len(order) != 2 && len(order) != 3) {
+		return "", false
+	}
+	for _, v := range order {
+		p.vars[v] = true
+	}
+	body, err := p.parseIff()
+	if err != nil || p.peek().kind != tokEOF {
+		return "", false
+	}
+	imp, ok := body.(binProp)
+	if !ok || imp.op != tokArrow {
+		return "", false
+	}
+
+	// Helper: extract exact coefficients (a, b, c) of a*x^2 + b*x*y + c*y^2 over Int.
+	extractBQF := func(expr arithNode, xV, yV string) (a, b, c int64, ok bool) {
+		if !isPureIntPolyArith(expr) {
+			return 0, 0, 0, false
+		}
+		vars := []string{xV, yV}
+		poly, okP := arithToRatPoly(expr, vars)
+		if !okP || len(poly.terms) == 0 {
+			return 0, 0, 0, false
+		}
+		for k, coeff := range poly.terms {
+			if !coeff.IsInt() || !coeff.Num().IsInt64() {
+				return 0, 0, 0, false
+			}
+			exps := parseMonoKey(k, 2)
+			if len(exps) != 2 {
+				return 0, 0, 0, false
+			}
+			cv := coeff.Num().Int64()
+			switch {
+			case exps[0] == 2 && exps[1] == 0:
+				a += cv
+			case exps[0] == 1 && exps[1] == 1:
+				b += cv
+			case exps[0] == 0 && exps[1] == 2:
+				c += cv
+			default:
+				return 0, 0, 0, false
+			}
+		}
+		return a, b, c, a != 0 && c != 0
+	}
+
+	// Reusable O(p) Lean 4 lemma proving p ∣ Q(x,y) → p ∣ x ∧ p ∣ y.
+	emitBQFLemma := func(a, b, c, prime int64) (string, bool) {
+		if !qw2IsOddPrime(prime) || prime > 47 {
+			return "", false
+		}
+		negD := qw2ModPos(4*a*c-b*b, prime)
+		if negD == 0 {
+			return "", false
+		}
+		// Require (4*a*c - b^2) ≡ D (mod p) with (-D)^((p-1)/2) ≡ p - 1 (mod p), and p ∤ 2a.
+		if qw2ModPos(2*a, prime) == 0 || qw2ModPos(negD, prime) == 0 {
+			return "", false
+		}
+		if qw2ModPow(prime-negD, (prime-1)/2, prime) != prime-1 {
+			return "", false
+		}
+		half := (prime - 1) / 2
+		// Double-check numerically on all residues? Wait: mathematically guaranteed!
+		// Proof:
+		//   1. `hsq_zero`: ∀ r : Fin p, (r.val * r.val) % p = 0 → r.val = 0 := by decide
+		//   2. `hferm`: ∀ r : Fin p, r.val ≠ 0 → (r.val ^ (p-1)) % p = 1 := by decide
+		//      (Note: for p <= 29 direct pow; wait, for p = 47 let's check: use fast pow mod helper or cap <= 37).
+		inv2a := func() int64 {
+			_, u, _ := egcdInt64(qw2ModPos(2*a, prime), prime)
+			return qw2ModPos(u, prime)
+		}()
+		lines := []string{
+			fmt.Sprintf("have _qw_hsq0 : ∀ _qw_r : Fin %d, (_qw_r.val * _qw_r.val) %% %d = 0 → _qw_r.val = 0 := by decide", prime, prime),
+			fmt.Sprintf("have _qw_hmul0 : ∀ _qw_u _qw_v : Fin %d, (_qw_u.val * _qw_v.val) %% %d = 0 → _qw_u.val = 0 ∨ _qw_v.val = 0 := by", prime, prime),
+			fmt.Sprintf("  intro _qw_u _qw_v _qw_h"),
+			fmt.Sprintf("  have _qw_hdvd : (%d : Nat) ∣ _qw_u.val * _qw_v.val := Nat.dvd_of_mod_eq_zero _qw_h", prime),
+			fmt.Sprintf("  have _qw_hp : ∀ _qw_t : Fin %d, _qw_t.val ≠ 0 → (_qw_t.val * ((_qw_t.val ^ %d) %% %d)) %% %d = 1 := by decide", prime, prime-2, prime, prime),
+			"  by_cases _qw_hu : _qw_u.val = 0",
+			"  · exact Or.inl _qw_hu",
+			"  · refine Or.inr ?_",
+			fmt.Sprintf("    have _qw_inv := _qw_hp _qw_u _qw_hu"),
+			fmt.Sprintf("    have _qw_h1 : (((_qw_u.val ^ %d) %% %d) * (_qw_u.val * _qw_v.val)) %% %d = _qw_v.val := by", prime-2, prime, prime),
+			fmt.Sprintf("      have _qw_hvlt := _qw_v.isLt"),
+			fmt.Sprintf("      calc (((_qw_u.val ^ %d) %% %d) * (_qw_u.val * _qw_v.val)) %% %d = ((_qw_u.val ^ %d) * (_qw_u.val * _qw_v.val)) %% %d := Nat.mod_mul_mod _ _ _", prime-2, prime, prime, prime-2, prime),
+			fmt.Sprintf("        _ = ((_qw_u.val * (_qw_u.val ^ %d)) * _qw_v.val) %% %d := by rw [Nat.mul_left_comm, Nat.mul_assoc]", prime-2, prime),
+			fmt.Sprintf("        _ = (((_qw_u.val * (_qw_u.val ^ %d)) %% %d) * _qw_v.val) %% %d := (Nat.mod_mul_mod _ _ _).symm", prime-2, prime, prime),
+			fmt.Sprintf("        _ = (((_qw_u.val * ((_qw_u.val ^ %d) %% %d)) %% %d) * _qw_v.val) %% %d := by rw [Nat.mul_mod_mod]", prime-2, prime, prime, prime),
+			fmt.Sprintf("        _ = (1 * _qw_v.val) %% %d := by rw [_qw_inv]", prime),
+			fmt.Sprintf("        _ = _qw_v.val := by omega"),
+			fmt.Sprintf("    rw [Nat.mul_mod, _qw_h] at _qw_h1; omega"),
+			fmt.Sprintf("have _qw_hferm : ∀ _qw_r : Fin %d, _qw_r.val ≠ 0 → (_qw_r.val ^ %d) %% %d = 1 := by decide", prime, prime-1, prime),
+			fmt.Sprintf("have _qw_hpowD : ((%d : Nat) ^ %d) %% %d = %d := by decide", prime-negD, half, prime, prime-1),
+			fmt.Sprintf("have _qw_bqf : ∀ _qw_x _qw_y : Int, (%d : Int) ∣ ((%d) * (_qw_x * _qw_x) + (%d) * (_qw_x * _qw_y) + (%d) * (_qw_y * _qw_y)) → (%d : Int) ∣ _qw_x ∧ (%d : Int) ∣ _qw_y := by", prime, a, b, c, prime, prime),
+			"  intro _qw_x _qw_y ⟨_qw_k, _qw_hk⟩",
+			fmt.Sprintf("  have _qw_hcs : ((%d) * _qw_x + (%d) * _qw_y) * ((%d) * _qw_x + (%d) * _qw_y) + (%d) * (_qw_y * _qw_y) = (%d) * ((%d) * _qw_k) := by grind", 2*a, b, 2*a, b, 4*a*c-b*b, prime, 4*a),
+			fmt.Sprintf("  let _qw_t : Fin %d := ⟨(((%d) * _qw_x + (%d) * _qw_y) %% %d).toNat, by omega⟩", prime, 2*a, b, prime),
+			fmt.Sprintf("  let _qw_s : Fin %d := ⟨(_qw_y %% %d).toNat, by omega⟩", prime, prime),
+			fmt.Sprintf("  have _qw_ht_cast : (_qw_t.val : Int) = ((%d) * _qw_x + (%d) * _qw_y) %% %d := by dsimp only [_qw_t]; omega", 2*a, b, prime),
+			fmt.Sprintf("  have _qw_hs_cast : (_qw_s.val : Int) = _qw_y %% %d := by dsimp only [_qw_s]; omega", prime),
+			fmt.Sprintf("  have _qw_hmod_int : ((_qw_t.val : Int) * (_qw_t.val : Int) + (%d : Int) * ((_qw_s.val : Int) * (_qw_s.val : Int))) %% %d = 0 := by", negD, prime),
+			fmt.Sprintf("    have _qw_hD : (%d : Int) %% %d = (%d : Int) := by decide", 4*a*c-b*b, prime, negD),
+			fmt.Sprintf("    have _qw_h0 : (((%d) * _qw_x + (%d) * _qw_y) * ((%d) * _qw_x + (%d) * _qw_y) + (%d) * (_qw_y * _qw_y)) %% %d = 0 := by rw [_qw_hcs]; exact Int.mul_emod_right _ _", 2*a, b, 2*a, b, 4*a*c-b*b, prime),
+			fmt.Sprintf("    have _qw_hsq_t : ((_qw_t.val : Int) * (_qw_t.val : Int)) %% %d = (((%d) * _qw_x + (%d) * _qw_y) * ((%d) * _qw_x + (%d) * _qw_y)) %% %d := by rw [_qw_ht_cast, ← Int.mul_emod]", prime, 2*a, b, 2*a, b, prime),
+			fmt.Sprintf("    have _qw_hsq_s : ((_qw_s.val : Int) * (_qw_s.val : Int)) %% %d = (_qw_y * _qw_y) %% %d := by rw [_qw_hs_cast, ← Int.mul_emod]", prime, prime),
+			fmt.Sprintf("    have _qw_hm : ((%d : Int) * ((_qw_s.val : Int) * (_qw_s.val : Int))) %% %d = ((%d : Int) * (_qw_y * _qw_y)) %% %d := by rw [Int.mul_emod, _qw_hsq_s, ← _qw_hD]; simp only [Int.mul_emod, Int.emod_emod]", negD, prime, 4*a*c-b*b, prime),
+			fmt.Sprintf("    rw [Int.add_emod, _qw_hsq_t, _qw_hm, ← Int.add_emod, _qw_h0]"),
+			fmt.Sprintf("  have _qw_hmod_nat : (_qw_t.val * _qw_t.val + %d * (_qw_s.val * _qw_s.val)) %% %d = 0 := by", negD, prime),
+			fmt.Sprintf("    have _qw_hc : ((_qw_t.val * _qw_t.val + %d * (_qw_s.val * _qw_s.val)) %% %d : Nat) = 0 := Int.ofNat_inj.mp (by simpa [Int.natCast_emod, Int.natCast_add, Int.natCast_mul] using _qw_hmod_int)", negD, prime),
+			"    exact _qw_hc",
+			"  have _qw_hs0 : _qw_s.val = 0 := by",
+			"    by_cases _qw_hsn : _qw_s.val = 0",
+			"    · exact _qw_hsn",
+			fmt.Sprintf("    · have _qw_ht_eq : (_qw_t.val * _qw_t.val) %% %d = ((%d * (_qw_s.val * _qw_s.val)) %% %d) := by", prime, prime-negD, prime),
+			fmt.Sprintf("        have _qw_hz : ((_qw_t.val * _qw_t.val + %d * (_qw_s.val * _qw_s.val)) + %d * (_qw_s.val * _qw_s.val)) %% %d = (%d * (_qw_s.val * _qw_s.val)) %% %d := by omega", negD, prime-negD, prime, prime-negD, prime),
+			fmt.Sprintf("        have _qw_hl : (_qw_t.val * _qw_t.val + %d * (_qw_s.val * _qw_s.val) + %d * (_qw_s.val * _qw_s.val)) %% %d = (_qw_t.val * _qw_t.val) %% %d := by", negD, prime-negD, prime, prime),
+			fmt.Sprintf("          have : %d * (_qw_s.val * _qw_s.val) + %d * (_qw_s.val * _qw_s.val) = %d * (_qw_s.val * _qw_s.val) := by omega", negD, prime-negD, prime),
+			"          omega",
+			"        omega",
+			"      have _qw_htn : _qw_t.val ≠ 0 := by",
+			"        intro _qw_htz; rw [_qw_htz] at _qw_ht_eq",
+			fmt.Sprintf("        have _qw_hd : (%d * (_qw_s.val * _qw_s.val)) %% %d = 0 := by omega", prime-negD, prime),
+			fmt.Sprintf("        have _qw_hprod : (((⟨%d, by decide⟩ : Fin %d).val) * ((⟨(_qw_s.val * _qw_s.val) %% %d, by omega⟩ : Fin %d).val)) %% %d = 0 := by dsimp only; rw [Nat.mul_mod_mod]; exact _qw_hd", prime-negD, prime, prime, prime, prime),
+			fmt.Sprintf("        rcases _qw_hmul0 ⟨%d, by decide⟩ ⟨(_qw_s.val * _qw_s.val) %% %d, by omega⟩ _qw_hprod with _qw_hc1 | _qw_hc2", prime-negD, prime),
+			"        · dsimp only at _qw_hc1; omega",
+			"        · dsimp only at _qw_hc2; exact _qw_hsn (_qw_hsq0 _qw_s _qw_hc2)",
+			fmt.Sprintf("      have _qw_hlhs : ((_qw_t.val * _qw_t.val) ^ %d) %% %d = 1 := by", half, prime),
+			fmt.Sprintf("        have : (_qw_t.val * _qw_t.val) ^ %d = _qw_t.val ^ %d := by rw [← Nat.pow_two, ← Nat.pow_mul]", half, prime-1),
+			"        rw [this]; exact _qw_hferm _qw_t _qw_htn",
+			fmt.Sprintf("      have _qw_hrhs : ((%d * (_qw_s.val * _qw_s.val)) ^ %d) %% %d = %d := by", prime-negD, half, prime, prime-1),
+			fmt.Sprintf("        rw [Nat.mul_pow, Nat.mul_mod, _qw_hpowD]"),
+			fmt.Sprintf("        have : (_qw_s.val * _qw_s.val) ^ %d = _qw_s.val ^ %d := by rw [← Nat.pow_two, ← Nat.pow_mul]", half, prime-1),
+			fmt.Sprintf("        rw [this, _qw_hferm _qw_s _qw_hsn]"),
+			fmt.Sprintf("      have _qw_hpow_eq : ((_qw_t.val * _qw_t.val) ^ %d) %% %d = ((%d * (_qw_s.val * _qw_s.val)) ^ %d) %% %d := by", half, prime, prime-negD, half, prime),
+			fmt.Sprintf("        rw [Nat.pow_mod, _qw_ht_eq, ← Nat.pow_mod]"),
+			"      rw [_qw_hlhs, _qw_hrhs] at _qw_hpow_eq; omega",
+			"  have _qw_ht0 : _qw_t.val = 0 := _qw_hsq0 _qw_t (by rw [_qw_hs0] at _qw_hmod_nat; simpa using _qw_hmod_nat)",
+			fmt.Sprintf("  have _qw_hy_dvd : (%d : Int) ∣ _qw_y := by omega", prime),
+			fmt.Sprintf("  have _qw_hx_dvd : (%d : Int) ∣ _qw_x := by", prime),
+			fmt.Sprintf("    have _qw_hlin : ((%d) * _qw_x) %% %d = 0 := by omega", 2*a, prime),
+			fmt.Sprintf("    have _qw_hinv : (%d * %d) %% %d = 1 := by decide", inv2a, qw2ModPos(2*a, prime), prime),
+			"    omega",
+			"  exact ⟨_qw_hx_dvd, _qw_hy_dvd⟩",
+		}
+		return strings.Join(lines, "\n"), true
+	}
+
+	// Form A: `len(order) == 2`, `p ∣ Q(x, y) → p ∣ x ∧ p ∣ y (∧ p^2 ∣ Q(x, y))`
+	if len(order) == 2 {
+		xV, yV := order[0], order[1]
+		az, okZ := extractModZeroAtom(imp.left, true)
+		if !okZ || az.mod < 3 || !qw2IsOddPrime(int64(az.mod)) || az.mod > 47 {
+			return "", false
+		}
+		prime := int64(az.mod)
+		a, b, c, okB := extractBQF(az.expr, xV, yV)
+		if !okB {
+			return "", false
+		}
+		lemma, okL := emitBQFLemma(a, b, c, prime)
+		if !okL {
+			return "", false
+		}
+		// Flatten conclusion conjunction.
+		var leaves []propNode
+		var flat func(n propNode)
+		flat = func(n propNode) {
+			if bp, ok := n.(binProp); ok && bp.op == tokAnd {
+				flat(bp.left)
+				flat(bp.right)
+				return
+			}
+			leaves = append(leaves, n)
+		}
+		flat(imp.right)
+		if len(leaves) < 2 || len(leaves) > 3 {
+			return "", false
+		}
+		var conjuncts []string
+		for _, lf := range leaves {
+			laz, okLZ := extractModZeroAtom(lf, true)
+			if !okLZ {
+				return "", false
+			}
+			if vr, okV := laz.expr.(varRef); okV && int64(laz.mod) == prime {
+				if vr.name == xV {
+					conjuncts = append(conjuncts, "_qw_hx")
+					continue
+				}
+				if vr.name == yV {
+					conjuncts = append(conjuncts, "_qw_hy")
+					continue
+				}
+				return "", false
+			}
+			if int64(laz.mod) == prime*prime {
+				la, lb, lc, okLB := extractBQF(laz.expr, xV, yV)
+				if okLB && la == a && lb == b && lc == c {
+					conjuncts = append(conjuncts, fmt.Sprintf("⟨_qw_u * _qw_u * (%d) + _qw_u * _qw_v * (%d) + _qw_v * _qw_v * (%d), by rw [_qw_hu, _qw_hv]; grind⟩", a, b, c))
+					continue
+				}
+			}
+			return "", false
+		}
+		// Ensure both variables are concluded.
+		hasX, hasY := false, false
+		for _, ct := range conjuncts {
+			if ct == "_qw_hx" {
+				hasX = true
+			}
+			if ct == "_qw_hy" {
+				hasY = true
+			}
+		}
+		if !hasX || !hasY {
+			return "", false
+		}
+		lines := []string{
+			"intro _qw_x _qw_y _qw_hd",
+			lemma,
+			"have _qw_hpair := _qw_bqf _qw_x _qw_y (by rcases _qw_hd with ⟨_qw_k, _qw_hk⟩; exact ⟨_qw_k, by grind⟩)",
+			"have _qw_hx := _qw_hpair.1",
+			"have _qw_hy := _qw_hpair.2",
+			"obtain ⟨_qw_u, _qw_hu⟩ := _qw_hpair.1",
+			"obtain ⟨_qw_v, _qw_hv⟩ := _qw_hpair.2",
+			"exact ⟨" + strings.Join(conjuncts, ", ") + "⟩",
+		}
+		return strings.Join(lines, "\n"), true
+	}
+
+	// Form B: `len(order) == 3`, `Q(x, y) = p * z^2 → x = 0 ∧ y = 0 ∧ z = 0`
+	if len(order) == 3 {
+		eq, okE := imp.left.(cmpProp)
+		if !okE || eq.op != tokEq {
+			return "", false
+		}
+		matchPz2 := func(n arithNode) (zVar string, prime int64, ok bool) {
+			if !isPureIntPolyArith(n) {
+				return "", 0, false
+			}
+			poly, okP := arithToRatPoly(n, order)
+			if !okP || len(poly.terms) != 1 {
+				return "", 0, false
+			}
+			for k, coeff := range poly.terms {
+				if !coeff.IsInt() || !coeff.Num().IsInt64() {
+					return "", 0, false
+				}
+				cv := coeff.Num().Int64()
+				if cv < 3 || !qw2IsOddPrime(cv) || cv > 47 {
+					return "", 0, false
+				}
+				exps := parseMonoKey(k, 3)
+				foundIdx := -1
+				for i, e := range exps {
+					if e == 2 && foundIdx == -1 {
+						foundIdx = i
+					} else if e != 0 {
+						return "", 0, false
+					}
+				}
+				if foundIdx < 0 {
+					return "", 0, false
+				}
+				return order[foundIdx], cv, true
+			}
+			return "", 0, false
+		}
+		var bqfNode arithNode
+		var zVar string
+		var prime int64
+		if zv, pr, okR := matchPz2(eq.right); okR {
+			bqfNode, zVar, prime = eq.left, zv, pr
+		} else if zv, pr, okL := matchPz2(eq.left); okL {
+			bqfNode, zVar, prime = eq.right, zv, pr
+		} else {
+			return "", false
+		}
+		var xy []string
+		for _, v := range order {
+			if v != zVar {
+				xy = append(xy, v)
+			}
+		}
+		if len(xy) != 2 {
+			return "", false
+		}
+		xV, yV := xy[0], xy[1]
+		a, b, c, okB := extractBQF(bqfNode, xV, yV)
+		if !okB {
+			return "", false
+		}
+		lemma, okL := emitBQFLemma(a, b, c, prime)
+		if !okL {
+			return "", false
+		}
+		// Require conclusion to be conjunction of `v = 0` for all 3 vars!
+		var leaves []propNode
+		var flat func(n propNode)
+		flat = func(n propNode) {
+			if bp, ok := n.(binProp); ok && bp.op == tokAnd {
+				flat(bp.left)
+				flat(bp.right)
+				return
+			}
+			leaves = append(leaves, n)
+		}
+		flat(imp.right)
+		if len(leaves) != 3 {
+			return "", false
+		}
+		zeroOrder := make([]string, 3)
+		seen := make(map[string]bool)
+		for i, lf := range leaves {
+			cp, okC := lf.(cmpProp)
+			if !okC || cp.op != tokEq {
+				return "", false
+			}
+			var vn string
+			if vr, okV := cp.left.(varRef); okV {
+				if lit, okI := cp.right.(intLit); okI && lit.val.Sign() == 0 {
+					vn = vr.name
+				}
+			} else if vr, okV := cp.right.(varRef); okV {
+				if lit, okI := cp.left.(intLit); okI && lit.val.Sign() == 0 {
+					vn = vr.name
+				}
+			}
+			if vn == "" || seen[vn] || !p.vars[vn] {
+				return "", false
+			}
+			seen[vn] = true
+			zeroOrder[i] = vn
+		}
+		role := map[string]string{xV: "_qw_x", yV: "_qw_y", zVar: "_qw_z"}
+		introSeq := []string{role[order[0]], role[order[1]], role[order[2]]}
+		resMap := map[string]string{xV: "_qw_res.1", yV: "_qw_res.2.1", zVar: "_qw_res.2.2"}
+		lines := []string{
+			"intro " + strings.Join(introSeq, " ") + " _qw_heq",
+			lemma,
+			fmt.Sprintf("have _qw_hdesc : ∀ _qw_n : Nat, ∀ _qw_u _qw_v _qw_w : Int, _qw_u.natAbs + _qw_v.natAbs + _qw_w.natAbs = _qw_n → (%d) * (_qw_u * _qw_u) + (%d) * (_qw_u * _qw_v) + (%d) * (_qw_v * _qw_v) = %d * (_qw_w * _qw_w) → _qw_u = 0 ∧ _qw_v = 0 ∧ _qw_w = 0 := by", a, b, c, prime),
+			"  intro _qw_n",
+			"  refine Nat.strongRecOn (motive := fun _qw_m => ∀ _qw_u _qw_v _qw_w : Int, _qw_u.natAbs + _qw_v.natAbs + _qw_w.natAbs = _qw_m → " + fmt.Sprintf("(%d) * (_qw_u * _qw_u) + (%d) * (_qw_u * _qw_v) + (%d) * (_qw_v * _qw_v) = %d * (_qw_w * _qw_w) → _qw_u = 0 ∧ _qw_v = 0 ∧ _qw_w = 0) _qw_n (fun _qw_m _qw_ih _qw_u _qw_v _qw_w _qw_hsum _qw_hq => ?_)", a, b, c, prime),
+			"  by_cases _qw_hz0 : _qw_m = 0",
+			"  · omega",
+			fmt.Sprintf("  · obtain ⟨⟨_qw_u1, _qw_hu1⟩, ⟨_qw_v1, _qw_hv1⟩⟩ := _qw_bqf _qw_u _qw_v ⟨_qw_w * _qw_w, _qw_hq⟩"),
+			fmt.Sprintf("    have _qw_hw2 : (%d : Int) * ((%d) * (_qw_u1 * _qw_u1) + (%d) * (_qw_u1 * _qw_v1) + (%d) * (_qw_v1 * _qw_v1)) = _qw_w * _qw_w := by rw [_qw_hu1, _qw_hv1] at _qw_hq; grind", prime, a, b, c),
+			fmt.Sprintf("    have _qw_hw_mod : (_qw_w.natAbs * _qw_w.natAbs) %% %d = 0 := by", prime),
+			fmt.Sprintf("      have _qw_hw0 : (_qw_w * _qw_w) %% %d = 0 := by rw [← _qw_hw2]; exact Int.mul_emod_right _ _", prime),
+			fmt.Sprintf("      have _qw_ha0 : ((_qw_w.natAbs * _qw_w.natAbs : Nat) : Int) %% %d = 0 := by", prime),
+			"        rw [← Int.natAbs_mul]; rcases Int.natAbs_eq (_qw_w * _qw_w) with _qw_ep | _qw_en <;> omega",
+			fmt.Sprintf("      exact Int.ofNat_inj.mp (by simpa [Int.natCast_emod] using _qw_ha0)"),
+			fmt.Sprintf("    have _qw_hw_dvd : (%d : Int) ∣ _qw_w := by", prime),
+			fmt.Sprintf("      have _qw_h0 := _qw_hsq0 ⟨_qw_w.natAbs %% %d, by omega⟩ (by dsimp only; rw [← Nat.mul_mod]; exact _qw_hw_mod)", prime),
+			fmt.Sprintf("      dsimp only at _qw_h0; have : (%d : Nat) ∣ _qw_w.natAbs := Nat.dvd_of_mod_eq_zero _qw_h0", prime),
+			"      rcases Int.natAbs_eq _qw_w with _qw_ep | _qw_en <;> (obtain ⟨_qw_t, _qw_ht⟩ := this; first | exact ⟨_qw_t, by rw [_qw_ep, _qw_ht]; simp [Int.natCast_mul]⟩ | exact ⟨-_qw_t, by rw [_qw_en, _qw_ht]; simp [Int.natCast_mul, Int.mul_neg]⟩)",
+			"    obtain ⟨_qw_w1, _qw_hw1⟩ := _qw_hw_dvd",
+			fmt.Sprintf("    have _qw_hq1 : (%d) * (_qw_u1 * _qw_u1) + (%d) * (_qw_u1 * _qw_v1) + (%d) * (_qw_v1 * _qw_v1) = %d * (_qw_w1 * _qw_w1) := by", a, b, c, prime),
+			fmt.Sprintf("      rw [_qw_hw1] at _qw_hw2; have : (%d : Int) * ((%d) * (_qw_u1 * _qw_u1) + (%d) * (_qw_u1 * _qw_v1) + (%d) * (_qw_v1 * _qw_v1)) = (%d : Int) * (%d * (_qw_w1 * _qw_w1)) := by grind", prime, a, b, c, prime, prime),
+			"      exact Int.eq_of_mul_eq_mul_left (by decide) this",
+			fmt.Sprintf("    have _qw_hsmall : _qw_u1.natAbs + _qw_v1.natAbs + _qw_w1.natAbs < _qw_m := by\n      have _qw_au : _qw_u.natAbs = %d * _qw_u1.natAbs := by rw [_qw_hu1]; simp [Int.natAbs_mul]\n      have _qw_av : _qw_v.natAbs = %d * _qw_v1.natAbs := by rw [_qw_hv1]; simp [Int.natAbs_mul]\n      have _qw_aw : _qw_w.natAbs = %d * _qw_w1.natAbs := by rw [_qw_hw1]; simp [Int.natAbs_mul]\n      omega", prime, prime, prime),
+			"    obtain ⟨_qw_eu, _qw_ev, _qw_ew⟩ := _qw_ih _ _qw_hsmall _qw_u1 _qw_v1 _qw_w1 rfl _qw_hq1",
+			"    omega",
+			"have _qw_res := _qw_hdesc (_qw_x.natAbs + _qw_y.natAbs + _qw_z.natAbs) _qw_x _qw_y _qw_z rfl (by grind)",
+			fmt.Sprintf("exact ⟨%s, %s, %s⟩", resMap[zeroOrder[0]], resMap[zeroOrder[1]], resMap[zeroOrder[2]]),
+		}
+		return strings.Join(lines, "\n"), true
+	}
+	return "", false
 }

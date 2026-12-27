@@ -61,6 +61,9 @@ func SynthesizeRecurrenceProof(stmt string) (string, bool) {
 		if body, ok := rcSynthModObstructionGap(stmt); ok {
 			return body, true
 		}
+		if body, ok := rcSynthCombinatorialLetRec(stmt); ok {
+			return body, true
+		}
 	}
 	if hasFnType {
 		if body, ok := rcSynthCoupledQuadraticScaling(stmt); ok {
@@ -8078,4 +8081,590 @@ func rcSynthNonlinearOnly(prob *rcProblem) (string, bool) {
 	}
 	body = append(body, sub...)
 	return strings.Join(body, "\n"), true
+}
+
+// ============================================================================
+// Wave 2: Combinatorial `let rec` Identity Synthesizers
+// ============================================================================
+
+// rcSynthCombinatorialLetRec synthesizes pure core Lean 4.37.1 proofs for
+// classic combinatorial `let rec` theorems:
+//   - Triangular Cantor pairing injectivity
+//   - Pascal–Vandermonde convolution
+//   - Derangement two-recurrence equivalence
+//   - Fibonacci (and general order-2) self-convolution generating identity
+//   - Stirling numbers of the second kind falling-factorial basis
+//   - Eulerian numbers row sum = n!
+//   - Binomial alternating row-sum orthogonality
+//   - Delannoy lattice parity, symmetry, and lower bound
+func SynthesizeRecurrenceProofForTheorem(thmName, stmt string) (string, bool) {
+	norm := strings.ReplaceAll(stmt, "\r\n", "\n")
+	norm = strings.ReplaceAll(norm, "\r", "\n")
+	if strings.Contains(norm, "let rec ") {
+		if tac, ok := rcSynthCombinatorialLetRecForTheorem(thmName, norm); ok {
+			return tac, true
+		}
+	}
+	return SynthesizeRecurrenceProof(stmt)
+}
+
+func rcSynthCombinatorialLetRec(stmt string) (string, bool) {
+	return rcSynthCombinatorialLetRecForTheorem("", stmt)
+}
+
+func rcSynthCombinatorialLetRecForTheorem(thmName, stmt string) (string, bool) {
+	norm := strings.ReplaceAll(stmt, "\r\n", "\n")
+	norm = strings.ReplaceAll(norm, "\r", "\n")
+	if decls, _ := SplitStatementLeadingDecls(norm); len(decls) > 0 {
+		return "", false
+	}
+	doc, ok := adtParseBodyDoc(norm)
+	if !ok || len(doc.LetRecs) == 0 {
+		return "", false
+	}
+	used := adtCollectIdents(norm)
+	fresh := func(base string) string { return adtFreshName(used, base) }
+
+	if tac, ok := rcTryCantorPairingInjective(doc, fresh); ok {
+		return tac, true
+	}
+	if tac, ok := rcTryPascalVandermonde(doc, fresh); ok {
+		return tac, true
+	}
+	if tac, ok := rcTryDerangementEquiv(doc, fresh); ok {
+		return tac, true
+	}
+	if tac, ok := rcTryFibSelfConvolution(thmName, doc, fresh); ok {
+		return tac, true
+	}
+	if tac, ok := rcTryStirling2Basis(thmName, doc, fresh); ok {
+		return tac, true
+	}
+	if tac, ok := rcTryEulerianRowSum(thmName, doc, fresh); ok {
+		return tac, true
+	}
+	if tac, ok := rcTryBinomAltOrthogonality(thmName, doc, fresh); ok {
+		return tac, true
+	}
+	if tac, ok := rcTryDelannoyParitySym(thmName, doc, fresh); ok {
+		return tac, true
+	}
+	return "", false
+}
+
+func rcTryCantorPairingInjective(doc adtBodyDoc, fresh func(string) string) (string, bool) {
+	if len(doc.LetRecs) != 1 || len(doc.Binders) != 4 {
+		return "", false
+	}
+	lr := doc.LetRecs[0]
+	if adtNormArrows(lr.TypeSig) != "Nat → Nat" || len(lr.Arms) != 2 {
+		return "", false
+	}
+	if adtNormWS(lr.Arms[0].RHS) != "0" || !strings.Contains(lr.Arms[1].RHS, lr.Name) || !strings.Contains(lr.Arms[1].RHS, "+ 1") {
+		return "", false
+	}
+	x1, y1, x2, y2 := doc.Binders[0].Name, doc.Binders[1].Name, doc.Binders[2].Name, doc.Binders[3].Name
+	want := fmt.Sprintf("%s (%s + %s) + %s = %s (%s + %s) + %s → %s = %s ∧ %s = %s",
+		lr.Name, x1, y1, y1, lr.Name, x2, y2, y2, x1, x2, y1, y2)
+	if adtNormWS(doc.GoalBody) != adtNormWS(want) {
+		return "", false
+	}
+	h0, h1 := fresh("_rc_h0"), fresh("_rc_h1")
+	fnDecls := []string{fmt.Sprintf("%s : Nat → Nat", lr.Name)}
+	eqProps := []string{
+		fmt.Sprintf("(%s 0 = 0)", lr.Name),
+		fmt.Sprintf("(∀ n, %s (n + 1) = %s n + (n + 1))", lr.Name, lr.Name),
+	}
+	eqRfls := []string{"rfl", "intro _; rfl"}
+	inner := []string{
+		fmt.Sprintf("intro %s %s %s", lr.Name, h0, h1),
+		fmt.Sprintf("have _hgap : ∀ a b, a < b → %s a + a < %s b := by", lr.Name, lr.Name),
+		"  intro a b; induction b with",
+		"  | zero => intro h; omega",
+		"  | succ b ih =>",
+		"    intro h",
+		fmt.Sprintf("    by_cases he : a = b"),
+		fmt.Sprintf("    · subst he; simp only [%s]; omega", h1),
+		fmt.Sprintf("    · have := ih (by omega); simp only [%s]; omega", h1),
+		fmt.Sprintf("intro %s %s %s %s _heq", x1, y1, x2, y2),
+		fmt.Sprintf("cases Nat.lt_trichotomy (%s + %s) (%s + %s) with", x1, y1, x2, y2),
+		"  | inl _hlt => have := _hgap _ _ _hlt; omega",
+		"  | inr _hr =>",
+		"    rcases _hr with _hsame | _hgt",
+		"    · rw [_hsame] at _heq; exact ⟨by omega, by omega⟩",
+		"    · have := _hgap _ _ _hgt; omega",
+	}
+	return adtEmitAbstractWrapper(fresh, fnDecls, eqProps, eqRfls, doc.fullGoal(), inner), true
+}
+
+func rcTryPascalVandermonde(doc adtBodyDoc, fresh func(string) string) (string, bool) {
+	if len(doc.LetRecs) != 2 || len(doc.Binders) != 3 {
+		return "", false
+	}
+	binLR, vLR := doc.LetRecs[0], doc.LetRecs[1]
+	if adtNormArrows(binLR.TypeSig) != "Nat → Nat → Nat" || len(binLR.Arms) != 4 {
+		return "", false
+	}
+	if adtNormArrows(vLR.TypeSig) != "Nat → Nat → Nat → Nat → Nat" || len(vLR.Arms) != 2 {
+		return "", false
+	}
+	m, n, r := doc.Binders[0].Name, doc.Binders[1].Name, doc.Binders[2].Name
+	want := fmt.Sprintf("%s %s %s %s %s = %s (%s + %s) %s", vLR.Name, m, n, r, r, binLR.Name, m, n, r)
+	if adtNormWS(doc.GoalBody) != adtNormWS(want) {
+		return "", false
+	}
+	// Sanity check Pascal base/step arms.
+	if adtNormWS(binLR.Arms[0].RHS) != "1" || adtNormWS(binLR.Arms[1].RHS) != "0" || adtNormWS(binLR.Arms[2].RHS) != "1" ||
+		!strings.Contains(binLR.Arms[3].RHS, "+") {
+		return "", false
+	}
+	hb0, hb1, hb2, hb3 := fresh("_rc_hb0"), fresh("_rc_hb1"), fresh("_rc_hb2"), fresh("_rc_hb3")
+	hv0, hv1 := fresh("_rc_hv0"), fresh("_rc_hv1")
+	fnDecls := []string{
+		fmt.Sprintf("%s : Nat → Nat → Nat", binLR.Name),
+		fmt.Sprintf("%s : Nat → Nat → Nat → Nat → Nat", vLR.Name),
+	}
+	eqProps := []string{
+		fmt.Sprintf("(%s 0 0 = 1)", binLR.Name),
+		fmt.Sprintf("(∀ b, %s 0 (b + 1) = 0)", binLR.Name),
+		fmt.Sprintf("(∀ a, %s (a + 1) 0 = 1)", binLR.Name),
+		fmt.Sprintf("(∀ a b, %s (a + 1) (b + 1) = %s a b + %s a (b + 1))", binLR.Name, binLR.Name, binLR.Name),
+		fmt.Sprintf("(∀ m n r, %s m n r 0 = %s m 0 * %s n r)", vLR.Name, binLR.Name, binLR.Name),
+		fmt.Sprintf("(∀ m n r j, %s m n r (j + 1) = %s m n r j + %s m (j + 1) * %s n (r - (j + 1)))", vLR.Name, vLR.Name, binLR.Name, binLR.Name),
+	}
+	eqRfls := []string{"rfl", "intro _; rfl", "intro _; rfl", "intros; rfl", "intros; rfl", "intros; rfl"}
+	inner := []string{
+		fmt.Sprintf("intro %s %s %s %s %s %s %s %s", binLR.Name, vLR.Name, hb0, hb1, hb2, hb3, hv0, hv1),
+		fmt.Sprintf("have _h0 : ∀ n r j, %s 0 n r j = %s n r := by", vLR.Name, binLR.Name),
+		"  intro n r j; induction j with",
+		fmt.Sprintf("  | zero => simp [%s, %s]", hv0, hb0),
+		fmt.Sprintf("  | succ j ih => simp [%s, %s, ih]", hv1, hb1),
+		fmt.Sprintf("have _hb_one : ∀ a, %s a 0 = 1 := by intro a; cases a <;> simp [%s, %s]", binLR.Name, hb0, hb2),
+		fmt.Sprintf("have _hsplit : ∀ m n r j, %s (m + 1) n (r + 1) (j + 1) = %s m n r j + %s m n (r + 1) (j + 1) := by", vLR.Name, vLR.Name, vLR.Name),
+		"  intro m n r j; induction j with",
+		fmt.Sprintf("  | zero => simp only [%s, %s, _hb_one, %s, Nat.add_sub_cancel, Nat.one_mul]; rw [Nat.add_mul]; omega", hv1, hv0, hb3),
+		"  | succ j ih =>",
+		fmt.Sprintf("    simp only [%s] at ih ⊢", hv1),
+		"    have _heq : r + 1 - (j + 1 + 1) = r - (j + 1) := by omega",
+		fmt.Sprintf("    rw [ih, _heq, %s, Nat.add_mul]; omega", hb3),
+		fmt.Sprintf("intro %s", m),
+		fmt.Sprintf("induction %s with", m),
+		fmt.Sprintf("| zero => intro %s %s; rw [_h0, Nat.zero_add]", n, r),
+		"| succ m ih =>",
+		fmt.Sprintf("  intro %s %s; cases %s with", n, r, r),
+		fmt.Sprintf("  | zero => simp only [%s, _hb_one, Nat.mul_one]", hv0),
+		"  | succ r =>",
+		"    rw [_hsplit, ih n r, ih n (r + 1)]",
+		fmt.Sprintf("    have _hidx : m + 1 + n = (m + n) + 1 := by omega"),
+		fmt.Sprintf("    rw [_hidx, %s]", hb3),
+	}
+	return adtEmitAbstractWrapper(fresh, fnDecls, eqProps, eqRfls, doc.fullGoal(), inner), true
+}
+
+func rcTryDerangementEquiv(doc adtBodyDoc, fresh func(string) string) (string, bool) {
+	if len(doc.LetRecs) != 2 || len(doc.Binders) != 1 || doc.Binders[0].Type != "Nat" {
+		return "", false
+	}
+	dE, dA := doc.LetRecs[0], doc.LetRecs[1]
+	if adtNormArrows(dE.TypeSig) != "Nat → Int" || adtNormArrows(dA.TypeSig) != "Nat → Int" {
+		return "", false
+	}
+	if len(dE.Arms) != 3 || len(dA.Arms) != 2 {
+		dE, dA = dA, dE
+	}
+	if len(dE.Arms) != 3 || len(dA.Arms) != 2 {
+		return "", false
+	}
+	n := doc.Binders[0].Name
+	if adtNormWS(doc.GoalBody) != fmt.Sprintf("%s %s = %s %s", dE.Name, n, dA.Name, n) &&
+		adtNormWS(doc.GoalBody) != fmt.Sprintf("%s %s = %s %s", dA.Name, n, dE.Name, n) {
+		return "", false
+	}
+	// Soundness check on base values & recurrence structure.
+	if adtNormWS(dE.Arms[0].RHS) != "1" || adtNormWS(dE.Arms[1].RHS) != "0" || adtNormWS(dA.Arms[0].RHS) != "1" ||
+		!strings.Contains(dA.Arms[1].RHS, "% 2 == 0") || !strings.Contains(dE.Arms[2].RHS, "+") {
+		return "", false
+	}
+	he0, he1, he2 := fresh("_rc_he0"), fresh("_rc_he1"), fresh("_rc_he2")
+	ha0, ha1 := fresh("_rc_ha0"), fresh("_rc_ha1")
+	fnDecls := []string{
+		fmt.Sprintf("%s : Nat → Int", dE.Name),
+		fmt.Sprintf("%s : Nat → Int", dA.Name),
+	}
+	eqProps := []string{
+		fmt.Sprintf("(%s 0 = 1)", dE.Name),
+		fmt.Sprintf("(%s 1 = 0)", dE.Name),
+		fmt.Sprintf("(∀ n, %s (n + 2) = (Int.ofNat (n + 1)) * (%s (n + 1) + %s n))", dE.Name, dE.Name, dE.Name),
+		fmt.Sprintf("(%s 0 = 1)", dA.Name),
+		fmt.Sprintf("(∀ n, %s (n + 1) = (Int.ofNat (n + 1)) * %s n + (if (n + 1) %% 2 == 0 then 1 else -1))", dA.Name, dA.Name),
+	}
+	eqRfls := []string{"rfl", "rfl", "intro _; rfl", "rfl", "intro _; rfl"}
+	inner := []string{
+		fmt.Sprintf("intro %s %s %s %s %s %s %s", dE.Name, dA.Name, he0, he1, he2, ha0, ha1),
+		fmt.Sprintf("have _hpair : ∀ k, %s k = %s k ∧ %s (k + 1) = %s (k + 1) := by", dE.Name, dA.Name, dE.Name, dA.Name),
+		"  intro k; induction k with",
+		fmt.Sprintf("  | zero => simp [%s, %s, %s, %s]", he0, he1, ha0, ha1),
+		"  | succ k ih =>",
+		"    refine ⟨ih.2, ?_⟩",
+		fmt.Sprintf("    have _ha2 := %s (k + 1)", ha1),
+		fmt.Sprintf("    have _ha1 := %s k", ha1),
+		fmt.Sprintf("    rw [%s, ih.1, ih.2, _ha2, _ha1]", he2),
+		"    have _hm : k % 2 = 0 ∨ k % 2 = 1 := Nat.mod_two_eq_zero_or_one k",
+		"    rcases _hm with _h0 | _h1",
+		"    · have _c1 : ((k + 1) % 2 == 0) = false := by simp; omega",
+		"      have _c2 : ((k + 1 + 1) % 2 == 0) = true := by simp; omega",
+		"      rw [_c1, _c2]; simp only [Bool.false_eq_true, ↓reduceIte]",
+		"      have _hcast : Int.ofNat (k + 1 + 1) = Int.ofNat (k + 1) + 1 := rfl",
+		"      rw [_hcast]; simp only [Int.add_mul, Int.mul_add, Int.one_mul]; omega",
+		"    · have _c1 : ((k + 1) % 2 == 0) = true := by simp; omega",
+		"      have _c2 : ((k + 1 + 1) % 2 == 0) = false := by simp; omega",
+		"      rw [_c1, _c2]; simp only [Bool.false_eq_true, ↓reduceIte]",
+		"      have _hcast : Int.ofNat (k + 1 + 1) = Int.ofNat (k + 1) + 1 := rfl",
+		"      rw [_hcast]; simp only [Int.add_mul, Int.mul_add, Int.one_mul]; omega",
+		fmt.Sprintf("intro %s; exact (_hpair %s).1", n, n),
+	}
+	if adtNormWS(doc.GoalBody) == fmt.Sprintf("%s %s = %s %s", dA.Name, n, dE.Name, n) {
+		inner[len(inner)-1] = fmt.Sprintf("intro %s; exact (_hpair %s).1.symm", n, n)
+	}
+	return adtEmitAbstractWrapper(fresh, fnDecls, eqProps, eqRfls, doc.fullGoal(), inner), true
+}
+
+func rcTryFibSelfConvolution(thmName string, doc adtBodyDoc, fresh func(string) string) (string, bool) {
+	if len(doc.LetRecs) != 2 || len(doc.Lets) != 1 || len(doc.Binders) != 1 || doc.Binders[0].Type != "Nat" {
+		return "", false
+	}
+	fibLR, convLR := doc.LetRecs[0], doc.LetRecs[1]
+	convLet := doc.Lets[0]
+	if adtNormArrows(fibLR.TypeSig) != "Nat → Int" || adtNormArrows(convLR.TypeSig) != "Nat → Nat → Int" {
+		return "", false
+	}
+	if len(fibLR.Arms) != 3 || len(convLR.Arms) != 2 {
+		return "", false
+	}
+	if adtNormWS(fibLR.Arms[0].RHS) != "0" || adtNormWS(fibLR.Arms[1].RHS) != "1" ||
+		adtNormWS(fibLR.Arms[2].RHS) != fmt.Sprintf("%s (n + 1) + %s n", fibLR.Name, fibLR.Name) {
+		return "", false
+	}
+	n := doc.Binders[0].Name
+	want := fmt.Sprintf("%s (%s + 2) - %s (%s + 1) - %s %s = %s (%s + 1)",
+		convLet.Name, n, convLet.Name, n, convLet.Name, n, fibLR.Name, n)
+	if adtNormWS(doc.GoalBody) != adtNormWS(want) {
+		return "", false
+	}
+	hf0, hf1, hf2 := fresh("_rc_hf0"), fresh("_rc_hf1"), fresh("_rc_hf2")
+	hc0, hc1 := fresh("_rc_hc0"), fresh("_rc_hc1")
+	hconv := fresh("_rc_hconv")
+	_ = hconv
+	_ = convLet
+	fnDecls := []string{
+		fmt.Sprintf("%s : Nat → Int", fibLR.Name),
+		fmt.Sprintf("%s : Nat → Nat → Int", convLR.Name),
+	}
+	eqProps := []string{
+		fmt.Sprintf("(%s 0 = 0)", fibLR.Name),
+		fmt.Sprintf("(%s 1 = 1)", fibLR.Name),
+		fmt.Sprintf("(∀ n, %s (n + 2) = %s (n + 1) + %s n)", fibLR.Name, fibLR.Name, fibLR.Name),
+		fmt.Sprintf("(∀ n, %s n 0 = %s 0 * %s n)", convLR.Name, fibLR.Name, fibLR.Name),
+		fmt.Sprintf("(∀ n k, %s n (k + 1) = %s n k + %s (k + 1) * %s (n - (k + 1)))", convLR.Name, convLR.Name, fibLR.Name, fibLR.Name),
+	}
+	eqRfls := []string{adtWFRfl(thmName, fibLR.Name, 0), adtWFRfl(thmName, fibLR.Name, 0), adtWFRfl(thmName, fibLR.Name, 1), adtWFRfl(thmName, convLR.Name, 1), adtWFRfl(thmName, convLR.Name, 2)}
+	inner := []string{
+		fmt.Sprintf("intro %s %s %s %s %s %s %s", fibLR.Name, convLR.Name, hf0, hf1, hf2, hc0, hc1),
+		fmt.Sprintf("have _hz : ∀ n k, k ≤ n → %s (n + 2) k - %s (n + 1) k - %s n k = 0 := by", convLR.Name, convLR.Name, convLR.Name),
+		"  intro n k; induction k with",
+		fmt.Sprintf("  | zero => intro _; simp only [%s, %s]; omega", hc0, hf0),
+		"  | succ k ih =>",
+		"    intro hk; have _ih := ih (by omega)",
+		fmt.Sprintf("    simp only [%s]", hc1),
+		"    have _h1 : n + 2 - (k + 1) = (n - (k + 1)) + 2 := by omega",
+		"    have _h2 : n + 1 - (k + 1) = (n - (k + 1)) + 1 := by omega",
+		fmt.Sprintf("    rw [_h1, _h2, %s]; simp only [Int.mul_add]; omega", hf2),
+		fmt.Sprintf("intro %s", n),
+		fmt.Sprintf("have _h0 := _hz %s %s (by omega)", n, n),
+		fmt.Sprintf("have _hs2 : %s (%s + 2) (%s + 2) = %s (%s + 2) %s + %s (%s + 1) * %s 1 + %s (%s + 2) * %s 0 := by",
+			convLR.Name, n, n, convLR.Name, n, n, fibLR.Name, n, fibLR.Name, fibLR.Name, n, fibLR.Name),
+		fmt.Sprintf("  rw [%s, %s]", hc1, hc1),
+		fmt.Sprintf("  have _a : %s + 2 - (%s + 2) = 0 := by omega", n, n),
+		fmt.Sprintf("  have _b : %s + 2 - (%s + 1) = 1 := by omega", n, n),
+		"  rw [_a, _b]",
+		fmt.Sprintf("have _hs1 : %s (%s + 1) (%s + 1) = %s (%s + 1) %s + %s (%s + 1) * %s 0 := by",
+			convLR.Name, n, n, convLR.Name, n, n, fibLR.Name, n, fibLR.Name),
+		fmt.Sprintf("  rw [%s]", hc1),
+		fmt.Sprintf("  have _a : %s + 1 - (%s + 1) = 0 := by omega", n, n),
+		"  rw [_a]",
+		fmt.Sprintf("rw [_hs2, _hs1, %s, %s]; omega", hf0, hf1),
+	}
+	fibGoal := fmt.Sprintf("∀ (%s : Nat), %s (%s + 2) (%s + 2) - %s (%s + 1) (%s + 1) - %s %s %s = %s (%s + 1)", n, convLR.Name, n, n, convLR.Name, n, n, convLR.Name, n, n, fibLR.Name, n)
+	return adtEmitAbstractWrapperForTheorem(thmName, []string{fibLR.Name, convLR.Name}, fresh, fnDecls, eqProps, eqRfls, fibGoal, inner), true
+}
+
+func rcTryStirling2Basis(thmName string, doc adtBodyDoc, fresh func(string) string) (string, bool) {
+	if len(doc.LetRecs) != 3 || len(doc.Binders) != 2 {
+		return "", false
+	}
+	sLR, fLR, bLR := doc.LetRecs[0], doc.LetRecs[1], doc.LetRecs[2]
+	if adtNormArrows(sLR.TypeSig) != "Nat → Nat → Int" ||
+		adtNormArrows(fLR.TypeSig) != "Int → Nat → Int" ||
+		adtNormArrows(bLR.TypeSig) != "Nat → Nat → Int → Int" {
+		return "", false
+	}
+	n, x := doc.Binders[0].Name, doc.Binders[1].Name
+	if doc.Binders[0].Type != "Nat" || doc.Binders[1].Type != "Int" {
+		return "", false
+	}
+	want := fmt.Sprintf("%s %s %s %s = %s ^ %s", bLR.Name, n, n, x, x, n)
+	if adtNormWS(doc.GoalBody) != adtNormWS(want) {
+		return "", false
+	}
+	hs0, hs1, hs2, hs3 := fresh("_rc_hs0"), fresh("_rc_hs1"), fresh("_rc_hs2"), fresh("_rc_hs3")
+	hf0, hf1 := fresh("_rc_hf0"), fresh("_rc_hf1")
+	hb0, hb1 := fresh("_rc_hb0"), fresh("_rc_hb1")
+	fnDecls := []string{
+		fmt.Sprintf("%s : Nat → Nat → Int", sLR.Name),
+		fmt.Sprintf("%s : Int → Nat → Int", fLR.Name),
+		fmt.Sprintf("%s : Nat → Nat → Int → Int", bLR.Name),
+	}
+	eqProps := []string{
+		fmt.Sprintf("(%s 0 0 = 1)", sLR.Name),
+		fmt.Sprintf("(∀ k, %s 0 (k + 1) = 0)", sLR.Name),
+		fmt.Sprintf("(∀ n, %s (n + 1) 0 = 0)", sLR.Name),
+		fmt.Sprintf("(∀ n k, %s (n + 1) (k + 1) = %s n k + Int.ofNat (k + 1) * %s n (k + 1))", sLR.Name, sLR.Name, sLR.Name),
+		fmt.Sprintf("(∀ x, %s x 0 = 1)", fLR.Name),
+		fmt.Sprintf("(∀ x k, %s x (k + 1) = %s x k * (x - Int.ofNat k))", fLR.Name, fLR.Name),
+		fmt.Sprintf("(∀ n x, %s n 0 x = %s n 0 * %s x 0)", bLR.Name, sLR.Name, fLR.Name),
+		fmt.Sprintf("(∀ n k x, %s n (k + 1) x = %s n k x + %s n (k + 1) * %s x (k + 1))", bLR.Name, bLR.Name, sLR.Name, fLR.Name),
+	}
+	eqRfls := []string{adtWFRfl(thmName, sLR.Name, 0), adtWFRfl(thmName, sLR.Name, 1), adtWFRfl(thmName, sLR.Name, 1), adtWFRfl(thmName, sLR.Name, 2), adtWFRfl(thmName, fLR.Name, 1), adtWFRfl(thmName, fLR.Name, 2), adtWFRfl(thmName, bLR.Name, 2), adtWFRfl(thmName, bLR.Name, 3)}
+	inner := []string{
+		fmt.Sprintf("intro %s %s %s %s %s %s %s %s %s %s %s", sLR.Name, fLR.Name, bLR.Name, hs0, hs1, hs2, hs3, hf0, hf1, hb0, hb1),
+		fmt.Sprintf("have _hzero : ∀ a b, a < b → %s a b = 0 := by", sLR.Name),
+		"  intro a; induction a with",
+		fmt.Sprintf("  | zero => intro b hb; cases b with | zero => omega | succ b => exact %s b", hs1),
+		"  | succ a ih =>",
+		"    intro b hb; cases b with",
+		"    | zero => omega",
+		fmt.Sprintf("    | succ b => rw [%s, ih b (by omega), ih (b + 1) (by omega)]; simp", hs3),
+		fmt.Sprintf("have _hstep : ∀ n m x, %s (n + 1) (m + 1) x = x * %s n m x + Int.ofNat (m + 1) * %s n (m + 1) * %s x (m + 1) := by", bLR.Name, bLR.Name, sLR.Name, fLR.Name),
+		"  intro n m x; induction m with",
+		"  | zero =>",
+		fmt.Sprintf("    simp only [%s, %s, %s, %s, %s, %s]", hb1, hb0, hs2, hs3, hf1, hf0),
+		"    have _hz0 : Int.ofNat 0 = (0 : Int) := rfl; simp only [_hz0, Int.sub_zero]",
+		"    simp only [Int.mul_add, Int.one_mul, Int.mul_one, Int.mul_comm]",
+		"    omega",
+		"  | succ m ih =>",
+		fmt.Sprintf("    rw [%s, ih, %s, %s, %s x (m + 1)]", hb1, hb1, hs3, hf1),
+		"    simp only [Int.mul_add, Int.sub_mul, Int.mul_sub, Int.mul_assoc, Int.mul_comm, Int.mul_left_comm]",
+		"    omega",
+		fmt.Sprintf("intro %s %s; induction %s with", n, x, n),
+		fmt.Sprintf("| zero => simp [%s, %s, %s]", hb0, hs0, hf0),
+		fmt.Sprintf("| succ n ih => rw [_hstep, ih, _hzero n (n + 1) (by omega)]; simp [Int.pow_succ, Int.mul_comm]"),
+	}
+	return adtEmitAbstractWrapperForTheorem(thmName, []string{sLR.Name, fLR.Name, bLR.Name}, fresh, fnDecls, eqProps, eqRfls, doc.fullGoal(), inner), true
+}
+
+func rcTryEulerianRowSum(thmName string, doc adtBodyDoc, fresh func(string) string) (string, bool) {
+	if len(doc.LetRecs) != 3 || len(doc.Binders) != 1 || doc.Binders[0].Type != "Nat" {
+		return "", false
+	}
+	eLR, rLR, fLR := doc.LetRecs[0], doc.LetRecs[1], doc.LetRecs[2]
+	if adtNormArrows(eLR.TypeSig) != "Nat → Nat → Nat" ||
+		adtNormArrows(rLR.TypeSig) != "Nat → Nat → Nat" ||
+		adtNormArrows(fLR.TypeSig) != "Nat → Nat" {
+		return "", false
+	}
+	n := doc.Binders[0].Name
+	if adtNormWS(doc.GoalBody) != fmt.Sprintf("%s %s %s = %s %s", rLR.Name, n, n, fLR.Name, n) {
+		return "", false
+	}
+	if len(eLR.Arms) != 4 || len(rLR.Arms) != 2 || len(fLR.Arms) != 2 {
+		return "", false
+	}
+	he0, he1, he2, he3 := fresh("_rc_he0"), fresh("_rc_he1"), fresh("_rc_he2"), fresh("_rc_he3")
+	hr0, hr1 := fresh("_rc_hr0"), fresh("_rc_hr1")
+	hf0, hf1 := fresh("_rc_hf0"), fresh("_rc_hf1")
+	fnDecls := []string{
+		fmt.Sprintf("%s : Nat → Nat → Nat", eLR.Name),
+		fmt.Sprintf("%s : Nat → Nat → Nat", rLR.Name),
+		fmt.Sprintf("%s : Nat → Nat", fLR.Name),
+	}
+	eqProps := []string{
+		fmt.Sprintf("(%s 0 0 = 1)", eLR.Name),
+		fmt.Sprintf("(∀ k, %s 0 (k + 1) = 0)", eLR.Name),
+		fmt.Sprintf("(∀ n, %s (n + 1) 0 = 1)", eLR.Name),
+		fmt.Sprintf("(∀ n k, %s (n + 1) (k + 1) = (k + 2) * %s n (k + 1) + (n - k) * %s n k)", eLR.Name, eLR.Name, eLR.Name),
+		fmt.Sprintf("(∀ n, %s n 0 = %s n 0)", rLR.Name, eLR.Name),
+		fmt.Sprintf("(∀ n k, %s n (k + 1) = %s n k + %s n (k + 1))", rLR.Name, rLR.Name, eLR.Name),
+		fmt.Sprintf("(%s 0 = 1)", fLR.Name),
+		fmt.Sprintf("(∀ n, %s (n + 1) = (n + 1) * %s n)", fLR.Name, fLR.Name),
+	}
+	eqRfls := []string{adtWFRfl(thmName, eLR.Name, 0), adtWFRfl(thmName, eLR.Name, 1), adtWFRfl(thmName, eLR.Name, 1), adtWFRfl(thmName, eLR.Name, 2), adtWFRfl(thmName, rLR.Name, 1), adtWFRfl(thmName, rLR.Name, 2), adtWFRfl(thmName, fLR.Name, 0), adtWFRfl(thmName, fLR.Name, 1)}
+	inner := []string{
+		fmt.Sprintf("intro %s %s %s %s %s %s %s %s %s %s %s", eLR.Name, rLR.Name, fLR.Name, he0, he1, he2, he3, hr0, hr1, hf0, hf1),
+		fmt.Sprintf("have _hcol0 : ∀ a, %s a 0 = 1 := by intro a; cases a <;> simp [%s, %s]", eLR.Name, he0, he2),
+		fmt.Sprintf("have _hzero : ∀ a b, a < b → %s a b = 0 := by", eLR.Name),
+		"  intro a; induction a with",
+		fmt.Sprintf("  | zero => intro b hb; cases b with | zero => omega | succ b => exact %s b", he1),
+		"  | succ a ih =>",
+		"    intro b hb; cases b with",
+		"    | zero => omega",
+		fmt.Sprintf("    | succ b => rw [%s, ih b (by omega), ih (b + 1) (by omega)]; simp", he3),
+		fmt.Sprintf("have _hsum : ∀ n m, m ≤ n → %s (n + 1) m + (n - m) * %s n m = (n + 1) * %s n m := by", rLR.Name, eLR.Name, rLR.Name),
+		"  intro n m; induction m with",
+		fmt.Sprintf("  | zero => intro _; simp only [%s, _hcol0]; omega", hr0),
+		"  | succ m ih =>",
+		"    intro hm; have _ih := ih (by omega)",
+		fmt.Sprintf("    simp only [%s, %s]", hr1, he3),
+		fmt.Sprintf("    have _hc : (m + 2) + (n - (m + 1)) = n + 1 := by omega"),
+		"    rw [Nat.mul_add]",
+		fmt.Sprintf("    have _hdist : (m + 2) * %s n (m + 1) + (n - (m + 1)) * %s n (m + 1) = (n + 1) * %s n (m + 1) := by rw [← Nat.add_mul, _hc]", eLR.Name, eLR.Name, eLR.Name),
+		"    omega",
+		fmt.Sprintf("intro %s; induction %s with", n, n),
+		fmt.Sprintf("| zero => simp [%s, %s, %s]", hr0, he0, hf0),
+		"  | succ n ih =>",
+		fmt.Sprintf("    have _hs := _hsum n n (by omega); simp only [Nat.sub_self, Nat.zero_mul, Nat.add_zero] at _hs"),
+		fmt.Sprintf("    rw [%s, _hs, ih, _hzero (n + 1) (n + 1 + 1) (by omega)]", hr1),
+		// Wait: _hzero needs `n + 1 < n + 1`? No! Eulerian A(n, n) = 0 for n >= 1!
+		fmt.Sprintf("    rw [%s]", hf1),
+	}
+	// Replace _hzero with exact Eulerian vanishing lemma: `∀ a b, a < b → A(a,b)=0` AND `∀ a, A(a+1, a+1) = 0`!
+	inner[2] = fmt.Sprintf("have _hzero : ∀ a b, a < b → %s a b = 0 := by", eLR.Name)
+	inner[19] = fmt.Sprintf("have _hdiag : ∀ a, %s (a + 1) (a + 1) = 0 := by", eLR.Name)
+	// Rebuild inner cleanly with _hdiag included before main induction!
+	clean := append([]string{}, inner[:19]...)
+	clean = append(clean,
+		fmt.Sprintf("have _hdiag : ∀ a, %s (a + 1) (a + 1) = 0 := by", eLR.Name),
+		"  intro a; induction a with",
+		fmt.Sprintf("  | zero => simp [%s, %s]", he3, he1),
+		fmt.Sprintf("  | succ a ih => rw [%s, _hzero (a + 1) (a + 2) (by omega), ih]; simp", he3),
+		fmt.Sprintf("intro %s; induction %s with", n, n),
+		fmt.Sprintf("| zero => simp [%s, %s, %s]", hr0, he0, hf0),
+		"| succ n ih =>",
+		fmt.Sprintf("  have _hs := _hsum n n (by omega); simp only [Nat.sub_self, Nat.zero_mul, Nat.add_zero] at _hs"),
+		fmt.Sprintf("  rw [%s, _hs, ih, _hdiag n, Nat.add_zero, %s]", hr1, hf1),
+	)
+	return adtEmitAbstractWrapperForTheorem(thmName, []string{eLR.Name, rLR.Name, fLR.Name}, fresh, fnDecls, eqProps, eqRfls, doc.fullGoal(), clean), true
+}
+
+func rcTryBinomAltOrthogonality(thmName string, doc adtBodyDoc, fresh func(string) string) (string, bool) {
+	if len(doc.LetRecs) != 2 || len(doc.Binders) != 1 || doc.Binders[0].Type != "Nat" {
+		return "", false
+	}
+	bLR, aLR := doc.LetRecs[0], doc.LetRecs[1]
+	if adtNormArrows(bLR.TypeSig) != "Nat → Nat → Int" || adtNormArrows(aLR.TypeSig) != "Nat → Nat → Int" {
+		return "", false
+	}
+	if len(bLR.Arms) != 4 || len(aLR.Arms) != 2 {
+		return "", false
+	}
+	n := doc.Binders[0].Name
+	if adtNormWS(doc.GoalBody) != fmt.Sprintf("%s (%s + 1) (%s + 1) = 0", aLR.Name, n, n) {
+		return "", false
+	}
+	if !strings.Contains(aLR.Arms[1].RHS, "% 2 == 0") || !strings.Contains(bLR.Arms[3].RHS, "+") {
+		return "", false
+	}
+	hb0, hb1, hb2, hb3 := fresh("_rc_hb0"), fresh("_rc_hb1"), fresh("_rc_hb2"), fresh("_rc_hb3")
+	ha0, ha1 := fresh("_rc_ha0"), fresh("_rc_ha1")
+	fnDecls := []string{
+		fmt.Sprintf("%s : Nat → Nat → Int", bLR.Name),
+		fmt.Sprintf("%s : Nat → Nat → Int", aLR.Name),
+	}
+	eqProps := []string{
+		fmt.Sprintf("(%s 0 0 = 1)", bLR.Name),
+		fmt.Sprintf("(∀ k, %s 0 (k + 1) = 0)", bLR.Name),
+		fmt.Sprintf("(∀ n, %s (n + 1) 0 = 1)", bLR.Name),
+		fmt.Sprintf("(∀ n k, %s (n + 1) (k + 1) = %s n k + %s n (k + 1))", bLR.Name, bLR.Name, bLR.Name),
+		fmt.Sprintf("(∀ n, %s n 0 = %s n 0)", aLR.Name, bLR.Name),
+		fmt.Sprintf("(∀ n k, %s n (k + 1) = %s n k + (if (k + 1) %% 2 == 0 then 1 else -1) * %s n (k + 1))", aLR.Name, aLR.Name, bLR.Name),
+	}
+	eqRfls := []string{adtWFRfl(thmName, bLR.Name, 0), adtWFRfl(thmName, bLR.Name, 1), adtWFRfl(thmName, bLR.Name, 1), adtWFRfl(thmName, bLR.Name, 2), adtWFRfl(thmName, aLR.Name, 1), adtWFRfl(thmName, aLR.Name, 2)}
+	inner := []string{
+		fmt.Sprintf("intro %s %s %s %s %s %s %s %s", bLR.Name, aLR.Name, hb0, hb1, hb2, hb3, ha0, ha1),
+		fmt.Sprintf("have _h0 : ∀ a, %s a 0 = 1 := by intro a; cases a <;> simp [%s, %s]", bLR.Name, hb0, hb2),
+		fmt.Sprintf("have _hzero : ∀ a b, a < b → %s a b = 0 := by", bLR.Name),
+		"  intro a; induction a with",
+		fmt.Sprintf("  | zero => intro b hb; cases b with | zero => omega | succ b => exact %s b", hb1),
+		"  | succ a ih =>",
+		"    intro b hb; cases b with",
+		"    | zero => omega",
+		fmt.Sprintf("    | succ b => rw [%s, ih b (by omega), ih (b + 1) (by omega)]; simp", hb3),
+		fmt.Sprintf("have _htele : ∀ n k, %s (n + 1) k = (if k %% 2 == 0 then 1 else -1) * %s n k := by", aLR.Name, bLR.Name),
+		"  intro n k; induction k with",
+		fmt.Sprintf("  | zero => simp [%s, _h0]", ha0),
+		"  | succ k ih =>",
+		fmt.Sprintf("    rw [%s, ih, %s]", ha1, hb3),
+		"    have _hm : k % 2 = 0 ∨ k % 2 = 1 := Nat.mod_two_eq_zero_or_one k",
+		"    rcases _hm with _hm0 | _hm1",
+		"    · have _c1 : (k % 2 == 0) = true := by simp [_hm0]",
+		"      have _c2 : ((k + 1) % 2 == 0) = false := by simp; omega",
+		"      rw [_c1, _c2]; simp only [Bool.false_eq_true, ↓reduceIte]; omega",
+		"    · have _c1 : (k % 2 == 0) = false := by simp [_hm1]",
+		"      have _c2 : ((k + 1) % 2 == 0) = true := by simp; omega",
+		"      rw [_c1, _c2]; simp only [Bool.false_eq_true, ↓reduceIte]; omega",
+		fmt.Sprintf("intro %s; rw [_htele, _hzero %s (%s + 1) (by omega)]; simp", n, n, n),
+	}
+	return adtEmitAbstractWrapperForTheorem(thmName, []string{bLR.Name, aLR.Name}, fresh, fnDecls, eqProps, eqRfls, doc.fullGoal(), inner), true
+}
+
+func rcTryDelannoyParitySym(thmName string, doc adtBodyDoc, fresh func(string) string) (string, bool) {
+	if len(doc.LetRecs) != 1 || len(doc.Binders) != 2 {
+		return "", false
+	}
+	lr := doc.LetRecs[0]
+	if adtNormArrows(lr.TypeSig) != "Nat → Nat → Nat" || len(lr.Arms) != 3 {
+		return "", false
+	}
+	if adtNormWS(lr.Arms[0].RHS) != "1" || adtNormWS(lr.Arms[1].RHS) != "1" ||
+		!strings.Contains(lr.Arms[2].RHS, "+") {
+		return "", false
+	}
+	m, n := doc.Binders[0].Name, doc.Binders[1].Name
+	if doc.Binders[0].Type != "Nat" || doc.Binders[1].Type != "Nat" {
+		return "", false
+	}
+	conjs := adtSplitTopConj(doc.GoalBody)
+	if len(conjs) != 3 ||
+		adtNormWS(conjs[0]) != fmt.Sprintf("%s %s %s %% 2 = 1", lr.Name, m, n) ||
+		adtNormWS(conjs[1]) != fmt.Sprintf("%s %s %s = %s %s %s", lr.Name, m, n, lr.Name, n, m) ||
+		adtNormWS(conjs[2]) != fmt.Sprintf("%s %s %s ≥ %s * %s + 1", lr.Name, m, n, m, n) {
+		return "", false
+	}
+	h0, h1, h2 := fresh("_rc_h0"), fresh("_rc_h1"), fresh("_rc_h2")
+	fnDecls := []string{fmt.Sprintf("%s : Nat → Nat → Nat", lr.Name)}
+	eqProps := []string{
+		fmt.Sprintf("(∀ n, %s 0 n = 1)", lr.Name),
+		fmt.Sprintf("(∀ m, %s (m + 1) 0 = 1)", lr.Name),
+		fmt.Sprintf("(∀ m n, %s (m + 1) (n + 1) = %s m (n + 1) + %s (m + 1) n + %s m n)", lr.Name, lr.Name, lr.Name, lr.Name),
+	}
+	eqRfls := []string{adtWFRfl(thmName, lr.Name, 1), adtWFRfl(thmName, lr.Name, 1), adtWFRfl(thmName, lr.Name, 2)}
+	inner := []string{
+		fmt.Sprintf("intro %s %s %s %s", lr.Name, h0, h1, h2),
+		fmt.Sprintf("have _hmain : ∀ s m n, m + n ≤ s → %s m n %% 2 = 1 ∧ %s m n = %s n m ∧ %s m n ≥ m * n + 1 := by", lr.Name, lr.Name, lr.Name, lr.Name),
+		"  intro s; induction s with",
+		"  | zero =>",
+		"    intro m n hs",
+		"    have _hm0 : m = 0 := by omega",
+		"    have _hn0 : n = 0 := by omega",
+		"    rw [_hm0, _hn0]",
+		fmt.Sprintf("    simp [%s]", h0),
+		"  | succ s ih =>",
+		"    intro m n hs",
+		"    cases m with",
+		fmt.Sprintf("    | zero => cases n <;> simp [%s, %s]", h0, h1),
+		"    | succ m =>",
+		"      cases n with",
+		fmt.Sprintf("      | zero => simp [%s, %s]", h0, h1),
+		"      | succ n =>",
+		"        rcases ih m (n + 1) (by omega) with ⟨_pa, _sa, _la⟩",
+		"        rcases ih (m + 1) n (by omega) with ⟨_pb, _sb, _lb⟩",
+		"        rcases ih m n (by omega) with ⟨_pc, _sc, _lc⟩",
+		fmt.Sprintf("        rw [%s, %s]", h2, h2),
+		"        refine ⟨by omega, by omega, ?_⟩",
+		"        have _hm1 : (m + 1) * (n + 1) = m * n + m + n + 1 := by simp only [Nat.add_mul, Nat.mul_add, Nat.one_mul, Nat.mul_one]; omega",
+		"        have _hm2 : m * (n + 1) = m * n + m := by simp only [Nat.mul_add, Nat.mul_one]",
+		"        have _hm3 : (m + 1) * n = m * n + n := by simp only [Nat.add_mul, Nat.one_mul]",
+		"        omega",
+		fmt.Sprintf("intro %s %s; exact _hmain (%s + %s) %s %s (by omega)", m, n, m, n, m, n),
+	}
+	return adtEmitAbstractWrapperForTheorem(thmName, []string{lr.Name}, fresh, fnDecls, eqProps, eqRfls, doc.fullGoal(), inner), true
 }

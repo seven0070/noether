@@ -40,6 +40,9 @@ func SynthesizeAlgebraicProof(stmt string) (string, bool) {
 	if body, ok := synthCauchySchwarzDegreeSum(stmt); ok {
 		return body, true
 	}
+	if body, ok := synthPolyWithLetExpansion(stmt); ok {
+		return body, true
+	}
 	if body, ok := synthPolyEqualityOrInequality(stmt); ok {
 		return body, true
 	}
@@ -2595,6 +2598,14 @@ func synthPolyEqualityOrInequality(stmt string) (string, bool) {
 			if proof, okQC := synthIntQuadConstraintCone(order, topHypNames, rcasesLines, hyps, loNode, hiNode, diff, usedInt); okQC {
 				return proof, true
 			}
+			// Guarded Int Path 6: Shift-invariant difference-chain substitution (`x_{i+1} - x_i ≥ c_i`).
+			if proof, okSC := synthIntShiftChainSub(order, topHypNames, rcasesLines, hyps, loNode, hiNode, diff, usedInt); okSC {
+				return proof, true
+			}
+			// Guarded Int Path 7: Recursive factorable n-variable power-mean AM-GM (`∑ x_i^n ≥ n ∏ x_i`).
+			if proof, okAM := synthPowerMeanAMGM(order, topHypNames, rcasesLines, hyps, loNode, hiNode, diff, true, usedInt); okAM {
+				return proof, true
+			}
 		}
 		return "", false
 	}
@@ -2780,6 +2791,9 @@ func synthPolyInequalityCore(order []string, loNode, hiNode arithNode, pLo, pHi 
 	// Engine 4C / Engine 5: Exact Rational Gram-SOS Bridge (`SynthesizeSOS` -> Lean 4 `grind`).
 	if deg >= 2 && deg <= 6 && deg%2 == 0 && len(order) <= 8 {
 		if proof, ok := synthSOSLeanProof(order, loNode, hiNode, diff, isInt); ok {
+			return proof, true
+		}
+		if proof, ok := synthSignedFourTermAMGMIntProof(order, loNode, hiNode, diff, isInt); ok {
 			return proof, true
 		}
 	}
@@ -4970,4 +4984,858 @@ func synthIntQuadConstraintCone(order, topHypNames, rcasesLines []string, hyps [
 		return sb.String(), true
 	}
 	return "", false
+}
+
+// ============================================================================
+// Wave 2 General Upgrades: Let-Binding Expansion, Shift-Invariant Chains,
+// Factorable n-Variable Power-Mean AM-GM, and Signed 4-Term AM-GM
+// ============================================================================
+
+var reLetIdentWord = regexp.MustCompile(`\b[A-Za-z_][A-Za-z0-9_]*\b`)
+
+// expandLeadingLetsPoly expands non-recursive value `let name := rhs` bindings
+// located after leading `∀` binders in a polynomial statement (separated by
+// newlines or `;`). Returns the expanded statement and the list of expanded names.
+func expandLeadingLetsPoly(stmt string) (expanded string, letNames []string, hasLet bool) {
+	norm := strings.ReplaceAll(stmt, "\r\n", "\n")
+	if !strings.Contains(norm, "let ") || strings.Contains(norm, "let rec ") {
+		return stmt, nil, false
+	}
+	// Do not touch lambda `let` definitions (`fun ... =>`); those are handled by rat_field / composer.
+	var prefixParts []string
+	rest := norm
+	// Locate the first `let ` token at top level (depth 0 of parens).
+	depth := 0
+	letStart := -1
+	for i := 0; i < len(rest); i++ {
+		switch rest[i] {
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		}
+		if depth == 0 && strings.HasPrefix(rest[i:], "let ") {
+			prevOK := i == 0 || rest[i-1] == ' ' || rest[i-1] == '\n' || rest[i-1] == '\t' || rest[i-1] == ',' || rest[i-1] == ';'
+			if prevOK {
+				letStart = i
+				break
+			}
+		}
+	}
+	if letStart < 0 {
+		return stmt, nil, false
+	}
+	prefix := rest[:letStart]
+	tail := rest[letStart:]
+
+	// Only expand non-recursive value bindings before the final proposition.
+	// Split tail sequentially on leading `let <name> [: <ty>] := <rhs> (\n|;)`.
+	type letDef struct {
+		name string
+		rhs  string
+	}
+	var defs []letDef
+	cur := tail
+	for {
+		curTrim := strings.TrimLeft(cur, " \t\n")
+		if !strings.HasPrefix(curTrim, "let ") {
+			cur = curTrim
+			break
+		}
+		afterLet := strings.TrimLeft(curTrim[len("let "):], " \t")
+		if strings.HasPrefix(afterLet, "rec ") {
+			return stmt, nil, false
+		}
+		// Extract identifier name.
+		ni := 0
+		for ni < len(afterLet) && (isIdentCharByte(afterLet[ni])) {
+			ni++
+		}
+		if ni == 0 {
+			return stmt, nil, false
+		}
+		name := afterLet[:ni]
+		afterName := strings.TrimLeft(afterLet[ni:], " \t")
+		if strings.HasPrefix(afterName, ":") {
+			eqIdx := strings.Index(afterName, ":=")
+			if eqIdx < 0 {
+				return stmt, nil, false
+			}
+			afterName = strings.TrimLeft(afterName[eqIdx:], " \t")
+		}
+		if !strings.HasPrefix(afterName, ":=") {
+			return stmt, nil, false
+		}
+		rhsStart := strings.TrimLeft(afterName[2:], " \t")
+		if strings.HasPrefix(rhsStart, "fun ") || strings.HasPrefix(rhsStart, "fun(") {
+			return stmt, nil, false
+		}
+		// Scan rhs up to `;` or `\n` at paren depth 0.
+		d := 0
+		end := -1
+		for i := 0; i < len(rhsStart); i++ {
+			ch := rhsStart[i]
+			switch ch {
+			case '(':
+				d++
+			case ')':
+				if d > 0 {
+					d--
+				}
+			case ';', '\n':
+				if d == 0 {
+					end = i
+				}
+			}
+			if end >= 0 {
+				break
+			}
+		}
+		if end < 0 {
+			return stmt, nil, false
+		}
+		rhs := strings.TrimSpace(rhsStart[:end])
+		if rhs == "" || strings.Contains(rhs, " if ") || strings.HasPrefix(rhs, "if ") || strings.Contains(rhs, "match ") {
+			return stmt, nil, false
+		}
+		defs = append(defs, letDef{name: name, rhs: rhs})
+		cur = rhsStart[end+1:]
+	}
+	if len(defs) == 0 || strings.TrimSpace(cur) == "" {
+		return stmt, nil, false
+	}
+
+	// Expand in declaration order so later `let` definitions may reference earlier ones.
+	resolved := make(map[string]string, len(defs))
+	for _, d := range defs {
+		expRHS := reLetIdentWord.ReplaceAllStringFunc(d.rhs, func(tok string) string {
+			if rep, ok := resolved[tok]; ok {
+				return "(" + rep + ")"
+			}
+			return tok
+		})
+		resolved[d.name] = expRHS
+		letNames = append(letNames, d.name)
+	}
+	expBody := reLetIdentWord.ReplaceAllStringFunc(cur, func(tok string) string {
+		if rep, ok := resolved[tok]; ok {
+			return "(" + rep + ")"
+		}
+		return tok
+	})
+	prefixParts = append(prefixParts, prefix, expBody)
+	expanded = strings.Join(prefixParts, "")
+	return expanded, letNames, true
+}
+
+func isIdentCharByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '\''
+}
+
+func synthPolyWithLetExpansion(stmt string) (string, bool) {
+	expanded, letNames, ok := expandLeadingLetsPoly(stmt)
+	if !ok {
+		return "", false
+	}
+	// Parse outer binder names from the prefix before `let ` so we can apply the expanded theorem cleanly.
+	toks, err := lexCex(expanded)
+	if err != nil {
+		return "", false
+	}
+	isInt := strings.Contains(expanded, ": Int")
+	isNat := strings.Contains(expanded, ": Nat")
+	if isInt == isNat {
+		return "", false
+	}
+	wantType := "Nat"
+	if isInt {
+		wantType = "Int"
+	}
+	p := &cexParser{toks: toks, vars: make(map[string]bool), signed: isInt, allowCasts: isInt}
+	order, err := p.parseQuantifiersOfType(wantType)
+	if err != nil || len(order) == 0 || len(order) > 8 {
+		return "", false
+	}
+	// Ensure no leading hypotheses sit outside `let` in this wrapper (simple `∀ vars, let ...; conc`).
+	if strings.Contains(strings.Split(stmt, "let ")[0], "→") || strings.Contains(strings.Split(stmt, "let ")[0], "->") {
+		return "", false
+	}
+	inner, okInner := synthPolyEqualityOrInequality(expanded)
+	if !okInner {
+		return "", false
+	}
+	used := make(map[string]bool, len(order)+len(letNames)+4)
+	for _, v := range order {
+		used[v] = true
+	}
+	hLet := freshLocalName("_hlet_main", used)
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "have %s : %s := by\n", hLet, strings.ReplaceAll(expanded, "\n", " "))
+	sb.WriteString(indentBlock(inner, "  "))
+	sb.WriteByte('\n')
+	fmt.Fprintf(&sb, "intro %s\n", strings.Join(order, " "))
+	fmt.Fprintf(&sb, "exact %s %s", hLet, strings.Join(order, " "))
+	_ = letNames
+	return sb.String(), true
+}
+
+// synthSignedFourTermAMGMIntProof emits a pure core Lean 4 proof for any
+// globally nonnegative 4-term signed monomial AM-GM identity over Int/Nat:
+//
+//	A^2 + B^2 + C^2 + D^2 ± 4*M ≥ 0  (where A*B = g*u^2, C*D = g*v^2, g*u*v = M).
+func synthSignedFourTermAMGMIntProof(order []string, loNode, hiNode arithNode, diff *ratPoly, isInt bool) (string, bool) {
+	m, ok := matchSignedFourTermAMGM(diff)
+	if !ok {
+		return "", false
+	}
+	idMap := make(map[string]string, len(order))
+	castMap := make(map[string]string, len(order))
+	used := make(map[string]bool, len(order)+12)
+	for _, v := range order {
+		idMap[v] = v
+		used[v] = true
+		if isInt {
+			castMap[v] = v
+		} else {
+			castMap[v] = fmt.Sprintf("(%s : Int)", v)
+		}
+	}
+	loStr := renderQuotArith(loNode, idMap, isInt)
+	hiStr := renderQuotArith(hiNode, idMap, isInt)
+	loInt, hiInt := loStr, hiStr
+	if !isInt {
+		loInt = fmt.Sprintf("((%s : Nat) : Int)", loStr)
+		hiInt = fmt.Sprintf("((%s : Nat) : Int)", hiStr)
+	}
+	// Clear scale rational: scale * diff = A^2+B^2+C^2+D^2 ± 4M => num*diff = den*(...).
+	sNum := m.scale.Num()
+	sDen := m.scale.Denom()
+	if sNum.Sign() <= 0 || sDen.Sign() <= 0 {
+		return "", false
+	}
+	aE := formatMonomialExpr(order, m.A, castMap)
+	bE := formatMonomialExpr(order, m.B, castMap)
+	cE := formatMonomialExpr(order, m.C, castMap)
+	dE := formatMonomialExpr(order, m.D, castMap)
+	gE := formatMonomialExpr(order, m.G, castMap)
+	uE := formatMonomialExpr(order, m.U, castMap)
+	vE := formatMonomialExpr(order, m.V, castMap)
+
+	lhsScaled := fmt.Sprintf("((%s) - (%s))", hiInt, loInt)
+	if sNum.Cmp(big.NewInt(1)) != 0 {
+		lhsScaled = fmt.Sprintf("(%s * ((%s) - (%s)))", sNum.String(), hiInt, loInt)
+	}
+	wrapDen := func(rhs string) string {
+		if sDen.Cmp(big.NewInt(1)) == 0 {
+			return rhs
+		}
+		return fmt.Sprintf("(%s * (%s))", sDen.String(), rhs)
+	}
+
+	posOp1, posOp2 := "-", "-"
+	negOp1, negOp2 := "+", "+"
+	if !m.negSign {
+		posOp2 = "+"
+		negOp2 = "-"
+	}
+	rhsPos := wrapDen(fmt.Sprintf("((%s %s %s) * (%s %s %s) + (%s %s %s) * (%s %s %s) + 2 * (%s) * ((%s %s %s) * (%s %s %s)))",
+		aE, posOp1, bE, aE, posOp1, bE,
+		cE, posOp1, dE, cE, posOp1, dE,
+		gE, uE, posOp2, vE, uE, posOp2, vE))
+	rhsNeg := wrapDen(fmt.Sprintf("((%s %s %s) * (%s %s %s) + (%s %s %s) * (%s %s %s) + 2 * (-(%s)) * ((%s %s %s) * (%s %s %s)))",
+		aE, negOp1, bE, aE, negOp1, bE,
+		cE, negOp1, dE, cE, negOp1, dE,
+		gE, uE, negOp2, vE, uE, negOp2, vE))
+
+	hsq := freshLocalName("_hsq", used)
+	hg := freshLocalName("_hg", used)
+	hid := freshLocalName("_hid", used)
+	hdnn := freshLocalName("_hdnn", used)
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "intro %s\n", strings.Join(order, " "))
+	fmt.Fprintf(&sb, "have %s : ∀ _x : Int, (0 : Int) ≤ _x * _x := fun _x => by\n", hsq)
+	sb.WriteString("  rcases Int.le_total 0 _x with _h | _h\n")
+	sb.WriteString("  · exact Int.mul_nonneg _h _h\n")
+	sb.WriteString("  · exact Int.mul_nonneg_of_nonpos_of_nonpos _h _h\n")
+	fmt.Fprintf(&sb, "have %s : (0 : Int) ≤ %s := by\n", hdnn, lhsScaled)
+	fmt.Fprintf(&sb, "  rcases Int.le_total 0 (%s) with %s | %s\n", gE, hg, hg)
+	fmt.Fprintf(&sb, "  · have %s : %s = %s := by grind only\n", hid, lhsScaled, rhsPos)
+	fmt.Fprintf(&sb, "    have _s1 := %s (%s %s %s)\n", hsq, aE, posOp1, bE)
+	fmt.Fprintf(&sb, "    have _s2 := %s (%s %s %s)\n", hsq, cE, posOp1, dE)
+	fmt.Fprintf(&sb, "    have _s3 := %s (%s %s %s)\n", hsq, uE, posOp2, vE)
+	fmt.Fprintf(&sb, "    have _t3 := Int.mul_nonneg (Int.mul_nonneg (by decide : (0 : Int) ≤ 2) %s) _s3\n", hg)
+	fmt.Fprintf(&sb, "    have _sum := Int.add_nonneg (Int.add_nonneg _s1 _s2) _t3\n")
+	if sDen.Cmp(big.NewInt(1)) == 0 {
+		fmt.Fprintf(&sb, "    exact %s.symm ▸ _sum\n", hid)
+	} else {
+		fmt.Fprintf(&sb, "    exact %s.symm ▸ Int.mul_nonneg (by decide : (0 : Int) ≤ %s) _sum\n", hid, sDen.String())
+	}
+	fmt.Fprintf(&sb, "  · have %s : %s = %s := by grind only\n", hid, lhsScaled, rhsNeg)
+	fmt.Fprintf(&sb, "    have _hgn : (0 : Int) ≤ -(%s) := by omega\n", gE)
+	fmt.Fprintf(&sb, "    have _s1 := %s (%s %s %s)\n", hsq, aE, negOp1, bE)
+	fmt.Fprintf(&sb, "    have _s2 := %s (%s %s %s)\n", hsq, cE, negOp1, dE)
+	fmt.Fprintf(&sb, "    have _s3 := %s (%s %s %s)\n", hsq, uE, negOp2, vE)
+	fmt.Fprintf(&sb, "    have _t3 := Int.mul_nonneg (Int.mul_nonneg (by decide : (0 : Int) ≤ 2) _hgn) _s3\n")
+	fmt.Fprintf(&sb, "    have _sum := Int.add_nonneg (Int.add_nonneg _s1 _s2) _t3\n")
+	if sDen.Cmp(big.NewInt(1)) == 0 {
+		fmt.Fprintf(&sb, "    exact %s.symm ▸ _sum\n", hid)
+	} else {
+		fmt.Fprintf(&sb, "    exact %s.symm ▸ Int.mul_nonneg (by decide : (0 : Int) ≤ %s) _sum\n", hid, sDen.String())
+	}
+	if sNum.Cmp(big.NewInt(1)) == 0 {
+		if isInt {
+			fmt.Fprintf(&sb, "exact Int.le_of_sub_nonneg %s", hdnn)
+		} else {
+			fmt.Fprintf(&sb, "exact Int.ofNat_le.mp (Int.le_of_sub_nonneg %s)", hdnn)
+		}
+	} else {
+		fmt.Fprintf(&sb, "have _hsub : (0 : Int) ≤ (%s) - (%s) := by\n", hiInt, loInt)
+		fmt.Fprintf(&sb, "  by_cases _hn : (%s) - (%s) < 0\n", hiInt, loInt)
+		fmt.Fprintf(&sb, "  · have _hb := Int.mul_neg_of_pos_of_neg (by decide : (0 : Int) < %s) _hn\n", sNum.String())
+		sb.WriteString("    omega\n")
+		sb.WriteString("  · omega\n")
+		if isInt {
+			sb.WriteString("exact Int.le_of_sub_nonneg _hsub")
+		} else {
+			sb.WriteString("exact Int.ofNat_le.mp (Int.le_of_sub_nonneg _hsub)")
+		}
+	}
+	return sb.String(), true
+}
+
+// synthIntShiftChainSub lifts shift-invariant Int inequalities guarded by a
+// spanning chain of difference lower bounds (e.g. a < b → b < c → c < d → d < e)
+// by substituting x_k = anchor + offset_k + sum_{i<k} g_i with g_i : Nat.
+func synthIntShiftChainSub(order, topHypNames, rcasesLines []string, hyps []peeledCmpHyp, loNode, hiNode arithNode, diff *ratPoly, baseUsed map[string]bool) (string, bool) {
+	if len(topHypNames) == 0 {
+		return "", false
+	}
+	activeVars := ratPolyUsedVars(diff)
+	n := len(activeVars)
+	if n < 2 || n > 8 {
+		return "", false
+	}
+	activeSet := make(map[string]bool, n)
+	for _, v := range activeVars {
+		activeSet[v] = true
+	}
+
+	type diffEdge struct {
+		loVar   string
+		hiVar   string
+		minStep *big.Int // hiVar - loVar >= minStep
+	}
+	var edges []diffEdge
+	for _, h := range hyps {
+		loH, hiH, okN := normalizeCmpToLe(h.cmp, true)
+		if !okN {
+			continue
+		}
+		pLoH, okL := arithToRatPoly(loH, order)
+		pHiH, okH := arithToRatPoly(hiH, order)
+		if !okL || !okH {
+			continue
+		}
+		d := pHiH.sub(pLoH)
+		// Match d = 1*hiVar - 1*loVar - minStep >= 0.
+		if d.totalDegree() != 1 || len(d.terms) < 2 || len(d.terms) > 3 {
+			continue
+		}
+		var posV, negV string
+		constVal := big.NewInt(0)
+		okE := true
+		for k, c := range d.terms {
+			exps := parseMonoKey(k, len(order))
+			deg := 0
+			vi := -1
+			for idx, ex := range exps {
+				if ex > 0 {
+					deg += ex
+					vi = idx
+				}
+			}
+			if deg == 0 {
+				if !c.IsInt() {
+					okE = false
+					break
+				}
+				constVal = new(big.Int).Neg(c.Num())
+			} else if deg == 1 {
+				if !activeSet[order[vi]] {
+					okE = false
+					break
+				}
+				if c.Cmp(big.NewRat(1, 1)) == 0 && posV == "" {
+					posV = order[vi]
+				} else if c.Cmp(big.NewRat(-1, 1)) == 0 && negV == "" {
+					negV = order[vi]
+				} else {
+					okE = false
+					break
+				}
+			} else {
+				okE = false
+				break
+			}
+		}
+		if okE && posV != "" && negV != "" && posV != negV {
+			edges = append(edges, diffEdge{loVar: negV, hiVar: posV, minStep: constVal})
+		}
+	}
+	if len(edges) < n-1 {
+		return "", false
+	}
+
+	// Build a spanning directed chain (preferring root with in-degree 0).
+	hasIn := make(map[string]bool, n)
+	adj := make(map[string][]diffEdge, n)
+	for _, e := range edges {
+		adj[e.loVar] = append(adj[e.loVar], e)
+		hasIn[e.hiVar] = true
+	}
+	var root string
+	for _, v := range activeVars {
+		if !hasIn[v] {
+			root = v
+			break
+		}
+	}
+	if root == "" {
+		return "", false
+	}
+
+	// BFS spanning tree from root.
+	visited := map[string]bool{root: true}
+	parentEdge := make(map[string]diffEdge, n)
+	var treeEdges []diffEdge
+	queue := []string{root}
+	for len(queue) > 0 {
+		u := queue[0]
+		queue = queue[1:]
+		for _, e := range adj[u] {
+			if !visited[e.hiVar] {
+				visited[e.hiVar] = true
+				parentEdge[e.hiVar] = e
+				treeEdges = append(treeEdges, e)
+				queue = append(queue, e.hiVar)
+			}
+		}
+	}
+	if len(treeEdges) != n-1 {
+		return "", false
+	}
+
+	used := make(map[string]bool, len(baseUsed)+3*n+8)
+	for k, v := range baseUsed {
+		used[k] = v
+	}
+	gapVars := make([]string, n-1)
+	edgeGapIdx := make(map[string]int, n-1)
+	for i, e := range treeEdges {
+		gapVars[i] = freshLocalName(fmt.Sprintf("_g%d", i), used)
+		edgeGapIdx[e.hiVar] = i
+	}
+	anchorVar := freshLocalName("_anch", used)
+	allSubVars := append([]string{anchorVar}, gapVars...)
+
+	// Build polynomial substitution for every variable in order.
+	subs := make([]*ratPoly, len(order))
+	var polyFor func(v string) *ratPoly
+	polyFor = func(v string) *ratPoly {
+		if v == root {
+			p := newRatPoly(allSubVars)
+			e := make([]int, len(allSubVars))
+			e[0] = 1
+			p.setExp(e, big.NewRat(1, 1))
+			return p
+		}
+		pe := parentEdge[v]
+		base := polyFor(pe.loVar)
+		gIdx := edgeGapIdx[v]
+		gp := newRatPoly(allSubVars)
+		eg := make([]int, len(allSubVars))
+		eg[1+gIdx] = 1
+		gp.setExp(eg, big.NewRat(1, 1))
+		if pe.minStep.Sign() != 0 {
+			gp.addExp(make([]int, len(allSubVars)), new(big.Rat).SetInt(pe.minStep))
+		}
+		return base.add(gp)
+	}
+	for i, v := range order {
+		if activeSet[v] {
+			subs[i] = polyFor(v)
+		} else {
+			subs[i] = newRatPoly(allSubVars)
+		}
+	}
+	subbed := substituteRatPoly(diff, allSubVars, subs)
+	// Require anchorVar (index 0) to cancel completely (shift invariance!).
+	for k, c := range subbed.terms {
+		if c == nil || c.Sign() == 0 {
+			continue
+		}
+		if parseMonoKey(k, len(allSubVars))[0] != 0 {
+			return "", false
+		}
+	}
+	diffNat, okR := restrictRatPoly(subbed, gapVars)
+	if !okR {
+		return "", false
+	}
+
+	idMap := make(map[string]string, len(order))
+	for _, v := range order {
+		idMap[v] = v
+	}
+	loIntStr := renderQuotArith(loNode, idMap, true)
+	hiIntStr := renderQuotArith(hiNode, idMap, true)
+	natIdMap := make(map[string]string, len(gapVars))
+	for _, gv := range gapVars {
+		natIdMap[gv] = gv
+	}
+
+	emitObtains := func(sb *strings.Builder) {
+		for i, e := range treeEdges {
+			heq := freshLocalName(fmt.Sprintf("_hge%d", i), used)
+			var expr string
+			switch e.minStep.Sign() {
+			case 0:
+				expr = fmt.Sprintf("%s - %s", e.hiVar, e.loVar)
+			case 1:
+				expr = fmt.Sprintf("%s - %s - %s", e.hiVar, e.loVar, e.minStep.String())
+			default:
+				absS := new(big.Int).Neg(e.minStep)
+				expr = fmt.Sprintf("%s - %s + %s", e.hiVar, e.loVar, absS.String())
+			}
+			fmt.Fprintf(sb, "obtain ⟨%s, %s⟩ := Int.eq_ofNat_of_zero_le (show (0 : Int) ≤ %s by omega)\n", gapVars[i], heq, expr)
+		}
+	}
+
+	if isIntPolyAllNonneg(diffNat) {
+		posNode := ratPolyToNatArithNode(diffNat)
+		posStr := renderQuotArith(posNode, natIdMap, false)
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "intro %s %s\n", strings.Join(order, " "), strings.Join(topHypNames, " "))
+		for _, rc := range rcasesLines {
+			sb.WriteString(rc + "\n")
+		}
+		emitObtains(&sb)
+		if len(diffNat.terms) == 0 {
+			fmt.Fprintf(&sb, "have _hid : (%s) - (%s) = (0 : Int) := by grind\n", hiIntStr, loIntStr)
+		} else {
+			fmt.Fprintf(&sb, "have _hnn : (0 : Int) ≤ ((%s : Nat) : Int) := Int.natCast_nonneg _\n", posStr)
+			fmt.Fprintf(&sb, "have _hid : (%s) - (%s) = ((%s : Nat) : Int) := by grind\n", hiIntStr, loIntStr, posStr)
+		}
+		sb.WriteString("omega")
+		return sb.String(), true
+	}
+
+	pPos, pNeg, okSp := splitIntRatPoly(diffNat)
+	if !okSp {
+		return "", false
+	}
+	posNode := ratPolyToNatArithNode(pPos)
+	negNode := ratPolyToNatArithNode(pNeg)
+	innerProof, okIn := synthPolyInequalityCore(gapVars, negNode, posNode, pNeg, pPos, false)
+	if !okIn {
+		return "", false
+	}
+	posStr := renderQuotArith(posNode, natIdMap, false)
+	negStr := renderQuotArith(negNode, natIdMap, false)
+	hNat := freshLocalName("_hnat", used)
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "have %s : ∀ %s : Nat, %s ≤ %s := by\n", hNat, strings.Join(gapVars, " "), negStr, posStr)
+	sb.WriteString(indentBlock(innerProof, "  ") + "\n")
+	fmt.Fprintf(&sb, "intro %s %s\n", strings.Join(order, " "), strings.Join(topHypNames, " "))
+	for _, rc := range rcasesLines {
+		sb.WriteString(rc + "\n")
+	}
+	emitObtains(&sb)
+	fmt.Fprintf(&sb, "have _hle : ((%s : Nat) : Int) ≤ ((%s : Nat) : Int) := Int.ofNat_le.mpr (%s %s)\n", negStr, posStr, hNat, strings.Join(gapVars, " "))
+	fmt.Fprintf(&sb, "have _hid : (%s) - (%s) = ((%s : Nat) : Int) - ((%s : Nat) : Int) := by grind\n", hiIntStr, loIntStr, posStr, negStr)
+	sb.WriteString("omega")
+	return sb.String(), true
+}
+
+// synthPowerMeanAMGM proves general n-variable power-mean AM-GM inequalities
+// `∑_{i=1}^n x_i^n ≥ n * ∏_{i=1}^n x_i` (with optional positive scalar c > 0)
+// for nonnegative Int/Nat variables whenever n factors into 2s and 3s (2,3,4,6,8,9,12,...).
+func synthPowerMeanAMGM(order, topHypNames, rcasesLines []string, hyps []peeledCmpHyp, loNode, hiNode arithNode, diff *ratPoly, isInt bool, baseUsed map[string]bool) (string, bool) {
+	activeVars := ratPolyUsedVars(diff)
+	n := len(activeVars)
+	if n < 2 || n > 12 || len(diff.terms) != n+1 {
+		return "", false
+	}
+	// Check n is 2^a * 3^b.
+	tmpN := n
+	for tmpN%2 == 0 {
+		tmpN /= 2
+	}
+	for tmpN%3 == 0 {
+		tmpN /= 3
+	}
+	if tmpN != 1 {
+		return "", false
+	}
+	// For Int, require every active variable has a >= 0 lower bound hypothesis.
+	if isInt {
+		constBounds, _ := extractIntVarConstLowerBounds(order, hyps)
+		for _, v := range activeVars {
+			b, ok := constBounds[v]
+			if !ok || b.Sign() < 0 {
+				return "", false
+			}
+		}
+	}
+	// Match diff = c * (sum x_i^n - n * prod x_i) with c > 0 integer.
+	var c *big.Rat
+	allOne := make([]int, len(order))
+	activeSet := make(map[string]bool, n)
+	for _, v := range activeVars {
+		activeSet[v] = true
+	}
+	for i, v := range order {
+		if activeSet[v] {
+			allOne[i] = 1
+		}
+	}
+	crossKey := monoKey(allOne)
+	crossCoeff, okCross := diff.terms[crossKey]
+	if !okCross || crossCoeff.Sign() >= 0 || !crossCoeff.IsInt() {
+		return "", false
+	}
+	nRat := big.NewRat(int64(n), 1)
+	c = new(big.Rat).Quo(new(big.Rat).Neg(crossCoeff), nRat)
+	if c.Sign() <= 0 || !c.IsInt() {
+		return "", false
+	}
+	for i, v := range order {
+		if !activeSet[v] {
+			continue
+		}
+		e := make([]int, len(order))
+		e[i] = n
+		coeff, ok := diff.terms[monoKey(e)]
+		if !ok || coeff.Cmp(c) != 0 {
+			return "", false
+		}
+	}
+
+	used := make(map[string]bool, len(baseUsed)+16)
+	for k, v := range baseUsed {
+		used[k] = v
+	}
+	idMap := make(map[string]string, len(order))
+	for _, v := range order {
+		idMap[v] = v
+	}
+	loStr := renderQuotArith(loNode, idMap, isInt)
+	hiStr := renderQuotArith(hiNode, idMap, isInt)
+	loInt, hiInt := loStr, hiStr
+	if !isInt {
+		loInt = fmt.Sprintf("((%s : Nat) : Int)", loStr)
+		hiInt = fmt.Sprintf("((%s : Nat) : Int)", hiStr)
+	}
+
+	// Recursive builder returning a proof term for `k * ∏ t_i ≤ ∑ t_i^k` over Int.
+	h2 := freshLocalName("_hamgm2", used)
+	h3 := freshLocalName("_hamgm3", used)
+	hsq := freshLocalName("_hsq", used)
+	hpowNN := freshLocalName("_hpow_nn", used)
+	hpowMul := freshLocalName("_hpow_mul", used)
+	needH2 := false
+	needH3 := false
+	var stepLines []string
+	var buildAMGM func(terms []string, nnProofs []string) (proofName string, ok bool)
+	buildAMGM = func(terms []string, nnProofs []string) (string, bool) {
+		k := len(terms)
+		if k == 2 {
+			needH2 = true
+			pn := freshLocalName("_ham", used)
+			stepLines = append(stepLines, fmt.Sprintf("have %s := %s (%s) (%s) %s %s", pn, h2, terms[0], terms[1], nnProofs[0], nnProofs[1]))
+			return pn, true
+		}
+		if k == 3 {
+			needH3 = true
+			pn := freshLocalName("_ham", used)
+			stepLines = append(stepLines, fmt.Sprintf("have %s := %s (%s) (%s) (%s) %s %s %s", pn, h3, terms[0], terms[1], terms[2], nnProofs[0], nnProofs[1], nnProofs[2]))
+			return pn, true
+		}
+		// Factor k = p * q where p ∈ {2, 3}.
+		p := 2
+		if k%2 != 0 {
+			p = 3
+		}
+		q := k / p
+		groupProds := make([]string, p)
+		groupNN := make([]string, p)
+		groupProofs := make([]string, p)
+		for g := 0; g < p; g++ {
+			subT := make([]string, q)
+			subNN := make([]string, q)
+			var prodStr string
+			var prodNN string
+			for j := 0; j < q; j++ {
+				t := terms[g*q+j]
+				nn := nnProofs[g*q+j]
+				subT[j] = fmt.Sprintf("(%s) ^ %d", t, p)
+				pnn := freshLocalName("_htnn", used)
+				stepLines = append(stepLines, fmt.Sprintf("have %s : (0 : Int) ≤ (%s) ^ %d := %s (%s) %d %s", pnn, t, p, hpowNN, t, p, nn))
+				subNN[j] = pnn
+				if j == 0 {
+					prodStr = t
+					prodNN = nn
+				} else {
+					nextNN := freshLocalName("_hpnn", used)
+					stepLines = append(stepLines, fmt.Sprintf("have %s : (0 : Int) ≤ (%s) * (%s) := Int.mul_nonneg %s %s", nextNN, prodStr, t, prodNN, nn))
+					prodStr = fmt.Sprintf("(%s) * (%s)", prodStr, t)
+					prodNN = nextNN
+				}
+			}
+			gp, okG := buildAMGM(subT, subNN)
+			if !okG {
+				return "", false
+			}
+			groupProds[g] = prodStr
+			groupNN[g] = prodNN
+			groupProofs[g] = gp
+		}
+		outerPr, okO := buildAMGM(groupProds, groupNN)
+		if !okO {
+			return "", false
+		}
+		// Build explicit linear proof connecting groupProofs + q * outerPr.
+		pn := freshLocalName("_ham", used)
+		var gAllTerms []string
+		for _, t := range terms {
+			gAllTerms = append(gAllTerms, fmt.Sprintf("(%s) ^ %d", t, k))
+		}
+		var gAllProd string
+		for i, t := range terms {
+			if i == 0 {
+				gAllProd = t
+			} else {
+				gAllProd = fmt.Sprintf("%s * %s", gAllProd, t)
+			}
+		}
+		groupRewritten := make([]string, p)
+		for g := 0; g < p; g++ {
+			var gRws []string
+			var subProdParts []string
+			var subTerms []string
+			for j := 0; j < q; j++ {
+				subProdParts = append(subProdParts, fmt.Sprintf("(%s) ^ %d", terms[g*q+j], p))
+				subTerms = append(subTerms, fmt.Sprintf("((%s) ^ %d) ^ %d", terms[g*q+j], p, q))
+			}
+			peqName := fmt.Sprintf("_hpeq_%s", groupProofs[g])
+			var gTargetTerms []string
+			for j := 0; j < q; j++ {
+				gTargetTerms = append(gTargetTerms, fmt.Sprintf("(%s) ^ %d", terms[g*q+j], k))
+			}
+			grName := freshLocalName("_hgr", used)
+			stepLines = append(stepLines, fmt.Sprintf("have %s : (%d : Int) * (%s) ^ %d ≤ %s := by\n  have %s : (%d : Int) * (%s) = (%d : Int) * (%s) ^ %d := by grind only\n  have _hrhs : %s = %s := by grind only\n  rw [← %s, ← _hrhs]; exact %s",
+				grName, q, groupProds[g], p, strings.Join(gTargetTerms, " + "),
+				peqName, q, strings.Join(subProdParts, " * "), q, groupProds[g], p,
+				strings.Join(subTerms, " + "), strings.Join(gTargetTerms, " + "),
+				peqName, groupProofs[g]))
+			_ = gRws
+			groupRewritten[g] = grName
+		}
+		var subSums []string
+		for g := 0; g < p; g++ {
+			subSums = append(subSums, fmt.Sprintf("(%d : Int) * (%s) ^ %d", q, groupProds[g], p))
+		}
+		gProdEq := fmt.Sprintf("_hgprod_%s", outerPr)
+		gProdParts := strings.Join(groupProds, " * ")
+		var outerRhsParts []string
+		for g := 0; g < p; g++ {
+			outerRhsParts = append(outerRhsParts, fmt.Sprintf("(%s) ^ %d", groupProds[g], p))
+		}
+		outerScaled := fmt.Sprintf("_hoeq_%s", outerPr)
+		stepLines = append(stepLines, fmt.Sprintf("have %s : (%d : Int) * (%s) ≤ %s := by\n  have _hm := Int.mul_le_mul_of_nonneg_left %s (by decide : (0 : Int) ≤ %d)\n  have %s : (%d : Int) * (%s) = (%d : Int) * ((%d : Int) * (%s)) := by grind only\n  have _hrh : %s = (%d : Int) * (%s) := by grind only\n  have %s : (%d : Int) * (%s) ≤ %s := by simp only [%s, _hrh]; simpa only [Int.mul_assoc] using _hm\n  have _hsum_grp : %s ≤ %s := by omega\n  omega",
+			pn, k, gAllProd, strings.Join(gAllTerms, " + "),
+			outerPr, q,
+			gProdEq, k, gAllProd, q, p, gProdParts,
+			strings.Join(subSums, " + "), q, strings.Join(outerRhsParts, " + "),
+			outerScaled, k, gAllProd, strings.Join(subSums, " + "), gProdEq,
+			strings.Join(subSums, " + "), strings.Join(gAllTerms, " + ")))
+		_ = groupRewritten
+		return pn, true
+	}
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "have %s : ∀ _x : Int, (0 : Int) ≤ _x * _x := fun _x => by\n", hsq)
+	sb.WriteString("  rcases Int.le_total 0 _x with _h | _h\n")
+	sb.WriteString("  · exact Int.mul_nonneg _h _h\n")
+	sb.WriteString("  · exact Int.mul_nonneg_of_nonpos_of_nonpos _h _h\n")
+	fmt.Fprintf(&sb, "have %s : ∀ (_x : Int) (_k : Nat), (0 : Int) ≤ _x → (0 : Int) ≤ _x ^ _k := by\n", hpowNN)
+	sb.WriteString("  intro _x _k _hx; induction _k with\n")
+	sb.WriteString("  | zero => rw [Int.pow_zero]; decide\n")
+	sb.WriteString("  | succ _m _ih => rw [Int.pow_succ]; exact Int.mul_nonneg _ih _hx\n")
+	_ = hpowMul
+	var bodySB strings.Builder
+	if len(topHypNames) > 0 {
+		fmt.Fprintf(&bodySB, "intro %s %s\n", strings.Join(order, " "), strings.Join(topHypNames, " "))
+	} else {
+		fmt.Fprintf(&bodySB, "intro %s\n", strings.Join(order, " "))
+	}
+	for _, rc := range rcasesLines {
+		bodySB.WriteString(rc + "\n")
+	}
+	initTerms := make([]string, n)
+	initNN := make([]string, n)
+	for i, v := range activeVars {
+		if isInt {
+			initTerms[i] = v
+			nn := freshLocalName(fmt.Sprintf("_hnn%d", i), used)
+			fmt.Fprintf(&bodySB, "have %s : (0 : Int) ≤ %s := by omega\n", nn, v)
+			initNN[i] = nn
+		} else {
+			initTerms[i] = fmt.Sprintf("(%s : Int)", v)
+			nn := freshLocalName(fmt.Sprintf("_hnn%d", i), used)
+			fmt.Fprintf(&bodySB, "have %s : (0 : Int) ≤ (%s : Int) := Int.natCast_nonneg _\n", nn, v)
+			initNN[i] = nn
+		}
+	}
+	topPr, okTop := buildAMGM(initTerms, initNN)
+	if !okTop {
+		return "", false
+	}
+	if needH2 {
+		fmt.Fprintf(&sb, "have %s : ∀ _u _v : Int, (0 : Int) ≤ _u → (0 : Int) ≤ _v → 2 * (_u * _v) ≤ _u ^ 2 + _v ^ 2 := by\n", h2)
+		fmt.Fprintf(&sb, "  intro _u _v _ _\n  have _hd : (_u ^ 2 + _v ^ 2) - 2 * (_u * _v) = (_u - _v) * (_u - _v) := by grind only\n  have _hs := %s (_u - _v)\n  omega\n", hsq)
+	}
+	if needH3 {
+		fmt.Fprintf(&sb, "have %s : ∀ _u _v _w : Int, (0 : Int) ≤ _u → (0 : Int) ≤ _v → (0 : Int) ≤ _w → 3 * (_u * _v * _w) ≤ _u ^ 3 + _v ^ 3 + _w ^ 3 := by\n", h3)
+		fmt.Fprintf(&sb, "  intro _u _v _w _hu _hv _hw\n  have _hd : 2 * ((_u ^ 3 + _v ^ 3 + _w ^ 3) - 3 * (_u * _v * _w)) = (_u + _v + _w) * ((_u - _v) * (_u - _v) + (_v - _w) * (_v - _w) + (_w - _u) * (_w - _u)) := by grind only\n")
+		fmt.Fprintf(&sb, "  have _s1 := %s (_u - _v)\n  have _s2 := %s (_v - _w)\n  have _s3 := %s (_w - _u)\n", hsq, hsq, hsq)
+		sb.WriteString("  have _hp := Int.mul_nonneg (show (0 : Int) ≤ _u + _v + _w by omega) (show (0 : Int) ≤ (_u - _v) * (_u - _v) + (_v - _w) * (_v - _w) + (_w - _u) * (_w - _u) by omega)\n")
+		sb.WriteString("  omega\n")
+	}
+	sb.WriteString(bodySB.String())
+	for _, ln := range stepLines {
+		sb.WriteString(ln + "\n")
+	}
+	var sumStrs []string
+	var prodStr string
+	for i, t := range initTerms {
+		sumStrs = append(sumStrs, fmt.Sprintf("(%s) ^ %d", t, n))
+		if i == 0 {
+			prodStr = t
+		} else {
+			prodStr = fmt.Sprintf("%s * %s", prodStr, t)
+		}
+	}
+	cStr := c.Num().String()
+	fmt.Fprintf(&sb, "have _hscaled := Int.mul_le_mul_of_nonneg_left %s (by decide : (0 : Int) ≤ %s)\n", topPr, cStr)
+	fmt.Fprintf(&sb, "have _hfin : (%s) - (%s) = %s * ((%s) - (%d : Int) * (%s)) := by grind only\n", hiInt, loInt, cStr, strings.Join(sumStrs, " + "), n, prodStr)
+	if isInt {
+		sb.WriteString("omega")
+	} else {
+		fmt.Fprintf(&sb, "have _hcast : %s ≤ %s := by omega\nexact Int.ofNat_le.mp _hcast", loInt, hiInt)
+	}
+	return sb.String(), true
 }

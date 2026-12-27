@@ -472,3 +472,148 @@ func TestCombGraphSynthesizerRejectsFalseClaims(t *testing.T) {
 		})
 	}
 }
+
+func TestCombGraphWave2FinAndLetRecGraphsZeroAI(t *testing.T) {
+	leanBin := findLeanBinary(t)
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		stmt string
+	}{
+		{
+			name: "cg_ramsey_r33_fin6",
+			stmt: `∀ (red : Fin 6 → Fin 6 → Bool),
+  ∃ (u v w : Fin 6), u.val < v.val ∧ v.val < w.val ∧
+    ((red u v = true ∧ red v w = true ∧ red u w = true) ∨
+     (red u v = false ∧ red v w = false ∧ red u w = false))`,
+		},
+		{
+			name: "cg_bipartite_odd_cycles",
+			stmt: `∀ (V : Type) (adj : V → V → Prop) (col : V → Bool),
+  (∀ x y : V, adj x y → col x ≠ col y) →
+  (∀ a b c : V, adj a b → adj b c → ¬ adj c a) ∧
+  (∀ v0 v1 v2 v3 v4 : V,
+    adj v0 v1 → adj v1 v2 → adj v2 v3 → adj v3 v4 → ¬ adj v4 v0)`,
+		},
+		{
+			name: "cg_hall_3x3_iff",
+			stmt: `∀ (G : Fin 3 → Fin 3 → Bool),
+  ((∃ m0 m1 m2 : Fin 3, m0 ≠ m1 ∧ m1 ≠ m2 ∧ m0 ≠ m2 ∧
+      G ⟨0, by decide⟩ m0 = true ∧ G ⟨1, by decide⟩ m1 = true ∧ G ⟨2, by decide⟩ m2 = true) ↔
+   ((∀ i : Fin 3, ∃ j : Fin 3, G i j = true) ∧
+    (∀ i1 i2 : Fin 3, i1 ≠ i2 → ∃ j1 j2 : Fin 3, j1 ≠ j2 ∧
+      (G i1 j1 = true ∨ G i2 j1 = true) ∧ (G i1 j2 = true ∨ G i2 j2 = true)) ∧
+    (∀ j : Fin 3, ∃ i : Fin 3, G i j = true)))`,
+		},
+		{
+			name: "cg_mixed_radix_fin_prod",
+			stmt: `∀ (m n : Nat), m > 0 → n > 0 →
+  (∀ (i : Fin m) (j : Fin n),
+    i.val * n + j.val < m * n ∧
+    (i.val * n + j.val) / n = i.val ∧
+    (i.val * n + j.val) % n = j.val) ∧
+  (∀ (k : Nat), k < m * n → k / n < m ∧ k % n < n ∧ (k / n) * n + k % n = k)`,
+		},
+		{
+			name: "cg_konig_weak_duality",
+			stmt: `let rec isDisjointM : List (Nat × Nat) → Prop
+  | [] => True
+  | e :: es =>
+    (∀ f : Nat × Nat, f ∈ es → e.1 ≠ f.1 ∧ e.1 ≠ f.2 ∧ e.2 ≠ f.1 ∧ e.2 ≠ f.2) ∧
+    isDisjointM es
+∀ (M : List (Nat × Nat)) (C : List Nat),
+  isDisjointM M →
+  (∀ e : Nat × Nat, e ∈ M → e.1 ∈ C ∨ e.2 ∈ C) →
+  M.length ≤ C.length`,
+		},
+		{
+			name: "cg_bipartite_fubini",
+			stmt: `let rec rDeg : (Nat → Nat → Bool) → Nat → Nat → Nat
+  | _, _, 0 => 0
+  | G, i, n + 1 => rDeg G i n + (if G i n then 1 else 0)
+let rec cDeg : (Nat → Nat → Bool) → Nat → Nat → Nat
+  | _, 0, _ => 0
+  | G, m + 1, j => cDeg G m j + (if G m j then 1 else 0)
+let rec sRows : (Nat → Nat → Bool) → Nat → Nat → Nat
+  | _, 0, _ => 0
+  | G, m + 1, n => sRows G m n + rDeg G m n
+let rec sCols : (Nat → Nat → Bool) → Nat → Nat → Nat
+  | _, _, 0 => 0
+  | G, m, n + 1 => sCols G m n + cDeg G m n
+∀ (G : Nat → Nat → Bool) (m n dL dR : Nat),
+  sRows G m n = sCols G m n ∧
+  ((∀ i : Nat, i < m → rDeg G i n ≥ dL) →
+   (∀ j : Nat, j < n → cDeg G m j ≤ dR) →
+   m * dL ≤ n * dR)`,
+		},
+		{
+			name: "cg_euler_planar_deg5",
+			stmt: `let rec sumD : (Nat → Nat) → Nat → Nat
+  | _, 0 => 0
+  | deg, k + 1 => sumD deg k + deg k
+∀ (deg : Nat → Nat) (V E : Nat),
+  V ≥ 3 → E ≤ 3 * V - 6 → sumD deg V = 2 * E →
+  ∃ i : Nat, i < V ∧ deg i ≤ 5`,
+		},
+		{
+			name: "cg_landau_king",
+			stmt: `let rec oDeg : Nat → (Nat → Nat → Bool) → Nat → Nat
+  | 0, _, _ => 0
+  | k + 1, beat, u => oDeg k beat u + (if beat u k then 1 else 0)
+∀ (n : Nat) (beat : Nat → Nat → Bool) (u v : Nat),
+  u < n → v < n →
+  (∀ x : Nat, x < n → beat x x = false) →
+  (∀ x y : Nat, x < n → y < n → x ≠ y → (beat x y = true ∨ beat y x = true)) →
+  (∀ w : Nat, w < n → oDeg n beat w ≤ oDeg n beat u) →
+  v = u ∨ beat u v = true ∨ ∃ w : Nat, w < n ∧ beat u w = true ∧ beat w v = true`,
+		},
+		{
+			name: "cg_deg_sum_diam2",
+			stmt: `let rec dg : Nat → (Nat → Nat → Bool) → Nat → Nat
+  | 0, _, _ => 0
+  | k + 1, adj, u => dg k adj u + (if adj u k then 1 else 0)
+∀ (n : Nat) (adj : Nat → Nat → Bool) (u v : Nat),
+  u < n → v < n → u ≠ v →
+  (∀ x : Nat, x < n → adj x x = false) →
+  (∀ x y : Nat, x < n → y < n → adj x y = adj y x) →
+  dg n adj u + dg n adj v ≥ n - 1 →
+  adj u v = true ∨ ∃ w : Nat, w < n ∧ adj u w = true ∧ adj w v = true`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			norm := normalizeBenchmarkStatement(tc.stmt)
+			tac, ok := SynthesizeCombGraphProof(norm)
+			if !ok {
+				t.Fatalf("SynthesizeCombGraphProof declined %s", tc.name)
+			}
+			if err := VerifyCandidateProofBody(tac); err != nil {
+				t.Fatalf("anti-cheat rejected %s: %v\n%s", tc.name, err, tac)
+			}
+			out, err := ProveConjectureLoop(ctx, LeanConjecture{
+				Name:               tc.name,
+				Statement:          norm,
+				Domain:             "combinatorics_graphs",
+				MaxAttempts:        1,
+				SkipCounterexample: true,
+			}, NewLemmaLibrary(), OfflineTacticProposer{}, leanBin, t.TempDir())
+			if err != nil {
+				t.Fatalf("ProveConjectureLoop error on %s: %v", tc.name, err)
+			}
+			if out.EpistemicStatus != "PROVED" || !out.VerifiedByLean {
+				t.Fatalf("expected PROVED for %s, got %+v\nTactic:\n%s", tc.name, out, tac)
+			}
+			if strings.Contains(out.Axioms, "sorryAx") || strings.Contains(out.Axioms, "ofReduceBool") || strings.Contains(out.Axioms, "trustCompiler") {
+				t.Fatalf("forbidden axioms on %s: %s", tc.name, out.Axioms)
+			}
+		})
+	}
+
+	// False Ramsey K5 MUST be rejected.
+	k5 := `∀ (red : Fin 5 → Fin 5 → Bool), (∀ x y : Fin 5, red x y = red y x) → ∃ (u v w : Fin 5), u.val < v.val ∧ v.val < w.val ∧ ((red u v = true ∧ red v w = true ∧ red u w = true) ∨ (red u v = false ∧ red v w = false ∧ red u w = false))`
+	if tac, ok := SynthesizeCombGraphProof(normalizeBenchmarkStatement(k5)); ok {
+		t.Fatalf("must reject false K5 Ramsey, got:\n%s", tac)
+	}
+}

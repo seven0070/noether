@@ -129,3 +129,133 @@ func TestLeanSubprocessTimeoutAndProcessGroupCleanup(t *testing.T) {
 		}
 	})
 }
+
+func TestLeanPreambleCacheEvictionSingleflightAndSnapshots(t *testing.T) {
+	leanBin := findLeanBinary(t)
+	ctx := context.Background()
+
+	t.Run("BoundedLRUEviction", func(t *testing.T) {
+		cacheDir := t.TempDir()
+		cache := NewLeanPreambleCache(cacheDir)
+		cache.SetMaxEntries(2)
+
+		var mods []string
+		for i := 0; i < 4; i++ {
+			pre := fmt.Sprintf("theorem lru_%d : ∀ n : Nat, n + %d = %d + n := by\n  omega\n", i, i, i)
+			mod, _, err := cache.CompilePreambleContext(ctx, leanBin, pre)
+			if err != nil {
+				t.Fatalf("compile lru_%d failed: %v", i, err)
+			}
+			mods = append(mods, mod)
+			time.Sleep(15 * time.Millisecond)
+		}
+		entries, err := os.ReadDir(cacheDir)
+		if err != nil {
+			t.Fatalf("readdir: %v", err)
+		}
+		oleanCount := 0
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".olean") {
+				oleanCount++
+			}
+		}
+		if oleanCount > 2 {
+			t.Fatalf("expected <= 2 cached .olean files, got %d", oleanCount)
+		}
+		// Most recently compiled module must be retained.
+		if _, err := os.Stat(filepath.Join(cacheDir, mods[len(mods)-1]+".olean")); err != nil {
+			t.Fatalf("expected newest module %s retained, got %v", mods[len(mods)-1], err)
+		}
+	})
+
+	t.Run("SingleflightConcurrentCompile", func(t *testing.T) {
+		cacheDir := t.TempDir()
+		cache := NewLeanPreambleCache(cacheDir)
+		pre := "theorem sf_comm : ∀ a b : Nat, a + b = b + a := by\n  omega\n"
+		const workers = 4
+		errs := make(chan error, workers)
+		mods := make(chan string, workers)
+		for i := 0; i < workers; i++ {
+			go func() {
+				mod, _, err := cache.CompilePreambleContext(ctx, leanBin, pre)
+				errs <- err
+				mods <- mod
+			}()
+		}
+		var first string
+		for i := 0; i < workers; i++ {
+			if err := <-errs; err != nil {
+				t.Fatalf("concurrent compile failed: %v", err)
+			}
+			m := <-mods
+			if first == "" {
+				first = m
+			} else if m != first {
+				t.Fatalf("mismatched concurrent mod names: %q vs %q", m, first)
+			}
+		}
+		hits, misses := cache.Stats()
+		if misses != 1 || hits != workers-1 {
+			t.Fatalf("expected singleflight misses=1 hits=%d, got misses=%d hits=%d", workers-1, misses, hits)
+		}
+	})
+
+	t.Run("ResolveSnapshotReuseGrowthAndSoundness", func(t *testing.T) {
+		cacheDir := t.TempDir()
+		cache := NewLeanPreambleCache(cacheDir)
+		cache.SetMinSnapshotLemmas(2)
+		cache.SetGrowthThreshold(3)
+
+		mk := func(i int) VerifiedLemma {
+			return VerifiedLemma{
+				Name:      fmt.Sprintf("snap_l_%d", i),
+				Statement: fmt.Sprintf("∀ n : Nat, n + %d = %d + n", i, i),
+				ProofBody: "omega",
+			}
+		}
+		base := []VerifiedLemma{mk(1), mk(2)}
+		// First call compiles base snapshot (misses=1).
+		mod1, dir1, inline1, exact1, err := cache.ResolvePreambleContext(ctx, leanBin, base, "NoetherPrime 2")
+		if err != nil {
+			t.Fatalf("ResolvePreambleContext(base) failed: %v", err)
+		}
+		if mod1 == "" || dir1 != cacheDir || !strings.Contains(inline1, "def NoetherPrime") || exact1 {
+			t.Fatalf("unexpected base resolve: mod=%q dir=%q exact=%v inline=%q", mod1, dir1, exact1, inline1)
+		}
+		// Growing by 1 (< growthThreshold=3) MUST reuse mod1 with inline delta (no recompile).
+		plus1 := []VerifiedLemma{mk(1), mk(2), mk(3)}
+		mod2, _, inline2, exact2, err := cache.ResolvePreambleContext(ctx, leanBin, plus1, "True")
+		if err != nil {
+			t.Fatalf("ResolvePreambleContext(plus1) failed: %v", err)
+		}
+		if mod2 != mod1 || exact2 || !strings.Contains(inline2, "theorem snap_l_3") {
+			t.Fatalf("expected snapshot reuse with snap_l_3 inline: mod2=%q exact=%v inline=%q", mod2, exact2, inline2)
+		}
+		_, misses := cache.Stats()
+		if misses != 1 {
+			t.Fatalf("expected 0 extra compiles during throttled growth, got misses=%d", misses)
+		}
+		// Verify Lean compiles and passes axiom audit using mod2 + inline2.
+		thmPath := filepath.Join(t.TempDir(), "use_snap.lean")
+		src := fmt.Sprintf("import %s\n\n%stheorem use_snap : ∀ n : Nat, n + 3 = 3 + n := by\n  exact snap_l_3\n", mod2, inline2)
+		if err := os.WriteFile(thmPath, []byte(src), 0o644); err != nil {
+			t.Fatalf("write use_snap: %v", err)
+		}
+		if _, err := RunLeanCheckWithLeanPath(leanBin, thmPath, "use_snap", cacheDir); err != nil {
+			t.Fatalf("RunLeanCheckWithLeanPath(use_snap) failed: %v", err)
+		}
+		// Modifying lemma 1 invalidates subset reuse (soundness: never reuse stale snapshot).
+		mutated := []VerifiedLemma{
+			{Name: "snap_l_1", Statement: "∀ n : Nat, n + 10 = 10 + n", ProofBody: "omega"},
+			mk(2),
+			mk(3),
+		}
+		mod3, _, _, _, err := cache.ResolvePreambleContext(ctx, leanBin, mutated, "True")
+		if err != nil {
+			t.Fatalf("ResolvePreambleContext(mutated) failed: %v", err)
+		}
+		if mod3 == mod1 {
+			t.Fatalf("stale snapshot %q was reused after lemma content mutation", mod1)
+		}
+	})
+}

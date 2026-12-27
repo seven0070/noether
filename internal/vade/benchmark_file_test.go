@@ -309,3 +309,72 @@ func TestLoadBenchmarkCasesFromFileMultilineLetBindings(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadBenchmarkCasesFromFileNestedLetAndLayoutPreservation(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "nested_and_layout.json")
+	content := `[
+  {
+    "name": "nested_let_in_fun",
+    "category": "inequalities",
+    "statement": "let g := fun (t : Int) =>\n  let a := if 0 ≤ t then t else -t\n  if a ≤ 1 then t * t else 2 * a - 1\n∀ (x y : Int), g x ≤ g y ∨ g y ≤ g x",
+    "expected": true
+  },
+  {
+    "name": "nested_let_in_let_rec_and_parens",
+    "category": "compositional",
+    "statement": "let rec step : List Bool → Int × Int\n  | [] => (1, 2)\n  | b :: rest =>\n    let p := step rest\n    if b then (p.1 + p.2, p.2)\n    else (p.1, p.1 + p.2)\n(∀ (xs : List Bool),\n  let r := step xs\n  r.1 ≥ 1 ∧\n  r.2 ≥ 1)",
+    "expected": true
+  },
+  {
+    "name": "nested_let_in_else",
+    "category": "number_theory",
+    "statement": "let rec f : Nat → Nat → Nat\n  | 0, _ => 1\n  | k + 1, n =>\n    if n == 0 then 1\n    else\n      let h := f k (n / 2)\n      if n % 2 == 1 then h * 2 else h\n∀ (n : Nat), f 4 n ≥ 1",
+    "expected": true
+  },
+  {
+    "name": "nested_let_in_fun_and_paren_forall",
+    "category": "algebra",
+    "statement": "∀ (u v : Int),\n  let s := u * u + v * v\n  let r := fun (x y : Int) =>\n    let d := u * x + v * y\n    (x - d, y - s)\n  (∀ x y : Int,\n    let p := r x y\n    p.1 = p.1 ∧\n    p.2 = p.2)",
+    "expected": true
+  },
+  {
+    "name": "inductive_and_match_preserved",
+    "category": "adt",
+    "statement": "  inductive BinTree where\n    | leaf : Int → BinTree\n    | node : BinTree → BinTree → BinTree\n  let isLeaf := fun (t : BinTree) =>\n    match t with\n    | .leaf _ => true\n    | .node _ _ => false\n  ∀ (t : BinTree), isLeaf t = isLeaf t",
+    "expected": true
+  },
+  {
+    "name": "structure_preserved",
+    "category": "algebra",
+    "statement": "structure Pair2 where\n  a : Int\n  b : Int\n∀ (p : Pair2), p.a = p.a",
+    "expected": true
+  }
+]`
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write nested_and_layout json: %v", err)
+	}
+	cases, err := LoadBenchmarkCasesFromFile(path)
+	if err != nil {
+		t.Fatalf("LoadBenchmarkCasesFromFile(%q) error = %v", path, err)
+	}
+	wants := []string{
+		"let g := fun (t : Int) => (let a := if 0 ≤ t then t else -t; if a ≤ 1 then t * t else 2 * a - 1); ∀ (x y : Int), g x ≤ g y ∨ g y ≤ g x",
+		"let rec step : List Bool → Int × Int | [] => (1, 2) | b :: rest => (let p := step rest; if b then (p.1 + p.2, p.2) else (p.1, p.1 + p.2)); (∀ (xs : List Bool), let r := step xs; r.1 ≥ 1 ∧ r.2 ≥ 1)",
+		"let rec f : Nat → Nat → Nat | 0, _ => 1 | k + 1, n => if n == 0 then 1 else (let h := f k (n / 2); if n % 2 == 1 then h * 2 else h); ∀ (n : Nat), f 4 n ≥ 1",
+		"∀ (u v : Int), let s := u * u + v * v; let r := fun (x y : Int) => (let d := u * x + v * y; (x - d, y - s)); (∀ x y : Int, let p := r x y; p.1 = p.1 ∧ p.2 = p.2)",
+		"inductive BinTree where\n  | leaf : Int → BinTree\n  | node : BinTree → BinTree → BinTree\nlet isLeaf := fun (t : BinTree) =>\n  match t with\n  | .leaf _ => true\n  | .node _ _ => false\n∀ (t : BinTree), isLeaf t = isLeaf t",
+		"structure Pair2 where\n  a : Int\n  b : Int\n∀ (p : Pair2), p.a = p.a",
+	}
+	if len(cases) != len(wants) {
+		t.Fatalf("len(cases) = %d, want %d", len(cases), len(wants))
+	}
+	for i, w := range wants {
+		if cases[i].Conjecture.Statement != w {
+			t.Errorf("case[%d] (%s):\n got: %q\nwant: %q", i, cases[i].Conjecture.Name, cases[i].Conjecture.Statement, w)
+		}
+		if err := ValidateLeanStatement(cases[i].Conjecture.Statement); err != nil {
+			t.Errorf("ValidateLeanStatement(%q) failed: %v", cases[i].Conjecture.Name, err)
+		}
+	}
+}

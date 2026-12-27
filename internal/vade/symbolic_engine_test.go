@@ -19,6 +19,7 @@ func TestSymbolicEngineNamesOrderAndImmutability(t *testing.T) {
 		"rat_field",
 		"algebra_list",
 		"ho_quantifier",
+		"adt_struct",
 		"multi_step_composer",
 	}
 	if len(got) != len(want) {
@@ -336,6 +337,7 @@ func TestSymbolicEngineAtomicVsComposedRouting(t *testing.T) {
 		{"∀ (a b : Rat), 0 < a → 0 < b → 2 ≤ a / b + b / a", SymbolicEngineRatField},
 		{"∀ (α : Type) (xs : List α), List.reverse (List.reverse xs) = xs", SymbolicEngineAlgebraList},
 		{"∀ (L R : Nat → Nat), (∀ (x y : Nat), L x ≤ y ↔ x ≤ R y) → (∀ (x : Nat), x ≤ R (L x))", SymbolicEngineHOQuantifier},
+		{"∀ (α β γ : Type) (m : Option α) (f : α → Option β) (g : β → Option γ), Option.bind (Option.bind m f) g = Option.bind m (fun x => Option.bind (f x) g)", SymbolicEngineADTStruct},
 	}
 	for _, tc := range atomicCases {
 		atomHit, atomOK := SynthesizeAtomicSymbolicProof(tc.stmt)
@@ -444,6 +446,7 @@ func TestSymbolicEngineTier15TelemetryInEscalatingProposer(t *testing.T) {
 		{Name: "t15_rat_field", Statement: "∀ (a b : Rat), 0 < a → 0 < b → 2 ≤ a / b + b / a", Domain: "rat_inequalities", MaxAttempts: 1, SkipCounterexample: true},
 		{Name: "t15_algebra_list", Statement: "∀ (α : Type) (xs : List α), List.reverse (List.reverse xs) = xs", Domain: "structural_lists", MaxAttempts: 1, SkipCounterexample: true},
 		{Name: "t15_ho_quantifier", Statement: "∀ (L R : Nat → Nat), (∀ (x y : Nat), L x ≤ y ↔ x ≤ R y) → (∀ (x : Nat), x ≤ R (L x))", Domain: "quantifier_higher_order", MaxAttempts: 1, SkipCounterexample: true},
+		{Name: "t15_adt_struct", Statement: "∀ (α β γ : Type) (m : Option α) (f : α → Option β) (g : β → Option γ), Option.bind (Option.bind m f) g = Option.bind m (fun x => Option.bind (f x) g)", Domain: "adt_algorithms", MaxAttempts: 1, SkipCounterexample: true},
 		{Name: "t15_composer", Statement: "∀ p n : Nat, NoetherPrime p → 7 ≤ p → 10 ≤ n → (p ^ 4) % 240 = 1 ∧ n ^ 3 < 2 ^ n", Domain: "cross_domain_conj", MaxAttempts: 1, SkipCounterexample: true},
 	}
 	for _, c := range conjs {
@@ -454,8 +457,8 @@ func TestSymbolicEngineTier15TelemetryInEscalatingProposer(t *testing.T) {
 	}
 
 	st := ep.Stats()
-	if st.OfflineHits != 11 || st.PrimaryCalls != 0 || st.EscalatedCalls != 0 {
-		t.Fatalf("expected OfflineHits=11 Primary=0 Escalated=0, got %+v", st)
+	if st.OfflineHits != 12 || st.PrimaryCalls != 0 || st.EscalatedCalls != 0 {
+		t.Fatalf("expected OfflineHits=12 Primary=0 Escalated=0, got %+v", st)
 	}
 	for _, eng := range SymbolicEngineNames() {
 		if st.SymbolicEngineHits[eng] != 1 {

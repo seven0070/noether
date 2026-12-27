@@ -283,3 +283,31 @@ func TestSOSSynthMultiplierAndBarrierNewton(t *testing.T) {
 		}
 	})
 }
+
+func TestSOSSignedFourTermAMGM(t *testing.T) {
+	cases := []struct {
+		name string
+		poly string
+		vars []string
+		want bool
+	}{
+		{"quaternary_quartic_minus", "w^4 + x^2*y^2 + y^2*z^2 + z^2*x^2 - 4*w*x*y*z", []string{"w", "x", "y", "z"}, true},
+		{"quaternary_quartic_plus", "w^4 + x^2*y^2 + y^2*z^2 + z^2*x^2 + 4*w*x*y*z", []string{"w", "x", "y", "z"}, true},
+		{"scaled_quaternary_quartic", "2*a^4 + 2*b^2*c^2 + 2*c^2*d^2 + 2*d^2*b^2 - 8*a*b*c*d", []string{"a", "b", "c", "d"}, true},
+		{"permuted_vars_quartic", "b^2*c^2 + a^4 + c^2*d^2 + d^2*b^2 - 4*a*b*c*d", []string{"a", "b", "c", "d"}, true},
+		{"reject_coeff_5", "w^4 + x^2*y^2 + y^2*z^2 + z^2*x^2 - 5*w*x*y*z", []string{"w", "x", "y", "z"}, false},
+		{"reject_unmatched_cross", "w^4 + x^2*y^2 + y^2*z^2 + z^2*x^2 - 4*w^2*x*y", []string{"w", "x", "y", "z"}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := parseRatPoly(tc.poly, tc.vars)
+			if err != nil {
+				t.Fatalf("parseRatPoly: %v", err)
+			}
+			_, ok := matchSignedFourTermAMGM(p)
+			if ok != tc.want {
+				t.Fatalf("matchSignedFourTermAMGM(%s) = %v, want %v", tc.poly, ok, tc.want)
+			}
+		})
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 // gcdDescentSynthTestProposer wraps SynthesizeGCDDescentProof as a zero-AI
@@ -268,5 +269,50 @@ func TestGcdDescentStair37IntIdealAndFermatZeroAI(t *testing.T) {
 		if synth, ok := SynthesizeGCDDescentProof(stmt); ok {
 			t.Errorf("must reject false claim %q, got:\n%s", stmt, synth)
 		}
+	}
+}
+
+func TestGcdDescentWave2Stair38(t *testing.T) {
+	leanBin := findLeanBinary(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	cases := []struct {
+		name string
+		stmt string
+	}{
+		{
+			name: "w2_sophie_germain_c1",
+			stmt: "∀ (x y : Int),\n  x ^ 4 + 4 * y ^ 4 = ((x - y) ^ 2 + y ^ 2) * ((x + y) ^ 2 + y ^ 2) ∧\n  (y ≠ 0 → ¬ (x * x = 1 ∧ y * y = 1) →\n    (x - y) ^ 2 + y ^ 2 > 1 ∧ (x + y) ^ 2 + y ^ 2 > 1)",
+		},
+		{
+			name: "w2_sophie_germain_c2",
+			stmt: "∀ (x y : Int),\n  x ^ 4 + 64 * y ^ 4 = ((x - 2 * y) ^ 2 + (2 * y) ^ 2) * ((x + 2 * y) ^ 2 + (2 * y) ^ 2) ∧\n  (y ≠ 0 → ¬ (x * x = 4 ∧ y * y = 1) →\n    (x - 2 * y) ^ 2 + (2 * y) ^ 2 > 1 ∧ (x + 2 * y) ^ 2 + (2 * y) ^ 2 > 1)",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synth, ok := SynthesizeGCDDescentProof(tc.stmt)
+			if !ok {
+				t.Fatalf("expected SynthesizeGCDDescentProof to prove %s", tc.name)
+			}
+			if err := VerifyCandidateProofBody(synth); err != nil {
+				t.Fatalf("anti-cheat failed for %s: %v\n%s", tc.name, err, synth)
+			}
+			out, err := ProveConjectureLoop(ctx, LeanConjecture{
+				Name:               tc.name,
+				Statement:          tc.stmt,
+				Domain:             "number_theory",
+				MaxAttempts:        1,
+				SkipCounterexample: true,
+			}, NewLemmaLibrary(), gcdDescentSynthTestProposer{}, leanBin, t.TempDir())
+			if err != nil {
+				t.Fatalf("ProveConjectureLoop errored for %s: %v", tc.name, err)
+			}
+			if out.EpistemicStatus != "PROVED" || !out.VerifiedByLean || out.Attempts != 1 {
+				t.Fatalf("expected PROVED for %s, got %+v\nsynth:\n%s", tc.name, out, synth)
+			}
+		})
 	}
 }

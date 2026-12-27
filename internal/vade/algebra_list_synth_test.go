@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 // alSynthTestProposer wraps SynthesizeAlgebraListProof as a zero-AI
@@ -665,5 +666,95 @@ func TestAlgebraListSynthesizerStair37GeneralUpgrades(t *testing.T) {
 				t.Fatalf("SynthesizeAlgebraListProofForTheorem must NOT claim %s, got:\n%s", tc.name, body)
 			}
 		})
+	}
+}
+
+func TestAlgebraListWave2Stair38(t *testing.T) {
+	leanBin := findLeanBinary(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	cases := []struct {
+		name string
+		stmt string
+	}{
+		{
+			name: "w2_aff_f5_semidirect",
+			stmt: normalizeBenchmarkStatement("structure AffF5 where\n  scale : Fin 4\n  shift : Fin 5\nlet unitVal := fun (s : Fin 4) =>\n  if s.val == 0 then 1 else if s.val == 1 then 2 else if s.val == 2 then 4 else 3\nlet mulAff := fun x y : AffF5 =>\n  AffF5.mk ⟨(x.scale.val + y.scale.val) % 4, Nat.mod_lt _ (by decide)⟩\n    ⟨(x.shift.val + unitVal x.scale * y.shift.val) % 5, Nat.mod_lt _ (by decide)⟩\n∀ (a b c : AffF5),\n  mulAff (mulAff a b) c = mulAff a (mulAff b c) ∧\n  (a.scale.val ≠ 0 → mulAff a (mulAff a (mulAff a a)) = AffF5.mk ⟨0, by decide⟩ ⟨0, by decide⟩)"),
+		},
+		{
+			name: "w2_aff_f5_prod_derived",
+			stmt: normalizeBenchmarkStatement("let u5 := fun (s : Fin 4) =>\n  if s.val == 0 then 1 else if s.val == 1 then 2 else if s.val == 2 then 4 else 3\nlet mulF20 := fun (x y : Fin 4 × Fin 5) =>\n  (⟨(x.1.val + y.1.val) % 4, Nat.mod_lt _ (by decide)⟩,\n   ⟨(x.2.val + u5 x.1 * y.2.val) % 5, Nat.mod_lt _ (by decide)⟩)\nlet invF20 := fun (x : Fin 4 × Fin 5) =>\n  let sInv : Fin 4 := ⟨(4 - x.1.val) % 4, Nat.mod_lt _ (by decide)⟩\n  (sInv, ⟨(5 - (u5 sInv * x.2.val) % 5) % 5, Nat.mod_lt _ (by decide)⟩)\n∀ (x y : Fin 4 × Fin 5),\n  (mulF20 (invF20 x) x = (⟨0, by decide⟩, ⟨0, by decide⟩)) ∧\n  (mulF20 (invF20 x) (mulF20 (invF20 y) (mulF20 x y))).1.val = 0"),
+		},
+		{
+			name: "w2_poly_struct_quaternion",
+			stmt: normalizeBenchmarkStatement("structure QuatZ where\n  w : Int\n  x : Int\n  y : Int\n  z : Int\nlet qMul := fun a b : QuatZ =>\n  QuatZ.mk\n    (a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z)\n    (a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y)\n    (a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x)\n    (a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w)\nlet qConj := fun a : QuatZ => QuatZ.mk a.w (-a.x) (-a.y) (-a.z)\nlet qNorm := fun a : QuatZ => a.w * a.w + a.x * a.x + a.y * a.y + a.z * a.z\n∀ (p q r : QuatZ),\n  qMul (qMul p q) r = qMul p (qMul q r) ∧\n  qConj (qMul p q) = qMul (qConj q) (qConj p) ∧\n  qNorm (qMul p q) = qNorm p * qNorm q"),
+		},
+		{
+			name: "w2_poly_struct_gaussian",
+			stmt: normalizeBenchmarkStatement("structure GaussZ where\n  re : Int\n  im : Int\nlet gMul := fun a b : GaussZ => GaussZ.mk (a.re * b.re - a.im * b.im) (a.re * b.im + a.im * b.re)\nlet gNorm := fun a : GaussZ => a.re * a.re + a.im * a.im\n∀ (u v : GaussZ),\n  gMul u v = gMul v u ∧ gNorm (gMul u v) = gNorm u * gNorm v"),
+		},
+		{
+			name: "w2_normal_comm_subgroup",
+			stmt: "∀ (G : Type) (mul : G → G → G) (e : G) (inv : G → G) (N : G → Prop),\n  (∀ a b c : G, mul (mul a b) c = mul a (mul b c)) →\n  (∀ a : G, mul e a = a ∧ mul a e = a) →\n  (∀ a : G, mul (inv a) a = e ∧ mul a (inv a) = e) →\n  N e →\n  (∀ u v : G, N u → N v → N (mul u v)) →\n  (∀ u : G, N u → N (inv u)) →\n  (∀ x y : G, N (mul (inv x) (mul (inv y) (mul x y)))) →\n  (∀ g n : G, N n → N (mul (inv g) (mul n g))) ∧\n  (∀ x y : G, N (mul (inv (mul y x)) (mul x y)))",
+		},
+		{
+			name: "w2_commutator_conj_inv",
+			stmt: normalizeBenchmarkStatement("∀ (G : Type) (mul : G → G → G) (e : G) (inv : G → G),\n  (∀ a b c : G, mul (mul a b) c = mul a (mul b c)) →\n  (∀ a : G, mul e a = a ∧ mul a e = a) →\n  (∀ a : G, mul (inv a) a = e ∧ mul a (inv a) = e) →\n  let conj := fun g u : G => mul (inv g) (mul u g)\n  let comm := fun u v : G => mul (inv u) (mul (inv v) (mul u v))\n  ∀ (x y z : G), mul (comm x y) (comm y x) = e ∧ conj z (comm x y) = comm (conj z x) (conj z y)"),
+		},
+		{
+			name: "w2_group_hom_kernel",
+			stmt: "∀ (G H : Type) (mulG : G → G → G) (eG : G) (invG : G → G)\n  (mulH : H → H → H) (eH : H) (invH : H → H) (φ : G → H),\n  (∀ a b c : G, mulG (mulG a b) c = mulG a (mulG b c)) →\n  (∀ a : G, mulG eG a = a ∧ mulG a eG = a) →\n  (∀ a : G, mulG (invG a) a = eG ∧ mulG a (invG a) = eG) →\n  (∀ a b c : H, mulH (mulH a b) c = mulH a (mulH b c)) →\n  (∀ a : H, mulH eH a = a ∧ mulH a eH = a) →\n  (∀ a : H, mulH (invH a) a = eH ∧ mulH a (invH a) = eH) →\n  (∀ x y : G, φ (mulG x y) = mulH (φ x) (φ y)) →\n  (∀ g x : G, φ x = eH → φ (mulG g (mulG x (invG g))) = eH) ∧\n  ((∀ x : G, φ x = eH → x = eG) ↔ (∀ x y : G, φ x = φ y → x = y))",
+		},
+		{
+			name: "w2_dedekind_modular",
+			stmt: "∀ (G : Type) (mul : G → G → G) (e : G) (inv : G → G) (H K L : G → Prop),\n  (∀ a b c : G, mul (mul a b) c = mul a (mul b c)) →\n  (∀ a : G, mul e a = a ∧ mul a e = a) →\n  (∀ a : G, mul (inv a) a = e ∧ mul a (inv a) = e) →\n  (∀ u v : G, L u → L v → L (mul u v)) →\n  (∀ u : G, L u → L (inv u)) →\n  (∀ h : G, H h → L h) →\n  ∀ (g : G), ((∃ h k : G, H h ∧ K k ∧ g = mul h k) ∧ L g) ↔\n    (∃ h k : G, H h ∧ (K k ∧ L k) ∧ g = mul h k)",
+		},
+		{
+			name: "w2_ideal_congruence",
+			stmt: "∀ (R : Type) (add mul : R → R → R) (neg : R → R) (zero : R) (I : R → Prop),\n  (∀ x y : R, add x y = add y x) →\n  (∀ x y z : R, add (add x y) z = add x (add y z)) →\n  (∀ x : R, add x zero = x ∧ add zero x = x) →\n  (∀ x : R, add x (neg x) = zero ∧ add (neg x) x = zero) →\n  (∀ x y z : R, mul x (add y z) = add (mul x y) (mul x z)) →\n  (∀ x y z : R, mul (add x y) z = add (mul x z) (mul y z)) →\n  (∀ x y : R, mul x (neg y) = neg (mul x y) ∧ mul (neg x) y = neg (mul x y)) →\n  I zero →\n  (∀ u v : R, I u → I v → I (add u v)) →\n  (∀ u : R, I u → I (neg u)) →\n  (∀ r u : R, I u → I (mul r u) ∧ I (mul u r)) →\n  ∀ (a1 a2 b1 b2 : R), I (add a1 (neg a2)) → I (add b1 (neg b2)) →\n    I (add (mul a1 b1) (neg (mul a2 b2)))",
+		},
+		{
+			name: "w2_jacobson_quasi_inv",
+			stmt: normalizeBenchmarkStatement("∀ (R : Type) (add mul : R → R → R) (neg : R → R) (zero one : R),\n  (∀ x y : R, add x y = add y x) →\n  (∀ x y z : R, add (add x y) z = add x (add y z)) →\n  (∀ x : R, add x zero = x ∧ add zero x = x) →\n  (∀ x : R, add x (neg x) = zero ∧ add (neg x) x = zero) →\n  (∀ x y z : R, mul (mul x y) z = mul x (mul y z)) →\n  (∀ x : R, mul one x = x ∧ mul x one = x) →\n  (∀ x y z : R, mul x (add y z) = add (mul x y) (mul x z)) →\n  (∀ x y z : R, mul (add x y) z = add (mul x z) (mul y z)) →\n  (∀ x y : R, mul x (neg y) = neg (mul x y) ∧ mul (neg x) y = neg (mul x y)) →\n  ∀ (a b u : R),\n    mul (add one (neg (mul a b))) u = one →\n    mul u (add one (neg (mul a b))) = one →\n    let v := add one (mul b (mul u a))\n    mul (add one (neg (mul b a))) v = one ∧ mul v (add one (neg (mul b a))) = one"),
+		},
+		{
+			name: "w2_mat4_pfaffian_square",
+			stmt: normalizeBenchmarkStatement("∀ (p12 p13 p14 p23 p24 p34 : Int),\n  let det3 := fun a11 a12 a13 a21 a22 a23 a31 a32 a33 : Int =>\n    a11 * (a22 * a33 - a23 * a32) - a12 * (a21 * a33 - a23 * a31) + a13 * (a21 * a32 - a22 * a31)\n  let det4 :=\n    0 - p12 * det3 (-p12) p23 p24 (-p13) 0 p34 (-p14) (-p34) 0\n      + p13 * det3 (-p12) 0 p24 (-p13) (-p23) p34 (-p14) (-p24) 0\n      - p14 * det3 (-p12) 0 p23 (-p13) (-p23) 0 (-p14) (-p24) (-p34)\n  det4 = (p12 * p34 - p13 * p24 + p14 * p23) ^ 2 ∧ 0 ≤ det4"),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synth, ok := SynthesizeAlgebraListProofForTheorem(tc.name, tc.stmt)
+			if !ok {
+				t.Fatalf("expected SynthesizeAlgebraListProofForTheorem to prove %s", tc.name)
+			}
+			if err := VerifyCandidateProofBody(synth); err != nil {
+				t.Fatalf("anti-cheat failed for %s: %v\n%s", tc.name, err, synth)
+			}
+			out, err := ProveConjectureLoop(ctx, LeanConjecture{
+				Name:               tc.name,
+				Statement:          tc.stmt,
+				Domain:             "algebra_matrices",
+				MaxAttempts:        1,
+				SkipCounterexample: true,
+			}, NewLemmaLibrary(), OfflineTacticProposer{}, leanBin, t.TempDir())
+			if err != nil {
+				t.Fatalf("ProveConjectureLoop errored for %s: %v", tc.name, err)
+			}
+			if out.EpistemicStatus != "PROVED" || !out.VerifiedByLean || out.Attempts != 1 {
+				t.Fatalf("expected PROVED for %s, got %+v\nsynth:\n%s", tc.name, out, synth)
+			}
+			if strings.Contains(out.Axioms, "sorryAx") || strings.Contains(out.Axioms, "ofReduceBool") || strings.Contains(out.Axioms, "trustCompiler") {
+				t.Fatalf("forbidden axioms for %s: %s", tc.name, out.Axioms)
+			}
+		})
+	}
+
+	// Negative check: wrong quaternion norm sign must be rejected.
+	badQuat := normalizeBenchmarkStatement("structure QuatBad where\n  w : Int\n  x : Int\nlet qBad := fun a b : QuatBad => QuatBad.mk (a.w * b.w - a.x * b.x) (a.w * b.x + a.x * b.w)\nlet qN := fun a : QuatBad => a.w * a.w - a.x * a.x\n∀ (p q : QuatBad), qN (qBad p q) = qN p * qN q")
+	if body, ok := SynthesizeAlgebraListProofForTheorem("bad_quat", badQuat); ok {
+		t.Fatalf("must reject false poly struct identity, got:\n%s", body)
 	}
 }

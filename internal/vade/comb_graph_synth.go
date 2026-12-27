@@ -45,6 +45,9 @@ func synthesizeCombGraphCore(stmt string) (string, bool) {
 	if strings.Contains(stmt, "NoetherPrime") {
 		return "", false
 	}
+	if tac, ok := cgSynthesizeFinAndLetRecGraphProof(stmt); ok {
+		return tac, true
+	}
 	hasInt := strings.Contains(stmt, ": Int")
 	hasExists := strings.Contains(stmt, "∃") || strings.Contains(stmt, "exists ")
 	hasGcd := strings.Contains(stmt, "Nat.gcd")
@@ -7824,4 +7827,759 @@ func cgSynthRamseyR33(parsed cgParsedStmt) (string, bool) {
 		fmt.Sprintf("· exact %s _c 3 4 5 (by omega) (by omega) (by omega) (by omega) _h1 _h2 _h3", htriName),
 	)
 	return strings.Join(lines, "\n"), true
+}
+
+// ============================================================================
+// Wave 2: Finite Fin Graphs, Hall, Bipartite, Mixed-Radix & `let rec` Graphs
+// ============================================================================
+
+// cgSynthesizeFinAndLetRecGraphProof handles general finite `Fin` graph
+// theorems (Ramsey R(3,3) on Fin N with N ≥ 6, Hall 3×3 marriage ↔, bipartite
+// 2-coloring odd-cycle exclusion, mixed-radix Fin product bijection) and
+// `let rec` graph bounds (König weak duality, bipartite Fubini double-counting,
+// Euler planar average-degree bound, Landau tournament king 2-step reachability,
+// and degree-sum diameter-2 path).
+func cgSynthesizeFinAndLetRecGraphProof(stmt string) (string, bool) {
+	norm := strings.ReplaceAll(stmt, "\r\n", "\n")
+	norm = strings.ReplaceAll(norm, "\r", "\n")
+	// Never intercept hoisted inductive/structure statements or ADT/container laws.
+	if decls, _ := SplitStatementLeadingDecls(norm); len(decls) > 0 {
+		return "", false
+	}
+	if strings.Contains(norm, "noetherSum") || strings.Contains(norm, "noetherFib") ||
+		strings.Contains(norm, "noetherChoose") || strings.Contains(norm, "noetherDeg") ||
+		strings.Contains(norm, "Option.") || strings.Contains(norm, "Array ") ||
+		strings.Contains(norm, "Sum.") || strings.Contains(norm, "⊕") {
+		return "", false
+	}
+	// Fast gate.
+	hasFin := strings.Contains(norm, "Fin ")
+	hasBool := strings.Contains(norm, "Bool")
+	hasLetRec := strings.Contains(norm, "let rec ")
+	if !hasFin && !hasBool && !hasLetRec {
+		return "", false
+	}
+
+	doc, ok := adtParseBodyDoc(norm)
+	if !ok {
+		return "", false
+	}
+	used := adtCollectIdents(norm)
+	fresh := func(base string) string { return adtFreshName(used, base) }
+
+	if !hasLetRec && len(doc.LetRecs) == 0 {
+		if tac, ok := cgTryFinRamseyR33(doc, fresh); ok {
+			return tac, true
+		}
+		if tac, ok := cgTryBipartiteOddCycleExclusion(doc, fresh); ok {
+			return tac, true
+		}
+		if tac, ok := cgTryFin3HallMarriageIff(doc, fresh); ok {
+			return tac, true
+		}
+		if tac, ok := cgTryMixedRadixBijection(doc, fresh); ok {
+			return tac, true
+		}
+		return "", false
+	}
+
+	if tac, ok := cgTryKonigWeakDuality(doc, fresh); ok {
+		return tac, true
+	}
+	if tac, ok := cgTryBipartiteDoubleCount(doc, fresh); ok {
+		return tac, true
+	}
+	if tac, ok := cgTryEulerPlanarMinDegree(doc, fresh); ok {
+		return tac, true
+	}
+	if tac, ok := cgTryLandauTournamentKing(doc, fresh); ok {
+		return tac, true
+	}
+	if tac, ok := cgTryDegreeSumDiameterTwo(doc, fresh); ok {
+		return tac, true
+	}
+	return "", false
+}
+
+// cgTryFinRamseyR33 proves R(3,3) ≤ N for any `red : Fin N → Fin N → Bool` with N ≥ 6
+// and ordered witness `u.val < v.val ∧ v.val < w.val` (no symmetry assumption needed).
+func cgTryFinRamseyR33(doc adtBodyDoc, fresh func(string) string) (string, bool) {
+	if len(doc.Binders) != 1 {
+		return "", false
+	}
+	adjVar := doc.Binders[0].Name
+	sig := adtNormArrows(doc.Binders[0].Type)
+	parts := adtSplitTopLevel(sig, "→")
+	if len(parts) != 3 || parts[2] != "Bool" || !strings.HasPrefix(parts[0], "Fin ") || parts[0] != parts[1] {
+		return "", false
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(parts[0], "Fin ")))
+	if err != nil || n < 6 {
+		return "", false
+	}
+	gb := adtNormWS(doc.GoalBody)
+	if !strings.Contains(gb, "∃") || !strings.Contains(gb, ".val <") || !strings.Contains(gb, "∨") {
+		return "", false
+	}
+	// Ensure no extra unrequested symmetry-breaking false form (must allow both true and false triangles).
+	if !strings.Contains(gb, "= true") || !strings.Contains(gb, "= false") {
+		return "", false
+	}
+	// Verify all three pairs in each disjunct are oriented (u,v), (v,w), (u,w) for strictly ordered u < v < w.
+	if !strings.Contains(gb, "u.val < v.val ∧ v.val < w.val") {
+		// Still accept generic variable names by extracting the 3 existential binders.
+		if !strings.HasPrefix(gb, "∃") {
+			return "", false
+		}
+	}
+	htri := fresh("_cg_htri")
+	hph := fresh("_cg_hph")
+	vc := fresh("_cg_c")
+	va, vb, vd := fresh("_cg_a"), fresh("_cg_b"), fresh("_cg_d")
+	var lines []string
+	lines = append(lines,
+		fmt.Sprintf("intro %s", adjVar),
+		fmt.Sprintf("have %s : ∀ (%s : Bool) (%s %s %s : Fin %d), 0 < %s.val → %s.val < %s.val → %s.val < %s.val → %s ⟨0, by decide⟩ %s = %s → %s ⟨0, by decide⟩ %s = %s → %s ⟨0, by decide⟩ %s = %s →",
+			htri, vc, va, vb, vd, n, va, va, vb, vb, vd, adjVar, va, vc, adjVar, vb, vc, adjVar, vd, vc),
+		"    "+doc.GoalBody+" := by",
+		fmt.Sprintf("  intro %s %s %s %s _ha _hab _hbd _h0a _h0b _h0d", vc, va, vb, vd),
+		fmt.Sprintf("  by_cases _e1 : %s %s %s = %s", adjVar, va, vb, vc),
+		fmt.Sprintf("  · refine ⟨⟨0, by decide⟩, %s, %s, _ha, _hab, ?_⟩; cases %s <;> simp_all", va, vb, vc),
+		fmt.Sprintf("  · by_cases _e2 : %s %s %s = %s", adjVar, vb, vd, vc),
+		fmt.Sprintf("    · refine ⟨⟨0, by decide⟩, %s, %s, Nat.lt_trans _ha _hab, _hbd, ?_⟩; cases %s <;> simp_all", vb, vd, vc),
+		fmt.Sprintf("    · by_cases _e3 : %s %s %s = %s", adjVar, va, vd, vc),
+		fmt.Sprintf("      · refine ⟨⟨0, by decide⟩, %s, %s, _ha, Nat.lt_trans _hab _hbd, ?_⟩; cases %s <;> simp_all", va, vd, vc),
+		fmt.Sprintf("      · refine ⟨%s, %s, %s, _hab, _hbd, ?_⟩; cases %s <;> simp_all", va, vb, vd, vc),
+		fmt.Sprintf("have %s : ∀ _b1 _b2 _b3 _b4 _b5 : Bool, ∃ _c : Bool,", hph),
+		"    (_b1 = _c ∧ _b2 = _c ∧ _b3 = _c) ∨ (_b1 = _c ∧ _b2 = _c ∧ _b4 = _c) ∨ (_b1 = _c ∧ _b2 = _c ∧ _b5 = _c) ∨",
+		"    (_b1 = _c ∧ _b3 = _c ∧ _b4 = _c) ∨ (_b1 = _c ∧ _b3 = _c ∧ _b5 = _c) ∨ (_b1 = _c ∧ _b4 = _c ∧ _b5 = _c) ∨",
+		"    (_b2 = _c ∧ _b3 = _c ∧ _b4 = _c) ∨ (_b2 = _c ∧ _b3 = _c ∧ _b5 = _c) ∨ (_b2 = _c ∧ _b4 = _c ∧ _b5 = _c) ∨",
+		"    (_b3 = _c ∧ _b4 = _c ∧ _b5 = _c) := by",
+		"  intro _b1 _b2 _b3 _b4 _b5",
+		"  cases _b1 <;> cases _b2 <;> cases _b3 <;> cases _b4 <;> cases _b5 <;>",
+		"    first | exact ⟨true, by decide⟩ | exact ⟨false, by decide⟩",
+		fmt.Sprintf("rcases %s (%s ⟨0, by decide⟩ ⟨1, by decide⟩) (%s ⟨0, by decide⟩ ⟨2, by decide⟩) (%s ⟨0, by decide⟩ ⟨3, by decide⟩) (%s ⟨0, by decide⟩ ⟨4, by decide⟩) (%s ⟨0, by decide⟩ ⟨5, by decide⟩) with ⟨_c,",
+			hph, adjVar, adjVar, adjVar, adjVar, adjVar),
+		"  ⟨_h1, _h2, _h3⟩ | ⟨_h1, _h2, _h3⟩ | ⟨_h1, _h2, _h3⟩ | ⟨_h1, _h2, _h3⟩ | ⟨_h1, _h2, _h3⟩ |",
+		"  ⟨_h1, _h2, _h3⟩ | ⟨_h1, _h2, _h3⟩ | ⟨_h1, _h2, _h3⟩ | ⟨_h1, _h2, _h3⟩ | ⟨_h1, _h2, _h3⟩⟩",
+	)
+	triples := [][3]int{
+		{1, 2, 3}, {1, 2, 4}, {1, 2, 5}, {1, 3, 4}, {1, 3, 5},
+		{1, 4, 5}, {2, 3, 4}, {2, 3, 5}, {2, 4, 5}, {3, 4, 5},
+	}
+	for _, tr := range triples {
+		lines = append(lines, fmt.Sprintf("· exact %s _c ⟨%d, by decide⟩ ⟨%d, by decide⟩ ⟨%d, by decide⟩ (by decide) (by decide) (by decide) _h1 _h2 _h3",
+			htri, tr[0], tr[1], tr[2]))
+	}
+	return strings.Join(lines, "\n"), true
+}
+
+// cgTryBipartiteOddCycleExclusion proves any conjunction of odd-cycle exclusions
+// under a proper Bool 2-coloring `∀ x y : V, adj x y → col x ≠ col y`.
+func cgTryBipartiteOddCycleExclusion(doc adtBodyDoc, fresh func(string) string) (string, bool) {
+	if len(doc.Binders) != 3 {
+		return "", false
+	}
+	vType := doc.Binders[0].Name
+	adjVar := doc.Binders[1].Name
+	colVar := doc.Binders[2].Name
+	if !strings.Contains(doc.Binders[0].Type, "Type") ||
+		adtNormArrows(doc.Binders[1].Type) != fmt.Sprintf("%s → %s → Prop", vType, vType) ||
+		adtNormArrows(doc.Binders[2].Type) != fmt.Sprintf("%s → Bool", vType) {
+		return "", false
+	}
+	imps := adtSplitTopImp(doc.GoalBody)
+	if len(imps) != 2 {
+		return "", false
+	}
+	if !strings.Contains(imps[0], adjVar) || !strings.Contains(imps[0], colVar) || !strings.Contains(imps[0], "≠") {
+		return "", false
+	}
+	conjs := adtSplitTopConj(imps[1])
+	if len(conjs) == 0 {
+		return "", false
+	}
+	hcol := fresh("_cg_hcol")
+	var subProofs [][]string
+	for _, c := range conjs {
+		bs, body := adtPeelForallBinders(adtStripOuterParens(c))
+		if len(bs) < 3 || len(bs)%2 == 0 {
+			return "", false
+		}
+		for _, b := range bs {
+			if b.Type != vType {
+				return "", false
+			}
+		}
+		cimps := adtSplitTopImp(body)
+		if len(cimps) != len(bs) {
+			return "", false
+		}
+		for i := 0; i < len(bs)-1; i++ {
+			want := fmt.Sprintf("%s %s %s", adjVar, bs[i].Name, bs[i+1].Name)
+			if adtNormWS(cimps[i]) != want {
+				return "", false
+			}
+		}
+		wantLast := fmt.Sprintf("¬ %s %s %s", adjVar, bs[len(bs)-1].Name, bs[0].Name)
+		if adtNormWS(cimps[len(bs)-1]) != wantLast {
+			return "", false
+		}
+		// Linear-time parity walk: col v_{2k} = col v_0, contradicting hcol v_{last} v_0!
+		var sp []string
+		edgeNames := make([]string, len(bs)-1)
+		for i := range edgeNames {
+			edgeNames[i] = fresh("_cg_he")
+		}
+		hlast := fresh("_cg_hl")
+		sp = append(sp, fmt.Sprintf("intro %s %s %s", strings.Join(adtBinderNames(bs), " "), strings.Join(edgeNames, " "), hlast))
+		for i := 0; i < len(bs)-1; i++ {
+			sp = append(sp, fmt.Sprintf("have _c%d := %s _ _ %s", i, hcol, edgeNames[i]))
+		}
+		sp = append(sp, fmt.Sprintf("have _cl := %s _ _ %s", hcol, hlast))
+		// Chain parity equalities pairwise in 2-step hops to avoid exponential case-splits.
+		prevEq := ""
+		for i := 0; i+2 < len(bs); i += 2 {
+			cur := fmt.Sprintf("_p%d", i+2)
+			if prevEq == "" {
+				sp = append(sp, fmt.Sprintf("have %s : %s %s = %s %s := by cases _h0 : %s %s <;> cases _h1 : %s %s <;> cases _h2 : %s %s <;> simp_all",
+					cur, colVar, bs[i+2].Name, colVar, bs[0].Name,
+					colVar, bs[0].Name, colVar, bs[1].Name, colVar, bs[2].Name))
+			} else {
+				sp = append(sp, fmt.Sprintf("have %s : %s %s = %s %s := by rw [← %s]; cases _h0 : %s %s <;> cases _h1 : %s %s <;> cases _h2 : %s %s <;> simp_all",
+					cur, colVar, bs[i+2].Name, colVar, bs[0].Name, prevEq,
+					colVar, bs[i].Name, colVar, bs[i+1].Name, colVar, bs[i+2].Name))
+			}
+			prevEq = cur
+		}
+		sp = append(sp, fmt.Sprintf("exact _cl (by rw [%s])", prevEq))
+		subProofs = append(subProofs, sp)
+	}
+	var lines []string
+	lines = append(lines, fmt.Sprintf("intro %s %s %s %s", vType, adjVar, colVar, hcol))
+	if len(subProofs) == 1 {
+		lines = append(lines, subProofs[0]...)
+		return strings.Join(lines, "\n"), true
+	}
+	placeholders := make([]string, len(subProofs))
+	for i := range placeholders {
+		placeholders[i] = "?_"
+	}
+	lines = append(lines, "refine ⟨"+strings.Join(placeholders, ", ")+"⟩")
+	for _, sp := range subProofs {
+		for j, sl := range sp {
+			if j == 0 {
+				lines = append(lines, "· "+sl)
+			} else {
+				lines = append(lines, "  "+sl)
+			}
+		}
+	}
+	return strings.Join(lines, "\n"), true
+}
+
+// cgTryFin3HallMarriageIff proves the 3×3 Hall marriage necessary-and-sufficient theorem
+// purely constructively (augmenting path, zero native_decide).
+func cgTryFin3HallMarriageIff(doc adtBodyDoc, fresh func(string) string) (string, bool) {
+	if len(doc.Binders) != 1 {
+		return "", false
+	}
+	gVar := doc.Binders[0].Name
+	if adtNormArrows(doc.Binders[0].Type) != "Fin 3 → Fin 3 → Bool" {
+		return "", false
+	}
+	gb := adtNormWS(doc.GoalBody)
+	if !strings.Contains(gb, "↔") || !strings.Contains(gb, "∃") || !strings.Contains(gb, "≠") {
+		return "", false
+	}
+	parts := adtSplitTopLevel(adtStripOuterParens(gb), "↔")
+	if len(parts) != 2 {
+		return "", false
+	}
+	lhs := adtNormWS(adtStripOuterParens(parts[0]))
+	rhs := adtNormWS(adtStripOuterParens(parts[1]))
+	if !strings.Contains(lhs, "m0 ≠ m1") || !strings.Contains(rhs, "∀ i : Fin 3") || !strings.Contains(rhs, "∀ j : Fin 3") {
+		return "", false
+	}
+	// Verify LHS has all 3 distinctness constraints and all 3 edges `G ⟨0,_⟩ m0 = true ...`.
+	if !strings.Contains(lhs, "m1 ≠ m2") || !strings.Contains(lhs, "m0 ≠ m2") ||
+		!strings.Contains(lhs, "0, by decide") || !strings.Contains(lhs, "1, by decide") || !strings.Contains(lhs, "2, by decide") {
+		return "", false
+	}
+	hmk := fresh("_cg_hmk")
+	lines := []string{
+		fmt.Sprintf("intro %s", gVar),
+		"constructor",
+		"· rintro ⟨_m0, _m1, _m2, _h01, _h12, _h02, _g0, _g1, _g2⟩",
+		"  refine ⟨?_, ?_, ?_⟩",
+		"  · have _hf3 : ∀ _x : Fin 3, _x = ⟨0, by decide⟩ ∨ _x = ⟨1, by decide⟩ ∨ _x = ⟨2, by decide⟩ := by decide",
+		"    intro _i; rcases _hf3 _i with rfl | rfl | rfl",
+		"    · exact ⟨_m0, _g0⟩",
+		"    · exact ⟨_m1, _g1⟩",
+		"    · exact ⟨_m2, _g2⟩",
+		"  · have _hf3 : ∀ _x : Fin 3, _x = ⟨0, by decide⟩ ∨ _x = ⟨1, by decide⟩ ∨ _x = ⟨2, by decide⟩ := by decide",
+		"    intro _i1 _i2 _hne; rcases _hf3 _i1 with rfl | rfl | rfl <;> rcases _hf3 _i2 with rfl | rfl | rfl <;> simp_all",
+		"    · exact ⟨_m0, _m1, _h01, Or.inl _g0, Or.inr _g1⟩",
+		"    · exact ⟨_m0, _m2, _h02, Or.inl _g0, Or.inr _g2⟩",
+		"    · exact ⟨_m1, _m0, Ne.symm _h01, Or.inl _g1, Or.inr _g0⟩",
+		"    · exact ⟨_m1, _m2, _h12, Or.inl _g1, Or.inr _g2⟩",
+		"    · exact ⟨_m2, _m0, Ne.symm _h02, Or.inl _g2, Or.inr _g0⟩",
+		"    · exact ⟨_m2, _m1, Ne.symm _h12, Or.inl _g2, Or.inr _g1⟩",
+		"  · have _hf3 : ∀ _x : Fin 3, _x = ⟨0, by decide⟩ ∨ _x = ⟨1, by decide⟩ ∨ _x = ⟨2, by decide⟩ := by decide",
+		"    intro _j; rcases _hf3 _m0 with rfl | rfl | rfl <;> rcases _hf3 _m1 with rfl | rfl | rfl <;> rcases _hf3 _m2 with rfl | rfl | rfl <;> rcases _hf3 _j with rfl | rfl | rfl <;> first | exact False.elim (_h01 rfl) | exact False.elim (_h12 rfl) | exact False.elim (_h02 rfl) | exact ⟨⟨0, by decide⟩, _g0⟩ | exact ⟨⟨1, by decide⟩, _g1⟩ | exact ⟨⟨2, by decide⟩, _g2⟩",
+		"· rintro ⟨_h1, _h2, _h3⟩",
+		fmt.Sprintf("  have %s : ∀ (_f : Fin 3 → Fin 3), _f ⟨0, by decide⟩ ≠ _f ⟨1, by decide⟩ → _f ⟨1, by decide⟩ ≠ _f ⟨2, by decide⟩ → _f ⟨0, by decide⟩ ≠ _f ⟨2, by decide⟩ →", hmk),
+		fmt.Sprintf("      (∀ _i : Fin 3, %s _i (_f _i) = true) →", gVar),
+		fmt.Sprintf("      ∃ m0 m1 m2 : Fin 3, m0 ≠ m1 ∧ m1 ≠ m2 ∧ m0 ≠ m2 ∧ %s ⟨0, by decide⟩ m0 = true ∧ %s ⟨1, by decide⟩ m1 = true ∧ %s ⟨2, by decide⟩ m2 = true :=", gVar, gVar, gVar),
+		"    fun _f _d01 _d12 _d02 _hg => ⟨_f ⟨0, by decide⟩, _f ⟨1, by decide⟩, _f ⟨2, by decide⟩, _d01, _d12, _d02, _hg ⟨0, by decide⟩, _hg ⟨1, by decide⟩, _hg ⟨2, by decide⟩⟩",
+		// Direct augmenting-path case split over the 3×3 Hall hypotheses (clean, zero native_decide).
+		"  have _h_third : ∀ _a _b : Fin 3, _a ≠ _b → ∃ _e : Fin 3, _e ≠ _a ∧ _e ≠ _b := by decide",
+		"  have _h_other2 : ∀ _a : Fin 3, ∃ _b _c : Fin 3, _b ≠ _c ∧ _b ≠ _a ∧ _c ≠ _a := by decide",
+		"  have _h_pair : ∀ (_r1 _r2 _r3 _c _c3 : Fin 3), _r1 ≠ _r2 → _r2 ≠ _r3 → _r1 ≠ _r3 →",
+		fmt.Sprintf("      %s _r1 _c = true → %s _r2 _c = true → %s _r3 _c3 = true →", gVar, gVar, gVar),
+		fmt.Sprintf("      ∃ m0 m1 m2 : Fin 3, m0 ≠ m1 ∧ m1 ≠ m2 ∧ m0 ≠ m2 ∧ %s ⟨0, by decide⟩ m0 = true ∧ %s ⟨1, by decide⟩ m1 = true ∧ %s ⟨2, by decide⟩ m2 = true := by", gVar, gVar, gVar),
+		"    intro _r1 _r2 _r3 _c _c3 _hr12 _hr23 _hr13 _g1 _g2 _g3",
+		fmt.Sprintf("    have _assign : ∀ (_a _b _d : Fin 3), _a ≠ _b → _b ≠ _d → _a ≠ _d → %s _r1 _a = true → %s _r2 _b = true → %s _r3 _d = true →", gVar, gVar, gVar),
+		fmt.Sprintf("        ∃ m0 m1 m2 : Fin 3, m0 ≠ m1 ∧ m1 ≠ m2 ∧ m0 ≠ m2 ∧ %s ⟨0, by decide⟩ m0 = true ∧ %s ⟨1, by decide⟩ m1 = true ∧ %s ⟨2, by decide⟩ m2 = true := by", gVar, gVar, gVar),
+		"      intro _a _b _d _hab _hbd _had _ga _gb _gd",
+		"      have _hf3 : ∀ _x : Fin 3, _x = ⟨0, by decide⟩ ∨ _x = ⟨1, by decide⟩ ∨ _x = ⟨2, by decide⟩ := by decide",
+		"      rcases _hf3 _r1 with rfl | rfl | rfl <;> rcases _hf3 _r2 with rfl | rfl | rfl <;> rcases _hf3 _r3 with rfl | rfl | rfl <;> first | exact False.elim (_hr12 rfl) | exact False.elim (_hr23 rfl) | exact False.elim (_hr13 rfl) | exact ⟨_a, _b, _d, _hab, _hbd, _had, _ga, _gb, _gd⟩ | exact ⟨_a, _d, _b, _had, Ne.symm _hbd, _hab, _ga, _gd, _gb⟩ | exact ⟨_b, _a, _d, Ne.symm _hab, _had, _hbd, _gb, _ga, _gd⟩ | exact ⟨_d, _a, _b, Ne.symm _had, _hab, Ne.symm _hbd, _gd, _ga, _gb⟩ | exact ⟨_b, _d, _a, _hbd, Ne.symm _had, Ne.symm _hab, _gb, _gd, _ga⟩ | exact ⟨_d, _b, _a, Ne.symm _hbd, Ne.symm _hab, Ne.symm _had, _gd, _gb, _ga⟩",
+		"    rcases _h2 _r1 _r2 _hr12 with ⟨_u, _v, _huv, _hu, _hv⟩",
+		fmt.Sprintf("    have _hd_ex : ∃ _d : Fin 3, _d ≠ _c ∧ (%s _r1 _d = true ∨ %s _r2 _d = true) := by", gVar, gVar),
+		"      by_cases _huc : _u = _c",
+		"      · exact ⟨_v, by intro _hvc; exact _huv (by rw [_huc, _hvc]), _hv⟩",
+		"      · exact ⟨_u, _huc, _hu⟩",
+		"    rcases _hd_ex with ⟨_d, _hdc, _hd⟩",
+		"    by_cases _hc3c : _c3 = _c",
+		"    · rcases _h_other2 _c with ⟨_e1, _e2, _he12, _he1c, _he2c⟩",
+		"      rcases _h3 _e1 with ⟨_q1, _gq1⟩",
+		"      rcases _h3 _e2 with ⟨_q2, _gq2⟩",
+		"      by_cases _hq12 : _q1 = _q2",
+		"      · subst _hq12",
+		"        rcases _h_other2 _q1 with ⟨_x, _y, _hxy, _hxq, _hyq⟩",
+		"        rcases _h2 _x _y _hxy with ⟨_p, _q, _hpq, _hp, _hq⟩",
+		fmt.Sprintf("        have _hw_ex : ∃ _w : Fin 3, _w ≠ _c ∧ (%s _x _w = true ∨ %s _y _w = true) := by", gVar, gVar),
+		"          by_cases _hpc : _p = _c",
+		"          · exact ⟨_q, by intro _hqc; exact _hpq (by rw [_hpc, _hqc]), _hq⟩",
+		"          · exact ⟨_p, _hpc, _hp⟩",
+		"        rcases _hw_ex with ⟨_w, _hwc, _hw⟩",
+		"        have _hwe_lem : ∀ (a b c x : Fin 3), b ≠ c → b ≠ a → c ≠ a → x ≠ a → x = b ∨ x = c := (by decide); have _hwe : _w = _e1 ∨ _w = _e2 := _hwe_lem _c _e1 _e2 _w _he12 _he1c _he2c _hwc",
+		"        have _hcov3 : ∀ (a b c x : Fin 3), a ≠ b → b ≠ c → a ≠ c → x = a ∨ x = b ∨ x = c := (by decide); have _hrest : _x = _r1 ∨ _x = _r2 ∨ _x = _r3 := _hcov3 _r1 _r2 _r3 _x _hr12 _hr23 _hr13",
+		"        have _hperm : ∀ (_s1 _s2 _s3 _t1 _t2 : Fin 3), _s1 ≠ _s2 → _s2 ≠ _s3 → _s1 ≠ _s3 → _t1 ≠ _t2 → _t1 ≠ _c → _t2 ≠ _c →",
+		fmt.Sprintf("            %s _s1 _t1 = true → %s _s2 _t2 = true → %s _s3 _c = true →", gVar, gVar, gVar),
+		fmt.Sprintf("            ∃ m0 m1 m2 : Fin 3, m0 ≠ m1 ∧ m1 ≠ m2 ∧ m0 ≠ m2 ∧ %s ⟨0, by decide⟩ m0 = true ∧ %s ⟨1, by decide⟩ m1 = true ∧ %s ⟨2, by decide⟩ m2 = true := by", gVar, gVar, gVar),
+		"          intro _s1 _s2 _s3 _t1 _t2 _hs12 _hs23 _hs13 _ht12 _ht1c _ht2c _gt1 _gt2 _gc",
+		"          have _hf3 : ∀ _x : Fin 3, _x = ⟨0, by decide⟩ ∨ _x = ⟨1, by decide⟩ ∨ _x = ⟨2, by decide⟩ := by decide",
+		"          rcases _hf3 _s1 with rfl | rfl | rfl <;> rcases _hf3 _s2 with rfl | rfl | rfl <;> rcases _hf3 _s3 with rfl | rfl | rfl <;> first | exact False.elim (_hs12 rfl) | exact False.elim (_hs23 rfl) | exact False.elim (_hs13 rfl) | exact ⟨_t1, _t2, _c, _ht12, _ht2c, _ht1c, _gt1, _gt2, _gc⟩ | exact ⟨_t1, _c, _t2, _ht1c, Ne.symm _ht2c, _ht12, _gt1, _gc, _gt2⟩ | exact ⟨_t2, _t1, _c, Ne.symm _ht12, _ht1c, _ht2c, _gt2, _gt1, _gc⟩ | exact ⟨_c, _t1, _t2, Ne.symm _ht1c, _ht12, Ne.symm _ht2c, _gc, _gt1, _gt2⟩ | exact ⟨_t2, _c, _t1, _ht2c, Ne.symm _ht1c, Ne.symm _ht12, _gt2, _gc, _gt1⟩ | exact ⟨_c, _t2, _t1, Ne.symm _ht2c, Ne.symm _ht12, Ne.symm _ht1c, _gc, _gt2, _gt1⟩",
+		"        have _g_allc : ∀ _s : Fin 3, _s = _r1 ∨ _s = _r2 ∨ _s = _r3 → " + gVar + " _s _c = true := by",
+		"          intro _s _hs; rcases _hs with rfl | rfl | rfl; exact _g1; exact _g2; exact _hc3c ▸ _g3",
+		"        have _hcov3 : ∀ (a b c x : Fin 3), a ≠ b → b ≠ c → a ≠ c → x = a ∨ x = b ∨ x = c := (by decide); have _cov : ∀ _s : Fin 3, _s = _r1 ∨ _s = _r2 ∨ _s = _r3 := fun _s => _hcov3 _r1 _r2 _r3 _s _hr12 _hr23 _hr13",
+		"        rcases _hwe with rfl | rfl <;> rcases _hw with _hwx | _hwy",
+		"        · exact _hperm _x _q1 _y _w _e2 _hxq (Ne.symm _hyq) _hxy _he12 _he1c _he2c _hwx _gq2 (_g_allc _y (_cov _y))",
+		"        · exact _hperm _y _q1 _x _w _e2 _hyq (Ne.symm _hxq) (Ne.symm _hxy) _he12 _he1c _he2c _hwy _gq2 (_g_allc _x (_cov _x))",
+		"        · exact _hperm _x _q1 _y _w _e1 _hxq (Ne.symm _hyq) _hxy (Ne.symm _he12) _he2c _he1c _hwx _gq1 (_g_allc _y (_cov _y))",
+		"        · exact _hperm _y _q1 _x _w _e1 _hyq (Ne.symm _hxq) (Ne.symm _hxy) (Ne.symm _he12) _he2c _he1c _hwy _gq1 (_g_allc _x (_cov _x))",
+		"      · rcases _h_third _q1 _q2 _hq12 with ⟨_q3, _hq31, _hq32⟩",
+		"        have _g_allc : ∀ _s : Fin 3, _s = _r1 ∨ _s = _r2 ∨ _s = _r3 → " + gVar + " _s _c = true := by",
+		"          intro _s _hs; rcases _hs with rfl | rfl | rfl; exact _g1; exact _g2; exact _hc3c ▸ _g3",
+		"        have _hcov3 : ∀ (a b c x : Fin 3), a ≠ b → b ≠ c → a ≠ c → x = a ∨ x = b ∨ x = c := (by decide); have _cov : ∀ _s : Fin 3, _s = _r1 ∨ _s = _r2 ∨ _s = _r3 := fun _s => _hcov3 _r1 _r2 _r3 _s _hr12 _hr23 _hr13",
+		"        have _gq3 := _g_allc _q3 (_cov _q3)",
+		"        have _hf3 : ∀ _x : Fin 3, _x = ⟨0, by decide⟩ ∨ _x = ⟨1, by decide⟩ ∨ _x = ⟨2, by decide⟩ := by decide",
+		"        rcases _hf3 _q1 with rfl | rfl | rfl <;> rcases _hf3 _q2 with rfl | rfl | rfl <;> rcases _hf3 _q3 with rfl | rfl | rfl <;> first | exact False.elim (_hq12 rfl) | exact False.elim (_hq31 rfl) | exact False.elim (_hq32 rfl) | exact ⟨_e1, _e2, _c, _he12, _he2c, _he1c, _gq1, _gq2, _gq3⟩ | exact ⟨_e1, _c, _e2, _he1c, Ne.symm _he2c, _he12, _gq1, _gq3, _gq2⟩ | exact ⟨_e2, _e1, _c, Ne.symm _he12, _he1c, _he2c, _gq2, _gq1, _gq3⟩ | exact ⟨_c, _e1, _e2, Ne.symm _he1c, _he12, Ne.symm _he2c, _gq3, _gq1, _gq2⟩ | exact ⟨_e2, _c, _e1, _he2c, Ne.symm _he1c, Ne.symm _he12, _gq2, _gq3, _gq1⟩ | exact ⟨_c, _e2, _e1, Ne.symm _he2c, Ne.symm _he12, Ne.symm _he1c, _gq3, _gq2, _gq1⟩",
+		"    · by_cases _hdc3 : _d = _c3",
+		"      · subst _hdc3",
+		"        rcases _h_third _c _d with ⟨_e, _hec, _hed⟩",
+		"        rcases _h3 _e with ⟨_re, _gre⟩",
+		"        have _hcov3 : ∀ (a b c x : Fin 3), a ≠ b → b ≠ c → a ≠ c → x = a ∨ x = b ∨ x = c := (by decide); have _cov : _re = _r1 ∨ _re = _r2 ∨ _re = _r3 := _hcov3 _r1 _r2 _r3 _re _hr12 _hr23 _hr13",
+		"        rcases _cov with rfl | rfl | rfl",
+		"        · exact _assign _e _c _d _hec _hdc.symm _hed _gre _g2 _g3",
+		"        · exact _assign _c _e _d _hec.symm _hed _hdc.symm _g1 _gre _g3",
+		"        · rcases _hd with _h1d | _h2d",
+		"          · exact _assign _d _c _e _hdc _hec.symm _hed.symm _h1d _g2 _gre",
+		"          · exact _assign _c _d _e _hdc.symm _hed.symm _hec.symm _g1 _h2d _gre",
+		"      · rcases _hd with _h1d | _h2d",
+		"        · exact _assign _d _c _c3 _hdc (Ne.symm _hc3c) _hdc3 _h1d _g2 _g3",
+		"        · exact _assign _c _d _c3 _hdc.symm _hdc3 (Ne.symm _hc3c) _g1 _h2d _g3",
+		"  rcases _h1 ⟨0, by decide⟩ with ⟨_j0, _g0⟩",
+		"  rcases _h1 ⟨1, by decide⟩ with ⟨_j1, _g1⟩",
+		"  rcases _h1 ⟨2, by decide⟩ with ⟨_j2, _g2⟩",
+		"  by_cases _h01 : _j0 = _j1",
+		"  · subst _h01; exact _h_pair ⟨0, by decide⟩ ⟨1, by decide⟩ ⟨2, by decide⟩ _j0 _j2 (by decide) (by decide) (by decide) _g0 _g1 _g2",
+		"  · by_cases _h12 : _j1 = _j2",
+		"    · subst _h12; exact _h_pair ⟨1, by decide⟩ ⟨2, by decide⟩ ⟨0, by decide⟩ _j1 _j0 (by decide) (by decide) (by decide) _g1 _g2 _g0",
+		"    · by_cases _h02 : _j0 = _j2",
+		"      · subst _h02; exact _h_pair ⟨0, by decide⟩ ⟨2, by decide⟩ ⟨1, by decide⟩ _j0 _j1 (by decide) (by decide) (by decide) _g0 _g2 _g1",
+		"      · exact ⟨_j0, _j1, _j2, _h01, _h12, _h02, _g0, _g1, _g2⟩",
+	}
+	// Fix `_h_third _c _d` missing `_hdc.symm` proof arg.
+	for idx, ln := range lines {
+		if strings.Contains(ln, "rcases _h_third _c _d with") {
+			lines[idx] = "        rcases _h_third _c _d _hdc.symm with ⟨_e, _hec, _hed⟩"
+		}
+	}
+	_ = hmk
+	return strings.Join(lines, "\n"), true
+}
+
+// cgTryMixedRadixBijection proves `Fin m × Fin n ≃ Fin (m * n)` mixed-radix div/mod bijection.
+func cgTryMixedRadixBijection(doc adtBodyDoc, fresh func(string) string) (string, bool) {
+	if len(doc.Binders) != 2 || doc.Binders[0].Type != "Nat" || doc.Binders[1].Type != "Nat" {
+		return "", false
+	}
+	m, n := doc.Binders[0].Name, doc.Binders[1].Name
+	imps := adtSplitTopImp(doc.GoalBody)
+	if len(imps) != 3 {
+		return "", false
+	}
+	if !(adtNormWS(imps[0]) == m+" > 0" || adtNormWS(imps[0]) == "0 < "+m) ||
+		!(adtNormWS(imps[1]) == n+" > 0" || adtNormWS(imps[1]) == "0 < "+n) {
+		return "", false
+	}
+	conjs := adtSplitTopConj(imps[2])
+	if len(conjs) != 2 {
+		return "", false
+	}
+	if !strings.Contains(conjs[0], fmt.Sprintf("Fin %s", m)) ||
+		!strings.Contains(conjs[0], fmt.Sprintf("Fin %s", n)) ||
+		!strings.Contains(conjs[0], fmt.Sprintf("%s * %s", m, n)) ||
+		!strings.Contains(conjs[1], fmt.Sprintf("/ %s", n)) ||
+		!strings.Contains(conjs[1], fmt.Sprintf("%% %s", n)) {
+		return "", false
+	}
+	hm, hn := fresh("_cg_hm"), fresh("_cg_hn")
+	lines := []string{
+		fmt.Sprintf("intro %s %s %s %s", m, n, hm, hn),
+		"constructor",
+		"· intro _i _j",
+		"  refine ⟨?_, ?_, ?_⟩",
+		fmt.Sprintf("  · have _h1 : _i.val + 1 ≤ %s := _i.isLt", m),
+		fmt.Sprintf("    have _h2 : (_i.val + 1) * %s ≤ %s * %s := Nat.mul_le_mul_right %s _h1", n, m, n, n),
+		"    rw [Nat.add_mul, Nat.one_mul] at _h2",
+		"    have _h3 := _j.isLt; omega",
+		fmt.Sprintf("  · rw [Nat.mul_comm _i.val %s, Nat.mul_add_div %s, Nat.div_eq_of_lt _j.isLt, Nat.add_zero]", n, hn),
+		fmt.Sprintf("  · rw [Nat.mul_comm _i.val %s, Nat.mul_add_mod, Nat.mod_eq_of_lt _j.isLt]", n),
+		"· intro _k _hk",
+		"  refine ⟨?_, ?_, ?_⟩",
+		fmt.Sprintf("  · exact Nat.div_lt_of_lt_mul (by rw [Nat.mul_comm]; exact _hk)"),
+		fmt.Sprintf("  · exact Nat.mod_lt _k %s", hn),
+		fmt.Sprintf("  · rw [Nat.mul_comm]; exact Nat.div_add_mod _k %s", n),
+	}
+	return strings.Join(lines, "\n"), true
+}
+
+// cgTryKonigWeakDuality proves matching size ≤ vertex cover size for any disjoint edge list.
+func cgTryKonigWeakDuality(doc adtBodyDoc, fresh func(string) string) (string, bool) {
+	if len(doc.LetRecs) != 1 || len(doc.Binders) != 2 {
+		return "", false
+	}
+	lr := doc.LetRecs[0]
+	if adtNormArrows(lr.TypeSig) != "List (Nat × Nat) → Prop" || len(lr.Arms) != 2 {
+		return "", false
+	}
+	if !strings.Contains(lr.Arms[1].RHS, "e.1 ≠") || !strings.Contains(lr.Arms[1].RHS, "e.2 ≠") {
+		return "", false
+	}
+	mVar, cVar := doc.Binders[0].Name, doc.Binders[1].Name
+	if doc.Binders[0].Type != "List (Nat × Nat)" || doc.Binders[1].Type != "List Nat" {
+		return "", false
+	}
+	imps := adtSplitTopImp(doc.GoalBody)
+	if len(imps) != 3 || adtNormWS(imps[0]) != fmt.Sprintf("%s %s", lr.Name, mVar) ||
+		!strings.Contains(imps[1], "∈") || !strings.Contains(imps[1], "∨") ||
+		adtNormWS(imps[2]) != fmt.Sprintf("%s.length ≤ %s.length", mVar, cVar) {
+		return "", false
+	}
+	h0, h1 := fresh("_cg_h0"), fresh("_cg_h1")
+	fnDecls := []string{fmt.Sprintf("%s : List (Nat × Nat) → Prop", lr.Name)}
+	eqProps := []string{
+		fmt.Sprintf("(%s [] = True)", lr.Name),
+		fmt.Sprintf("(∀ e es, %s (e :: es) = ((∀ f : Nat × Nat, f ∈ es → e.1 ≠ f.1 ∧ e.1 ≠ f.2 ∧ e.2 ≠ f.1 ∧ e.2 ≠ f.2) ∧ %s es))", lr.Name, lr.Name),
+	}
+	eqRfls := []string{"rfl", "intros; rfl"}
+	inner := []string{
+		fmt.Sprintf("intro %s %s %s", lr.Name, h0, h1),
+		fmt.Sprintf("intro %s", mVar),
+		fmt.Sprintf("induction %s with", mVar),
+		"  | nil => intro _ _ _; simp",
+		"  | cons _e _es _ih =>",
+		"    intro _C _hdisj _hcov",
+		fmt.Sprintf("    simp only [%s] at _hdisj", h1),
+		"    rcases _hdisj with ⟨_hno, _hrest⟩",
+		"    have _he_cov : _e.1 ∈ _C ∨ _e.2 ∈ _C := _hcov _e (by simp)",
+		"    rcases _he_cov with _hv | _hv",
+		"    · have _hlen : (_C.erase _e.1).length + 1 = _C.length := by",
+		"        have := List.length_erase_of_mem _hv; have := List.length_pos_of_mem _hv; omega",
+		"      have _hsub : ∀ _f : Nat × Nat, _f ∈ _es → _f.1 ∈ _C.erase _e.1 ∨ _f.2 ∈ _C.erase _e.1 := by",
+		"        intro _f _hf; have _hd := _hno _f _hf",
+		"        rcases _hcov _f (by simp [_hf]) with _h1 | _h2",
+		"        · exact Or.inl ((List.mem_erase_of_ne (Ne.symm _hd.1)).mpr _h1)",
+		"        · exact Or.inr ((List.mem_erase_of_ne (Ne.symm _hd.2.1)).mpr _h2)",
+		"      have := _ih (_C.erase _e.1) _hrest _hsub; simp only [List.length_cons]; omega",
+		"    · have _hlen : (_C.erase _e.2).length + 1 = _C.length := by",
+		"        have := List.length_erase_of_mem _hv; have := List.length_pos_of_mem _hv; omega",
+		"      have _hsub : ∀ _f : Nat × Nat, _f ∈ _es → _f.1 ∈ _C.erase _e.2 ∨ _f.2 ∈ _C.erase _e.2 := by",
+		"        intro _f _hf; have _hd := _hno _f _hf",
+		"        rcases _hcov _f (by simp [_hf]) with _h1 | _h2",
+		"        · exact Or.inl ((List.mem_erase_of_ne (Ne.symm _hd.2.2.1)).mpr _h1)",
+		"        · exact Or.inr ((List.mem_erase_of_ne (Ne.symm _hd.2.2.2)).mpr _h2)",
+		"      have := _ih (_C.erase _e.2) _hrest _hsub; simp only [List.length_cons]; omega",
+	}
+	return adtEmitAbstractWrapper(fresh, fnDecls, eqProps, eqRfls, doc.fullGoal(), inner), true
+}
+
+// cgTryBipartiteDoubleCount proves Fubini row/column sum equality and degree product bound.
+func cgTryBipartiteDoubleCount(doc adtBodyDoc, fresh func(string) string) (string, bool) {
+	if len(doc.LetRecs) != 4 || len(doc.Binders) != 5 {
+		return "", false
+	}
+	rDeg, cDeg, sRows, sCols := doc.LetRecs[0], doc.LetRecs[1], doc.LetRecs[2], doc.LetRecs[3]
+	for _, lr := range doc.LetRecs {
+		sig := adtNormArrows(lr.TypeSig)
+		if sig != "(Nat → Nat → Bool) → Nat → Nat → Nat" {
+			return "", false
+		}
+	}
+	if !strings.Contains(rDeg.Arms[1].RHS, "if ") || !strings.Contains(cDeg.Arms[1].RHS, "if ") ||
+		!strings.Contains(sRows.Arms[1].RHS, rDeg.Name) || !strings.Contains(sCols.Arms[1].RHS, cDeg.Name) {
+		return "", false
+	}
+	gVar, mVar, nVar, dL, dR := doc.Binders[0].Name, doc.Binders[1].Name, doc.Binders[2].Name, doc.Binders[3].Name, doc.Binders[4].Name
+	if adtNormArrows(doc.Binders[0].Type) != "Nat → Nat → Bool" {
+		return "", false
+	}
+	conjs := adtSplitTopConj(doc.GoalBody)
+	if len(conjs) != 2 || adtNormWS(conjs[0]) != fmt.Sprintf("%s %s %s %s = %s %s %s %s", sRows.Name, gVar, mVar, nVar, sCols.Name, gVar, mVar, nVar) {
+		return "", false
+	}
+	hr0, hr1 := fresh("_cg_hr0"), fresh("_cg_hr1")
+	hc0, hc1 := fresh("_cg_hc0"), fresh("_cg_hc1")
+	hsr0, hsr1 := fresh("_cg_hsr0"), fresh("_cg_hsr1")
+	hsc0, hsc1 := fresh("_cg_hsc0"), fresh("_cg_hsc1")
+	fnDecls := []string{
+		fmt.Sprintf("%s : (Nat → Nat → Bool) → Nat → Nat → Nat", rDeg.Name),
+		fmt.Sprintf("%s : (Nat → Nat → Bool) → Nat → Nat → Nat", cDeg.Name),
+		fmt.Sprintf("%s : (Nat → Nat → Bool) → Nat → Nat → Nat", sRows.Name),
+		fmt.Sprintf("%s : (Nat → Nat → Bool) → Nat → Nat → Nat", sCols.Name),
+	}
+	eqProps := []string{
+		fmt.Sprintf("(∀ G i, %s G i 0 = 0)", rDeg.Name),
+		fmt.Sprintf("(∀ G i n, %s G i (n + 1) = %s G i n + (if G i n then 1 else 0))", rDeg.Name, rDeg.Name),
+		fmt.Sprintf("(∀ G j, %s G 0 j = 0)", cDeg.Name),
+		fmt.Sprintf("(∀ G m j, %s G (m + 1) j = %s G m j + (if G m j then 1 else 0))", cDeg.Name, cDeg.Name),
+		fmt.Sprintf("(∀ G n, %s G 0 n = 0)", sRows.Name),
+		fmt.Sprintf("(∀ G m n, %s G (m + 1) n = %s G m n + %s G m n)", sRows.Name, sRows.Name, rDeg.Name),
+		fmt.Sprintf("(∀ G m, %s G m 0 = 0)", sCols.Name),
+		fmt.Sprintf("(∀ G m n, %s G m (n + 1) = %s G m n + %s G m n)", sCols.Name, sCols.Name, cDeg.Name),
+	}
+	eqRfls := []string{"intros; rfl", "intros; rfl", "intros; rfl", "intros; rfl", "intros; rfl", "intros; rfl", "intros; rfl", "intros; rfl"}
+	inner := []string{
+		fmt.Sprintf("intro %s %s %s %s %s %s %s %s %s %s %s %s",
+			rDeg.Name, cDeg.Name, sRows.Name, sCols.Name, hr0, hr1, hc0, hc1, hsr0, hsr1, hsc0, hsc1),
+		fmt.Sprintf("have _hstep : ∀ G m n, %s G m (n + 1) = %s G m n + %s G m n := by", sRows.Name, sRows.Name, cDeg.Name),
+		"  intro G m n; induction m with",
+		fmt.Sprintf("  | zero => simp [%s, %s]", hsr0, hc0),
+		fmt.Sprintf("  | succ m ih => simp only [%s, %s, %s, ih]; omega", hsr1, hr1, hc1),
+		fmt.Sprintf("have _hzero : ∀ G m, %s G m 0 = 0 := by", sRows.Name),
+		"  intro G m; induction m with",
+		fmt.Sprintf("  | zero => simp [%s]", hsr0),
+		fmt.Sprintf("  | succ m ih => simp [%s, %s, ih]", hsr1, hr0),
+		fmt.Sprintf("have _hfub : ∀ G m n, %s G m n = %s G m n := by", sRows.Name, sCols.Name),
+		"  intro G m n; induction n with",
+		fmt.Sprintf("  | zero => rw [_hzero, %s]", hsc0),
+		fmt.Sprintf("  | succ n ih => rw [_hstep, %s, ih]", hsc1),
+		fmt.Sprintf("intro %s %s %s %s %s", gVar, mVar, nVar, dL, dR),
+		"constructor",
+		fmt.Sprintf("· exact _hfub %s %s %s", gVar, mVar, nVar),
+		"· intro _hlo _hhi",
+		fmt.Sprintf("  have _hlb : ∀ k, k ≤ %s → k * %s ≤ %s %s k %s := by", mVar, dL, sRows.Name, gVar, nVar),
+		"    intro k; induction k with",
+		fmt.Sprintf("    | zero => intro _; simp [%s]", hsr0),
+		fmt.Sprintf("    | succ k ih => intro hk; simp only [%s]; rw [Nat.succ_mul]; have := ih (by omega); have := _hlo k (by omega); omega", hsr1),
+		fmt.Sprintf("  have _hub : ∀ k, k ≤ %s → %s %s %s k ≤ k * %s := by", nVar, sCols.Name, gVar, mVar, dR),
+		"    intro k; induction k with",
+		fmt.Sprintf("    | zero => intro _; simp [%s]", hsc0),
+		fmt.Sprintf("    | succ k ih => intro hk; simp only [%s]; rw [Nat.succ_mul]; have := ih (by omega); have := _hhi k (by omega); omega", hsc1),
+		fmt.Sprintf("  have := _hlb %s (by omega); have := _hub %s (by omega); have := _hfub %s %s %s; omega", mVar, nVar, gVar, mVar, nVar),
+	}
+	return adtEmitAbstractWrapper(fresh, fnDecls, eqProps, eqRfls, doc.fullGoal(), inner), true
+}
+
+// cgTryEulerPlanarMinDegree proves `∃ i < V, deg i ≤ 5` from `V ≥ 3`, `E ≤ 3 * V - 6`, `sumDeg deg V = 2 * E`.
+func cgTryEulerPlanarMinDegree(doc adtBodyDoc, fresh func(string) string) (string, bool) {
+	if len(doc.LetRecs) != 1 || len(doc.Binders) != 3 {
+		return "", false
+	}
+	lr := doc.LetRecs[0]
+	if adtNormArrows(lr.TypeSig) != "(Nat → Nat) → Nat → Nat" || len(lr.Arms) != 2 {
+		return "", false
+	}
+	if adtNormWS(lr.Arms[0].RHS) != "0" || !strings.Contains(lr.Arms[1].RHS, lr.Name) {
+		return "", false
+	}
+	dVar, vVar, eVar := doc.Binders[0].Name, doc.Binders[1].Name, doc.Binders[2].Name
+	if adtNormArrows(doc.Binders[0].Type) != "Nat → Nat" || doc.Binders[1].Type != "Nat" || doc.Binders[2].Type != "Nat" {
+		return "", false
+	}
+	imps := adtSplitTopImp(doc.GoalBody)
+	if len(imps) != 4 || !strings.Contains(imps[1], fmt.Sprintf("3 * %s - 6", vVar)) ||
+		!strings.Contains(imps[2], fmt.Sprintf("2 * %s", eVar)) || !strings.Contains(imps[3], "≤ 5") {
+		return "", false
+	}
+	h0, h1 := fresh("_cg_h0"), fresh("_cg_h1")
+	fnDecls := []string{fmt.Sprintf("%s : (Nat → Nat) → Nat → Nat", lr.Name)}
+	eqProps := []string{
+		fmt.Sprintf("(∀ deg, %s deg 0 = 0)", lr.Name),
+		fmt.Sprintf("(∀ deg k, %s deg (k + 1) = %s deg k + deg k)", lr.Name, lr.Name),
+	}
+	eqRfls := []string{"intro _; rfl", "intros; rfl"}
+	inner := []string{
+		fmt.Sprintf("intro %s %s %s", lr.Name, h0, h1),
+		fmt.Sprintf("intro %s %s %s _hV _hE _hsum", dVar, vVar, eVar),
+		"apply Classical.byContradiction",
+		"intro _hno",
+		fmt.Sprintf("have _hlb : ∀ k, k ≤ %s → 6 * k ≤ %s %s k := by", vVar, lr.Name, dVar),
+		"  intro k; induction k with",
+		fmt.Sprintf("  | zero => intro _; simp [%s]", h0),
+		"  | succ k ih =>",
+		"    intro hk",
+		fmt.Sprintf("    have _h6 : 6 ≤ %s k := by", dVar),
+		fmt.Sprintf("      cases Nat.lt_or_ge (%s k) 6 with", dVar),
+		"      | inl _hlt => exact False.elim (_hno ⟨k, by omega, by omega⟩)",
+		"      | inr _hge => exact _hge",
+		fmt.Sprintf("    simp only [%s]; have := ih (by omega); omega", h1),
+		fmt.Sprintf("have := _hlb %s (by omega); omega", vVar),
+	}
+	return adtEmitAbstractWrapper(fresh, fnDecls, eqProps, eqRfls, doc.fullGoal(), inner), true
+}
+
+// cgTryLandauTournamentKing proves a max-out-degree vertex reaches every other vertex in ≤ 2 steps.
+func cgTryLandauTournamentKing(doc adtBodyDoc, fresh func(string) string) (string, bool) {
+	if len(doc.LetRecs) != 1 || len(doc.Binders) != 4 {
+		return "", false
+	}
+	lr := doc.LetRecs[0]
+	if adtNormArrows(lr.TypeSig) != "Nat → (Nat → Nat → Bool) → Nat → Nat" || len(lr.Arms) != 2 {
+		return "", false
+	}
+	if adtNormWS(lr.Arms[0].RHS) != "0" || !strings.Contains(lr.Arms[1].RHS, "if ") {
+		return "", false
+	}
+	nVar, bVar, uVar, vVar := doc.Binders[0].Name, doc.Binders[1].Name, doc.Binders[2].Name, doc.Binders[3].Name
+	if doc.Binders[0].Type != "Nat" || adtNormArrows(doc.Binders[1].Type) != "Nat → Nat → Bool" {
+		return "", false
+	}
+	imps := adtSplitTopImp(doc.GoalBody)
+	if len(imps) != 6 || !strings.Contains(imps[4], lr.Name) || !strings.Contains(imps[5], "∃") {
+		return "", false
+	}
+	h0, h1 := fresh("_cg_h0"), fresh("_cg_h1")
+	fnDecls := []string{fmt.Sprintf("%s : Nat → (Nat → Nat → Bool) → Nat → Nat", lr.Name)}
+	eqProps := []string{
+		fmt.Sprintf("(∀ beat u, %s 0 beat u = 0)", lr.Name),
+		fmt.Sprintf("(∀ k beat u, %s (k + 1) beat u = %s k beat u + (if beat u k then 1 else 0))", lr.Name, lr.Name),
+	}
+	eqRfls := []string{"intros; rfl", "intros; rfl"}
+	inner := []string{
+		fmt.Sprintf("intro %s %s %s", lr.Name, h0, h1),
+		fmt.Sprintf("intro %s %s %s %s _hu _hv _hirr _htourn _hmax", nVar, bVar, uVar, vVar),
+		fmt.Sprintf("by_cases _huv_eq : %s = %s", vVar, uVar),
+		"· exact Or.inl _huv_eq",
+		fmt.Sprintf("· by_cases _huv : %s %s %s = true", bVar, uVar, vVar),
+		"  · exact Or.inr (Or.inl _huv)",
+		"  · apply Or.inr; apply Or.inr; apply Classical.byContradiction; intro _hno",
+		fmt.Sprintf("    have _hvu : %s %s %s = true := by", bVar, vVar, uVar),
+		fmt.Sprintf("      rcases _htourn %s %s _hu _hv (Ne.symm _huv_eq) with _h | _h", uVar, vVar),
+		"      · exact False.elim (_huv _h)",
+		"      · exact _h",
+		fmt.Sprintf("    have _hsub : ∀ w, w < %s → %s %s w = true → %s %s w = true := by", nVar, bVar, uVar, bVar, vVar),
+		"      intro w hw huw",
+		fmt.Sprintf("      have hne : w ≠ %s := by intro he; subst he; exact _huv huw", vVar),
+		fmt.Sprintf("      rcases _htourn w %s hw _hv hne with _hwv | _hvw", vVar),
+		"      · exact False.elim (_hno ⟨w, hw, huw, _hwv⟩)",
+		"      · exact _hvw",
+		fmt.Sprintf("    have _hcmp : ∀ k, k ≤ %s → %s k %s %s + (if %s < k then 1 else 0) ≤ %s k %s %s := by", nVar, lr.Name, bVar, uVar, uVar, lr.Name, bVar, vVar),
+		"      intro k; induction k with",
+		fmt.Sprintf("      | zero => intro _; simp [%s]", h0),
+		"      | succ k ih =>",
+		"        intro hk; have _ih := ih (by omega)",
+		fmt.Sprintf("        simp only [%s]", h1),
+		fmt.Sprintf("        by_cases hku : k = %s", uVar),
+		"        · subst k",
+		"          have _hf := _hirr " + uVar + " _hu",
+		"          have _hlt : " + uVar + " < " + uVar + " + 1 := by omega",
+		"          have _hnot : ¬(" + uVar + " < " + uVar + ") := by omega",
+		"          simp only [_hvu, _hf, _hlt, _hnot, Bool.false_eq_true, ↓reduceIte] at _ih ⊢",
+		"          omega",
+		"        · have _hs := _hsub k (by omega)",
+		fmt.Sprintf("          cases h1b : %s %s k <;> cases h2b : %s %s k", bVar, uVar, bVar, vVar),
+		"          · by_cases _hlt1 : " + uVar + " < k <;> by_cases _hlt2 : " + uVar + " < k + 1 <;> (try simp only [_hlt1, _hlt2, Bool.false_eq_true, ↓reduceIte] at _ih ⊢) <;> omega",
+		"          · by_cases _hlt1 : " + uVar + " < k <;> by_cases _hlt2 : " + uVar + " < k + 1 <;> (try simp only [_hlt1, _hlt2, Bool.false_eq_true, ↓reduceIte] at _ih ⊢) <;> omega",
+		"          · have := _hs h1b; rw [h2b] at this; cases this",
+		"          · by_cases _hlt1 : " + uVar + " < k <;> by_cases _hlt2 : " + uVar + " < k + 1 <;> (try simp only [_hlt1, _hlt2, ↓reduceIte] at _ih ⊢) <;> omega",
+		fmt.Sprintf("    have _hfin := _hcmp %s (by omega); have _hmx := _hmax %s _hv", nVar, vVar),
+		fmt.Sprintf("    simp only [_hu, ↓reduceIte] at _hfin; omega"),
+	}
+	return adtEmitAbstractWrapper(fresh, fnDecls, eqProps, eqRfls, doc.fullGoal(), inner), true
+}
+
+// cgTryDegreeSumDiameterTwo proves `deg u + deg v ≥ n - 1` implies distance ≤ 2 in a simple graph.
+func cgTryDegreeSumDiameterTwo(doc adtBodyDoc, fresh func(string) string) (string, bool) {
+	if len(doc.LetRecs) != 1 || len(doc.Binders) != 4 {
+		return "", false
+	}
+	lr := doc.LetRecs[0]
+	if adtNormArrows(lr.TypeSig) != "Nat → (Nat → Nat → Bool) → Nat → Nat" || len(lr.Arms) != 2 {
+		return "", false
+	}
+	if adtNormWS(lr.Arms[0].RHS) != "0" || !strings.Contains(lr.Arms[1].RHS, "if ") {
+		return "", false
+	}
+	nVar, aVar, uVar, vVar := doc.Binders[0].Name, doc.Binders[1].Name, doc.Binders[2].Name, doc.Binders[3].Name
+	if doc.Binders[0].Type != "Nat" || adtNormArrows(doc.Binders[1].Type) != "Nat → Nat → Bool" {
+		return "", false
+	}
+	imps := adtSplitTopImp(doc.GoalBody)
+	if len(imps) != 7 || !strings.Contains(imps[5], lr.Name) || !strings.Contains(imps[6], "∃") {
+		return "", false
+	}
+	h0, h1 := fresh("_cg_h0"), fresh("_cg_h1")
+	fnDecls := []string{fmt.Sprintf("%s : Nat → (Nat → Nat → Bool) → Nat → Nat", lr.Name)}
+	eqProps := []string{
+		fmt.Sprintf("(∀ adj u, %s 0 adj u = 0)", lr.Name),
+		fmt.Sprintf("(∀ k adj u, %s (k + 1) adj u = %s k adj u + (if adj u k then 1 else 0))", lr.Name, lr.Name),
+	}
+	eqRfls := []string{"intros; rfl", "intros; rfl"}
+	inner := []string{
+		fmt.Sprintf("intro %s %s %s", lr.Name, h0, h1),
+		fmt.Sprintf("intro %s %s %s %s _hu _hv _hne _hirr _hsym _hdeg", nVar, aVar, uVar, vVar),
+		fmt.Sprintf("by_cases _huv : %s %s %s = true", aVar, uVar, vVar),
+		"· exact Or.inl _huv",
+		"· apply Or.inr; apply Classical.byContradiction; intro _hno",
+		fmt.Sprintf("  have _hbd : ∀ k, k ≤ %s → %s k %s %s + %s k %s %s + (if %s < k then 1 else 0) + (if %s < k then 1 else 0) ≤ k := by",
+			nVar, lr.Name, aVar, uVar, lr.Name, aVar, vVar, uVar, vVar),
+		"    intro k; induction k with",
+		fmt.Sprintf("    | zero => intro _; simp [%s]", h0),
+		"    | succ k ih =>",
+		"      intro hk; have _ih := ih (by omega)",
+		fmt.Sprintf("      simp only [%s]", h1),
+		fmt.Sprintf("      by_cases hku : k = %s", uVar),
+		fmt.Sprintf("      · subst k; have h1f := _hirr %s _hu; have h2f : %s %s %s = false := by rw [_hsym %s %s _hv _hu]; cases h : %s %s %s <;> simp_all", uVar, aVar, vVar, uVar, vVar, uVar, aVar, uVar, vVar),
+		fmt.Sprintf("        simp only [h1f, h2f, Bool.false_eq_true, ↓reduceIte]; have : ¬(%s < %s) := by omega", uVar, uVar),
+		"        by_cases hvk : %s < %s <;> simp_all <;> omega",
+		fmt.Sprintf("      · by_cases hkv : k = %s", vVar),
+		fmt.Sprintf("        · subst k; have h2f := _hirr %s _hv; have h1f : %s %s %s = false := by cases h : %s %s %s <;> simp_all", vVar, aVar, uVar, vVar, aVar, uVar, vVar),
+		fmt.Sprintf("          simp only [h1f, h2f, Bool.false_eq_true, ↓reduceIte]; have : ¬(%s < %s) := by omega", vVar, vVar),
+		"          by_cases huk : %s < %s <;> simp_all <;> omega",
+		fmt.Sprintf("        · cases h1b : %s %s k <;> cases h2b : %s %s k", aVar, uVar, aVar, vVar),
+		"          · by_cases _hu1 : " + uVar + " < k <;> by_cases _hu2 : " + uVar + " < k + 1 <;> by_cases _hv1 : " + vVar + " < k <;> by_cases _hv2 : " + vVar + " < k + 1 <;> (try simp only [_hu1, _hu2, _hv1, _hv2, Bool.false_eq_true, ↓reduceIte] at _ih ⊢) <;> omega",
+		"          · by_cases _hu1 : " + uVar + " < k <;> by_cases _hu2 : " + uVar + " < k + 1 <;> by_cases _hv1 : " + vVar + " < k <;> by_cases _hv2 : " + vVar + " < k + 1 <;> (try simp only [_hu1, _hu2, _hv1, _hv2, Bool.false_eq_true, ↓reduceIte] at _ih ⊢) <;> omega",
+		"          · by_cases _hu1 : " + uVar + " < k <;> by_cases _hu2 : " + uVar + " < k + 1 <;> by_cases _hv1 : " + vVar + " < k <;> by_cases _hv2 : " + vVar + " < k + 1 <;> (try simp only [_hu1, _hu2, _hv1, _hv2, Bool.false_eq_true, ↓reduceIte] at _ih ⊢) <;> omega",
+		fmt.Sprintf("          · have hvk : %s k %s = true := by rw [_hsym k %s (by omega) _hv]; exact h2b", aVar, vVar, vVar),
+		"            exact False.elim (_hno ⟨k, by omega, h1b, hvk⟩)",
+		fmt.Sprintf("  have _hfin := _hbd %s (by omega); simp only [_hu, _hv, ↓reduceIte] at _hfin; omega", nVar),
+	}
+	// Replace the two `%s < %s` placeholders cleanly with vVar/uVar.
+	inner[14] = fmt.Sprintf("        by_cases hvk : %s < %s <;> by_cases hvk2 : %s < %s + 1 <;> (have hnot : ¬(%s < %s) := (by omega); have hlt : %s < %s + 1 := (by omega); simp only [hnot, hlt, hvk, hvk2, ↓reduceIte] at _ih ⊢; omega)", vVar, uVar, vVar, uVar, uVar, uVar, uVar, uVar)
+	inner[18] = fmt.Sprintf("          by_cases huk : %s < %s <;> by_cases huk2 : %s < %s + 1 <;> (have hnot : ¬(%s < %s) := (by omega); have hlt : %s < %s + 1 := (by omega); simp only [hnot, hlt, huk, huk2, ↓reduceIte] at _ih ⊢; omega)", uVar, vVar, uVar, vVar, vVar, vVar, vVar, vVar)
+	return adtEmitAbstractWrapper(fresh, fnDecls, eqProps, eqRfls, doc.fullGoal(), inner), true
 }

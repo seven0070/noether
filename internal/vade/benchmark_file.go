@@ -188,11 +188,13 @@ func buildBenchmarkCase(raw rawBenchmarkCase, path, loc string, seen map[string]
 }
 
 // normalizeBenchmarkStatement folds multi-line Lean 4 propositions into
-// layout-insensitive single-line form compatible with ValidateLeanStatement.
-// Single-line statements are only trimmed. For multi-line statements, indented
-// `let rec ... | ... => ...` and local `let <ident> [: <type>] := <expr>` blocks
-// are terminated with `; ` before the body or subsequent `let`/`let rec`
-// declaration so Lean 4 parses the identical AST.
+// layout-insensitive form compatible with ValidateLeanStatement.
+// Single-line statements are only trimmed. Statements containing layout-sensitive
+// `inductive ... where`, `structure ... where`, or `match ... with` blocks
+// preserve line breaks and relative indentation (dedented to column 0).
+// All other multi-line statements use a scope stack to terminate local `let` and
+// `let rec` bindings with `; ` and parenthesize nested `let` blocks introduced
+// after `=>`, `:=`, `then`, or `else` so Lean 4 parses the identical AST.
 func normalizeBenchmarkStatement(stmt string) string {
 	if !strings.ContainsAny(stmt, "\r\n") {
 		return strings.TrimSpace(stmt)
@@ -201,13 +203,29 @@ func normalizeBenchmarkStatement(stmt string) string {
 	norm = strings.ReplaceAll(norm, "\r", "\n")
 	rawLines := strings.Split(norm, "\n")
 
+	if hasLayoutSensitiveBlock(rawLines) {
+		return normalizeLayoutSensitiveStatement(rawLines)
+	}
+
+	type normScopeKind int
+	const (
+		scopeLet normScopeKind = iota
+		scopeLetRec
+		scopeLetBody
+	)
+	type normScope struct {
+		kind       normScopeKind
+		indent     int
+		parenDepth int
+		wrapped    bool
+	}
+
 	var sb strings.Builder
-	inLetRec := false
-	inLet := false
-	blockIndent := 0
+	var stack []normScope
 	prevEndedSemicolon := false
 	prevContinuesExpr := false
-	parenDepth := 0
+	prevOpensLetRHS := false
+	rawParenDepth := 0
 
 	for _, raw := range rawLines {
 		trimmed := strings.TrimSpace(raw)
@@ -215,92 +233,301 @@ func normalizeBenchmarkStatement(stmt string) string {
 			continue
 		}
 		indent := leadingIndentWidth(raw)
-		startsLetRec := trimmed == "let rec" || strings.HasPrefix(trimmed, "let rec ")
-		startsLet := !startsLetRec && strings.HasPrefix(trimmed, "let ")
+		startsLetRec, startsLet := lineStartsLetKind(trimmed)
+		endsLetRec, endsLet := lineEndsWithOpenLet(trimmed)
 		startsIn := trimmed == "in" || strings.HasPrefix(trimmed, "in ")
+		startsElse := trimmed == "else" || strings.HasPrefix(trimmed, "else ")
+		startsThen := trimmed == "then" || strings.HasPrefix(trimmed, "then ")
+		startsBar := strings.HasPrefix(trimmed, "|")
+		isContinuation := startsElse || startsThen
 
 		if sb.Len() == 0 {
 			sb.WriteString(trimmed)
-			if startsLetRec {
-				inLetRec = true
-				blockIndent = indent
-			} else if startsLet && !strings.HasSuffix(trimmed, ";") {
-				inLet = true
-				blockIndent = indent
+			if endsLetRec {
+				stack = append(stack, normScope{kind: scopeLetRec, indent: indent, parenDepth: 0})
+			} else if endsLet {
+				stack = append(stack, normScope{kind: scopeLet, indent: indent, parenDepth: 0})
 			}
 			prevEndedSemicolon = strings.HasSuffix(trimmed, ";")
 			prevContinuesExpr = lineContinuesLetExpr(trimmed)
-			parenDepth = updateParenDepth(parenDepth, trimmed)
+			prevOpensLetRHS = lineOpensNestedLetScope(trimmed)
+			rawParenDepth = updateParenDepth(rawParenDepth, trimmed)
 			continue
 		}
 
-		switch {
-		case inLetRec:
-			if strings.HasPrefix(trimmed, "|") {
-				sb.WriteByte(' ')
-				sb.WriteString(trimmed)
-			} else if parenDepth == 0 && indent <= blockIndent && !prevContinuesExpr {
+		// Close any scopes whose enclosing delimiter ends at the start of this line.
+		leadCloses := leadingClosingDelims(trimmed)
+		effectiveDepth := rawParenDepth - leadCloses
+		if effectiveDepth < 0 {
+			effectiveDepth = 0
+		}
+
+		needSemi := false
+		wroteSep := false
+		wrappedSameLevel := false
+
+		for len(stack) > 0 {
+			top := &stack[len(stack)-1]
+			if effectiveDepth < top.parenDepth {
+				if top.wrapped {
+					sb.WriteByte(')')
+				}
+				stack = stack[:len(stack)-1]
+				continue
+			}
+			if rawParenDepth > top.parenDepth {
+				break
+			}
+			if startsBar && top.kind == scopeLetRec {
+				break
+			}
+			if prevContinuesExpr {
+				break
+			}
+			if isContinuation && indent >= top.indent {
+				break
+			}
+			if indent > top.indent {
+				break
+			}
+			// We are at rawParenDepth == top.parenDepth and indent <= top.indent.
+			if top.kind == scopeLetBody {
+				if indent < top.indent {
+					if top.wrapped {
+						sb.WriteByte(')')
+					}
+					stack = stack[:len(stack)-1]
+					continue
+				}
+				break
+			}
+			if top.wrapped {
+				if indent < top.indent {
+					sb.WriteByte(')')
+					stack = stack[:len(stack)-1]
+					continue
+				}
+				// indent == top.indent inside a wrapped nested `let`/`let rec`.
 				if prevEndedSemicolon || startsIn {
 					sb.WriteByte(' ')
 				} else {
 					sb.WriteString("; ")
 				}
-				sb.WriteString(trimmed)
-				if startsLetRec {
-					inLetRec = true
-					inLet = false
-					blockIndent = indent
-				} else if startsLet {
-					inLetRec = false
-					inLet = true
-					blockIndent = indent
+				wroteSep = true
+				needSemi = false
+				if endsLetRec {
+					top.kind = scopeLetRec
+				} else if endsLet {
+					top.kind = scopeLet
 				} else {
-					inLetRec = false
-					inLet = false
+					top.kind = scopeLetBody
 				}
-			} else {
-				sb.WriteByte(' ')
-				sb.WriteString(trimmed)
+				wrappedSameLevel = true
+				break
 			}
-		case inLet:
-			if parenDepth == 0 && indent <= blockIndent && !prevContinuesExpr && !strings.HasPrefix(trimmed, "|") {
-				if prevEndedSemicolon || startsIn {
-					sb.WriteByte(' ')
-				} else {
-					sb.WriteString("; ")
-				}
+			needSemi = true
+			stack = stack[:len(stack)-1]
+		}
+
+		if !wroteSep {
+			switch {
+			case prevOpensLetRHS && (startsLet || startsLetRec) && (len(stack) == 0 || indent > stack[len(stack)-1].indent):
+				sb.WriteString(" (")
 				sb.WriteString(trimmed)
+				kind := scopeLet
 				if startsLetRec {
-					inLetRec = true
-					inLet = false
-					blockIndent = indent
-				} else if startsLet {
-					inLet = true
-					blockIndent = indent
-				} else {
-					inLet = false
+					kind = scopeLetRec
 				}
-			} else {
+				if endsLetRec || endsLet {
+					stack = append(stack, normScope{kind: kind, indent: indent, parenDepth: rawParenDepth, wrapped: true})
+				} else {
+					stack = append(stack, normScope{kind: scopeLetBody, indent: indent, parenDepth: rawParenDepth, wrapped: true})
+				}
+				prevEndedSemicolon = strings.HasSuffix(trimmed, ";")
+				prevContinuesExpr = lineContinuesLetExpr(trimmed)
+				prevOpensLetRHS = lineOpensNestedLetScope(trimmed)
+				rawParenDepth = updateParenDepth(rawParenDepth, trimmed)
+				continue
+			case needSemi && !prevEndedSemicolon && !startsIn && !isContinuation && !startsBar:
+				sb.WriteString("; ")
+			default:
 				sb.WriteByte(' ')
-				sb.WriteString(trimmed)
 			}
-		default:
-			sb.WriteByte(' ')
-			sb.WriteString(trimmed)
-			if startsLetRec {
-				inLetRec = true
-				blockIndent = indent
-			} else if startsLet {
-				inLet = true
-				blockIndent = indent
+		}
+
+		sb.WriteString(trimmed)
+		if !wrappedSameLevel {
+			if endsLetRec {
+				stack = append(stack, normScope{kind: scopeLetRec, indent: indent, parenDepth: effectiveDepth})
+			} else if endsLet {
+				stack = append(stack, normScope{kind: scopeLet, indent: indent, parenDepth: effectiveDepth})
 			}
 		}
 		prevEndedSemicolon = strings.HasSuffix(trimmed, ";")
 		prevContinuesExpr = lineContinuesLetExpr(trimmed)
-		parenDepth = updateParenDepth(parenDepth, trimmed)
+		prevOpensLetRHS = lineOpensNestedLetScope(trimmed)
+		rawParenDepth = updateParenDepth(rawParenDepth, trimmed)
+	}
+
+	for i := len(stack) - 1; i >= 0; i-- {
+		if stack[i].wrapped {
+			sb.WriteByte(')')
+		}
 	}
 
 	return sb.String()
+}
+
+func hasLayoutSensitiveBlock(rawLines []string) bool {
+	hasMatch := false
+	hasWith := false
+	for _, raw := range rawLines {
+		t := strings.TrimSpace(raw)
+		if t == "" {
+			continue
+		}
+		if strings.HasPrefix(t, "inductive ") || strings.HasPrefix(t, "structure ") {
+			return true
+		}
+		if containsWord(t, "match") {
+			hasMatch = true
+		}
+		if containsWord(t, "with") {
+			hasWith = true
+		}
+	}
+	return hasMatch && hasWith
+}
+
+func normalizeLayoutSensitiveStatement(rawLines []string) string {
+	minIndent := -1
+	nonEmpty := make([]string, 0, len(rawLines))
+	for _, raw := range rawLines {
+		r := strings.TrimRight(raw, " \t")
+		if strings.TrimSpace(r) == "" {
+			continue
+		}
+		w := leadingIndentWidth(r)
+		if minIndent < 0 || w < minIndent {
+			minIndent = w
+		}
+		nonEmpty = append(nonEmpty, r)
+	}
+	if len(nonEmpty) == 0 {
+		return ""
+	}
+	if minIndent <= 0 {
+		return strings.Join(nonEmpty, "\n")
+	}
+	for i, line := range nonEmpty {
+		nonEmpty[i] = stripIndentWidth(line, minIndent)
+	}
+	return strings.Join(nonEmpty, "\n")
+}
+
+func stripIndentWidth(s string, width int) string {
+	removed := 0
+	for i := 0; i < len(s) && removed < width; i++ {
+		switch s[i] {
+		case ' ':
+			removed++
+		case '\t':
+			removed += 4
+			if removed > width {
+				return strings.Repeat(" ", removed-width) + s[i+1:]
+			}
+		default:
+			return s[i:]
+		}
+		if removed == width {
+			return s[i+1:]
+		}
+	}
+	return strings.TrimLeft(s, " \t")
+}
+
+func lineStartsLetKind(trimmed string) (startsLetRec, startsLet bool) {
+	startsLetRec = trimmed == "let rec" || strings.HasPrefix(trimmed, "let rec ")
+	startsLet = !startsLetRec && strings.HasPrefix(trimmed, "let ")
+	return startsLetRec, startsLet
+}
+
+func lineEndsWithOpenLet(trimmed string) (endsLetRec, endsLet bool) {
+	if strings.HasSuffix(trimmed, ";") {
+		return false, false
+	}
+	lastSeg := trimmed
+	depth := 0
+	for i := len(trimmed) - 1; i >= 0; i-- {
+		switch trimmed[i] {
+		case ')', ']', '}':
+			depth++
+		case '(', '[', '{':
+			if depth > 0 {
+				depth--
+			}
+		case ';':
+			if depth == 0 {
+				lastSeg = strings.TrimSpace(trimmed[i+1:])
+				i = -1
+			}
+		}
+	}
+	return lineStartsLetKind(lastSeg)
+}
+
+func lineOpensNestedLetScope(trimmed string) bool {
+	for _, suf := range []string{"=>", ":=", "then", "else"} {
+		if strings.HasSuffix(trimmed, suf) {
+			if suf == "then" || suf == "else" {
+				if len(trimmed) == len(suf) {
+					return true
+				}
+				prev := trimmed[len(trimmed)-len(suf)-1]
+				if prev == ' ' || prev == '\t' || prev == '(' {
+					return true
+				}
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func leadingClosingDelims(trimmed string) int {
+	n := 0
+	for i := 0; i < len(trimmed); i++ {
+		switch trimmed[i] {
+		case ')', ']', '}':
+			n++
+		default:
+			return n
+		}
+	}
+	return n
+}
+
+func containsWord(s, word string) bool {
+	idx := 0
+	for {
+		pos := strings.Index(s[idx:], word)
+		if pos < 0 {
+			return false
+		}
+		start := idx + pos
+		end := start + len(word)
+		leftOK := start == 0 || !isIdentByte(s[start-1])
+		rightOK := end == len(s) || !isIdentByte(s[end])
+		if leftOK && rightOK {
+			return true
+		}
+		idx = end
+	}
+}
+
+func isIdentByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
 func lineContinuesLetExpr(trimmed string) bool {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestHOQuantifierProvesAllFamiliesInLean(t *testing.T) {
@@ -164,6 +165,126 @@ func TestHOQuantifierRejectsFalseAndOutOfScopeClaims(t *testing.T) {
 	for _, stmt := range rejects {
 		if tac, ok := SynthesizeHOQuantifierProof(stmt); ok {
 			t.Fatalf("SynthesizeHOQuantifierProof must reject %q, got:\n%s", stmt, tac)
+		}
+	}
+}
+
+func TestHOQuantifierWave2Stair38(t *testing.T) {
+	leanBin := findLeanBinary(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	cases := []struct {
+		name string
+		stmt string
+	}{
+		{
+			name: "w2_kt_lfp",
+			stmt: "∀ (α : Type) (F : (α → Prop) → (α → Prop)),\n  (∀ P Q : α → Prop, (∀ x : α, P x → Q x) → (∀ x : α, F P x → F Q x)) →\n  let lfp : α → Prop := fun x => ∀ P : α → Prop, (∀ y : α, F P y → P y) → P x\n  (∀ x : α, F lfp x ↔ lfp x) ∧\n  (∀ Q : α → Prop, (∀ y : α, F Q y ↔ Q y) → ∀ x : α, lfp x → Q x)",
+		},
+		{
+			name: "w2_kt_gfp",
+			stmt: "∀ (α : Type) (F : (α → Prop) → (α → Prop)),\n  (∀ P Q : α → Prop, (∀ x : α, P x → Q x) → (∀ x : α, F P x → F Q x)) →\n  let gfp : α → Prop := fun x => ∃ P : α → Prop, (∀ y : α, P y → F P y) ∧ P x\n  (∀ x : α, gfp x ↔ F gfp x) ∧\n  (∀ Q : α → Prop, (∀ y : α, Q y → F Q y) → ∀ x : α, Q x → gfp x)",
+		},
+		{
+			name: "w2_csb_graph",
+			stmt: "∀ (α β : Type) (f : α → β) (g : β → α),\n  (∀ x1 x2 : α, f x1 = f x2 → x1 = x2) →\n  (∀ y1 y2 : β, g y1 = g y2 → y1 = y2) →\n  ∃ (R : α → β → Prop),\n    (∀ x : α, ∃ y : β, R x y ∧ ∀ y' : β, R x y' → y' = y) ∧\n    (∀ y : β, ∃ x : α, R x y ∧ ∀ x' : α, R x' y → x' = x)",
+		},
+		{
+			name: "w2_tarski_envelope",
+			stmt: "∀ (α : Type) (cl : (α → Prop) → (α → Prop)),\n  (∀ A : α → Prop, ∀ x : α, A x → cl A x) →\n  (∀ A B : α → Prop, (∀ x : α, A x → B x) → (∀ x : α, cl A x → cl B x)) →\n  (∀ A : α → Prop, ∀ x : α, cl (cl A) x → cl A x) →\n  ∀ (A : α → Prop) (x : α),\n    cl A x ↔ (∀ K : α → Prop, (∀ z : α, cl K z → K z) → (∀ z : α, A z → K z) → K x)",
+		},
+		{
+			name: "w2_galois_closure",
+			stmt: "∀ (α β : Type) (L : (α → Prop) → (β → Prop)) (R : (β → Prop) → (α → Prop)),\n  (∀ (A : α → Prop) (B : β → Prop), (∀ y : β, L A y → B y) ↔ (∀ x : α, A x → R B x)) →\n  ∀ (A : α → Prop),\n    (∀ x : α, A x → R (L A) x) ∧\n    (∀ x : α, R (L (R (L A))) x ↔ R (L A) x) ∧\n    (∀ y : β, L (R (L A)) y ↔ L A y)",
+		},
+		{
+			name: "w2_wf_lex_ind",
+			stmt: "∀ (P : Nat → Nat → Prop),\n  (∀ a b : Nat,\n    (∀ a' b' : Nat, (a' < a ∨ (a' = a ∧ b' < b)) → P a' b') → P a b) →\n  ∀ a b : Nat, P a b",
+		},
+		{
+			name: "w2_wf_no_inf_lex",
+			stmt: "∀ (f : Nat → Nat × Nat),\n  ∃ k : Nat,\n    ¬ ((f (k + 1)).1 < (f k).1 ∨ ((f (k + 1)).1 = (f k).1 ∧ (f (k + 1)).2 < (f k).2))",
+		},
+		{
+			name: "w2_cauchy_stab_nat",
+			stmt: "∀ (f : Nat → Nat) (B : Nat),\n  (∀ n : Nat, f n ≤ f (n + 1)) →\n  (∀ n : Nat, f n ≤ B) →\n  ∃ N : Nat, ∀ m : Nat, m ≥ N → f m = f N",
+		},
+		{
+			name: "w2_bool_cofinal",
+			stmt: "∀ (f : Nat → Bool),\n  ∃ b : Bool, ∀ N : Nat, ∃ m : Nat, m ≥ N ∧ f m = b",
+		},
+		{
+			name: "w2_fin3_inf_php",
+			stmt: "∀ (f : Nat → Fin 3),\n  ∃ c : Fin 3, ∀ N : Nat, ∃ m : Nat, m ≥ N ∧ f m = c",
+		},
+		{
+			name: "w2_well_ordering_min",
+			stmt: "∀ (P : Nat → Prop),\n  (∃ n : Nat, P n) → ∃ m : Nat, P m ∧ ∀ k : Nat, P k → m ≤ k",
+		},
+		{
+			name: "w2_fin4_to_fin3_php",
+			stmt: "∀ (f : Fin 4 → Fin 3),\n  ∃ (i j : Fin 4), i ≠ j ∧ f i = f j",
+		},
+		{
+			name: "w2_fin3_inj_iff_surj",
+			stmt: "∀ (f : Fin 3 → Fin 3),\n  (∀ x y : Fin 3, f x = f y → x = y) ↔ (∀ z : Fin 3, ∃ x : Fin 3, f x = z)",
+		},
+		{
+			name: "w2_fin3_inj_pow6",
+			stmt: "∀ (f : Fin 3 → Fin 3),\n  (∀ x y : Fin 3, f x = f y → x = y) →\n  ∀ x : Fin 3, f (f (f (f (f (f x))))) = x",
+		},
+		{
+			name: "w2_preimage_image",
+			stmt: "∀ (α β : Type) (f : α → β),\n  let img := fun (A : α → Prop) (y : β) => ∃ x : α, A x ∧ f x = y\n  let pre := fun (B : β → Prop) (x : α) => B (f x)\n  ((∀ x1 x2 : α, f x1 = f x2 → x1 = x2) ↔\n    (∀ (A : α → Prop) (x : α), pre (img A) x ↔ A x)) ∧\n  ((∀ y : β, ∃ x : α, f x = y) ↔\n    (∀ (B : β → Prop) (y : β), img (pre B) y ↔ B y))",
+		},
+		{
+			name: "w2_lawvere_fixpoint",
+			stmt: "∀ (α β : Type) (Φ : α → α → β) (σ : β → β),\n  (∀ g : α → β, ∃ a : α, ∀ x : α, Φ a x = g x) →\n  ∃ b : β, σ b = b",
+		},
+		{
+			name: "w2_tc_idempotent",
+			stmt: "∀ (α : Type) (R : α → α → Prop),\n  let tc := fun (S : α → α → Prop) (x y : α) =>\n    ∀ T : α → α → Prop,\n      (∀ a b : α, S a b → T a b) →\n      (∀ a b c : α, T a b → T b c → T a c) →\n      T x y\n  (∀ x y : α, R x y → tc R x y) ∧\n  (∀ x y z : α, tc R x y → tc R y z → tc R x z) ∧\n  (∀ x y : α, tc (tc R) x y ↔ tc R x y)",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tac, ok := SynthesizeHOQuantifierProof(tc.stmt)
+			if !ok {
+				t.Fatalf("expected SynthesizeHOQuantifierProof to prove %s", tc.name)
+			}
+			if err := VerifyCandidateProofBody(tac); err != nil {
+				t.Fatalf("anti-cheat failed for %s: %v\n%s", tc.name, err, tac)
+			}
+			out, err := ProveConjectureLoop(ctx, LeanConjecture{
+				Name:               tc.name,
+				Statement:          tc.stmt,
+				Domain:             "quantifier_higher_order",
+				MaxAttempts:        1,
+				SkipCounterexample: true,
+			}, NewLemmaLibrary(), OfflineTacticProposer{}, leanBin, t.TempDir())
+			if err != nil {
+				t.Fatalf("ProveConjectureLoop errored for %s: %v", tc.name, err)
+			}
+			if out.EpistemicStatus != "PROVED" || !out.VerifiedByLean || out.Attempts != 1 {
+				t.Fatalf("expected PROVED for %s, got %+v\ntactic:\n%s", tc.name, out, tac)
+			}
+			if strings.Contains(out.Axioms, "sorryAx") || strings.Contains(out.Axioms, "ofReduceBool") || strings.Contains(out.Axioms, "trustCompiler") {
+				t.Fatalf("disallowed axiom in %q: %s", tc.name, out.Axioms)
+			}
+		})
+	}
+
+	// False HO claims MUST be rejected!
+	rejects := []string{
+		"∀ (f : Fin 3 → Fin 3), (∀ x y : Fin 3, f x = f y → x = y) → ∀ x : Fin 3, f (f (f (f x))) = x",
+		"∀ (f : Fin 3 → Fin 3), ∃ (i j : Fin 3), i ≠ j ∧ f i = f j",
+		"∀ (f : Nat → Nat), (∀ x y : Nat, f x = f y → x = y) → ∀ z : Nat, ∃ x : Nat, f x = z",
+	}
+	for _, stmt := range rejects {
+		if tac, ok := SynthesizeHOQuantifierProof(stmt); ok {
+			t.Fatalf("must reject false HO claim %q, got:\n%s", stmt, tac)
 		}
 	}
 }

@@ -3140,3 +3140,182 @@ func SynthesizeSOS(polyRaw, lbRaw string, vars []string) sosSynthResult {
 		reason: "no counterexample found on small grid and Gram-SOS synthesis did not converge within rational search budget",
 	}
 }
+
+// signedFourTermAMGM describes an exact identity
+//
+//	scale * p = (A - B)^2 + (C - D)^2 + 2*g*(u ∓ v)^2   (when g ≥ 0)
+//	scale * p = (A + B)^2 + (C + D)^2 + 2*(-g)*(u ± v)^2 (when g ≤ 0)
+//
+// where A, B, C, D, g, u, v are monomials satisfying A*B = g*u^2, C*D = g*v^2,
+// and g*u*v equals the cross monomial M.
+type signedFourTermAMGM struct {
+	scale   *big.Rat // positive rational multiplier such that scale*p = A^2+B^2+C^2+D^2 ± 4*M
+	A, B    []int
+	C, D    []int
+	G, U, V []int
+	negSign bool // true if target cross term is -4*M, false if +4*M
+}
+
+func matchSignedFourTermAMGM(p *ratPoly) (signedFourTermAMGM, bool) {
+	if p == nil || len(p.terms) != 5 {
+		return signedFourTermAMGM{}, false
+	}
+	nv := len(p.vars)
+	type monoEntry struct {
+		exps  []int
+		coeff *big.Rat
+	}
+	var pos, neg []monoEntry
+	for k, c := range p.terms {
+		if c == nil || c.Sign() == 0 {
+			continue
+		}
+		e := parseMonoKey(k, nv)
+		if c.Sign() > 0 {
+			pos = append(pos, monoEntry{exps: e, coeff: c})
+		} else {
+			neg = append(neg, monoEntry{exps: e, coeff: c})
+		}
+	}
+	var sqEntries []monoEntry
+	var cross monoEntry
+	var negSign bool
+	if len(pos) == 4 && len(neg) == 1 {
+		sqEntries = pos
+		cross = neg[0]
+		negSign = true
+	} else if len(pos) == 5 && len(neg) == 0 {
+		// Find the single entry whose coefficient is 4x the other four equal entries.
+		found := false
+		for ci := 0; ci < 5; ci++ {
+			var others []monoEntry
+			for j := 0; j < 5; j++ {
+				if j != ci {
+					others = append(others, pos[j])
+				}
+			}
+			c0 := others[0].coeff
+			allEq := true
+			for _, o := range others[1:] {
+				if o.coeff.Cmp(c0) != 0 {
+					allEq = false
+					break
+				}
+			}
+			fourC0 := new(big.Rat).Mul(c0, big.NewRat(4, 1))
+			if allEq && pos[ci].coeff.Cmp(fourC0) == 0 {
+				sqEntries = others
+				cross = pos[ci]
+				negSign = false
+				found = true
+				break
+			}
+		}
+		if !found {
+			return signedFourTermAMGM{}, false
+		}
+	} else {
+		return signedFourTermAMGM{}, false
+	}
+
+	c0 := sqEntries[0].coeff
+	if c0.Sign() <= 0 {
+		return signedFourTermAMGM{}, false
+	}
+	for _, s := range sqEntries[1:] {
+		if s.coeff.Cmp(c0) != 0 {
+			return signedFourTermAMGM{}, false
+		}
+	}
+	absCross := new(big.Rat).Abs(cross.coeff)
+	fourC0 := new(big.Rat).Mul(c0, big.NewRat(4, 1))
+	if absCross.Cmp(fourC0) != 0 {
+		return signedFourTermAMGM{}, false
+	}
+
+	roots := make([][]int, 4)
+	for i, s := range sqEntries {
+		r := make([]int, nv)
+		for j, ex := range s.exps {
+			if ex%2 != 0 {
+				return signedFourTermAMGM{}, false
+			}
+			r[j] = ex / 2
+		}
+		roots[i] = r
+	}
+
+	pairings := [3][4]int{
+		{0, 1, 2, 3},
+		{0, 2, 1, 3},
+		{0, 3, 1, 2},
+	}
+	scale := new(big.Rat).Inv(c0)
+	for _, pr := range pairings {
+		A, B, C, D := roots[pr[0]], roots[pr[1]], roots[pr[2]], roots[pr[3]]
+		g := make([]int, nv)
+		u := make([]int, nv)
+		v := make([]int, nv)
+		ok := true
+		for j := 0; j < nv; j++ {
+			p1 := A[j] + B[j]
+			p2 := C[j] + D[j]
+			gj := p1
+			if p2 < gj {
+				gj = p2
+			}
+			d1 := p1 - gj
+			d2 := p2 - gj
+			if d1%2 != 0 || d2%2 != 0 {
+				ok = false
+				break
+			}
+			g[j] = gj
+			u[j] = d1 / 2
+			v[j] = d2 / 2
+			if g[j]+u[j]+v[j] != cross.exps[j] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return signedFourTermAMGM{
+				scale:   scale,
+				A:       A,
+				B:       B,
+				C:       C,
+				D:       D,
+				G:       g,
+				U:       u,
+				V:       v,
+				negSign: negSign,
+			}, true
+		}
+	}
+	return signedFourTermAMGM{}, false
+}
+
+func formatMonomialExpr(vars []string, exps []int, varMap map[string]string) string {
+	var parts []string
+	for i, e := range exps {
+		if e == 0 {
+			continue
+		}
+		vn := vars[i]
+		if varMap != nil {
+			if mapped, ok := varMap[vn]; ok {
+				vn = mapped
+			}
+		}
+		switch e {
+		case 1:
+			parts = append(parts, vn)
+		default:
+			parts = append(parts, fmt.Sprintf("%s ^ %d", vn, e))
+		}
+	}
+	if len(parts) == 0 {
+		return "1"
+	}
+	return strings.Join(parts, " * ")
+}

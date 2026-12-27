@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestQuotientSynthesizerProvesUnseenAndOlympiadTheoremsZeroAI(t *testing.T) {
@@ -292,5 +293,136 @@ func TestQuotientCyclicPowerDescentZeroAI(t *testing.T) {
 		if synth, ok := SynthesizeQuotientProof(stmt); ok {
 			t.Errorf("must reject false claim %q, got:\n%s", stmt, synth)
 		}
+	}
+}
+
+func TestQuotientWave2Stair38(t *testing.T) {
+	leanBin := findLeanBinary(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	cases := []struct {
+		name string
+		stmt string
+	}{
+		{
+			name: "w2_crt_3mod_105",
+			stmt: "∀ (r3 r5 r7 : Int),\n  (∃ x : Int, 0 ≤ x ∧ x < 105 ∧ (x - r3) % 3 = 0 ∧ (x - r5) % 5 = 0 ∧ (x - r7) % 7 = 0) ∧\n  (∀ x y : Int,\n    (x - r3) % 3 = 0 → (x - r5) % 5 = 0 → (x - r7) % 7 = 0 →\n    (y - r3) % 3 = 0 → (y - r5) % 5 = 0 → (y - r7) % 7 = 0 →\n    (x - y) % 105 = 0)",
+		},
+		{
+			name: "w2_crt_4mod_210",
+			stmt: "∀ (r2 r3 r5 r7 : Int),\n  (∃ x : Int, 0 ≤ x ∧ x < 210 ∧\n    (x - r2) % 2 = 0 ∧ (x - r3) % 3 = 0 ∧ (x - r5) % 5 = 0 ∧ (x - r7) % 7 = 0) ∧\n  (∀ x y : Int,\n    (x - y) % 2 = 0 → (x - y) % 3 = 0 → (x - y) % 5 = 0 → (x - y) % 7 = 0 →\n    (x - y) % 210 = 0)",
+		},
+		{
+			name: "w2_crt_2mod_15",
+			stmt: "∀ (r3 r5 : Int),\n  (∃ x : Int, 0 ≤ x ∧ x < 15 ∧ (x - r3) % 3 = 0 ∧ (x - r5) % 5 = 0) ∧\n  (∀ x y : Int, (x - y) % 3 = 0 → (x - y) % 5 = 0 → (x - y) % 15 = 0)",
+		},
+		{
+			name: "w2_crt_parametric_bezout",
+			stmt: normalizeBenchmarkStatement("∀ (m n u v a b : Int),\n  u * m + v * n = 1 →\n  let x := a * v * n + b * u * m\n  m ∣ (x - a) ∧ n ∣ (x - b) ∧\n  (∀ y : Int, m ∣ (y - a) → n ∣ (y - b) → (m * n) ∣ (y - x))"),
+		},
+		{
+			name: "w2_qnr_mod23_sum_sq",
+			stmt: "∀ (x y : Int),\n  23 ∣ (x * x + y * y) → (23 ∣ x ∧ 23 ∣ y ∧ 529 ∣ (x * x + y * y))",
+		},
+		{
+			name: "w2_eisenstein_5z2",
+			stmt: "∀ (x y z : Int),\n  x * x - x * y + y * y = 5 * (z * z) → x = 0 ∧ y = 0 ∧ z = 0",
+		},
+		{
+			name: "w2_qnr_mod11_sum_sq",
+			stmt: "∀ (x y : Int),\n  11 ∣ (x * x + y * y) → (11 ∣ x ∧ 11 ∣ y)",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synth, ok := SynthesizeQuotientProof(tc.stmt)
+			if !ok {
+				t.Fatalf("expected SynthesizeQuotientProof to prove %s:\n%s", tc.name, tc.stmt)
+			}
+			if err := VerifyCandidateProofBody(synth); err != nil {
+				t.Fatalf("anti-cheat failed for %s: %v\n%s", tc.name, err, synth)
+			}
+			out, err := ProveConjectureLoop(ctx, LeanConjecture{
+				Name:               tc.name,
+				Statement:          tc.stmt,
+				Domain:             "number_theory",
+				MaxAttempts:        1,
+				SkipCounterexample: true,
+			}, NewLemmaLibrary(), OfflineTacticProposer{}, leanBin, t.TempDir())
+			if err != nil {
+				t.Fatalf("ProveConjectureLoop errored for %s: %v", tc.name, err)
+			}
+			if out.EpistemicStatus != "PROVED" || !out.VerifiedByLean || out.Attempts != 1 {
+				t.Fatalf("expected PROVED for %s, got %+v\nsynth:\n%s", tc.name, out, synth)
+			}
+			if strings.Contains(out.Axioms, "sorryAx") || strings.Contains(out.Axioms, "ofReduceBool") || strings.Contains(out.Axioms, "trustCompiler") {
+				t.Fatalf("forbidden axioms for %s: %s", tc.name, out.Axioms)
+			}
+		})
+	}
+
+	// False traps: non-coprime CRT and QR-discriminant quadratic forms must be rejected!
+	rejects := []string{
+		"∀ (r2 r4 : Int), (∃ x : Int, 0 ≤ x ∧ x < 8 ∧ (x - r2) % 2 = 0 ∧ (x - r4) % 4 = 0) ∧ (∀ x y : Int, (x - y) % 2 = 0 → (x - y) % 4 = 0 → (x - y) % 8 = 0)",
+		"∀ (x y : Int), 13 ∣ (x * x + y * y) → (13 ∣ x ∧ 13 ∣ y)",
+		"∀ (x y z : Int), x * x + y * y = 5 * (z * z) → x = 0 ∧ y = 0 ∧ z = 0",
+	}
+	for _, stmt := range rejects {
+		if synth, ok := SynthesizeQuotientProof(stmt); ok {
+			t.Errorf("must reject false claim %q, got:\n%s", stmt, synth)
+		}
+	}
+}
+
+func TestQuotientWave3WeightedSquares(t *testing.T) {
+	leanBin := findLeanBinary(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	cases := []struct {
+		name string
+		stmt string
+	}{
+		{
+			name: "w3_weighted_sq_1_2_5",
+			stmt: "∀ (x y z : Int),\n  x * x + 2 * (y * y) = 5 * (z * z) → x = 0 ∧ y = 0 ∧ z = 0",
+		},
+		{
+			name: "w3_weighted_sq_1_2_7",
+			stmt: "∀ (x y z : Int),\n  x * x + 2 * (y * y) = 7 * (z * z) → x = 0 ∧ y = 0 ∧ z = 0",
+		},
+	}
+	if _, ok := SynthesizeQuotientProof("∀ (x y z : Int), x * x + 3 * (y * y) = 7 * (z * z) → x = 0 ∧ y = 0 ∧ z = 0"); ok {
+		t.Fatalf("must reject false weighted-squares statement (2, 1, 1 is a solution)")
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			norm := normalizeBenchmarkStatement(tc.stmt)
+			synth, ok := SynthesizeQuotientProof(norm)
+			if !ok {
+				t.Fatalf("expected SynthesizeQuotientProof to prove %s:\n%s", tc.name, norm)
+			}
+			if err := VerifyCandidateProofBody(synth); err != nil {
+				t.Fatalf("anti-cheat failed for %s: %v\n%s", tc.name, err, synth)
+			}
+			out, err := ProveConjectureLoop(ctx, LeanConjecture{
+				Name:               tc.name,
+				Statement:          norm,
+				Domain:             "number_theory",
+				MaxAttempts:        1,
+				SkipCounterexample: true,
+			}, NewLemmaLibrary(), OfflineTacticProposer{}, leanBin, t.TempDir())
+			if err != nil {
+				t.Fatalf("ProveConjectureLoop errored for %s: %v", tc.name, err)
+			}
+			if out.EpistemicStatus != "PROVED" || !out.VerifiedByLean || out.Attempts != 1 {
+				t.Fatalf("expected PROVED for %s, got %+v\nsynth:\n%s", tc.name, out, synth)
+			}
+			if strings.Contains(out.Axioms, "sorryAx") || strings.Contains(out.Axioms, "ofReduceBool") || strings.Contains(out.Axioms, "trustCompiler") {
+				t.Fatalf("forbidden axioms for %s: %s", tc.name, out.Axioms)
+			}
+		})
 	}
 }

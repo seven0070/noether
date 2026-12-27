@@ -46,6 +46,9 @@ func SynthesizeGCDDescentProof(stmt string) (string, bool) {
 	if body, ok := synthFermatAdjacentCoprime(stmt); ok {
 		return body, true
 	}
+	if body, ok := synthSophieGermainQuartic(stmt); ok {
+		return body, true
+	}
 	return "", false
 }
 
@@ -4212,4 +4215,285 @@ func synthFermatAdjacentCoprime(stmt string) (string, bool) {
 		sb.WriteString("exact Nat.dvd_antisymm _hf_dvd2 (Nat.dvd_gcd _hf_2l _hf_2r)")
 	}
 	return sb.String(), true
+}
+
+// ===========================================================================
+// Wave 2: General Sophie Germain Quartic Factorization & Factor Rigidity
+//   ∀ x y : Int,
+//     x^4 + 4*c^4*y^4 = ((x - c*y)^2 + (c*y)^2) * ((x + c*y)^2 + (c*y)^2) ∧
+//     (y ≠ 0 → ¬ (x*x = c*c ∧ y*y = 1) →
+//       (x - c*y)^2 + (c*y)^2 > 1 ∧ (x + c*y)^2 + (c*y)^2 > 1)
+// ===========================================================================
+
+func synthSophieGermainQuartic(stmt string) (string, bool) {
+	norm := strings.TrimSpace(strings.ReplaceAll(stmt, "\r\n", "\n"))
+	if !strings.Contains(norm, "Int") || !strings.Contains(norm, "^") || strings.Contains(norm, "∃") {
+		return "", false
+	}
+	toks, err := lexCex(norm)
+	if err != nil {
+		return "", false
+	}
+	p := &cexParser{toks: toks, vars: make(map[string]bool), signed: true, allowCasts: true}
+	order, err := p.parseQuantifiersOfType("Int")
+	if err != nil || len(order) != 2 || order[0] == order[1] {
+		return "", false
+	}
+	for _, v := range order {
+		p.vars[v] = true
+	}
+	body, err := p.parseIff()
+	if err != nil || p.peek().kind != tokEOF {
+		return "", false
+	}
+	topAnd, ok := body.(binProp)
+	if !ok || topAnd.op != tokAnd {
+		return "", false
+	}
+	// First conjunct: polynomial equality `lhs = f1 * f2`.
+	eqNode, okE := topAnd.left.(cmpProp)
+	if !okE || eqNode.op != tokEq || !isPureIntPolyArith(eqNode.left) || !isPureIntPolyArith(eqNode.right) {
+		return "", false
+	}
+	xV, yV := order[0], order[1]
+	vars := []string{xV, yV}
+	lhsP, okL := arithToRatPoly(eqNode.left, vars)
+	rhsP, okR := arithToRatPoly(eqNode.right, vars)
+	if !okL || !okR || len(lhsP.sub(rhsP).terms) != 0 {
+		return "", false
+	}
+	// Extract exact positive integer `c` from `lhsP = x^4 + 4*c^4*y^4` (possibly swapped x/y).
+	extractSG := func(poly *ratPoly, aV, bV string) (c int64, ok bool) {
+		if len(poly.terms) != 2 {
+			return 0, false
+		}
+		aIdx, bIdx := 0, 1
+		if aV == order[1] {
+			aIdx, bIdx = 1, 0
+		}
+		var hasA4, hasB4 bool
+		var coeffB4 int64
+		for k, coeff := range poly.terms {
+			if !coeff.IsInt() || !coeff.Num().IsInt64() {
+				return 0, false
+			}
+			exps := parseMonoKey(k, 2)
+			if len(exps) != 2 {
+				return 0, false
+			}
+			cv := coeff.Num().Int64()
+			if exps[aIdx] == 4 && exps[bIdx] == 0 && cv == 1 {
+				hasA4 = true
+			} else if exps[aIdx] == 0 && exps[bIdx] == 4 && cv > 0 && cv%4 == 0 {
+				hasB4 = true
+				coeffB4 = cv / 4
+			} else {
+				return 0, false
+			}
+		}
+		if !hasA4 || !hasB4 {
+			return 0, false
+		}
+		// Find integer c >= 1 with c^4 == coeffB4.
+		for cc := int64(1); cc <= 32; cc++ {
+			if cc*cc*cc*cc == coeffB4 {
+				return cc, true
+			}
+		}
+		return 0, false
+	}
+	swappedXY := false
+	cVal, okC := extractSG(lhsP, xV, yV)
+	if !okC {
+		cVal, okC = extractSG(lhsP, yV, xV)
+		if !okC {
+			return "", false
+		}
+		xV, yV = yV, xV
+		swappedXY = true
+	}
+	// Check right-hand side is a product of the two quadratic factors:
+	//   fMinus = (x - c*y)^2 + (c*y)^2,  fPlus = (x + c*y)^2 + (c*y)^2.
+	mulNode, okM := eqNode.right.(binArith)
+	if !okM || mulNode.op != tokStar {
+		return "", false
+	}
+	isFactor := func(expr arithNode, sign int64) bool {
+		fp, okF := arithToRatPoly(expr, vars)
+		if !okF {
+			return false
+		}
+		// (x + sign*c*y)^2 + (c*y)^2 = x^2 + 2*sign*c*x*y + 2*c^2*y^2
+		xIdx, yIdx := 0, 1
+		if swappedXY {
+			xIdx, yIdx = 1, 0
+		}
+		want := newRatPoly(vars)
+		e20 := make([]int, 2)
+		e20[xIdx] = 2
+		e11 := make([]int, 2)
+		e11[xIdx], e11[yIdx] = 1, 1
+		e02 := make([]int, 2)
+		e02[yIdx] = 2
+		want.setExp(e20, big.NewRat(1, 1))
+		want.setExp(e11, big.NewRat(2*sign*cVal, 1))
+		want.setExp(e02, big.NewRat(2*cVal*cVal, 1))
+		return len(fp.sub(want).terms) == 0
+	}
+	if !((isFactor(mulNode.left, -1) && isFactor(mulNode.right, 1)) || (isFactor(mulNode.left, 1) && isFactor(mulNode.right, -1))) {
+		return "", false
+	}
+	// Check second conjunct: `y ≠ 0 → ¬ (x*x = c*c ∧ y*y = 1) → f1 > 1 ∧ f2 > 1`.
+	imp1, okI1 := topAnd.right.(binProp)
+	if !okI1 || imp1.op != tokArrow {
+		return "", false
+	}
+	imp2, okI2 := imp1.right.(binProp)
+	if !okI2 || imp2.op != tokArrow {
+		return "", false
+	}
+	// Premise 1: y ≠ 0
+	p1, okP1 := imp1.left.(cmpProp)
+	if !okP1 || p1.op != tokNeq {
+		return "", false
+	}
+	isYNeq0 := false
+	if vr, okV := p1.left.(varRef); okV && vr.name == yV {
+		if lit, okI := p1.right.(intLit); okI && lit.val.Sign() == 0 {
+			isYNeq0 = true
+		}
+	} else if vr, okV := p1.right.(varRef); okV && vr.name == yV {
+		if lit, okI := p1.left.(intLit); okI && lit.val.Sign() == 0 {
+			isYNeq0 = true
+		}
+	}
+	if !isYNeq0 {
+		return "", false
+	}
+	// Premise 2: ¬ (x*x = c*c ∧ y*y = 1) (only support c == 1 directly or general c >= 1).
+	np, okN := imp2.left.(notProp)
+	if !okN {
+		return "", false
+	}
+	andEx, okAE := np.sub.(binProp)
+	if !okAE || andEx.op != tokAnd {
+		return "", false
+	}
+	isVarSqEq := func(pr propNode, vName string, wantVal int64) bool {
+		cp, okC := pr.(cmpProp)
+		if !okC || cp.op != tokEq {
+			return false
+		}
+		checkSide := func(sqE, cE arithNode) bool {
+			cl, okI := cE.(intLit)
+			if !okI || !cl.val.IsInt64() || cl.val.Int64() != wantVal {
+				return false
+			}
+			sp, okS := arithToRatPoly(sqE, vars)
+			if !okS || len(sp.terms) != 1 {
+				return false
+			}
+			vi := 0
+			if vName == order[1] {
+				vi = 1
+			}
+			for k, coeff := range sp.terms {
+				exps := parseMonoKey(k, 2)
+				return len(exps) == 2 && coeff.Cmp(big.NewRat(1, 1)) == 0 && exps[vi] == 2 && exps[1-vi] == 0
+			}
+			return false
+		}
+		return checkSide(cp.left, cp.right) || checkSide(cp.right, cp.left)
+	}
+	c2 := cVal * cVal
+	if !((isVarSqEq(andEx.left, xV, c2) && isVarSqEq(andEx.right, yV, 1)) ||
+		(isVarSqEq(andEx.left, yV, 1) && isVarSqEq(andEx.right, xV, c2))) {
+		return "", false
+	}
+	// Conclusion: `fMinus > 1 ∧ fPlus > 1` (or `1 < ...`, either order).
+	gAnd, okGA := imp2.right.(binProp)
+	if !okGA || gAnd.op != tokAnd {
+		return "", false
+	}
+	isFacGt1 := func(pr propNode, sign int64) bool {
+		cp, okC := pr.(cmpProp)
+		if !okC {
+			return false
+		}
+		var fac arithNode
+		if cp.op == tokGt {
+			if lit, okI := cp.right.(intLit); okI && lit.val.IsInt64() && lit.val.Int64() == 1 {
+				fac = cp.left
+			}
+		} else if cp.op == tokLt {
+			if lit, okI := cp.left.(intLit); okI && lit.val.IsInt64() && lit.val.Int64() == 1 {
+				fac = cp.right
+			}
+		}
+		return fac != nil && isFactor(fac, sign)
+	}
+	if !((isFacGt1(gAnd.left, -1) && isFacGt1(gAnd.right, 1)) ||
+		(isFacGt1(gAnd.left, 1) && isFacGt1(gAnd.right, -1))) {
+		return "", false
+	}
+
+	intro := "_gd_x _gd_y"
+	if swappedXY {
+		intro = "_gd_y _gd_x"
+	}
+	// Notice: if cVal > 1, then since y ≠ 0, (c*y)^2 >= c^2 >= 4 > 1 automatically!
+	// If cVal == 1, then y^2 >= 1; if y^2 >= 4 done; if y^2 = 1 and (x ± y)^2 = 0, then x = ∓y so x^2 = 1, contradiction!
+	lines := []string{
+		"intro " + intro,
+		"constructor",
+		"· simp only [Int.pow_succ, Int.pow_zero]; grind",
+		"· intro _gd_hy _gd_hn",
+		"  have _gd_hpos : ∀ _gd_s : Int, _gd_s ≠ 0 → _gd_s * _gd_s ≥ 1 := by",
+		"    intro _gd_s _gd_hs; have _gd_h : 1 ≤ _gd_s ∨ _gd_s ≤ -1 := by omega",
+		"    rcases _gd_h with _gd_h1 | _gd_h2 <;> nlinarith_fallback",
+	}
+	// Replace placeholder with pure core Lean 4 (no nlinarith!).
+	lines[len(lines)-1] = "    rcases _gd_h with _gd_h1 | _gd_h2\n    · have : 0 ≤ (_gd_s - 1) * (_gd_s + 1) := Int.mul_nonneg (by omega) (by omega); grind\n    · have : 0 ≤ (-_gd_s - 1) * (-_gd_s + 1) := Int.mul_nonneg (by omega) (by omega); grind"
+	lines = append(lines,
+		"  have _gd_hsq : ∀ _gd_t : Int, 0 ≤ _gd_t * _gd_t := by",
+		"    intro _gd_t",
+		"    by_cases _gd_ht : 0 ≤ _gd_t",
+		"    · exact Int.mul_nonneg _gd_ht _gd_ht",
+		"    · have _gd_hn' := Int.mul_nonneg (show 0 ≤ -_gd_t by omega) (show 0 ≤ -_gd_t by omega)",
+		"      grind",
+		fmt.Sprintf("  have _gd_hf : ∀ _gd_s : Int, (_gd_s = -1 ∨ _gd_s = 1) → (_gd_x + _gd_s * (%d * _gd_y)) ^ 2 + (%d * _gd_y) ^ 2 > 1 := by", cVal, cVal),
+		"    intro _gd_s _gd_hs",
+		"    have _gd_ht := _gd_hpos _gd_y _gd_hy",
+		fmt.Sprintf("    have _gd_h1 : ((_gd_x + _gd_s * (%d * _gd_y)) ^ 2) = (_gd_x + _gd_s * (%d * _gd_y)) * (_gd_x + _gd_s * (%d * _gd_y)) := by simp only [Int.pow_succ, Int.pow_zero]; grind", cVal, cVal, cVal),
+		fmt.Sprintf("    have _gd_h2 : (%d * _gd_y) ^ 2 = (%d * _gd_y) * (%d * _gd_y) := by simp only [Int.pow_succ, Int.pow_zero]; grind", cVal, cVal, cVal),
+		fmt.Sprintf("    have _gd_hd_nn : 0 ≤ (_gd_x + _gd_s * (%d * _gd_y)) * (_gd_x + _gd_s * (%d * _gd_y)) := _gd_hsq _", cVal, cVal),
+		"    rw [_gd_h1, _gd_h2]",
+	)
+	if cVal > 1 {
+		lines = append(lines,
+			fmt.Sprintf("    have _gd_hcy2 : (%d * _gd_y) * (%d * _gd_y) = %d * (_gd_y * _gd_y) := by grind", cVal, cVal, cVal*cVal),
+			"    omega",
+		)
+	} else {
+		lines = append(lines,
+			"    have _gd_h1y : (1 * _gd_y) * (1 * _gd_y) = _gd_y * _gd_y := by grind",
+			"    rw [_gd_h1y]",
+			"    by_cases _gd_hd0 : _gd_x + _gd_s * (1 * _gd_y) = 0",
+			"    · by_cases _gd_hy1 : _gd_y = 1 ∨ _gd_y = -1",
+			"      · exfalso; apply _gd_hn",
+			"        rcases _gd_hs with _gd_rs | _gd_rs <;> rcases _gd_hy1 with _gd_ry | _gd_ry <;> (subst _gd_rs; subst _gd_ry; constructor <;> grind)",
+			"      · have _gd_hge : _gd_y * _gd_y ≥ 4 := by",
+			"          have _gd_hb : 2 ≤ _gd_y ∨ _gd_y ≤ -2 := by omega",
+			"          rcases _gd_hb with _gd_a | _gd_a",
+			"          · have := Int.mul_nonneg (show 0 ≤ _gd_y - 2 by omega) (show 0 ≤ _gd_y + 2 by omega); grind",
+			"          · have := Int.mul_nonneg (show 0 ≤ -_gd_y - 2 by omega) (show 0 ≤ -_gd_y + 2 by omega); grind",
+			"        omega",
+			"    · have _gd_hdp := _gd_hpos _ _gd_hd0",
+			"      omega",
+		)
+	}
+	lines = append(lines,
+		"  exact ⟨by have := _gd_hf (-1) (Or.inl rfl); simp only [Int.pow_succ, Int.pow_zero] at this ⊢; grind, by have := _gd_hf 1 (Or.inr rfl); simp only [Int.pow_succ, Int.pow_zero] at this ⊢; grind⟩",
+	)
+	return strings.Join(lines, "\n"), true
 }

@@ -537,3 +537,55 @@ func TestOrderDivStair37CoprimeFactorWitnessZeroAI(t *testing.T) {
 		}
 	}
 }
+
+func TestOrderDivBoundedModIdempotents(t *testing.T) {
+	leanBin := findLeanBinary(t)
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		stmt string
+	}{
+		{
+			"idempotents_mod_15",
+			"∀ (e : Int), 0 ≤ e → e < 15 → (e * e - e) % 15 = 0 → (e = 0 ∨ e = 1 ∨ e = 6 ∨ e = 10)",
+		},
+		{
+			"idempotents_mod_105",
+			"∀ (e : Int), 0 ≤ e → e < 105 → (e * e - e) % 105 = 0 → (e = 0 ∨ e = 1 ∨ e = 15 ∨ e = 21 ∨ e = 36 ∨ e = 70 ∨ e = 85 ∨ e = 91)",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synth, ok := SynthesizeOrderDivProof(tc.stmt)
+			if !ok {
+				t.Fatalf("expected SynthesizeOrderDivProof to prove %s", tc.name)
+			}
+			if err := VerifyCandidateProofBody(synth); err != nil {
+				t.Fatalf("anti-cheat failed: %v\n%s", err, synth)
+			}
+			out, err := ProveConjectureLoop(ctx, LeanConjecture{
+				Name:               tc.name,
+				Statement:          tc.stmt,
+				Domain:             "number_theory",
+				MaxAttempts:        1,
+				SkipCounterexample: true,
+			}, NewLemmaLibrary(), orderDivSynthTestProposer{}, leanBin, t.TempDir())
+			if err != nil {
+				t.Fatalf("ProveConjectureLoop errored: %v", err)
+			}
+			if out.EpistemicStatus != "PROVED" || !out.VerifiedByLean || out.Attempts != 1 {
+				t.Fatalf("expected PROVED on %s, got %+v\nsynth:\n%s", tc.name, out, synth)
+			}
+			for _, bad := range []string{"sorryAx", "ofReduceBool", "trustCompiler"} {
+				if strings.Contains(out.Axioms, bad) {
+					t.Fatalf("forbidden axiom %q: %s", bad, out.Axioms)
+				}
+			}
+		})
+	}
+	trap := "∀ (e : Int), 0 ≤ e → e < 15 → (e * e - e) % 15 = 0 → (e = 0 ∨ e = 1 ∨ e = 6)"
+	if body, ok := SynthesizeOrderDivProof(trap); ok {
+		t.Fatalf("must reject incomplete idempotent list, got:\n%s", body)
+	}
+}

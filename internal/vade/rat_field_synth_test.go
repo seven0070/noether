@@ -386,3 +386,98 @@ func TestRatFieldSynthesizerStair37GeneralUpgradesZeroAI(t *testing.T) {
 		})
 	}
 }
+
+func TestRatFieldStair38Wave2(t *testing.T) {
+	leanBin := findLeanBinary(t)
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		stmt string
+	}{
+		{
+			"signed_four_term_quartic_rat",
+			"∀ (w x y z : Rat), w ^ 4 + x ^ 2 * y ^ 2 + y ^ 2 * z ^ 2 + z ^ 2 * x ^ 2 ≥ 4 * w * x * y * z",
+		},
+		{
+			"cyclic_5var_engel_rat",
+			"∀ (a b c d e : Rat), 0 < a → 0 < b → 0 < c → 0 < d → 0 < e → a ^ 2 / (a + b) + b ^ 2 / (b + c) + c ^ 2 / (c + d) + d ^ 2 / (d + e) + e ^ 2 / (e + a) ≥ (a + b + c + d + e) / 2",
+		},
+		{
+			"const_weighted_engel_rat",
+			"∀ (w1 w2 w3 : Rat), 0 < w1 → 0 < w2 → 0 < w3 → (70 : Rat) ^ 2 / w1 + (21 : Rat) ^ 2 / w2 + (15 : Rat) ^ 2 / w3 ≥ (106 : Rat) ^ 2 / (w1 + w2 + w3)",
+		},
+		{
+			"simplex_4var_quartic_and_denom_split_rat",
+			"∀ (a b c d : Rat), 0 < a → 0 < b → 0 < c → 0 < d → a + b + c + d = 4 → a / (1 + b ^ 2) + b / (1 + c ^ 2) + c / (1 + d ^ 2) + d / (1 + a ^ 2) ≥ 2 ∧ a ^ 4 + b ^ 4 + c ^ 4 + d ^ 4 ≥ 4",
+		},
+		{
+			"unit_prod_4var_sum_and_sq_rat",
+			"∀ (a b c d : Rat), 0 < a → 0 < b → 0 < c → 0 < d → a * b * c * d = 1 → a + b + c + d ≥ 4 ∧ a ^ 2 + b ^ 2 + c ^ 2 + d ^ 2 ≥ 4",
+		},
+		{
+			"unit_prod_3var_cubic_denom_rat",
+			"∀ (a b c : Rat), 0 < a → 0 < b → 0 < c → a * b * c = 1 → 1 / (a ^ 3 + b ^ 3 + 1) + 1 / (b ^ 3 + c ^ 3 + 1) + 1 / (c ^ 3 + a ^ 3 + 1) ≤ 1",
+		},
+		{
+			"box_cube_3var_cyclic_rat",
+			"∀ (x y z : Rat), 0 ≤ x → x ≤ 1 → 0 ≤ y → y ≤ 1 → 0 ≤ z → z ≤ 1 → 0 ≤ x * (1 - y) + y * (1 - z) + z * (1 - x) ∧ x * (1 - y) + y * (1 - z) + z * (1 - x) ≤ 1",
+		},
+		{
+			"box_4var_signed_chsh_rat",
+			"∀ (a0 a1 b0 b1 : Rat), -1 ≤ a0 → a0 ≤ 1 → -1 ≤ a1 → a1 ≤ 1 → -1 ≤ b0 → b0 ≤ 1 → -1 ≤ b1 → b1 ≤ 1 → -2 ≤ a0 * b0 + a0 * b1 + a1 * b0 - a1 * b1 ∧ a0 * b0 + a0 * b1 + a1 * b0 - a1 * b1 ≤ 2",
+		},
+		{
+			"box_4var_cyclic_cap_two_rat",
+			"∀ (a b c d : Rat), 0 ≤ a → a ≤ 1 → 0 ≤ b → b ≤ 1 → 0 ≤ c → c ≤ 1 → 0 ≤ d → d ≤ 1 → a * (1 - b) + b * (1 - c) + c * (1 - d) + d * (1 - a) ≤ 2",
+		},
+		{
+			"piecewise_smooth_quad_lin_convexity_rat",
+			"let huber := fun (t : Rat) =>\n  let a := if 0 ≤ t then t else -t\n  if a ≤ 1 then t * t else 2 * a - 1\n∀ (x y : Rat),\n  2 * huber ((x + y) / 2) ≤ huber x + huber y",
+		},
+		{
+			"piecewise_smooth_quad_lin_convexity_single_line_rat",
+			"let huber := fun (t : Rat) => (let a := if 0 ≤ t then t else -t; if a ≤ 1 then t * t else 2 * a - 1); ∀ (x y : Rat), 2 * huber ((x + y) / 2) ≤ huber x + huber y",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synth, ok := SynthesizeRatFieldProof(tc.stmt)
+			if !ok {
+				t.Fatalf("expected SynthesizeRatFieldProof to prove %s", tc.name)
+			}
+			if err := VerifyCandidateProofBody(synth); err != nil {
+				t.Fatalf("anti-cheat failed for %s: %v\n%s", tc.name, err, synth)
+			}
+			out, err := ProveConjectureLoop(ctx, LeanConjecture{
+				Name:               tc.name,
+				Statement:          tc.stmt,
+				Domain:             "rational_field",
+				MaxAttempts:        1,
+				SkipCounterexample: true,
+			}, NewLemmaLibrary(), ratFieldSynthTestProposer{}, leanBin, t.TempDir())
+			if err != nil {
+				t.Fatalf("ProveConjectureLoop errored: %v", err)
+			}
+			if out.EpistemicStatus != "PROVED" || !out.VerifiedByLean || out.Attempts != 1 {
+				t.Fatalf("expected PROVED on %s, got %+v\nsynth:\n%s", tc.name, out, synth)
+			}
+			for _, bad := range []string{"sorryAx", "ofReduceBool", "trustCompiler"} {
+				if strings.Contains(out.Axioms, bad) {
+					t.Fatalf("forbidden axiom %q in %s: %s", bad, tc.name, out.Axioms)
+				}
+			}
+		})
+	}
+
+	rejects := []string{
+		"∀ (a b c d : Rat), 0 ≤ a → a ≤ 1 → 0 ≤ b → b ≤ 1 → 0 ≤ c → c ≤ 1 → 0 ≤ d → d ≤ 1 → a * (1 - b) + b * (1 - c) + c * (1 - d) + d * (1 - a) ≤ (3 : Rat) / 2",
+		"let absR := fun (u : Rat) => if 0 ≤ u then u else -u\nlet maxR := fun (u v : Rat) => if u ≤ v then v else u\n∀ (x y z : Rat), maxR (absR (x + y + z)) (maxR (absR (x + y - z)) (absR (x - y + z))) = absR x + absR y + absR z",
+	}
+	for _, stmt := range rejects {
+		if body, ok := SynthesizeRatFieldProof(stmt); ok {
+			t.Fatalf("must reject false claim %q, got:\n%s", stmt, body)
+		}
+	}
+}

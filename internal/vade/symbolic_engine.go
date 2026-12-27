@@ -18,11 +18,12 @@ const (
 	SymbolicEngineRatField           = "rat_field"
 	SymbolicEngineAlgebraList        = "algebra_list"
 	SymbolicEngineHOQuantifier       = "ho_quantifier"
+	SymbolicEngineADTStruct          = "adt_struct"
 	SymbolicEngineMultiStepComposer  = "multi_step_composer"
 )
 
 // SymbolicEngineNames returns a fresh copy of the ordered registry of Noether's
-// zero-AI symbolic proof synthesis engines (10 atomic engines + Stage-2 composer).
+// zero-AI symbolic proof synthesis engines (11 atomic engines + Stage-2 composer).
 func SymbolicEngineNames() []string {
 	return []string{
 		SymbolicEngineQuotientRing,
@@ -35,12 +36,13 @@ func SymbolicEngineNames() []string {
 		SymbolicEngineRatField,
 		SymbolicEngineAlgebraList,
 		SymbolicEngineHOQuantifier,
+		SymbolicEngineADTStruct,
 		SymbolicEngineMultiStepComposer,
 	}
 }
 
 // SynthesizeAtomicSymbolicProof dispatches stmt in priority order across
-// Noether's 10 atomic zero-AI, zero-Mathlib pure core Lean 4 symbolic
+// Noether's 11 atomic zero-AI, zero-Mathlib pure core Lean 4 symbolic
 // synthesizers without invoking Stage-2 multi-step composition:
 //  1. quotient_ring (`SynthesizeQuotientProof`)
 //  2. gcd_descent (`SynthesizeGCDDescentProof`)
@@ -52,6 +54,7 @@ func SymbolicEngineNames() []string {
 //  8. rat_field (`SynthesizeRatFieldProof`)
 //  9. algebra_list (`SynthesizeAlgebraListProof`)
 //  10. ho_quantifier (`SynthesizeHOQuantifierProof`)
+//  11. adt_struct (`SynthesizeADTStructProof`)
 func SynthesizeAtomicSymbolicProof(stmt string) (SymbolicEngineHit, bool) {
 	if tac, ok := SynthesizeQuotientProof(stmt); ok {
 		return SymbolicEngineHit{Engine: SymbolicEngineQuotientRing, Tactic: tac}, true
@@ -83,17 +86,35 @@ func SynthesizeAtomicSymbolicProof(stmt string) (SymbolicEngineHit, bool) {
 	if tac, ok := SynthesizeHOQuantifierProof(stmt); ok {
 		return SymbolicEngineHit{Engine: SymbolicEngineHOQuantifier, Tactic: tac}, true
 	}
+	if tac, ok := SynthesizeADTStructProof(stmt); ok {
+		return SymbolicEngineHit{Engine: SymbolicEngineADTStruct, Tactic: tac}, true
+	}
 	return SymbolicEngineHit{}, false
 }
 
 // SynthesizeSymbolicProof dispatches stmt in two stages across Noether's
 // zero-AI, zero-Mathlib pure core Lean 4 symbolic synthesizers:
-//   - Stage 1: the 10 atomic engines via `SynthesizeAtomicSymbolicProof`
-//   - Stage 2 (invoked only if all 10 atomic engines return false):
+//   - Stage 1: the 11 atomic engines via `SynthesizeAtomicSymbolicProof`
+//   - Stage 2 (invoked only if all 11 atomic engines return false):
 //     `multi_step_composer` (`SynthesizeComposedProof`)
 //
 // Every emitted tactic body is still independently anti-cheat checked,
 // kernel-verified by Lean 4, and axiom-audited via `#print axioms`.
+// SynthesizeSymbolicProofForTheorem is like SynthesizeSymbolicProof, also
+// passing thmName so engines handling well-founded `let rec` definitions
+// inside `abbrev <thmName>__stmt` can unfold `<thmName>__stmt.<fn>`.
+func SynthesizeSymbolicProofForTheorem(thmName, stmt string) (SymbolicEngineHit, bool) {
+	if thmName != "" {
+		if tac, ok := SynthesizeADTStructProofForTheorem(thmName, stmt); ok {
+			return SymbolicEngineHit{Engine: SymbolicEngineADTStruct, Tactic: tac}, true
+		}
+		if tac, ok := SynthesizeRecurrenceProofForTheorem(thmName, stmt); ok {
+			return SymbolicEngineHit{Engine: SymbolicEngineCombGraph, Tactic: tac}, true
+		}
+	}
+	return SynthesizeSymbolicProof(stmt)
+}
+
 func SynthesizeSymbolicProof(stmt string) (SymbolicEngineHit, bool) {
 	if hit, ok := SynthesizeAtomicSymbolicProof(stmt); ok {
 		return hit, true
