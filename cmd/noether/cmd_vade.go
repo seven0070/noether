@@ -77,7 +77,7 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  lean-verify-bundle --manifest=<Theory.lean.bundle.json> [--lean-bin=<path>] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-campaign      --workspace=<dir> [--domains=number_theory,int,divisibility,algebra] [--per-domain=3] [--proposer=offline|http] [--model=<id>] [--escalate-model=<id>] [--workers=2] [--prelude=true] [--seal-bundle=true] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-report        --workspace=<dir> [--out=<REPORT.md>] [--json]")
-	fmt.Fprintln(os.Stderr, "  lean-learn         [--list-open] [--target=collatz|goldbach|legendre] [--rounds=3] [--max-mod-bits=8] [--out=discoveries/frontier_learn] [--lean-bin=lean] [--workers=4] [--json]")
+	fmt.Fprintln(os.Stderr, "  lean-learn         [--list-open] [--target=collatz|goldbach|legendre|twin_primes|odd_perfect|brocard|all] [--rounds=3] [--max-mod-bits=8] [--out=discoveries/frontier_learn] [--lean-bin=lean] [--workers=4] [--json]")
 	fmt.Fprintln(os.Stderr, "  audit      --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  status     --ledger=<path/ledger.jsonl> [--json]")
 	fmt.Fprintln(os.Stderr, "  sink       --workspace=<dir> [--max-cx=32] [--json]")
@@ -1493,7 +1493,7 @@ func cmdVADELeanReport(args []string) int {
 func cmdVADELeanLearn(args []string) int {
 	fs := flag.NewFlagSet("vade lean-learn", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	target := fs.String("target", "collatz", "open problem target ID or Lean name (collatz|goldbach|legendre)")
+	target := fs.String("target", "collatz", "open problem target ID or Lean name (collatz|goldbach|legendre|twin_primes|odd_perfect|brocard|all)")
 	listOpen := fs.Bool("list-open", false, "list all registered genuine unsolved open problems and exit")
 	rounds := fs.Int("rounds", 3, "number of learning rounds to execute this invocation (continues from existing memory)")
 	maxModBits := fs.Int("max-mod-bits", 8, "max modulus bit-depth for Terras congruence-descent discovery")
@@ -1512,10 +1512,10 @@ func cmdVADELeanLearn(args []string) int {
 			fmt.Println(string(b))
 			return 0
 		}
-		fmt.Printf("%-10s  %-14s  %-36s  %s\n", "ID", "STATUS", "LEAN NAME", "TITLE")
-		fmt.Printf("%-10s  %-14s  %-36s  %s\n", strings.Repeat("-", 10), strings.Repeat("-", 14), strings.Repeat("-", 36), strings.Repeat("-", 30))
+		fmt.Printf("%-12s  %-14s  %-40s  %s\n", "ID", "STATUS", "LEAN NAME", "TITLE")
+		fmt.Printf("%-12s  %-14s  %-40s  %s\n", strings.Repeat("-", 12), strings.Repeat("-", 14), strings.Repeat("-", 40), strings.Repeat("-", 30))
 		for _, p := range probs {
-			fmt.Printf("%-10s  %-14s  %-36s  %s\n", p.ID, p.KnownStatus, p.Name, p.Title)
+			fmt.Printf("%-12s  %-14s  %-40s  %s\n", p.ID, p.KnownStatus, p.Name, p.Title)
 		}
 		return 0
 	}
@@ -1548,8 +1548,41 @@ func cmdVADELeanLearn(args []string) int {
 		return 2
 	}
 
+	targetID := strings.TrimSpace(*target)
+	if strings.EqualFold(targetID, "all") {
+		reports, err := vade.RunAllFrontierLearning(context.Background(), vade.FrontierLearnConfig{
+			Rounds:             *rounds,
+			MaxModBits:         *maxModBits,
+			OutDir:             *outDir,
+			LeanBin:            leanBin,
+			Workers:            *workers,
+			AttemptTargetFirst: true,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error running lean-learn --target=all: %v\n", err)
+			return 1
+		}
+		if *asJSON {
+			b, _ := json.MarshalIndent(reports, "", "  ")
+			fmt.Println(string(b))
+			return 0
+		}
+		fmt.Printf("%-12s | %-13s | %6s | %4s | %4s | %5s | %4s | %6s | %10s | %4s | %5s\n",
+			"ID", "STATUS", "ROUNDS", "INV", "DESC", "BOUND", "REF", "REUSED", "DENSITY", "OBST", "CHAIN")
+		fmt.Printf("%s\n", strings.Repeat("-", 107))
+		for _, rep := range reports {
+			densityStr := fmt.Sprintf("%.2f%%", rep.DensityPct)
+			fmt.Printf("%-12s | %-13s | %6d | %4d | %4d | %5d | %4d | %6d | %10s | %4d | %5v\n",
+				rep.TargetID, rep.TargetStatus, rep.RoundsCompleted,
+				rep.InvariantCount, rep.CongruenceDescentCount, rep.BoundedCheckCount,
+				rep.TotalRefutedHypotheses, rep.ReusedFromMemoryCount,
+				densityStr, rep.OpenObstructionsCount, rep.MemoryChainValid)
+		}
+		return 0
+	}
+
 	rep, err := vade.RunFrontierLearning(context.Background(), vade.FrontierLearnConfig{
-		TargetID:           strings.TrimSpace(*target),
+		TargetID:           targetID,
 		Rounds:             *rounds,
 		MaxModBits:         *maxModBits,
 		OutDir:             *outDir,
@@ -1579,7 +1612,12 @@ func cmdVADELeanLearn(args []string) int {
 	fmt.Printf("Status:                 %s\n", rep.TargetStatus)
 	fmt.Printf("Rounds Completed:       %d (executed %d this run)\n", rep.RoundsCompleted, len(rep.RoundHistory))
 	fmt.Printf("Learned Theorems:       +%d new / %d total\n", newLearned, rep.TotalLearnedTheorems)
+	fmt.Printf("  Invariants:           %d\n", rep.InvariantCount)
+	fmt.Printf("  Congruence Descent:   %d\n", rep.CongruenceDescentCount)
+	fmt.Printf("  Bounded Checks:       %d\n", rep.BoundedCheckCount)
 	fmt.Printf("Refuted Hypotheses:     +%d new / %d total\n", newRefuted, rep.TotalRefutedHypotheses)
+	fmt.Printf("Reused from Memory:     %d\n", rep.ReusedFromMemoryCount)
+	fmt.Printf("Verified Artifacts:     %d\n", rep.TotalVerifiedArtifacts)
 	if rep.DensityDen > 0 {
 		fmt.Printf("Exact Proved Density:   %d/%d = %.4f%%\n", rep.DensityNum, rep.DensityDen, rep.DensityPct)
 	}

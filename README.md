@@ -1,4 +1,4 @@
-# Noether v21.0
+# Noether v22.0
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
@@ -18,6 +18,53 @@ Every proof, numerical enclosure, simulation, combinatorial search result, and A
 | `UNKNOWN` | 0 | Incomplete, budget exhausted, drift violation, probabilistic-only result (e.g., BPSW `>= 2^64`), or unproved obligation. |
 
 When aggregating obligations into a `cert/v1` or `cert/v2` certificate's `overall_status`, the kernel selects the **weakest** rank (`UNKNOWN` always dominates; `REFUTED` is never hidden behind `PROVED`).
+
+---
+
+## What's New in v22.0 (Stair 41: Six Unsolved Open Problems & Partial-Progress Taxonomy, PR `#80`)
+
+All built with **zero external Go dependencies**, **zero Mathlib**, **zero `sorry`**, **zero custom axioms**, **zero `native_decide`/`Lean.ofReduceBool`/`trustCompiler`**, and the **frozen TCB completely untouched** (`internal/kernel`, `internal/drat`, `internal/sat/rup`, `cmd/noether-verify`, `go.mod`):
+
+### 1. Six Genuine Unsolved Open Problems (`OpenFrontierRegistry`, [`internal/vade/open_frontier.go`](internal/vade/open_frontier.go), [`internal/vade/open_frontier_ext.go`](internal/vade/open_frontier_ext.go))
+Expands `OpenFrontierRegistry()` from 3 to **6 genuine unsolved open mathematical problems** formalized in pure core Lean 4.37.1 (zero Mathlib, passing `ValidateLeanStatement` and live Lean 4.37.1 type-checking), each strictly remaining **`OPEN_UNSOLVED`**:
+
+- **Existing (v21.0)**: `collatz` (`open_collatz_3n_plus_1`, Collatz $3n+1$), `goldbach` (`open_goldbach_even_ge4`, Strong Goldbach), `legendre` (`open_legendre_prime_between_squares`, Legendre's Conjecture).
+- **New in v22.0 (`internal/vade/open_frontier_ext.go`)**:
+  - **`twin_primes` (`open_twin_prime_conjecture`)** — Twin Prime Conjecture: 4 universal invariants (`twin_primes_base_3_5`, `twin_primes_mod6_structure`, `twin_primes_middle_div_6` showing `(p+1) % 6 = 0`, and `twin_primes_unique_triplet_3_5_7`), expanding bounded twin-prime milestone checks (`N ≤ 59 / 149 / 281` across R1–R3), and 3 Lean-refuted false probes.
+  - **`odd_perfect` (`open_no_odd_perfect_number`)** — Existence of an Odd Perfect Number (~2,300+ years): 5 universal invariants (`odd_perfect_not_1`, `odd_perfect_sigma_self_ge_n`, `odd_perfect_sigma_ge_succ_for_ge2`, `odd_perfect_no_prime_is_perfect`, and `odd_perfect_semiprime_sigma_formula_lt`), expanding bounded odd non-perfect ranges via exact `sigmaAux` (`1..75` across R1–R3), and 3 Lean-refuted false probes. *(Honest scope note: `odd_perfect_semiprime_sigma_formula_lt` proves the algebraic inequality `(p+1)(q+1) < 2pq` for `3 ≤ p < q` in Lean 4; the multiplicativity step `σ(pq) = (p+1)(q+1)` is stated in its description rather than formalized in Lean.)*
+  - **`brocard` (`open_brocard_brown_numbers`)** — Brocard's Problem ($n! + 1 = m^2$, unsolved since 1876): 6 universal invariants (Brown-number witnesses `(4,5)`, `(5,11)`, `(7,71)`, plus universal `mod 4`, `mod 8`, and `mod 10 ∈ {1,9}` exclusions), fast exact `math/big` `isqrt`-bracketed non-solution intervals (`n = 8..16` across R1–R3), and 3 Lean-refuted false probes.
+
+### 2. Partial-Progress Taxonomy & `--target=all` Multi-Frontier CLI ([`internal/vade/frontier_learner.go`](internal/vade/frontier_learner.go), [`cmd/noether/cmd_vade.go`](cmd/noether/cmd_vade.go))
+- **Tamper-Checked Taxonomy Fields on `FrontierLearnReport`**: Adds `InvariantCount` (`invariant_count`), `CongruenceDescentCount` (`congruence_descent_count`), `BoundedCheckCount` (`bounded_check_count`), `ReusedFromMemoryCount` (`reused_from_memory_count`), and `TotalVerifiedArtifacts` (`total_verified_artifacts`) — preserving all existing JSON fields. Taxonomy counts are computed from the reloaded SHA-256 hash-chained `frontier_memory.jsonl`, and `ReusedFromMemoryCount` captures the count of verified learned theorems + refuted hypotheses already persisted before the current invocation began.
+- **Multi-Frontier Runner (`RunAllFrontierLearning` / `noether vade lean-learn --target=all`)**: Runs all 6 open problems cleanly in a single invocation, isolating each problem's hash-chained `frontier_memory.jsonl` and `frontier_report.json` under `<out>/<id>/` and emitting either a JSON array (`--json`) or a structured summary table.
+
+### 3. Verified Live Multi-Frontier CLI Run (`noether vade lean-learn --target=all --rounds=3 --max-mod-bits=8 --workers=4`, Lean 4.37.1)
+Wall time **`23.86s`** (`user 36.80s`, `sys 13.49s`), **`72`** verified artifacts across R1–R3 (`54` learned + `18` refuted), **`0`** failed/unverified, **`0`** duplicates, **`0`** forbidden axioms, all strictly `OPEN_UNSOLVED`, all `MemoryChainValid = true`:
+
+| ID | Status | Rounds | Inv | Desc | Bound | Ref | Ver | Reused | Density | Obst | Ms | Chain |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---|
+| `collatz` | `OPEN_UNSOLVED` | 3 | 3 | 15 | 0 | 3 | 21 | 0 | `237/256` (`92.58%`) | 19 | `7721` | `true` |
+| `goldbach` | `OPEN_UNSOLVED` | 3 | 3 | 0 | 3 | 3 | 9 | 0 | `0/1` (`0.00%`) | 1 | `3565` | `true` |
+| `legendre` | `OPEN_UNSOLVED` | 3 | 3 | 0 | 3 | 3 | 9 | 0 | `0/1` (`0.00%`) | 1 | `3241` | `true` |
+| `twin_primes` | `OPEN_UNSOLVED` | 3 | 4 | 0 | 3 | 3 | 10 | 0 | `0/1` (`0.00%`) | 1 | `3161` | `true` |
+| `odd_perfect` | `OPEN_UNSOLVED` | 3 | 5 | 0 | 3 | 3 | 11 | 0 | `0/1` (`0.00%`) | 1 | `3330` | `true` |
+| `brocard` | `OPEN_UNSOLVED` | 3 | 6 | 0 | 3 | 3 | 12 | 0 | `0/1` (`0.00%`) | 1 | `2818` | `true` |
+| **Total (R1–R3)** | **All `OPEN_UNSOLVED`** | **18** | **24** | **15** | **15** | **18** | **72** | **0** | — | **24** | **`23836`** | **6/6 `true`** |
+
+- **Cross-Process Reuse Check (`--target=brocard --rounds=1 --out=<out>/brocard --json`)**: `rounds=4`, `reused=12`, `learned=10` (`inv=6`, `desc=0`, `bound=4`), `ref=3`, `ver=13`, `+1` new bounded check, `failed=0`, `dups=0`, `chain=true`, `706ms`.
+
+```bash
+# List all 6 registered unsolved open problems
+noether vade lean-learn --list-open
+
+# Run 3 rounds across all 6 open problems (isolated memory under <out>/<id>/)
+noether vade lean-learn --target=all --rounds=3 --max-mod-bits=8 --workers=4 --out=discoveries/frontier_all
+
+# Resume a single problem in a separate process (reusing persisted verified artifacts)
+noether vade lean-learn --target=brocard --rounds=1 --out=discoveries/frontier_all/brocard --json
+```
+
+*(Strict scientific honesty: All 6 conjectures remain strictly **`OPEN_UNSOLVED`**. Partial structural invariants, finite congruence-descent densities, and bounded verification intervals do **not** prove the full open conjectures. All 9 existing offline benchmark suites remain untouched at **650/650 (100%)** with `0` bad axioms.)*
 
 ---
 

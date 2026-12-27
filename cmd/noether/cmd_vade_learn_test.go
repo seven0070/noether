@@ -44,8 +44,8 @@ func TestVADELeanLearnListOpen(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &probs); err != nil {
 		t.Fatalf("unmarshal --list-open json: %v\nstdout:\n%s", err, out)
 	}
-	if len(probs) != 3 {
-		t.Fatalf("expected 3 registered open problems, got %d", len(probs))
+	if len(probs) != 6 {
+		t.Fatalf("expected 6 registered open problems, got %d", len(probs))
 	}
 
 	seen := make(map[string]bool, len(probs))
@@ -55,7 +55,7 @@ func TestVADELeanLearnListOpen(t *testing.T) {
 			t.Fatalf("open problem %q KnownStatus = %q, want %q", p.ID, p.KnownStatus, vade.FrontierStatusOpenUnsolved)
 		}
 	}
-	for _, wantID := range []string{"collatz", "goldbach", "legendre"} {
+	for _, wantID := range []string{"collatz", "goldbach", "legendre", "twin_primes", "odd_perfect", "brocard"} {
 		if !seen[wantID] {
 			t.Fatalf("missing open problem %q in --list-open output", wantID)
 		}
@@ -70,6 +70,20 @@ func TestVADELeanLearnListOpen(t *testing.T) {
 	}
 	if tableOut == "" {
 		t.Fatalf("expected non-empty table output from lean-learn --list-open")
+	}
+}
+
+func assertVADELearnTaxonomyCLI(t *testing.T, rep vade.FrontierLearnReport) {
+	t.Helper()
+	sum := rep.InvariantCount + rep.CongruenceDescentCount + rep.BoundedCheckCount
+	if sum != rep.TotalLearnedTheorems {
+		t.Fatalf("%s taxonomy sum inv(%d)+desc(%d)+bound(%d)=%d != TotalLearnedTheorems(%d)",
+			rep.TargetID, rep.InvariantCount, rep.CongruenceDescentCount, rep.BoundedCheckCount, sum, rep.TotalLearnedTheorems)
+	}
+	wantArtifacts := rep.TotalLearnedTheorems + rep.TotalRefutedHypotheses
+	if rep.TotalVerifiedArtifacts != wantArtifacts {
+		t.Fatalf("%s TotalVerifiedArtifacts=%d != learned(%d)+refuted(%d)=%d",
+			rep.TargetID, rep.TotalVerifiedArtifacts, rep.TotalLearnedTheorems, rep.TotalRefutedHypotheses, wantArtifacts)
 	}
 }
 
@@ -107,6 +121,10 @@ func TestVADELeanLearnCollatzCrossRunPersistence(t *testing.T) {
 	if rep1.TotalLearnedTheorems <= 0 {
 		t.Fatalf("run 1 TotalLearnedTheorems = %d, want > 0", rep1.TotalLearnedTheorems)
 	}
+	if rep1.ReusedFromMemoryCount != 0 {
+		t.Fatalf("run 1 ReusedFromMemoryCount = %d, want 0", rep1.ReusedFromMemoryCount)
+	}
+	assertVADELearnTaxonomyCLI(t, rep1)
 	if rep1.DensityPct <= 0 {
 		t.Fatalf("run 1 DensityPct = %.4f, want > 0", rep1.DensityPct)
 	}
@@ -141,6 +159,10 @@ func TestVADELeanLearnCollatzCrossRunPersistence(t *testing.T) {
 	if rep2.RoundsCompleted != 2 {
 		t.Fatalf("run 2 RoundsCompleted = %d, want 2", rep2.RoundsCompleted)
 	}
+	if rep2.ReusedFromMemoryCount <= 0 || rep2.ReusedFromMemoryCount != rep1.TotalVerifiedArtifacts {
+		t.Fatalf("run 2 ReusedFromMemoryCount = %d, want %d (> 0)", rep2.ReusedFromMemoryCount, rep1.TotalVerifiedArtifacts)
+	}
+	assertVADELearnTaxonomyCLI(t, rep2)
 	if rep2.TotalLearnedTheorems <= rep1.TotalLearnedTheorems {
 		t.Fatalf("run 2 TotalLearnedTheorems (%d) did not strictly grow over run 1 (%d)",
 			rep2.TotalLearnedTheorems, rep1.TotalLearnedTheorems)
@@ -152,4 +174,49 @@ func TestVADELeanLearnCollatzCrossRunPersistence(t *testing.T) {
 	if !rep2.MemoryChainValid {
 		t.Fatalf("run 2 MemoryChainValid = false, want true")
 	}
+}
+
+func TestVADELeanLearnBrocardCLI(t *testing.T) {
+	leanBin := findLeanForCLITest(t)
+	outDir := t.TempDir()
+
+	code, out := captureStdoutForVADELearnTest(t, func() int {
+		return cmdVADE([]string{
+			"lean-learn",
+			"--target=brocard",
+			"--rounds=1",
+			"--max-mod-bits=6",
+			"--out=" + outDir,
+			"--lean-bin=" + leanBin,
+			"--workers=2",
+			"--json",
+		})
+	})
+	if code != 0 {
+		t.Fatalf("lean-learn --target=brocard exit=%d, want 0", code)
+	}
+
+	var rep vade.FrontierLearnReport
+	if err := json.Unmarshal([]byte(out), &rep); err != nil {
+		t.Fatalf("unmarshal brocard report: %v\nstdout:\n%s", err, out)
+	}
+	if rep.TargetID != "brocard" {
+		t.Fatalf("TargetID = %q, want %q", rep.TargetID, "brocard")
+	}
+	if rep.TargetStatus != vade.FrontierStatusOpenUnsolved {
+		t.Fatalf("TargetStatus = %q, want %q", rep.TargetStatus, vade.FrontierStatusOpenUnsolved)
+	}
+	if rep.RoundsCompleted != 1 {
+		t.Fatalf("RoundsCompleted = %d, want 1", rep.RoundsCompleted)
+	}
+	if rep.TotalLearnedTheorems <= 0 {
+		t.Fatalf("TotalLearnedTheorems = %d, want > 0", rep.TotalLearnedTheorems)
+	}
+	if rep.TotalRefutedHypotheses <= 0 {
+		t.Fatalf("TotalRefutedHypotheses = %d, want > 0", rep.TotalRefutedHypotheses)
+	}
+	if !rep.MemoryChainValid {
+		t.Fatalf("MemoryChainValid = false, want true")
+	}
+	assertVADELearnTaxonomyCLI(t, rep)
 }

@@ -154,6 +154,11 @@ type FrontierLearnReport struct {
 	RoundsCompleted        int                   `json:"rounds_completed"`
 	TotalLearnedTheorems   int                   `json:"total_learned_theorems"`
 	TotalRefutedHypotheses int                   `json:"total_refuted_hypotheses"`
+	InvariantCount         int                   `json:"invariant_count"`
+	CongruenceDescentCount int                   `json:"congruence_descent_count"`
+	BoundedCheckCount      int                   `json:"bounded_check_count"`
+	ReusedFromMemoryCount  int                   `json:"reused_from_memory_count"`
+	TotalVerifiedArtifacts int                   `json:"total_verified_artifacts"`
 	DensityNum             uint64                `json:"density_num"`
 	DensityDen             uint64                `json:"density_den"`
 	DensityPct             float64               `json:"density_pct"`
@@ -665,6 +670,7 @@ func RunFrontierLearning(ctx context.Context, cfg FrontierLearnConfig) (*Frontie
 	if len(mem.Entries) > 0 && mem.Entries[0].TargetID != "" && mem.Entries[0].TargetID != prob.ID {
 		return nil, fmt.Errorf("frontier memory %q belongs to target %q, not %q", memPath, mem.Entries[0].TargetID, prob.ID)
 	}
+	reusedFromMemory := len(mem.LearnedByName) + len(mem.RefutedByName)
 
 	workDir, err := os.MkdirTemp(cfg.OutDir, ".lean-work-*")
 	if err != nil {
@@ -791,6 +797,22 @@ func RunFrontierLearning(ctx context.Context, cfg FrontierLearnConfig) (*Frontie
 	}
 	densityNum, densityDen, densityPct := ComputeProvedDensity(reloaded.CoveredCongruenceClasses())
 
+	invariantCount := 0
+	congruenceDescentCount := 0
+	boundedCheckCount := 0
+	for _, entry := range reloaded.LearnedByName {
+		switch entry.Kind {
+		case "invariant":
+			invariantCount++
+		case "congruence_descent":
+			congruenceDescentCount++
+		case "bounded_check":
+			boundedCheckCount++
+		}
+	}
+	totalLearned := len(reloaded.LearnedByName)
+	totalRefuted := len(reloaded.RefutedByName)
+
 	sampleObs := latestObstructions
 	if len(sampleObs) > flMaxSampleObstruct {
 		sampleObs = sampleObs[:flMaxSampleObstruct]
@@ -804,8 +826,13 @@ func RunFrontierLearning(ctx context.Context, cfg FrontierLearnConfig) (*Frontie
 		TargetName:             prob.Name,
 		TargetStatus:           targetStatus,
 		RoundsCompleted:        reloaded.CompletedRounds,
-		TotalLearnedTheorems:   len(reloaded.LearnedByName),
-		TotalRefutedHypotheses: len(reloaded.RefutedByName),
+		TotalLearnedTheorems:   totalLearned,
+		TotalRefutedHypotheses: totalRefuted,
+		InvariantCount:         invariantCount,
+		CongruenceDescentCount: congruenceDescentCount,
+		BoundedCheckCount:      boundedCheckCount,
+		ReusedFromMemoryCount:  reusedFromMemory,
+		TotalVerifiedArtifacts: totalLearned + totalRefuted,
 		DensityNum:             densityNum,
 		DensityDen:             densityDen,
 		DensityPct:             densityPct,
@@ -827,4 +854,32 @@ func RunFrontierLearning(ctx context.Context, cfg FrontierLearnConfig) (*Frontie
 	}
 
 	return report, nil
+}
+
+// RunAllFrontierLearning executes RunFrontierLearning cleanly for every open
+// problem in OpenFrontierRegistry, isolating each problem's hash-chained
+// frontier_memory.jsonl and frontier_report.json inside <baseCfg.OutDir>/<prob.ID>.
+func RunAllFrontierLearning(ctx context.Context, baseCfg FrontierLearnConfig) ([]*FrontierLearnReport, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if strings.TrimSpace(baseCfg.OutDir) == "" {
+		return nil, errors.New("multi-frontier learning requires a non-empty OutDir")
+	}
+	probs := OpenFrontierRegistry()
+	reports := make([]*FrontierLearnReport, 0, len(probs))
+	for _, prob := range probs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		cfg := baseCfg
+		cfg.TargetID = prob.ID
+		cfg.OutDir = filepath.Join(baseCfg.OutDir, prob.ID)
+		rep, err := RunFrontierLearning(ctx, cfg)
+		if err != nil {
+			return nil, fmt.Errorf("frontier learning %s: %w", prob.ID, err)
+		}
+		reports = append(reports, rep)
+	}
+	return reports, nil
 }
