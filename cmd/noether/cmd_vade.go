@@ -52,6 +52,8 @@ func cmdVADE(args []string) int {
 		return cmdVADELeanSearch(rest)
 	case "lean-compress":
 		return cmdVADELeanCompress(rest)
+	case "lean-loop":
+		return cmdVADELeanLoop(rest)
 	case "audit":
 		return cmdVADEAudit(rest)
 	case "status":
@@ -71,7 +73,7 @@ func cmdVADE(args []string) int {
 }
 
 func vadeUsage() {
-	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|audit|status|sink|flashback> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|audit|status|sink|flashback> [flags]")
 	fmt.Fprintln(os.Stderr, "subcommands:")
 	fmt.Fprintln(os.Stderr, "  run                --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  evolve             --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
@@ -87,6 +89,7 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  lean-substrate     [--lean-bin=lean] [--lake-dir=<dir>] [--verify-smoke] [--manifest-out=<file.json>] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-search        --name=<id> --stmt=<prop> [--domain=<d>] [--proposer=offline|http] [--workers=4] [--max-nodes=24] [--max-calls=32] [--out=discoveries/lean_search] [--resume] [--lake-dir=<dir>] [--export-rlvr=<file.jsonl>] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-compress      (--demo-heldout | --trajectories=<trajectories.jsonl>) [--out=discoveries/lean_compress] [--min-utility=0.0] [--max-promoted=8] [--lean-bin=lean] [--json]")
+	fmt.Fprintln(os.Stderr, "  lean-loop          [--demo-eval] [--generations=3] [--workers=4] [--max-calls=2] [--max-nodes=6] [--seed=42] [--out=discoveries/lean_loop] [--lean-bin=lean] [--lake-dir=<dir>] [--json]")
 	fmt.Fprintln(os.Stderr, "  audit      --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  status     --ledger=<path/ledger.jsonl> [--json]")
 	fmt.Fprintln(os.Stderr, "  sink       --workspace=<dir> [--max-cx=32] [--json]")
@@ -2020,6 +2023,111 @@ func cmdVADELeanCompress(args []string) int {
 	if rep.PromotedLibraryPath != "" {
 		fmt.Printf("Promoted Library:   %s\n", rep.PromotedLibraryPath)
 	}
+	fmt.Printf("Elapsed:            %dms\n", rep.ElapsedMs)
+	return 0
+}
+
+func cmdVADELeanLoop(args []string) int {
+	fs := flag.NewFlagSet("vade lean-loop", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	generations := fs.Int("generations", 3, "number of expert-iteration generations to run after Gen 0 baseline")
+	demoEval := fs.Bool("demo-eval", false, "run built-in leakage-resistant multi-family fixture (DefaultExpertLoopFixture)")
+	workers := fs.Int("workers", 4, "parallel worker count (1..8)")
+	maxCalls := fs.Int("max-calls", 2, "fixed equal-compute max Lean kernel calls per held-out goal")
+	maxNodes := fs.Int("max-nodes", 6, "fixed equal-compute max search nodes per held-out goal")
+	seed := fs.Int64("seed", 42, "deterministic tie-breaking seed")
+	outDir := fs.String("out", "discoveries/lean_loop", "output directory for checkpoints, loop_lineage.jsonl, and research_loop_report.json")
+	leanBinFlag := fs.String("lean-bin", "lean", "path to lean binary (auto-detected from PATH or ~/.elan/bin/lean when set to lean)")
+	lakeDir := fs.String("lake-dir", "", "optional pinned Lake workspace directory")
+	asJSON := fs.Bool("json", false, "output structured JSON report")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	if *generations <= 0 {
+		fmt.Fprintln(os.Stderr, "error: --generations must be >= 1")
+		return 2
+	}
+	if *workers <= 0 || *workers > 8 {
+		fmt.Fprintln(os.Stderr, "error: --workers must be between 1 and 8")
+		return 2
+	}
+	if *maxCalls <= 0 {
+		fmt.Fprintln(os.Stderr, "error: --max-calls must be >= 1")
+		return 2
+	}
+	if *maxNodes <= 0 {
+		fmt.Fprintln(os.Stderr, "error: --max-nodes must be >= 1")
+		return 2
+	}
+
+	leanArg := strings.TrimSpace(*leanBinFlag)
+	var leanBin string
+	var err error
+	if leanArg == "" || leanArg == "lean" {
+		leanBin, err = resolveLeanBin("")
+	} else if p, lookErr := exec.LookPath(leanArg); lookErr == nil {
+		leanBin = p
+	} else {
+		leanBin, err = resolveLeanBin(leanArg)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+
+	_ = *demoEval
+	trainGoals, heldOutGoals := vade.DefaultExpertLoopFixture()
+
+	cfg := vade.ResearchLoopConfig{
+		OutDir:              strings.TrimSpace(*outDir),
+		LeanBin:             leanBin,
+		LakeDir:             strings.TrimSpace(*lakeDir),
+		MaxGenerations:      *generations,
+		Workers:             *workers,
+		MaxNodesPerGoal:     *maxNodes,
+		MaxLeanCallsPerGoal: *maxCalls,
+		Seed:                *seed,
+		TrainGoals:          trainGoals,
+		HeldOutGoals:        heldOutGoals,
+	}
+
+	lib := vade.NewLemmaLibrary()
+	rep, err := vade.RunExpertIterationLoop(context.Background(), lib, cfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error running lean-loop: %v\n", err)
+		return 1
+	}
+
+	if *asJSON {
+		b, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(b))
+		return 0
+	}
+
+	fmt.Printf("Toolchain ID:       %s\n", rep.ToolchainID)
+	fmt.Printf("Split Audit:        passed=%v exact_clean=%v skeleton_clean=%v train=%d held_out=%d split_hash=%s\n",
+		rep.SplitAudit.Passed, rep.SplitAudit.ZeroExactOverlap, rep.SplitAudit.ZeroSkeletonOverlap,
+		rep.SplitAudit.TrainCount, rep.SplitAudit.HeldOutCount, rep.SplitAudit.SplitHash)
+	fmt.Println("GEN | DECISION | SOLVED | CALLS | PROOF_B | AUDITOR | AGENDA")
+	for _, h := range rep.History {
+		auditor := "PASS"
+		if !h.Audit.Passed {
+			auditor = "VETO"
+		}
+		fmt.Printf("%3d | %-8s | %2d/%-3d | %5d | %7d | %-7s | %s\n",
+			h.Generation, h.Decision, h.HeldOutSolved, h.HeldOutTotal,
+			h.HeldOutLeanCalls, h.HeldOutProofBytes, auditor, h.NextAgenda)
+	}
+	fmt.Printf("Equal-Compute Delta: solved=%d->%d (%+d) lean_calls=%d->%d (saved=%+d) kept=%d reverted=%d best_gen=%d\n",
+		rep.BaselineSolved, rep.BestSolved, rep.SolvedDelta,
+		rep.BaselineLeanCalls, rep.BestLeanCalls, rep.LeanCallsSaved,
+		rep.KeptGenerations, rep.RevertedGenerations, rep.BestGeneration)
+	if rep.BestCheckpointPath != "" {
+		fmt.Printf("Best Checkpoint:    %s (hash=%s)\n", rep.BestCheckpointPath, rep.BestCheckpointHash)
+	}
+	fmt.Printf("Lineage Chain:      %s (valid=%v)\n", rep.LineageFile, rep.LineageChainValid)
+	fmt.Printf("Report File:        %s\n", rep.ReportPath)
 	fmt.Printf("Elapsed:            %dms\n", rep.ElapsedMs)
 	return 0
 }
