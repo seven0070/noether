@@ -1,4 +1,4 @@
-# Noether v24.0
+# Noether v25.0
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
@@ -18,6 +18,47 @@ Every proof, numerical enclosure, simulation, combinatorial search result, and A
 | `UNKNOWN` | 0 | Incomplete, budget exhausted, drift violation, probabilistic-only result (e.g., BPSW `>= 2^64`), or unproved obligation. |
 
 When aggregating obligations into a `cert/v1` or `cert/v2` certificate's `overall_status`, the kernel selects the **weakest** rank (`UNKNOWN` always dominates; `REFUTED` is never hidden behind `PROVED`).
+
+---
+
+## What's New in v25.0 (Stair 44: Research Platform Slice 1 — Library Substrate, Parallel Best-First AND/OR Search & Trajectory Store, PR `#83`)
+
+All built with **zero external Go dependencies**, **pure core Lean 4.37.1 default** (with optional pinned Mathlib workspace bridge), **zero `sorry`**, **zero custom axioms**, **zero `native_decide`/`Lean.ofReduceBool`/`trustCompiler`**, and the **frozen TCB completely untouched** (`internal/kernel`, `internal/drat`, `internal/sat/rup`, `cmd/noether-verify`, `go.mod`):
+
+### 1. Library Substrate & Optional Pinned Mathlib Bridge ([`internal/vade/lean_substrate.go`](internal/vade/lean_substrate.go), `noether vade lean-substrate`)
+- **`ProbeLeanSubstrate(ctx, leanBin, lakeDir)`**: Probes and fingerprints the active Lean 4.37.1 / Lake 5.0.0 toolchain into a deterministic `ToolchainID`, parses optional pinned `lean-toolchain` + `lake-manifest.json` Mathlib workspaces (`ParseLakeManifestMathlib`), and resolves `LEAN_PATH` with a 15s subprocess timeout while keeping pure core Lean 4.37.1 as the zero-dependency default.
+- **`AuditLibraryCoverage(report, lib)`**: Audits available infrastructure vs. missing gaps across 6 domains: `adt_containers` (`covered_core`, core=5, gaps=0); `real_complex_analysis` (`partial`, core=4, gaps=4), `number_theory` (`partial`, core=6, gaps=4), `algebra_geometry` (`partial`, core=6, gaps=4), `combinatorics_graphs` (`partial`, core=4, gaps=3); and `ergodic_measure` (`missing`, core=0, gaps=4).
+
+### 2. Hash-Chained Trajectory Store, Content-Addressed Cache & 6-Check Soundness Gate ([`internal/vade/trajectory_store.go`](internal/vade/trajectory_store.go))
+- **`TrajectoryStore` (`OpenTrajectoryStore`, `LoadTrajectoryEntries`)**: Append-only SHA-256 hash-chained `trajectories.jsonl` log with 1-byte tamper detection (`ChainValid()`).
+- **Content-Addressed Proof Cache (`ComputeProofCacheKey`, `LookupCache`)**: Caches `(statement, preambleHash, proofBody)` verdicts across workers and interrupt/resume runs to eliminate redundant Lean 4 kernel invocations.
+- **Strict 6-Check Soundness Gate (`ValidateSoundnessGate`)**: Enforces all 6 requirements on every claimed `PROVED` result: (1) pinned `ToolchainID`, (2) Lean 4 kernel verification, (3) anti-cheat proof body validation, (4) explicit symbol-matched axiom audit (`VerifyLeanAxiomOutput`), (5) standalone clean-checkout `.lean` purity/rebuild check (`VerifyLeanPurity`), and (6) non-empty valid hash-chained trajectory log.
+- **RLVR Trajectory Export (`ExportRLVRTrajectories`)**: Exports verified proof/refutation trajectories (`+1.0` proved, `+0.5` certified refutation, `0.0` failed) as JSONL for downstream expert-iteration training.
+
+### 3. Parallel Best-First AND/OR Proof Search + Certified vs. Heuristic Pruning ([`internal/vade/andor_search.go`](internal/vade/andor_search.go), `noether vade lean-search`)
+- **`RunParallelBestFirstSearch`**: Deterministic priority-queue best-first AND/OR search with parallel Lean 4 verification workers, content-addressed cache + in-flight deduplication, interrupt/resume via `--resume`, and AND-node sub-lemma decomposition (`LeanDecomposer`).
+- **Certified vs. Heuristic Pruning Invariant**:
+  - **Certified Pruning (`PruningCertified`)**: ONLY Lean-4-verified counterexamples (`HuntCounterexample` + `VerifyCounterexampleInLean` + `VerifyLeanAxiomOutput`) may close a goal as `REFUTED`.
+  - **Heuristic Pruning (`PruningHeuristic`)**: Repeat-error signals, stalls, or unverified rejections ONLY lower node priority (`Priority -= penalty`) — never silently discarding untried branches.
+
+### 4. Verified Live CLI Runs (Lean 4.37.1, Lake 5.0.0)
+- `noether vade lean-substrate`: Lean `4.37.1`, Lake `5.0.0`, `ToolchainID = lean4-core-2d6bc43665ab40e4` (`has_mathlib: false`), `prelude=74`, `library=0`, `frontier=12`, `engines=13`, 6 domain coverage rows.
+- `noether vade lean-search --name=s44_amgm --stmt="∀ a b : Nat, 2 * a * b ≤ a * a + b * b"`: `PROVED`, `6/6` soundness gate (`passed=true`), axioms `['propext', 'Classical.choice', 'Quot.sound']`, `nodes_created=4`, `nodes_expanded=4`, `lean_calls=1`, `trajectory_valid=true`, `rlvr_exported_rows=5` (`1717ms`).
+- `noether vade lean-search --resume` (same `--out`): `PROVED`, `soundness_gate.passed=true`, `resumed_entries=11`, `cache_hits=1`, `lean_calls=0`, `trajectory_valid=true` (`629ms`).
+- `noether vade lean-search --name=s44_trap --stmt="∀ n : Nat, n + 1 ≤ n"`: `REFUTED`, `verified=true`, counterexample `n=0`, zero axioms (`'s44_trap_refuted' does not depend on any axioms`), `certified_prunes=1`, `attempts=0`, `lean_calls=1`, `trajectory_valid=true` (`1363ms`).
+
+```bash
+# Audit Lean 4 / Lake toolchain & 6-domain library coverage
+noether vade lean-substrate
+
+# Parallel best-first AND/OR search with trajectory logging & RLVR export
+noether vade lean-search --name=s44_amgm --stmt="∀ a b : Nat, 2 * a * b ≤ a * a + b * b" --out=discoveries/lean_search --export-rlvr=discoveries/lean_search/rlvr.jsonl
+
+# Resume from trajectories.jsonl using content-addressed cache (0 redundant Lean calls)
+noether vade lean-search --name=s44_amgm --stmt="∀ a b : Nat, 2 * a * b ≤ a * a + b * b" --out=discoveries/lean_search --resume
+```
+
+> **Honest Scope (Slice 1)**: Slice 1 delivers the foundational Lean/Mathlib substrate audit, parallel best-first AND/OR search, certified vs. heuristic pruning separation, 6-check soundness gate, and hash-chained trajectory/RLVR store. Full Mathlib checkout/build, proof-DAG upward lemma compression, distributed cluster scheduling, and policy/value RL training are subsequent slices. All 9 existing offline benchmark suites (`650/650`) and 12 open-frontier learners remain untouched.
 
 ---
 

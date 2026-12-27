@@ -46,6 +46,10 @@ func cmdVADE(args []string) int {
 		return cmdVADELeanReport(rest)
 	case "lean-learn":
 		return cmdVADELeanLearn(rest)
+	case "lean-substrate":
+		return cmdVADELeanSubstrate(rest)
+	case "lean-search":
+		return cmdVADELeanSearch(rest)
 	case "audit":
 		return cmdVADEAudit(rest)
 	case "status":
@@ -65,7 +69,7 @@ func cmdVADE(args []string) int {
 }
 
 func vadeUsage() {
-	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|audit|status|sink|flashback> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|audit|status|sink|flashback> [flags]")
 	fmt.Fprintln(os.Stderr, "subcommands:")
 	fmt.Fprintln(os.Stderr, "  run                --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  evolve             --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
@@ -78,6 +82,8 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  lean-campaign      --workspace=<dir> [--domains=number_theory,int,divisibility,algebra] [--per-domain=3] [--proposer=offline|http] [--model=<id>] [--escalate-model=<id>] [--workers=2] [--prelude=true] [--seal-bundle=true] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-report        --workspace=<dir> [--out=<REPORT.md>] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-learn         [--list-open] [--target=collatz|goldbach|legendre|twin_primes|odd_perfect|brocard|erdos_straus|beal|bunyakovsky_sq1|sophie_germain|mersenne_primes|fermat_composites|all] [--rounds=3] [--max-mod-bits=8] [--out=discoveries/frontier_learn] [--lean-bin=lean] [--workers=4] [--json]")
+	fmt.Fprintln(os.Stderr, "  lean-substrate     [--lean-bin=lean] [--lake-dir=<dir>] [--json]")
+	fmt.Fprintln(os.Stderr, "  lean-search        --name=<id> --stmt=<prop> [--domain=<d>] [--proposer=offline|http] [--workers=4] [--max-nodes=24] [--max-calls=32] [--out=discoveries/lean_search] [--resume] [--lake-dir=<dir>] [--export-rlvr=<file.jsonl>] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  audit      --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  status     --ledger=<path/ledger.jsonl> [--json]")
 	fmt.Fprintln(os.Stderr, "  sink       --workspace=<dir> [--max-cx=32] [--json]")
@@ -1661,5 +1667,212 @@ func cmdVADELeanLearn(args []string) int {
 	fmt.Printf("Memory Hash Chain:      valid=%v\n", rep.MemoryChainValid)
 	fmt.Printf("Memory File:            %s\n", rep.MemoryFile)
 	fmt.Printf("Report File:            %s\n", filepath.Join(*outDir, "frontier_report.json"))
+	return 0
+}
+
+func cmdVADELeanSubstrate(args []string) int {
+	fs := flag.NewFlagSet("vade lean-substrate", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	leanBinFlag := fs.String("lean-bin", "lean", "path to lean binary (auto-detected from PATH or ~/.elan/bin/lean when set to lean)")
+	lakeDir := fs.String("lake-dir", "", "optional pinned Lake/Mathlib workspace directory")
+	asJSON := fs.Bool("json", false, "output structured JSON report")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	leanArg := strings.TrimSpace(*leanBinFlag)
+	var leanBin string
+	var err error
+	if leanArg == "" || leanArg == "lean" {
+		leanBin, err = resolveLeanBin("")
+	} else if p, lookErr := exec.LookPath(leanArg); lookErr == nil {
+		leanBin = p
+	} else {
+		leanBin, err = resolveLeanBin(leanArg)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+
+	report, err := vade.ProbeLeanSubstrate(context.Background(), leanBin, strings.TrimSpace(*lakeDir))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error probing lean substrate: %v\n", err)
+		return 1
+	}
+	report.DomainCoverage = vade.AuditLibraryCoverage(report, nil)
+
+	if *asJSON {
+		b, _ := json.MarshalIndent(report, "", "  ")
+		fmt.Println(string(b))
+		return 0
+	}
+
+	fmt.Printf("Lean Binary:    %s (%s)\n", report.LeanBin, report.LeanVersion)
+	if report.LakeBin != "" {
+		fmt.Printf("Lake Binary:    %s (%s)\n", report.LakeBin, report.LakeVersion)
+	}
+	fmt.Printf("Toolchain ID:   %s\n", report.ToolchainID)
+	fmt.Printf("Mathlib Pinned: %v", report.Pin.HasMathlib)
+	if report.Pin.HasMathlib && report.Pin.MathlibRev != "" {
+		fmt.Printf(" (rev=%s)", report.Pin.MathlibRev)
+	}
+	fmt.Println()
+	fmt.Printf("Infrastructure: prelude=%d library=%d frontier=%d engines=%d\n\n",
+		report.PreludeDeclCount, report.LibraryDeclCount, report.OpenFrontierCount, report.SymbolicEngineCount)
+
+	fmt.Printf("%-24s | %-15s | %-28s | %-24s | %s\n", "DOMAIN", "STATUS", "CORE", "MATHLIB", "MISSING GAPS")
+	fmt.Printf("%s\n", strings.Repeat("-", 120))
+	for _, dc := range report.DomainCoverage {
+		coreStr := strings.Join(dc.AvailableViaCore, ", ")
+		if coreStr == "" {
+			coreStr = "-"
+		}
+		mathlibStr := strings.Join(dc.AvailableViaMathlib, ", ")
+		if mathlibStr == "" {
+			mathlibStr = "-"
+		}
+		gapsStr := strings.Join(dc.MissingGaps, ", ")
+		if gapsStr == "" {
+			gapsStr = "-"
+		}
+		fmt.Printf("%-24s | %-15s | %-28s | %-24s | %s\n", dc.Domain, dc.Status, coreStr, mathlibStr, gapsStr)
+	}
+	return 0
+}
+
+func cmdVADELeanSearch(args []string) int {
+	defaultBase := "https://api.arena.ai/v1"
+	if envBase := strings.TrimSpace(os.Getenv("NOETHER_LLM_BASE_URL")); envBase != "" {
+		defaultBase = envBase
+	}
+
+	fs := flag.NewFlagSet("vade lean-search", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	name := fs.String("name", "", "theorem identifier (required)")
+	stmt := fs.String("stmt", "", "single-line Lean 4 proposition (required)")
+	domain := fs.String("domain", "", "optional mathematical domain tag")
+	proposerKind := fs.String("proposer", "offline", "proposer backend: offline|http")
+	apiBase := fs.String("api-base", defaultBase, "OpenAI-compatible base URL (for --proposer=http)")
+	apiKeyEnv := fs.String("api-key-env", "ARENA_API_KEY", "environment variable holding API key (for --proposer=http)")
+	model := fs.String("model", "claude-sonnet-5-6", "model identifier (for --proposer=http)")
+	workers := fs.Int("workers", 4, "parallel Lean 4 verification workers")
+	maxNodes := fs.Int("max-nodes", 24, "maximum AND/OR graph nodes expanded")
+	maxCalls := fs.Int("max-calls", 32, "maximum Lean 4 kernel invocations")
+	timeoutSec := fs.Int("timeout", 90, "hard wall-clock budget in seconds")
+	seed := fs.Int64("seed", 0, "deterministic tie-breaking seed")
+	outDir := fs.String("out", "discoveries/lean_search", "output directory for .lean artifacts and trajectories.jsonl")
+	resume := fs.Bool("resume", false, "resume from existing trajectories.jsonl in --out")
+	lakeDir := fs.String("lake-dir", "", "optional pinned Lake/Mathlib workspace directory")
+	exportRLVR := fs.String("export-rlvr", "", "optional path to export RLVR expert-iteration JSONL")
+	leanBinFlag := fs.String("lean-bin", "lean", "path to lean binary (auto-detected from PATH or ~/.elan/bin/lean when set to lean)")
+	asJSON := fs.Bool("json", false, "output structured JSON result")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	if strings.TrimSpace(*name) == "" || strings.TrimSpace(*stmt) == "" {
+		fmt.Fprintln(os.Stderr, "error: --name and --stmt are required for vade lean-search")
+		return 2
+	}
+	if *workers <= 0 || *maxNodes <= 0 || *maxCalls <= 0 || *timeoutSec <= 0 {
+		fmt.Fprintln(os.Stderr, "error: --workers, --max-nodes, --max-calls, and --timeout must be >= 1")
+		return 2
+	}
+
+	leanArg := strings.TrimSpace(*leanBinFlag)
+	var leanBin string
+	var err error
+	if leanArg == "" || leanArg == "lean" {
+		leanBin, err = resolveLeanBin("")
+	} else if p, lookErr := exec.LookPath(leanArg); lookErr == nil {
+		leanBin = p
+	} else {
+		leanBin, err = resolveLeanBin(leanArg)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+
+	var proposer vade.LeanProposer
+	switch strings.ToLower(strings.TrimSpace(*proposerKind)) {
+	case "", "offline":
+		proposer = vade.OfflineTacticProposer{}
+	case "http":
+		apiKey := strings.TrimSpace(os.Getenv(*apiKeyEnv))
+		if apiKey == "" {
+			fmt.Fprintf(os.Stderr, "error: environment variable %q is empty for --proposer=http\n", *apiKeyEnv)
+			return 2
+		}
+		proposer = &vade.HTTPChatLeanProposer{
+			BaseURL: *apiBase,
+			APIKey:  apiKey,
+			Model:   *model,
+			Timeout: time.Duration(*timeoutSec) * time.Second,
+		}
+	default:
+		fmt.Fprintf(os.Stderr, "error: unsupported --proposer=%q (want offline|http)\n", *proposerKind)
+		return 2
+	}
+
+	conj := vade.LeanConjecture{
+		Name:      strings.TrimSpace(*name),
+		Statement: strings.TrimSpace(*stmt),
+		Domain:    strings.TrimSpace(*domain),
+	}
+	lib := vade.NewLemmaLibrary()
+	opts := vade.ANDORSearchOptions{
+		Workers:        *workers,
+		MaxNodes:       *maxNodes,
+		MaxLeanCalls:   *maxCalls,
+		MaxWallTime:    time.Duration(*timeoutSec) * time.Second,
+		Seed:           *seed,
+		LakeDir:        strings.TrimSpace(*lakeDir),
+		Resume:         *resume,
+		ExportRLVRPath: strings.TrimSpace(*exportRLVR),
+	}
+
+	res, err := vade.RunParallelBestFirstSearch(
+		context.Background(),
+		conj,
+		lib,
+		proposer,
+		vade.OfflinePatternDecomposer{},
+		leanBin,
+		*outDir,
+		opts,
+	)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error running lean-search: %v\n", err)
+		return 1
+	}
+
+	if *asJSON {
+		b, _ := json.MarshalIndent(res, "", "  ")
+		fmt.Println(string(b))
+		return 0
+	}
+
+	status := "UNKNOWN"
+	leanPath := ""
+	if res.Outcome != nil {
+		status = res.Outcome.EpistemicStatus
+		leanPath = res.Outcome.LeanPath
+	}
+	fmt.Printf("Search ID:          %s\n", res.SearchID)
+	fmt.Printf("Status:             %s\n", status)
+	fmt.Printf("Soundness Gate:     passed=%v\n", res.SoundnessGate.Passed)
+	fmt.Printf("Graph Stats:        created=%d expanded=%d and_decomps=%d lean_calls=%d cache_hits=%d resumed=%d\n",
+		res.NodesCreated, res.NodesExpanded, res.ANDDecompositions, res.LeanCalls, res.CacheHits, res.ResumedEntries)
+	fmt.Printf("Pruning Stats:      certified=%d heuristic_penalties=%d\n", res.CertifiedPrunes, res.HeuristicPenalties)
+	if leanPath != "" {
+		fmt.Printf("Lean Artifact:      %s\n", leanPath)
+	}
+	fmt.Printf("Trajectory File:    %s (valid=%v)\n", res.TrajectoryFile, res.TrajectoryValid)
+	if res.RLVRExportedRows > 0 {
+		fmt.Printf("RLVR Exported Rows: %d\n", res.RLVRExportedRows)
+	}
+	fmt.Printf("Elapsed:            %dms\n", res.ElapsedMs)
 	return 0
 }
