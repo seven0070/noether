@@ -5,6 +5,7 @@ import NoetherSubstrate.SieveAndResidue
 import NoetherSubstrate.MordellErdosStraus
 import NoetherSubstrate.MordellExtended
 import NoetherSubstrate.BealAndOddPerfect
+import NoetherSubstrate.PrimeGapAndGoldbach
 
 namespace NoetherSubstrate.Smoke
 
@@ -15,6 +16,7 @@ open NoetherSubstrate.SieveAndResidue
 open NoetherSubstrate.MordellErdosStraus
 open NoetherSubstrate.MordellExtended
 open NoetherSubstrate.BealAndOddPerfect
+open NoetherSubstrate.PrimeGapAndGoldbach
 
 /-- Smoke theorem 1: odd square modulo 8 applied to `2 * k + 1`. -/
 theorem smoke_nt_odd_sq_mod8 (k : Nat) : ((2 * k + 1) * (2 * k + 1)) % 8 = 1 :=
@@ -92,6 +94,27 @@ theorem smoke_brocard_ge5_last_digit (n m : Nat) (hn : n ≥ 5) (h : fact n + 1 
     m % 10 = 1 ∨ m % 10 = 9 :=
   brocard_ge5_last_digit n m hn h
 
+/-- Smoke theorem 16: Twin prime midpoint divisibility by `6` for `p ≥ 5`. -/
+theorem smoke_twin_prime_mid_div6 (p : Nat)
+    (hp : PrimeGapAndGoldbach.IsPrime p) (hp2 : PrimeGapAndGoldbach.IsPrime (p + 2)) (h5 : p ≥ 5) :
+    (p + 1) % 6 = 0 :=
+  twin_prime_ge5_mid_div6 p hp hp2 h5
+
+/-- Smoke theorem 17: Goldbach mod-6 classification for prime sums `p + q` (`p, q ≥ 5`). -/
+theorem smoke_goldbach_mod6 (p q : Nat)
+    (hp : PrimeGapAndGoldbach.IsPrime p) (hq : PrimeGapAndGoldbach.IsPrime q)
+    (hp5 : p ≥ 5) (hq5 : q ≥ 5) :
+    ((p + q) % 6 = 0 ∧ ((p % 6 = 1 ∧ q % 6 = 5) ∨ (p % 6 = 5 ∧ q % 6 = 1))) ∨
+    ((p + q) % 6 = 2 ∧ p % 6 = 1 ∧ q % 6 = 1) ∨
+    ((p + q) % 6 = 4 ∧ p % 6 = 5 ∧ q % 6 = 5) :=
+  goldbach_mod6_classification p q hp hq hp5 hq5
+
+/-- Smoke theorem 18: Sophie Germain prime mod-6 filter for `p ≥ 5`. -/
+theorem smoke_sophie_germain_mod6 (p : Nat)
+    (hp : PrimeGapAndGoldbach.IsPrime p) (hsg : PrimeGapAndGoldbach.IsPrime (2 * p + 1))
+    (h5 : p ≥ 5) : p % 6 = 5 :=
+  sophie_germain_ge5_mod6 p hp hsg h5
+
 #print axioms NoetherSubstrate.Smoke.smoke_nt_odd_sq_mod8
 #print axioms NoetherSubstrate.Smoke.smoke_nt_fermat_coprime_step
 #print axioms NoetherSubstrate.Smoke.smoke_analysis_triangle
@@ -107,5 +130,8 @@ theorem smoke_brocard_ge5_last_digit (n m : Nat) (hn : n ≥ 5) (h : fact n + 1 
 #print axioms NoetherSubstrate.Smoke.smoke_beal_cube_multiple_mod9
 #print axioms NoetherSubstrate.Smoke.smoke_odd_perfect_euler_mod4
 #print axioms NoetherSubstrate.Smoke.smoke_brocard_ge5_last_digit
+#print axioms NoetherSubstrate.Smoke.smoke_twin_prime_mid_div6
+#print axioms NoetherSubstrate.Smoke.smoke_goldbach_mod6
+#print axioms NoetherSubstrate.Smoke.smoke_sophie_germain_mod6
 
 end NoetherSubstrate.Smoke
