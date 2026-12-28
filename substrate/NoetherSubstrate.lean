@@ -5,4 +5,5 @@ import NoetherSubstrate.SieveAndResidue
 import NoetherSubstrate.MordellErdosStraus
 import NoetherSubstrate.MordellExtended
 import NoetherSubstrate.BealAndOddPerfect
+import NoetherSubstrate.PrimeGapAndGoldbach
 import NoetherSubstrate.Smoke

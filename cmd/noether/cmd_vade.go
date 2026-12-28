@@ -74,6 +74,8 @@ func cmdVADE(args []string) int {
 		return cmdVADELoopSync(rest)
 	case "loop-kernel":
 		return cmdVADELoopKernel(rest)
+	case "loop-frontier":
+		return cmdVADELoopFrontier(rest)
 	case "audit":
 		return cmdVADEAudit(rest)
 	case "status":
@@ -93,7 +95,7 @@ func cmdVADE(args []string) int {
 }
 
 func vadeUsage() {
-	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|steer-frontier|prime-tower|loop-sync|loop-kernel|audit|status|sink|flashback> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|steer-frontier|prime-tower|loop-sync|loop-kernel|loop-frontier|audit|status|sink|flashback> [flags]")
 	fmt.Fprintln(os.Stderr, "subcommands:")
 	fmt.Fprintln(os.Stderr, "  run                --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  evolve             --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
@@ -119,6 +121,7 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  prime-tower        [--subject=.] [--primes=11,19,23,31,47,59,71,79] [--collatz-bits=15] [--verify-lean=true] [--out=discoveries/lean_tower] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
 	fmt.Fprintln(os.Stderr, "  loop-sync          [--subject=.] [--in=<bundle-dir>] [--out=discoveries/noether_loop] [--generations=2] [--lean-bin=lean] [--lake-dir=substrate] [--timeout=60] [--json]")
 	fmt.Fprintln(os.Stderr, "  loop-kernel        [--addr=127.0.0.1:8766] [--origin=https://noether-loop.apps.grok.bot] [--token=<secret>] [--token-env=NOETHER_LOOP_TOKEN] [--allow-non-loopback=false] [--lean-bin=lean] [--lake-dir=substrate] [--timeout=30]")
+	fmt.Fprintln(os.Stderr, "  loop-frontier      [--subject=.] [--primes=11,19,23,31,43,47,59,67,71,79,83,103,107,127,131,167,179,191,223,239] [--collatz-bits=16] [--verify-lean=true] [--out=discoveries/loop_frontier] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
 	fmt.Fprintln(os.Stderr, "  audit      --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  status     --ledger=<path/ledger.jsonl> [--json]")
 	fmt.Fprintln(os.Stderr, "  sink       --workspace=<dir> [--max-cx=32] [--json]")
@@ -3449,5 +3452,110 @@ func cmdVADELoopKernel(args []string) int {
 		fmt.Fprintf(os.Stderr, "error running loop-kernel: %v\n", err)
 		return 1
 	}
+	return 0
+}
+
+func cmdVADELoopFrontier(args []string) int {
+	fs := flag.NewFlagSet("vade loop-frontier", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	subject := fs.String("subject", ".", "subject directory to attach Grow non-destructively")
+	primesFlag := fs.String("primes", "11,19,23,31,43,47,59,67,71,79,83,103,107,127,131,167,179,191,223,239", "comma-separated Mordell primes p ≡ 3 (mod 4) coprime to 840")
+	collatzBits := fs.Int("collatz-bits", 16, "bit depth b for extended mod-2^b Collatz Terras covering synthesis (1..16)")
+	verifyLean := fs.Bool("verify-lean", true, "verify generated Lean 4.37.1 covering modules and soundness gates")
+	outDir := fs.String("out", "discoveries/loop_frontier", "output directory for Lean modules, Noether Loop bundle, Grow state/dashboard, manifest, and report")
+	leanBinFlag := fs.String("lean-bin", "lean", "path to Lean 4 binary")
+	lakeDir := fs.String("lake-dir", "substrate", "pinned Lake substrate directory")
+	asJSON := fs.Bool("json", false, "output structured JSON report")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	if *collatzBits < 1 || *collatzBits > 16 {
+		fmt.Fprintln(os.Stderr, "error: --collatz-bits must be between 1 and 16")
+		return 2
+	}
+
+	var primes []int
+	rawPrimes := strings.TrimSpace(*primesFlag)
+	if rawPrimes != "" {
+		for _, tok := range strings.Split(rawPrimes, ",") {
+			tok = strings.TrimSpace(tok)
+			if tok == "" {
+				continue
+			}
+			p, err := strconv.Atoi(tok)
+			if err != nil || p < 3 {
+				fmt.Fprintf(os.Stderr, "error: invalid prime %q in --primes\n", tok)
+				return 2
+			}
+			primes = append(primes, p)
+		}
+	}
+
+	leanArg := strings.TrimSpace(*leanBinFlag)
+	leanBin := leanArg
+	if *verifyLean {
+		var err error
+		if leanArg == "" || leanArg == "lean" {
+			leanBin, err = resolveLeanBin("")
+		} else if p, lookErr := exec.LookPath(leanArg); lookErr == nil {
+			leanBin = p
+		} else {
+			leanBin, err = resolveLeanBin(leanArg)
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 2
+		}
+	}
+
+	opts := vade.LoopFrontierOptions{
+		SubjectRoot: strings.TrimSpace(*subject),
+		OutDir:      strings.TrimSpace(*outDir),
+		LeanBin:     leanBin,
+		LakeDir:     strings.TrimSpace(*lakeDir),
+		Primes:      primes,
+		CollatzBits: *collatzBits,
+		VerifyLean:  *verifyLean,
+	}
+
+	rep, err := vade.RunClosedLoopFrontierCampaign(context.Background(), opts)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error running loop-frontier: %v\n", err)
+		return 1
+	}
+
+	if *asJSON {
+		b, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(b))
+		return 0
+	}
+
+	fmt.Printf("Toolchain ID:         %s\n", rep.ToolchainID)
+	fmt.Printf("Substrate:            decls=%d smoke=%v goldbach=%v twin=%v legendre=%v sophie_germain=%v hash=%.12s\n",
+		rep.SubstrateDeclCount, rep.SubstrateSmokePassed, rep.GoldbachSubstrateVerified,
+		rep.TwinPrimeSubstrateVerified, rep.LegendreSubstrateVerified, rep.SophieGermainSubstrateVerified, rep.SubstrateManifestHash)
+	if rep.ErdosStrausDeepTower != nil {
+		es := rep.ErdosStrausDeepTower
+		fmt.Printf("Erdős–Straus (Deep):  primes=%d mod_digits=%d density=%.6f%% (hard_red_mordell=%.4f%%) lean=%v gate=%v status=%s\n",
+			len(es.Primes), len(es.TotalModulusStr), es.Density*100.0, es.HardReductionVsMordellPct,
+			es.LeanVerified, es.SoundnessGatePassed, es.ConjectureStatus)
+	}
+	if rep.CollatzBits16 != nil {
+		col := rep.CollatzBits16
+		fmt.Printf("Collatz Terras (%d): bits=%d %d/%d (%.4f%%, hard_red_vs_b15=%.4f%%) prefixes=%d hard=%d lean=%v gate=%v status=%s\n",
+			col.Modulus, col.Bits, col.ContractingCount, col.TotalClasses, col.Density*100.0, rep.CollatzHardReductionVsBits15Pct,
+			rep.CollatzPrefixCount, col.RemainingHardCount, col.LeanVerified, col.SoundnessGatePassed, col.ConjectureStatus)
+	}
+	fmt.Printf("Closed-Loop Bridge:   walls=%d decisions=%d exported_files=%d\n",
+		len(rep.WallDiagnoses), len(rep.ComputeDecisions), len(rep.ExportedLoopFiles))
+	fmt.Printf("Grow Shell:           form=%s meta=%d growth=%.4f untouched=%v\n",
+		rep.GrowFinalForm, rep.GrowMetamorphoses, rep.GrowGrowthPoints, rep.GrowOriginalUntouched)
+	fmt.Printf("Soundness & Truth:    all_gates=%v open_conjecture_honesty=%v\n",
+		rep.AllSoundnessGatesPassed, rep.OpenConjectureHonesty)
+	fmt.Printf("Dashboard HTML:       %s\n", rep.GrowDashboardPath)
+	fmt.Printf("Manifest JSON:        %s (sha256=%s)\n", rep.ManifestPath, rep.ManifestSHA256)
+	fmt.Printf("Report Markdown:      %s\n", rep.ReportMDPath)
+	fmt.Printf("Elapsed:              %dms\n", rep.WallTimeMs)
 	return 0
 }

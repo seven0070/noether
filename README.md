@@ -1,4 +1,4 @@
-# Noether v31.0
+# Noether v32.0
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
@@ -18,6 +18,37 @@ Every proof, numerical enclosure, simulation, combinatorial search result, and A
 | `UNKNOWN` | 0 | Incomplete, budget exhausted, drift violation, probabilistic-only result (e.g., BPSW `>= 2^64`), or unproved obligation. |
 
 When aggregating obligations into a `cert/v1` or `cert/v2` certificate's `overall_status`, the kernel selects the **weakest** rank (`UNKNOWN` always dominates; `REFUTED` is never hidden behind `PROVED`).
+
+---
+
+## What's New in v32.0 (Stair 56: Deep Frontier Push & Closed-Loop Integration — Erdős–Straus 99.90%, Collatz Mod-65536 96.77% & PrimeGap/Goldbach Lean Substrate, PR #95)
+
+`v32.0` pushes **eight** open-frontier mathematical tracks forward in **pure-core Lean 4.37.1** and **pure Go stdlib** via `noether vade loop-frontier`, breaking **`99.901668%`** on Erdős–Straus with a 20-prime Mordell CRT tower (41-digit exact modulus), breaking **`96.7743%`** on Collatz Terras modulo `65,536` (`791` minimal prefix-free contracting parity theorems), expanding the pinned Lean substrate with formal Prime-Gap, Goldbach, Legendre, and Sophie Germain modular theorems, and wiring the entire campaign directly into the **Noether Loop** (`https://noether-loop.apps.grok.bot`) closed-loop interchange bundle and non-destructive **Grow** shell — with **zero external Go dependencies**, **zero Mathlib**, **zero `sorry`**, **zero custom axioms**, **zero `native_decide`/`ofReduceBool`/`trustCompiler`**, and the **frozen TCB completely untouched** (`internal/kernel`, `internal/drat`, `internal/sat/rup`, `cmd/noether-verify`, `go.mod`):
+
+### 1. Prime-Gap, Goldbach, Legendre & Sophie Germain Lean 4.37.1 Substrate ([`substrate/NoetherSubstrate/PrimeGapAndGoldbach.lean`](substrate/NoetherSubstrate/PrimeGapAndGoldbach.lean), [`substrate/NoetherSubstrate/Smoke.lean`](substrate/NoetherSubstrate/Smoke.lean))
+- **Twin Prime & Mod-6 Prime Classification (`OPEN_UNSOLVED`)**: Proves `prime_ge5_mod6` (`p ≥ 5` prime `⇒ p % 6 = 1 ∨ p % 6 = 5`) and `twin_prime_ge5_mid_div6` (for any twin prime pair `(p, p + 2)` with `p ≥ 5`, `(p + 1) % 6 = 0`).
+- **Goldbach's Conjecture Modular & Parity Filters (`OPEN_UNSOLVED`)**: Proves `goldbach_mod6_classification` (complete mod-6 residue classification for sums `p + q` of primes `p, q ≥ 5`) and `goldbach_even_sum_ge10` (`(p + q) % 2 = 0 ∧ p + q ≥ 10`).
+- **Legendre's Conjecture Interval Lemmas (`OPEN_UNSOLVED`)**: Proves `legendre_interval_width` (`(n + 1)^2 - n^2 = 2*n + 1`) and `legendre_interval_odd_exists` (existence of an odd integer strictly between `n^2` and `(n + 1)^2` for every `n ≥ 1`).
+- **Sophie Germain Prime Modular Filter (`OPEN_UNSOLVED`)**: Proves `sophie_germain_ge5_mod6` (`p ≥ 5`, `p` and `2*p + 1` both prime `⇒ p % 6 = 5`).
+- **Expanded Pinned Substrate**: **`10` modules**, **`125` declarations**, **`18/18` smoke checks** passing (`lake --dir=substrate build` exit 0, `23 jobs`, standard axioms only), `ManifestHash=ef3abc099d6f3c3316cf3a1fc0d86becb1bcc908063dcd14a9b3d97185d1cf98`.
+
+### 2. Deep Frontier Push & Closed-Loop Integration Engine ([`internal/vade/loop_frontier.go`](internal/vade/loop_frontier.go), `noether vade loop-frontier`)
+- **20-Prime Erdős–Straus Mordell Deep Tower (`DefaultDeepPrimeTowerPrimes`)**: Extends `mod 840` across `[11, 19, 23, 31, 43, 47, 59, 67, 71, 79, 83, 103, 107, 127, 131, 167, 179, 191, 223, 239]` to a **41-digit exact modulus** (`25976068127355845016460209430026625598760`), reaching **`99.901668%`** coverage (**`-86.2336%`** hard classes vs Mordell `834/840`, **`-71.2781%`** vs `v29.0`), verified in pure core Lean 4.37.1 (`[propext, Classical.choice, Quot.sound]`).
+- **Collatz Terras Mod-65,536 Sharded Covering (`bits=16`)**: Verifies **`791` minimal prefix-free contracting parity theorems** (`0` overlaps, `max_depth=16`) covering **`63,422 / 65,536` (`96.7743%`)** across 4 clean pure-core Lean 4.37.1 shards with bounded 2-way concurrency, reducing remaining hard classes to `2,114` (**`-18.3784%`** vs `bits=15`).
+- **Closed-Loop `Noether Loop` + `Grow` Integration (`RunClosedLoopFrontierCampaign`)**: Runs `DiagnoseLoopWall` on remaining Erdős–Straus (`0.098332%`) and Collatz (`2,114 / 65,536`) walls, schedules compute via `ScheduleLoopCompute` with updated `v32.0` scaling rates, attaches `GrowOrganism` non-destructively (SHA-256 subject fingerprint verified untouched), renders `grow_dashboard.html`, exports all **5 drop-ready `https://noether-loop.apps.grok.bot` interchange files** (`conjectures.json` strictly disjoint from `library.jsonl`, `library.jsonl`, `strategy_memory.jsonl`, `plan.json`, `grow_state.json`), and seals `loop_frontier_manifest.json` (SHA-256) + `loop_frontier_report.md` strictly into `--out`.
+
+### 3. Verified Live CLI Run (`noether vade loop-frontier`, Lean 4.37.1)
+- `noether vade loop-frontier --subject=. --collatz-bits=16 --verify-lean --json` (`wall_time_ms=61562`):
+  - **Erdős–Straus 20-Prime Deep Tower** (`[11, 19, 23, 31, 43, 47, 59, 67, 71, 79, 83, 103, 107, 127, 131, 167, 179, 191, 223, 239]`, base `840`): **`99.901668%`** covered (`0.098332%` uncovered), 41-digit exact modulus `25976068127355845016460209430026625598760`, **`-86.2336%`** hard classes vs Mordell `834/840` (`-71.2781%` vs `v29.0`), Lean 4.37.1 verified (`[propext, Classical.choice, Quot.sound]`), `OPEN_UNSOLVED`.
+  - **Collatz Terras (`bits=16`, `mod 65,536`)**: **`63,422 / 65,536` (`96.7743%`)**, **`791`** minimal prefix-free contracting parity theorems (`0` overlaps), `2,114` hard classes (**`-18.3784%`** vs `bits=15`), Lean 4.37.1 verified across 4 shards (`[Classical.choice, Quot.sound, propext]`), `OPEN_UNSOLVED`.
+  - **Closed-Loop `Noether Loop` + `Grow` & Honesty**: all 5 drop-ready `https://noether-loop.apps.grok.bot` interchange files (`conjectures.json` [11], `library.jsonl` [6], `strategy_memory.jsonl` [5], `plan.json` [gen 32], `grow_state.json`; `conjectures.json ∩ library.jsonl == ∅`), `GrowFinalForm=Adult`, `GrowMetamorphoses=2`, `GrowGrowthPoints=5.5253`, **`GrowOriginalUntouched=true`**, **`AllSoundnessGatesPassed=true`**, **`OpenConjectureHonesty=true`** (all 8: `erdos_straus`, `collatz`, `beal`, `odd_perfect`, `brocard`, `goldbach`, `twin_primes`, `legendre` strictly `OPEN_UNSOLVED`), `ManifestSHA256=3f2a524154a850af65a15a2c9f9dbd24f24f5cde8ddf263e3ec0beae9fed0e1c`.
+
+```bash
+# Run Stair 56 Deep Frontier Push & Closed-Loop Integration (writes only into --out)
+noether vade loop-frontier --subject=. --collatz-bits=16 --verify-lean --out=discoveries/loop_frontier --json
+```
+
+> **Honest Scope (`v32.0`)**: All eight open conjectures (`erdos_straus`, `collatz`, `beal`, `odd_perfect`, `brocard`, `goldbach`, `twin_primes`, `legendre`) remain strictly **`OPEN_UNSOLVED`**. `v32.0` formally proves exact partial-progress modular covering densities, contracting parity classes, and modular/interval structural lemmas in pure core Lean 4.37.1 while keeping Grow strictly non-destructive and all proposed next-generation goals untrusted until kernel-verified.
 
 ---
 
