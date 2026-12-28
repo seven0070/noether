@@ -2,4 +2,5 @@ import NoetherSubstrate.NumberTheory
 import NoetherSubstrate.AnalysisRat
 import NoetherSubstrate.AlgebraBasic
 import NoetherSubstrate.SieveAndResidue
+import NoetherSubstrate.MordellErdosStraus
 import NoetherSubstrate.Smoke

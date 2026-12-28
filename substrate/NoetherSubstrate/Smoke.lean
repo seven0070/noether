@@ -2,6 +2,7 @@ import NoetherSubstrate.NumberTheory
 import NoetherSubstrate.AnalysisRat
 import NoetherSubstrate.AlgebraBasic
 import NoetherSubstrate.SieveAndResidue
+import NoetherSubstrate.MordellErdosStraus
 
 namespace NoetherSubstrate.Smoke
 
@@ -9,6 +10,7 @@ open NoetherSubstrate.NumberTheory
 open NoetherSubstrate.AnalysisRat
 open NoetherSubstrate.AlgebraBasic
 open NoetherSubstrate.SieveAndResidue
+open NoetherSubstrate.MordellErdosStraus
 
 /-- Smoke theorem 1: odd square modulo 8 applied to `2 * k + 1`. -/
 theorem smoke_nt_odd_sq_mod8 (k : Nat) : ((2 * k + 1) * (2 * k + 1)) % 8 = 1 :=
@@ -55,6 +57,11 @@ theorem smoke_sieve_erdos_straus_mod4_eq3 (k : Nat) :
       4 * x * y * z = (4 * k + 3) * (y * z + x * z + x * y) :=
   erdos_straus_mod4_eq3_identity k
 
+/-- Smoke theorem 10: Mordell 834/840 Erdős–Straus covering theorem applied to `n = 840 * k + 145`. -/
+theorem smoke_mordell_erdos_straus_834 (k : Nat) :
+    ErdosStraus (840 * k + 145) :=
+  mordell_erdos_straus_834_of_840 (840 * k + 145) (by omega) (by omega)
+
 #print axioms NoetherSubstrate.Smoke.smoke_nt_odd_sq_mod8
 #print axioms NoetherSubstrate.Smoke.smoke_nt_fermat_coprime_step
 #print axioms NoetherSubstrate.Smoke.smoke_analysis_triangle
@@ -64,5 +71,6 @@ theorem smoke_sieve_erdos_straus_mod4_eq3 (k : Nat) :
 #print axioms NoetherSubstrate.Smoke.smoke_sieve_terras_mod4
 #print axioms NoetherSubstrate.Smoke.smoke_sieve_sum_two_sq_mod4
 #print axioms NoetherSubstrate.Smoke.smoke_sieve_erdos_straus_mod4_eq3
+#print axioms NoetherSubstrate.Smoke.smoke_mordell_erdos_straus_834
 
 end NoetherSubstrate.Smoke

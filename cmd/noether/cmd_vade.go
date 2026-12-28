@@ -60,6 +60,8 @@ func cmdVADE(args []string) int {
 		return cmdVADELeanInvent(rest)
 	case "lean-pilot":
 		return cmdVADELeanPilot(rest)
+	case "lean-covering":
+		return cmdVADELeanCovering(rest)
 	case "audit":
 		return cmdVADEAudit(rest)
 	case "status":
@@ -79,7 +81,7 @@ func cmdVADE(args []string) int {
 }
 
 func vadeUsage() {
-	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|audit|status|sink|flashback> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|audit|status|sink|flashback> [flags]")
 	fmt.Fprintln(os.Stderr, "subcommands:")
 	fmt.Fprintln(os.Stderr, "  run                --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  evolve             --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
@@ -99,6 +101,7 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  lean-dist          [--demo-cluster] [--workers=4] [--lease-ms=15000] [--max-retries=3] [--max-calls=6] [--max-nodes=12] [--seed=42] [--simulate-faults] [--blood-url=<url>] [--blood-room=<id>] [--blood-key=<key>] [--out=discoveries/lean_dist] [--lean-bin=lean] [--lake-dir=<dir>] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-invent        [--demo-invent] [--min-novelty=0.25] [--min-utility=0.5] [--max-promoted=4] [--max-calls=2] [--seed=42] [--out=discoveries/lean_invent] [--lean-bin=lean] [--lake-dir=<dir>] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-pilot         [--demo-pilot] [--workers=4] [--generations=2] [--max-calls=2] [--max-nodes=8] [--lease-ms=15000] [--max-retries=3] [--seed=42] [--simulate-faults] [--blood-url=<url>] [--blood-room=<id>] [--blood-key=<key>] [--out=discoveries/lean_pilot] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
+	fmt.Fprintln(os.Stderr, "  lean-covering      [--target=all|erdos_straus|collatz] [--es-modulus=840] [--collatz-bits=10] [--verify-lean=true] [--out=discoveries/lean_covering] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
 	fmt.Fprintln(os.Stderr, "  audit      --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  status     --ledger=<path/ledger.jsonl> [--json]")
 	fmt.Fprintln(os.Stderr, "  sink       --workspace=<dir> [--max-cx=32] [--json]")
@@ -2481,6 +2484,95 @@ func cmdVADELeanPilot(args []string) int {
 	fmt.Printf("Epistemic Honesty:  open_conjecture_honesty=%v blood_pruning_class=%s\n",
 		rep.OpenConjectureHonesty, rep.BloodPruningClass)
 	fmt.Printf("Manifest JSON:      %s\n", rep.ManifestPath)
+	fmt.Printf("Report Markdown:    %s\n", rep.ReportMDPath)
+	fmt.Printf("Elapsed:            %dms\n", rep.WallTimeMs)
+	return 0
+}
+
+func cmdVADELeanCovering(args []string) int {
+	fs := flag.NewFlagSet("vade lean-covering", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	target := fs.String("target", "all", "covering target (all|erdos_straus|collatz)")
+	esModulus := fs.Int("es-modulus", 840, "modulus for Erdős–Straus covering synthesis (>= 2)")
+	collatzBits := fs.Int("collatz-bits", 10, "bit depth b for mod-2^b Collatz Terras covering synthesis (1..12)")
+	verifyLean := fs.Bool("verify-lean", true, "verify generated Lean 4.37.1 covering modules and soundness gates")
+	outDir := fs.String("out", "discoveries/lean_covering", "output directory for Lean modules, manifest, and report")
+	leanBinFlag := fs.String("lean-bin", "lean", "path to Lean 4 binary")
+	lakeDir := fs.String("lake-dir", "substrate", "pinned Lake substrate directory")
+	asJSON := fs.Bool("json", false, "output structured JSON report")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	tVal := strings.ToLower(strings.TrimSpace(*target))
+	if tVal != "all" && tVal != "erdos_straus" && tVal != "collatz" {
+		fmt.Fprintf(os.Stderr, "error: --target must be one of all|erdos_straus|collatz, got %q\n", *target)
+		return 2
+	}
+	if *esModulus < 2 {
+		fmt.Fprintln(os.Stderr, "error: --es-modulus must be >= 2")
+		return 2
+	}
+	if *collatzBits < 1 || *collatzBits > 12 {
+		fmt.Fprintln(os.Stderr, "error: --collatz-bits must be between 1 and 12")
+		return 2
+	}
+
+	leanArg := strings.TrimSpace(*leanBinFlag)
+	leanBin := leanArg
+	if *verifyLean {
+		var err error
+		if leanArg == "" || leanArg == "lean" {
+			leanBin, err = resolveLeanBin("")
+		} else if p, lookErr := exec.LookPath(leanArg); lookErr == nil {
+			leanBin = p
+		} else {
+			leanBin, err = resolveLeanBin(leanArg)
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 2
+		}
+	}
+
+	opts := vade.CoveringSynthOptions{
+		Target:             tVal,
+		ErdosStrausModulus: *esModulus,
+		CollatzBits:        *collatzBits,
+		VerifyLean:         *verifyLean,
+		OutDir:             strings.TrimSpace(*outDir),
+		LeanBin:            leanBin,
+		LakeDir:            strings.TrimSpace(*lakeDir),
+	}
+
+	rep, err := vade.RunCoveringResearchCampaign(context.Background(), opts)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error running lean-covering: %v\n", err)
+		return 1
+	}
+
+	if *asJSON {
+		b, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(b))
+		return 0
+	}
+
+	fmt.Printf("Toolchain ID:       %s\n", rep.ToolchainID)
+	if rep.ErdosStraus != nil {
+		es := rep.ErdosStraus
+		fmt.Printf("Erdős–Straus:       %d/%d (%.4f%%) uncovered=%v lean=%v gate=%v status=%s\n",
+			es.CoveredCount, es.TotalClasses, es.Density*100.0, es.UncoveredResidues,
+			es.LeanVerified, es.SoundnessGatePassed, es.ConjectureStatus)
+	}
+	if rep.Collatz != nil {
+		col := rep.Collatz
+		fmt.Printf("Collatz Terras:     bits=%d %d/%d (%.4f%%, gain=%+.4f%%) max_depth=%d hard=%d lean=%v gate=%v status=%s\n",
+			col.Bits, col.ContractingCount, col.TotalClasses, col.Density*100.0, col.DensityGain*100.0,
+			col.MaxDepth, col.RemainingHardCount, col.LeanVerified, col.SoundnessGatePassed, col.ConjectureStatus)
+	}
+	fmt.Printf("Soundness & Truth:  all_gates=%v open_conjecture_honesty=%v\n",
+		rep.AllSoundnessGatesPassed, rep.OpenConjectureHonesty)
+	fmt.Printf("Manifest JSON:      %s (sha256=%s)\n", rep.ManifestPath, rep.ManifestSHA256)
 	fmt.Printf("Report Markdown:    %s\n", rep.ReportMDPath)
 	fmt.Printf("Elapsed:            %dms\n", rep.WallTimeMs)
 	return 0
