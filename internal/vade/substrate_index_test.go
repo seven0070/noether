@@ -486,3 +486,116 @@ func TestSubstrateIndexMordellExtended(t *testing.T) {
 	t.Logf("mordell extended substrate index verified: modules=%d decls=%d smoke=%d manifest_hash=%s",
 		idx1.ModuleCount, idx1.DeclCount, len(rep1.SmokeChecks), rep1.ManifestHash)
 }
+
+func TestSubstrateIndexBealAndOddPerfect(t *testing.T) {
+	lakeDir := filepath.Join("..", "..", "substrate")
+
+	idx1, err := BuildDeclarationIndex(lakeDir)
+	if err != nil {
+		t.Fatalf("BuildDeclarationIndex(1) failed: %v", err)
+	}
+	idx2, err := BuildDeclarationIndex(lakeDir)
+	if err != nil {
+		t.Fatalf("BuildDeclarationIndex(2) failed: %v", err)
+	}
+	if idx1.ManifestHash == "" || idx1.ManifestHash != idx2.ManifestHash {
+		t.Fatalf("ManifestHash not reproducible: %q vs %q", idx1.ManifestHash, idx2.ManifestHash)
+	}
+
+	foundModule := false
+	for _, m := range idx1.Modules {
+		if m.Module == "NoetherSubstrate.BealAndOddPerfect" {
+			foundModule = true
+			break
+		}
+	}
+	if !foundModule {
+		t.Fatalf("expected module NoetherSubstrate.BealAndOddPerfect in %v", idx1.Modules)
+	}
+
+	wantDecls := map[string]bool{
+		"NoetherSubstrate.BealAndOddPerfect.cube_mod9_cases":                   false,
+		"NoetherSubstrate.BealAndOddPerfect.beal_cube_mod9_forces_div3":        false,
+		"NoetherSubstrate.BealAndOddPerfect.beal_general_cube_multiple_mod9":   false,
+		"NoetherSubstrate.BealAndOddPerfect.fourth_pow_mod16_cases":            false,
+		"NoetherSubstrate.BealAndOddPerfect.beal_fourth_pow_mod16_forces_even": false,
+		"NoetherSubstrate.BealAndOddPerfect.fourth_pow_mod5_cases":             false,
+		"NoetherSubstrate.BealAndOddPerfect.beal_fourth_pow_mod5_forces_div5":  false,
+		"NoetherSubstrate.BealAndOddPerfect.geomSum":                           false,
+		"NoetherSubstrate.BealAndOddPerfect.geomSum_odd_even_exp_odd":          false,
+		"NoetherSubstrate.BealAndOddPerfect.geomSum_mod4_eq3_odd_exp_div4":     false,
+		"NoetherSubstrate.BealAndOddPerfect.geomSum_mod4_eq1_odd_exp_mod4_eq2": false,
+		"NoetherSubstrate.BealAndOddPerfect.fact":                              false,
+		"NoetherSubstrate.BealAndOddPerfect.fact_div_by_10_ge5":                false,
+		"NoetherSubstrate.BealAndOddPerfect.brocard_ge5_last_digit":            false,
+		"NoetherSubstrate.BealAndOddPerfect.fact_div_by_24_ge4":                false,
+		"NoetherSubstrate.BealAndOddPerfect.brocard_ge4_sq_mod24":              false,
+	}
+	for _, d := range idx1.Declarations {
+		if _, ok := wantDecls[d.Name]; ok {
+			wantDecls[d.Name] = true
+		}
+	}
+	for name, seen := range wantDecls {
+		if !seen {
+			t.Errorf("expected declaration %q to be indexed", name)
+		}
+	}
+
+	leanBin := findLeanBinary(t)
+	out1 := filepath.Join(t.TempDir(), "manifest1.json")
+	out2 := filepath.Join(t.TempDir(), "manifest2.json")
+
+	rep1, err := VerifySubstrateSmoke(context.Background(), leanBin, lakeDir, out1)
+	if err != nil {
+		t.Fatalf("VerifySubstrateSmoke(1) failed: %v", err)
+	}
+	rep2, err := VerifySubstrateSmoke(context.Background(), leanBin, lakeDir, out2)
+	if err != nil {
+		t.Fatalf("VerifySubstrateSmoke(2) failed: %v", err)
+	}
+	if !rep1.LakeBuildPassed || !rep1.SmokePassed || !rep1.NoSorryClean {
+		t.Fatalf("unexpected smoke report state: %+v", rep1)
+	}
+	if len(rep1.SmokeChecks) < 15 {
+		t.Fatalf("expected expanded SmokeChecks >= 15, got %d", len(rep1.SmokeChecks))
+	}
+	if rep1.ManifestHash != idx1.ManifestHash || rep1.ManifestHash != rep2.ManifestHash {
+		t.Fatalf("ManifestHash mismatch across index and smoke runs: idx=%q rep1=%q rep2=%q",
+			idx1.ManifestHash, rep1.ManifestHash, rep2.ManifestHash)
+	}
+
+	wantSmoke := map[string]bool{
+		"NoetherSubstrate.Smoke.smoke_beal_cube_multiple_mod9": false,
+		"NoetherSubstrate.Smoke.smoke_odd_perfect_euler_mod4":  false,
+		"NoetherSubstrate.Smoke.smoke_brocard_ge5_last_digit":  false,
+	}
+	for _, sc := range rep1.SmokeChecks {
+		if !sc.Passed {
+			t.Fatalf("smoke check failed: %+v", sc)
+		}
+		if _, ok := wantSmoke[sc.Symbol]; ok {
+			wantSmoke[sc.Symbol] = true
+		}
+	}
+	for sym, seen := range wantSmoke {
+		if !seen {
+			t.Errorf("expected smoke check %q to be verified", sym)
+		}
+	}
+
+	raw1, err := os.ReadFile(out1)
+	if err != nil {
+		t.Fatalf("read manifest1: %v", err)
+	}
+	raw2, err := os.ReadFile(out2)
+	if err != nil {
+		t.Fatalf("read manifest2: %v", err)
+	}
+	if string(raw1) != string(raw2) {
+		t.Fatalf("written library_manifest.json is not byte-for-byte reproducible")
+	}
+
+	t.Logf("beal & odd perfect substrate index verified: modules=%d decls=%d smoke=%d manifest_hash=%s",
+		idx1.ModuleCount, idx1.DeclCount, len(rep1.SmokeChecks), rep1.ManifestHash)
+}

@@ -1,4 +1,4 @@
-# Noether v29.0
+# Noether v30.0
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
@@ -18,6 +18,36 @@ Every proof, numerical enclosure, simulation, combinatorial search result, and A
 | `UNKNOWN` | 0 | Incomplete, budget exhausted, drift violation, probabilistic-only result (e.g., BPSW `>= 2^64`), or unproved obligation. |
 
 When aggregating obligations into a `cert/v1` or `cert/v2` certificate's `overall_status`, the kernel selects the **weakest** rank (`UNKNOWN` always dominates; `REFUTED` is never hidden behind `PROVED`).
+
+---
+
+## What's New in v30.0 (Stair 54: Multi-Frontier Push — Erdős–Straus Prime Tower 99.82%, Collatz Mod-32768 96.05% & Beal/Odd-Perfect/Brocard Lean Substrate, PR #93)
+
+`v30.0` advances **five** open-frontier mathematical tracks simultaneously in **pure-core Lean 4.37.1** and **pure Go stdlib** via `noether vade prime-tower`, breaking **99.81625%** on Erdős–Straus via an 8-prime Mordell CRT tower, breaking **96.0480%** on Collatz Terras modulo `32,768`, and landing formal modular-obstruction theorems for Beal's Conjecture, Odd Perfect Numbers, and Brocard's Problem in the pinned Lean substrate — with **zero external Go dependencies**, **zero Mathlib**, **zero `sorry`**, **zero custom axioms**, **zero `native_decide`/`ofReduceBool`/`trustCompiler`**, and the **frozen TCB completely untouched** (`internal/kernel`, `internal/drat`, `internal/sat/rup`, `cmd/noether-verify`, `go.mod`):
+
+### 1. Beal, Odd Perfect & Brocard Lean 4.37.1 Substrate ([`substrate/NoetherSubstrate/BealAndOddPerfect.lean`](substrate/NoetherSubstrate/BealAndOddPerfect.lean), [`substrate/NoetherSubstrate/Smoke.lean`](substrate/NoetherSubstrate/Smoke.lean))
+- **Beal's Conjecture Modular Obstructions (`OPEN_UNSOLVED`)**: Proves `cube_mod9_cases`, `beal_cube_mod9_forces_div3`, `beal_general_cube_multiple_mod9` (covering infinite exponent triples `a^(3*x) + b^(3*y) = c^(3*z)` for `x, y, z ≥ 1`), `fourth_pow_mod16_cases`, `beal_fourth_pow_mod16_forces_even`, `fourth_pow_mod5_cases`, and `beal_fourth_pow_mod5_forces_div5`.
+- **Odd Perfect Numbers — Euler Parity & Mod-4 Core (`OPEN_UNSOLVED`)**: Proves `geomSum_odd_even_exp_odd`, `geomSum_mod4_eq3_odd_exp_div4` (`p ≡ 3 mod 4 ⇒ 4 ∣ σ(p^(2k+1))`), and the exact Euler mod-4 characterization for `p ≡ 1 mod 4`: `geomSum_mod4_eq1_general`, `geomSum_mod4_eq1_odd_exp_mod4_eq2` (`4*k+1 ⇒ ≡ 2 mod 4`), and `geomSum_mod4_eq1_exp_mod4_eq3_div4` (`4*k+3 ⇒ ≡ 0 mod 4`).
+- **Brocard's Problem Modular Filters (`OPEN_UNSOLVED`)**: Proves `fact_div_by_10_ge5`, `brocard_ge5_last_digit` (`n ≥ 5, n! + 1 = m^2 ⇒ m % 10 ∈ {1, 9}`), `fact_div_by_24_ge4`, and `brocard_ge4_sq_mod24` (`n ≥ 4 ⇒ m^2 ≡ 1 mod 24`).
+- **Expanded Pinned Substrate**: **`9` modules**, **`114` declarations**, **`15/15` smoke checks** passing (`lake build` exit 0, `21 jobs`, standard axioms `[propext, Classical.choice, Quot.sound]` only), `ManifestHash=00210a79a924ae923d2034ace5fb186448b14ddd2784cbaa9901fcc4e3c03bae`.
+
+### 2. Multi-Frontier Prime-Tower Engine & Mod-32,768 Collatz Terras ([`internal/vade/prime_tower.go`](internal/vade/prime_tower.go), `noether vade prime-tower`)
+- **`SynthesizeErdosStrausPrimeTower`**: Validates Mordell primes `p ≡ 3 (mod 4)` coprime to `840`, synthesizes exact positive integer witnesses `(x, y, z)` for `4/p = 1/x + 1/y + 1/z`, computes arbitrary-precision `big.Int`/`big.Rat` CRT covering counts, emits a self-contained pure-core Lean 4.37.1 proof module (`erdos_straus_prime_tower.lean`), and audits it via `RunLeanCheckWithLeanPathContext`, `VerifyLeanAxiomOutput`, and `ValidateSoundnessGate`.
+- **Collatz Terras (`bits=15`, `mod 32,768`)**: Chunked 16-way conjunction emitter (`ptEmitCollatzTerrasChunkedLean`) verifies **`315` minimal prefix-free contracting parity theorems** (`0` overlaps) covering **`31,473 / 32,768` (`96.0480%`)** under default Lean 4 `maxRecDepth` with standard axioms only — breaking the `96%` barrier and reducing remaining hard classes by **`11.7847%`** vs `bits=13` (`367/8,192`).
+- **`RunMultiFrontierTowerCampaign`**: Attaches Grow non-destructively to `--subject`, verifies pinned substrate smoke checks across Beal, Odd Perfect, and Brocard, feeds real verified pass scores and remaining open walls into Grow (driving autonomous `Sprout → Juvenile` metamorphosis), verifies subject SHA-256 untouched, and writes `grow_dashboard.html`, `prime_tower_manifest.json` (SHA-256), and `prime_tower_report.md` strictly into `--out`.
+
+### 3. Verified Live CLI Run (`noether vade prime-tower`, Lean 4.37.1)
+- `noether vade prime-tower --subject=. --collatz-bits=15 --verify-lean --json` (`wall_time_ms=45552`):
+  - **Erdős–Straus Prime Tower** (`[11, 19, 23, 31, 47, 59, 71, 79]`, base `840`): `TotalModulus=1,946,930,333,769,960`, `Covered=1,943,352,886,059,240`, `Uncovered=3,577,447,710,720`, **`99.81625%`** (**`-74.2753%`** hard classes vs Mordell `834/840`, **`-46.3286%`** vs `v29.0`), Lean-verified (`[propext, Classical.choice, Quot.sound]`), `OPEN_UNSOLVED`.
+  - **Collatz Terras (`bits=15`, `mod 32,768`)**: **`31,473 / 32,768` (`96.0480%`)**, **`315`** minimal prefix-free contracting parity theorems (`0` overlaps), `1,295` hard classes (**`-11.7847%`** vs `bits=13`), Lean-verified (`[propext, Classical.choice, Quot.sound]`), `OPEN_UNSOLVED`.
+  - **Grow & Honesty**: `BealSubstrateVerified=true`, `OddPerfectSubstrateVerified=true`, `BrocardSubstrateVerified=true`, `GrowFinalForm=Juvenile`, `GrowMetamorphoses=1`, `GrowGrowthPoints=4.6046`, **`GrowOriginalUntouched=true`**, **`AllSoundnessGatesPassed=true`**, **`OpenConjectureHonesty=true`** (all 5: `erdos_straus`, `collatz`, `beal`, `odd_perfect`, `brocard` strictly `OPEN_UNSOLVED`), `ManifestSHA256=21aa3ef8bafa7c1b5c9ba30d2b4ab93c7a11feb95407019660b097e0e201ba77`.
+
+```bash
+# Run Stair 54 Multi-Frontier Prime-Tower campaign (writes only into --out)
+noether vade prime-tower --subject=. --collatz-bits=15 --verify-lean --out=discoveries/lean_tower --json
+```
+
+> **Honest Scope (`v30.0`)**: All five open conjectures (`erdos_straus`, `collatz`, `beal`, `odd_perfect`, `brocard`) remain strictly **`OPEN_UNSOLVED`**. `v30.0` formally proves exact partial-progress modular covering densities and modular obstructions in pure core Lean 4.37.1 while Grow remains a strictly non-destructive shell around the original repository.
 
 ---
 
