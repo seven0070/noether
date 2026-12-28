@@ -1,4 +1,4 @@
-# Noether v30.0
+# Noether v31.0
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
@@ -18,6 +18,46 @@ Every proof, numerical enclosure, simulation, combinatorial search result, and A
 | `UNKNOWN` | 0 | Incomplete, budget exhausted, drift violation, probabilistic-only result (e.g., BPSW `>= 2^64`), or unproved obligation. |
 
 When aggregating obligations into a `cert/v1` or `cert/v2` certificate's `overall_status`, the kernel selects the **weakest** rank (`UNKNOWN` always dominates; `REFUTED` is never hidden behind `PROVED`).
+
+---
+
+## What's New in v31.0 (Stair 55: Noether Loop Native Plug-In — Wall Diagnoser, Compute Scheduler, Interchange Bundle & Live Kernel Bridge, PR #94)
+
+`v31.0` delivers a native, bidirectional plug-in for **Noether Loop** (`https://noether-loop.apps.grok.bot`) in **pure Go stdlib** and **pure-core Lean 4.37.1** (`noether vade loop-sync` and `noether vade loop-kernel`), uniting wall diagnosis, compute-rate frontier scheduling, drop-ready interchange bundles, and an authenticated local Lean 4.37.1 HTTP kernel bridge — with **zero external Go dependencies**, **zero Mathlib**, **zero `sorry`**, **zero custom axioms**, **zero `native_decide`/`ofReduceBool`/`trustCompiler`**, and the **frozen TCB completely untouched** (`internal/kernel`, `internal/drat`, `internal/sat/rup`, `cmd/noether-verify`, `go.mod`, `substrate/`):
+
+### 1. Wall Diagnoser, Compute-Rate Scheduler & Closed-Loop Sync ([`internal/vade/loop_bridge.go`](internal/vade/loop_bridge.go), `noether vade loop-sync`)
+- **Wall Diagnoser (`DiagnoseLoopWall`)**: Classifies failed/blocked goals into concrete `FailureMode` categories (`blocking_residue_quadratic_obstruction`, `blocking_residue_density_barrier`, `blocking_residue_modular_obstruction`, `blocking_residue_obstruction`, `counterexample_congruence_refinement`, `counterexample_missing_guard`, `tactic_search_exhausted`), automatically synthesizing pure-core Lean 4 sub-lemmas and refined hypotheses for the next generation (all untrusted until kernel-verified by Lean 4.37.1 + `ValidateSoundnessGate`).
+- **Compute-Rate Frontier Scheduler (`ScheduleLoopCompute`)**: Ranks all five open-frontier tracks by verified gain-per-CPU-second and emits structured `LoopComputeDecision` recommendations (`erdos_straus` `2.3639`, `collatz` `2.2321`, `odd_perfect` `1.3636`, `brocard` `1.3600`, `beal` `1.2000`).
+- **Closed-Loop Multi-Generation Sync (`RunNoetherLoopSync`)**: Attaches Grow non-destructively to `--subject`, runs Gen 1 proof verification + counterexample refutation, feeds walls into `DiagnoseLoopWall`, verifies Gen 2 refined hypotheses through Lean 4.37.1 + `ValidateSoundnessGate`, updates Grow state, verifies subject SHA-256 untouched, and exports all **5 drop-ready `https://noether-loop.apps.grok.bot` interchange files** (`conjectures.json` strictly disjoint from proved `library.jsonl`, `library.jsonl`, `strategy_memory.jsonl`, `plan.json`, `grow_state.json`) plus a SHA-256 manifest strictly into `--out`.
+
+### 2. Live Local Lean 4.37.1 Kernel HTTP Bridge ([`internal/vade/loop_bridge.go`](internal/vade/loop_bridge.go), `noether vade loop-kernel`)
+- **Hardened Zero-Dep HTTP Server (`NewLoopKernelHandler`, `StartLoopKernelServer`)**:
+  - **Authentication**: Constant-time bearer / `X-Noether-Token` comparison (`subtle.ConstantTimeCompare`), returning `401 Unauthorized` on missing or invalid tokens.
+  - **Network & CORS Isolation**: Loopback-only default bind (`127.0.0.1:8766`; refuses non-loopback addresses such as `0.0.0.0:8766` unless `--allow-non-loopback` is explicitly passed), CORS locked to `--origin` (default `https://noether-loop.apps.grok.bot`), `1 MiB` body cap, and `10s` `ReadHeaderTimeout`.
+  - **Endpoints**: `GET /health`, `POST /verify` (forbidden-token lexical scanner + Lean 4.37.1 `#print axioms` + `6/6` `ValidateSoundnessGate` in an ephemeral temp directory cleaned up via `defer os.RemoveAll`), and `POST /diagnose` (`DiagnoseLoopWall`).
+
+### 3. Verified Live CLI Runs & End-to-End Round-Trip (`noether vade loop-sync`, `vade grow`, `vade lean-prove`, Lean 4.37.1)
+- **Live `noether vade loop-sync --subject=. --generations=2 --json`** (`WallTimeMs=7654`):
+  - `ToolchainID`: `Lean (version 4.37.1, x86_64-unknown-linux-gnu, commit 6be762c4573d467cf3159beda61a8e74cc269a36, Release)`
+  - `GenerationsRun=2`, `ProvedCount=7` (`5` Gen 1 + `2` Gen 2 refined), `RefutedCount=2`, `WallsDiagnosed=2`, `RefinedProvedCount=2`, `LibraryCount=7`, `StrategyCount=9`, `ComputeDecisions=5`
+  - **Grow & Honesty**: `GrowFinalForm=Sprout`, `GrowGrowthPoints=5.1666`, **`GrowOriginalUntouched=true`**, **`AllSoundnessGatesPassed=true`**, **`OpenConjectureHonesty=true`** (all 5: `erdos_straus`, `collatz`, `beal`, `odd_perfect`, `brocard` strictly `OPEN_UNSOLVED`)
+  - **Interchange Bundle**: 5 files (`conjectures.json`, `library.jsonl`, `strategy_memory.jsonl`, `plan.json`, `grow_state.json`), `ManifestSHA256=a71a74bda1cdb8d1e3414eed95e434e23ea6e1d4c64776030a1a521aa75bb412`
+- **End-to-End Compatibility with Noether Loop's Exported CLI Commands**:
+  - `noether vade grow --action=status --state=<out>/grow_state.json --json`: **PASS** (`form=Sprout`, `growth_points=5.1666`, `generation=2`, `experience=9`).
+  - `noether vade lean-prove --conjectures=<out>/conjectures.json --library=<out>/library.jsonl --strategy-memory=<out>/strategy_memory.jsonl --out=<dir> --json`: **PASS** (`total=7`, `proved=7`, `refuted=0`, `library_size=14`).
+
+```bash
+# Run closed-loop Stair 55 sync and export drop-ready Noether Loop bundle
+noether vade loop-sync --subject=. --generations=2 --out=discoveries/noether_loop --json
+
+# Start the authenticated local Lean 4.37.1 kernel bridge for Noether Loop
+NOETHER_LOOP_TOKEN="<secret>" noether vade loop-kernel \
+  --addr=127.0.0.1:8766 \
+  --origin=https://noether-loop.apps.grok.bot \
+  --token-env=NOETHER_LOOP_TOKEN
+```
+
+> **Honest Scope (`v31.0`)**: All five open conjectures (`erdos_straus`, `collatz`, `beal`, `odd_perfect`, `brocard`) remain strictly **`OPEN_UNSOLVED`**. Every wall diagnosis, sub-lemma, and refined hypothesis is untrusted until verified by the Lean 4.37.1 kernel and `ValidateSoundnessGate`, and Grow remains a strictly non-destructive shell around the original repository.
 
 ---
 
