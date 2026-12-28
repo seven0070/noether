@@ -1,0 +1,22 @@
+{
+  "name": "noether",
+  "kind": "harness",
+  "stage": "mature",
+  "capabilities": [
+    "lean4_proof_search",
+    "drat_sat_verification",
+    "covering_synthesis",
+    "proof_dag_compression",
+    "expert_iteration_rlvr",
+    "distributed_execution",
+    "concept_invention",
+    "open_frontier_learning"
+  ],
+  "limits": [
+    "pure core Lean 4.37.1 without Mathlib",
+    "open conjectures remain OPEN_UNSOLVED until full Lean 4 proof",
+    "heuristic screeners (including Blood Compute) cannot bypass kernel verification",
+    "frozen TCB is immutable"
+  ],
+  "test_command": "make check-deps"
+}
