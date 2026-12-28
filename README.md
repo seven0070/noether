@@ -1,4 +1,4 @@
-# Noether v32.0
+# Noether v33.0
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
@@ -18,6 +18,38 @@ Every proof, numerical enclosure, simulation, combinatorial search result, and A
 | `UNKNOWN` | 0 | Incomplete, budget exhausted, drift violation, probabilistic-only result (e.g., BPSW `>= 2^64`), or unproved obligation. |
 
 When aggregating obligations into a `cert/v1` or `cert/v2` certificate's `overall_status`, the kernel selects the **weakest** rank (`UNKNOWN` always dominates; `REFUTED` is never hidden behind `PROVED`).
+
+---
+
+## What's New in v33.0 (Stair 57: Noether Time Chamber Integration — Phases 1–3 Verification Guild, Merkle-DAG Ledger & Snapshot Bridge, PR #96)
+
+`v33.0` integrates **Noether Time Chamber** (`https://noether-time-chamber.apps.grok.bot/`) in **pure Go stdlib** and **pure-core Lean 4.37.1** via `noether vade time-chamber`, adding byte-compatible snapshot import/export, a SHA-256 Merkle-DAG ledger bridge, and a **5-member Verification & Audit Guild** operating in read-only shadow / ledger-gated mode — with **zero external Go dependencies**, **zero Mathlib**, **zero `sorry`** in production proofs, **zero custom axioms**, **zero `native_decide`/`ofReduceBool`/`trustCompiler`**, and the **frozen TCB completely untouched** (`internal/kernel`, `internal/drat`, `internal/sat/rup`, `cmd/noether-verify`, `go.mod`, `substrate/`):
+
+### 1. Byte-Compatible Snapshot & Merkle-DAG Ledger Bridge ([`internal/vade/time_chamber.go`](internal/vade/time_chamber.go), `noether vade time-chamber`)
+- **Snapshot Interchange (`ImportChamberSnapshot`, `ExportChamberSnapshot`)**: Round-trips `noether-chamber-snapshot-day-0.json` (`version: 1`) from `https://noether-time-chamber.apps.grok.bot/` and verifies envelope `checksum_sha256` (`ad0997feb466b346...`) and full chain integrity before appending new guild records.
+- **Canonical Sorted-Key SHA-256 Ledger (`ComputeChamberLedgerHash`, `VerifyChamberLedgerChain`)**: Computes deterministic SHA-256 hashes over alphabetically sorted compact-JSON keys matching the Time Chamber web app (`SHA256(canonical_json(entry without hash))`), verified independently across all 8 entries including the original genesis hash `8b22d9750a8f377539c1ac7fc5b6c866eb6fb9199baa8e3de4a12a3fc312aab1`.
+- **`neuro-civ-export-v1` Ledger Export**: Writes `neuro_civ_ledger_export.json` alongside `chamber_snapshot.json`, `time_chamber_report.json`, and `time_chamber_report.md` strictly into `--out` while performing a non-mutating tamper check (`tamper_check_detected=true`).
+
+### 2. Five-Member Verification & Audit Guild (`RunTimeChamberGuild`)
+1. **`Proof Engineer`**: Runs a live pure-core Lean 4.37.1 proof packet with `#print axioms` and `ValidateSoundnessGate` (`PASSED`, promoted), plus a deliberate `sorry`-smuggling negative test packet (`REJECTED`, proving the gate blocks cheaters).
+2. **`ATP Researcher`**: Runs `DiagnoseLoopWall` + `ScheduleLoopCompute` on frontier metrics and enforces zero-leakage (`conjectures ∩ library == ∅`).
+3. **`TCB Auditor`**: Verifies `substrate/` (`125` declarations, smoke checks passing) and computes deterministic SHA-256 integrity hashes over the frozen TCB paths (`internal/kernel`, `internal/drat`, `internal/sat/rup`, `cmd/noether-verify`).
+4. **`Number Theorist`**: Uses exact `big.Int` arithmetic to verify the Erdős–Straus 20-prime deep tower (`99.901668%`, 41-digit modulus) and Collatz Terras `bits=16` (`96.7743%`) counts while keeping all 8 open conjectures strictly `OPEN_UNSOLVED`.
+5. **`Security Engineer`**: Validates `ValidateLoopKernelConfig` refuses empty tokens and non-loopback binds (`0.0.0.0:8766`) without `AllowNonLoopback`, and confirms the forbidden Lean token scanner catches `axiom`/`sorry`/`partial`/`unsafe`/`native_decide`.
+
+### 3. Verified Live CLI Run (`noether vade time-chamber`, Lean 4.37.1)
+- `noether vade time-chamber --subject=. --snapshot-in=<noether-chamber-snapshot-day-0.json> --verify-lean --json` (`wall_time_ms=3011`):
+  - **Phase & Rank**: `phase=PHASE_3_LEDGER_GATED`, `toolchain_id=leanprover/lean4:v4.37.1`, `domain=Whole Mathematics`, `time_dilation=365`, `inside_days=30`, `seed=20261228`, `rank=Guild Master`, `proof_power=120 -> 120.2492`.
+  - **Guild & Gate Outcomes**: 5/5 specialists `PASSED`, `promoted_count=5`, `rejected_count=1` (deliberate `sorry` trap).
+  - **Merkle-DAG Ledger Integrity**: `ledger_intact=true`, `ledger_entries=8` (preserved original genesis `ledger[0].hash=8b22d9750a8f377539c1ac7fc5b6c866eb6fb9199baa8e3de4a12a3fc312aab1`, chained 7 new entries to `ledger_head_hash=d19f9aefc3f5f954a3314574534dc30136cf822e6667dee6409e080264370098`), `tamper_check_detected=true`.
+  - **Safety & Epistemic Honesty**: **`subject_untouched=true`**, **`all_soundness_gates_passed=true`**, **`open_conjecture_honesty=true`** (all 8: `erdos_straus`, `collatz`, `beal`, `odd_perfect`, `brocard`, `goldbach`, `twin_primes`, `legendre` strictly `OPEN_UNSOLVED`).
+
+```bash
+# Run Stair 57 Noether Time Chamber Verification Guild (writes only into --out)
+noether vade time-chamber --subject=. --snapshot-in=noether-chamber-snapshot-day-0.json --out=discoveries/time_chamber --verify-lean --json
+```
+
+> **Honest Scope (`v33.0`)**: All eight open conjectures (`erdos_straus`, `collatz`, `beal`, `odd_perfect`, `brocard`, `goldbach`, `twin_primes`, `legendre`) remain strictly **`OPEN_UNSOLVED`**. The Time Chamber bridge operates in non-destructive shadow / ledger-gated mode and never mutates the original repository.
 
 ---
 

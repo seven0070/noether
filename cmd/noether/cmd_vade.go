@@ -76,6 +76,8 @@ func cmdVADE(args []string) int {
 		return cmdVADELoopKernel(rest)
 	case "loop-frontier":
 		return cmdVADELoopFrontier(rest)
+	case "time-chamber":
+		return cmdVADETimeChamber(rest)
 	case "audit":
 		return cmdVADEAudit(rest)
 	case "status":
@@ -95,7 +97,7 @@ func cmdVADE(args []string) int {
 }
 
 func vadeUsage() {
-	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|steer-frontier|prime-tower|loop-sync|loop-kernel|loop-frontier|audit|status|sink|flashback> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|steer-frontier|prime-tower|loop-sync|loop-kernel|loop-frontier|time-chamber|audit|status|sink|flashback> [flags]")
 	fmt.Fprintln(os.Stderr, "subcommands:")
 	fmt.Fprintln(os.Stderr, "  run                --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  evolve             --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
@@ -122,6 +124,7 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  loop-sync          [--subject=.] [--in=<bundle-dir>] [--out=discoveries/noether_loop] [--generations=2] [--lean-bin=lean] [--lake-dir=substrate] [--timeout=60] [--json]")
 	fmt.Fprintln(os.Stderr, "  loop-kernel        [--addr=127.0.0.1:8766] [--origin=https://noether-loop.apps.grok.bot] [--token=<secret>] [--token-env=NOETHER_LOOP_TOKEN] [--allow-non-loopback=false] [--lean-bin=lean] [--lake-dir=substrate] [--timeout=30]")
 	fmt.Fprintln(os.Stderr, "  loop-frontier      [--subject=.] [--primes=11,19,23,31,43,47,59,67,71,79,83,103,107,127,131,167,179,191,223,239] [--collatz-bits=16] [--verify-lean=true] [--out=discoveries/loop_frontier] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
+	fmt.Fprintln(os.Stderr, "  time-chamber       [--subject=.] [--snapshot-in=<file.json>] [--snapshot-out=<file.json>] [--out=discoveries/time_chamber] [--domain=\"Whole Mathematics\"] [--time-dilation=365] [--inside-days=30] [--seed=2026] [--verify-lean=true] [--shadow=false] [--lean-bin=lean] [--lake-dir=substrate] [--timeout=90] [--json]")
 	fmt.Fprintln(os.Stderr, "  audit      --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  status     --ledger=<path/ledger.jsonl> [--json]")
 	fmt.Fprintln(os.Stderr, "  sink       --workspace=<dir> [--max-cx=32] [--json]")
@@ -3555,6 +3558,110 @@ func cmdVADELoopFrontier(args []string) int {
 		rep.AllSoundnessGatesPassed, rep.OpenConjectureHonesty)
 	fmt.Printf("Dashboard HTML:       %s\n", rep.GrowDashboardPath)
 	fmt.Printf("Manifest JSON:        %s (sha256=%s)\n", rep.ManifestPath, rep.ManifestSHA256)
+	fmt.Printf("Report Markdown:      %s\n", rep.ReportMDPath)
+	fmt.Printf("Elapsed:              %dms\n", rep.WallTimeMs)
+	return 0
+}
+
+func cmdVADETimeChamber(args []string) int {
+	fs := flag.NewFlagSet("vade time-chamber", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	subject := fs.String("subject", ".", "subject directory to audit read-only")
+	snapshotIn := fs.String("snapshot-in", "", "optional Time Chamber snapshot JSON to import and continue")
+	snapshotOut := fs.String("snapshot-out", "", "optional output path for exported Time Chamber snapshot JSON")
+	outDir := fs.String("out", "discoveries/time_chamber", "output directory for snapshot, ledger export, and reports")
+	domain := fs.String("domain", "Whole Mathematics", "mathematical domain for the Time Chamber run")
+	timeDilation := fs.Int("time-dilation", 365, "time dilation factor (inside days per outside day)")
+	insideDays := fs.Int("inside-days", 30, "inside chamber days simulated")
+	seed := fs.Int64("seed", 2026, "deterministic seed for chamber progression")
+	verifyLean := fs.Bool("verify-lean", true, "run live Lean 4.37.1 verification for Proof Engineer gates")
+	shadow := fs.Bool("shadow", false, "force Phase 1 shadow mode without Lean execution")
+	leanBinFlag := fs.String("lean-bin", "lean", "path to Lean 4 binary")
+	lakeDir := fs.String("lake-dir", "substrate", "pinned Lake substrate directory")
+	timeoutSec := fs.Int("timeout", 90, "timeout in seconds for Lean verification calls")
+	asJSON := fs.Bool("json", false, "output structured JSON report")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	if *timeDilation <= 0 {
+		fmt.Fprintln(os.Stderr, "error: --time-dilation must be > 0")
+		return 2
+	}
+	if *insideDays < 0 {
+		fmt.Fprintln(os.Stderr, "error: --inside-days must be >= 0")
+		return 2
+	}
+	if *timeoutSec <= 0 {
+		fmt.Fprintln(os.Stderr, "error: --timeout must be > 0")
+		return 2
+	}
+
+	leanArg := strings.TrimSpace(*leanBinFlag)
+	leanBin := leanArg
+	if *verifyLean && !*shadow {
+		var err error
+		if leanArg == "" || leanArg == "lean" {
+			leanBin, err = resolveLeanBin("")
+		} else if p, lookErr := exec.LookPath(leanArg); lookErr == nil {
+			leanBin = p
+		} else {
+			leanBin, err = resolveLeanBin(leanArg)
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 2
+		}
+	}
+
+	opts := vade.TimeChamberOptions{
+		SubjectRoot:  strings.TrimSpace(*subject),
+		SnapshotIn:   strings.TrimSpace(*snapshotIn),
+		SnapshotOut:  strings.TrimSpace(*snapshotOut),
+		OutDir:       strings.TrimSpace(*outDir),
+		Domain:       strings.TrimSpace(*domain),
+		TimeDilation: *timeDilation,
+		InsideDays:   *insideDays,
+		Seed:         *seed,
+		VerifyLean:   *verifyLean,
+		Shadow:       *shadow,
+		LeanBin:      leanBin,
+		LakeDir:      strings.TrimSpace(*lakeDir),
+		Timeout:      time.Duration(*timeoutSec) * time.Second,
+	}
+
+	rep, err := vade.RunTimeChamberGuild(context.Background(), opts)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error running time-chamber: %v\n", err)
+		return 1
+	}
+
+	if *asJSON {
+		b, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(b))
+		return 0
+	}
+
+	fmt.Printf("Phase:                %s\n", rep.Phase)
+	fmt.Printf("Toolchain ID:         %s\n", rep.ToolchainID)
+	fmt.Printf("Domain & Chamber:     %s (dilation=%dx, inside_days=%d, seed=%d)\n",
+		rep.Domain, rep.TimeDilation, rep.InsideDays, rep.Seed)
+	fmt.Printf("Proof Power:          %.2f -> %.2f (rank=%s, stamina=%.1f -> %.1f)\n",
+		rep.ProofPowerBefore, rep.ProofPowerAfter, rep.Rank, rep.StaminaBefore, rep.StaminaAfter)
+	fmt.Printf("Verification Guild (%d specialists):\n", len(rep.GuildReports))
+	for _, gr := range rep.GuildReports {
+		fmt.Printf("  - %-18s status=%-10s tasks=%d passed=%d rejected=%d\n",
+			gr.Profession, gr.GateStatus, gr.TasksRun, gr.Passed, gr.Rejected)
+	}
+	fmt.Printf("Packets:              promoted=%d rejected=%d open_unsolved=%d\n",
+		rep.PromotedCount, rep.RejectedCount, rep.OpenUnsolvedCount)
+	fmt.Printf("Merkle-DAG Ledger:    intact=%v entries=%d tamper_detected=%v head=%.12s\n",
+		rep.LedgerIntact, rep.LedgerEntries, rep.TamperCheckDetected, rep.LedgerHeadHash)
+	fmt.Printf("Soundness & Safety:   subject_untouched=%v all_gates=%v open_conjecture_honesty=%v\n",
+		rep.SubjectUntouched, rep.AllSoundnessGatesPassed, rep.OpenConjectureHonesty)
+	fmt.Printf("Snapshot JSON:        %s\n", rep.SnapshotOutPath)
+	fmt.Printf("Ledger Export JSON:   %s\n", rep.LedgerExportPath)
+	fmt.Printf("Report JSON:          %s (sha256=%.12s)\n", rep.ReportJSONPath, rep.ManifestSHA256)
 	fmt.Printf("Report Markdown:      %s\n", rep.ReportMDPath)
 	fmt.Printf("Elapsed:              %dms\n", rep.WallTimeMs)
 	return 0
