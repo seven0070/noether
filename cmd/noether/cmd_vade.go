@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -69,6 +70,10 @@ func cmdVADE(args []string) int {
 		return cmdVADESteerFrontier(rest)
 	case "prime-tower":
 		return cmdVADEPrimeTower(rest)
+	case "loop-sync":
+		return cmdVADELoopSync(rest)
+	case "loop-kernel":
+		return cmdVADELoopKernel(rest)
 	case "audit":
 		return cmdVADEAudit(rest)
 	case "status":
@@ -88,7 +93,7 @@ func cmdVADE(args []string) int {
 }
 
 func vadeUsage() {
-	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|steer-frontier|prime-tower|audit|status|sink|flashback> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|steer-frontier|prime-tower|loop-sync|loop-kernel|audit|status|sink|flashback> [flags]")
 	fmt.Fprintln(os.Stderr, "subcommands:")
 	fmt.Fprintln(os.Stderr, "  run                --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  evolve             --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
@@ -112,6 +117,8 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  grow               [--demo-noether] [--action=scan|attach|observe|tick|run|plan|evaluate|status|stop|resume|graft|detach|dashboard|snapshot|rollback|fork|merge|teach] [--subject=.] [--state=<state.json>] [--out=discoveries/grow_noether] [--steer=k:v,...] [--task=<id>] [--score=0.5] [--tags=a,b] [--cycles=5] [--command=<cmd>] [--timeout=60] [--discard-grown] [--dashboard-out=<file.html>] [--label=snap] [--snapshot=<snap.json>] [--child-state=<file.json>] [--other-state=<file.json>] [--mutation=0.05] [--seed=42] [--json]")
 	fmt.Fprintln(os.Stderr, "  steer-frontier     [--subject=.] [--collatz-bits=13] [--verify-lean=true] [--out=discoveries/lean_steer] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
 	fmt.Fprintln(os.Stderr, "  prime-tower        [--subject=.] [--primes=11,19,23,31,47,59,71,79] [--collatz-bits=15] [--verify-lean=true] [--out=discoveries/lean_tower] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
+	fmt.Fprintln(os.Stderr, "  loop-sync          [--subject=.] [--in=<bundle-dir>] [--out=discoveries/noether_loop] [--generations=2] [--lean-bin=lean] [--lake-dir=substrate] [--timeout=60] [--json]")
+	fmt.Fprintln(os.Stderr, "  loop-kernel        [--addr=127.0.0.1:8766] [--origin=https://noether-loop.apps.grok.bot] [--token=<secret>] [--token-env=NOETHER_LOOP_TOKEN] [--allow-non-loopback=false] [--lean-bin=lean] [--lake-dir=substrate] [--timeout=30]")
 	fmt.Fprintln(os.Stderr, "  audit      --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  status     --ledger=<path/ledger.jsonl> [--json]")
 	fmt.Fprintln(os.Stderr, "  sink       --workspace=<dir> [--max-cx=32] [--json]")
@@ -3298,5 +3305,149 @@ func cmdVADEPrimeTower(args []string) int {
 	fmt.Printf("Manifest JSON:        %s (sha256=%s)\n", rep.ManifestPath, rep.ManifestSHA256)
 	fmt.Printf("Report Markdown:      %s\n", rep.ReportMDPath)
 	fmt.Printf("Elapsed:              %dms\n", rep.WallTimeMs)
+	return 0
+}
+
+func cmdVADELoopSync(args []string) int {
+	fs := flag.NewFlagSet("vade loop-sync", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	subject := fs.String("subject", ".", "subject directory to attach Grow non-destructively")
+	inDir := fs.String("in", "", "optional input Noether Loop interchange bundle directory")
+	outDir := fs.String("out", "discoveries/noether_loop", "output directory for Noether Loop interchange bundle and manifest")
+	generations := fs.Int("generations", 2, "number of closed-loop generations to run (>= 1)")
+	leanBinFlag := fs.String("lean-bin", "lean", "path to Lean 4 binary")
+	lakeDir := fs.String("lake-dir", "substrate", "pinned Lake substrate directory")
+	timeoutSec := fs.Int("timeout", 60, "per-proof Lean verification timeout in seconds (>= 1)")
+	asJSON := fs.Bool("json", false, "output structured JSON report")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	if *generations < 1 {
+		fmt.Fprintln(os.Stderr, "error: --generations must be >= 1")
+		return 2
+	}
+	if *timeoutSec < 1 {
+		fmt.Fprintln(os.Stderr, "error: --timeout must be >= 1")
+		return 2
+	}
+
+	leanArg := strings.TrimSpace(*leanBinFlag)
+	leanBin := leanArg
+	var err error
+	if leanArg == "" || leanArg == "lean" {
+		leanBin, err = resolveLeanBin("")
+	} else if p, lookErr := exec.LookPath(leanArg); lookErr == nil {
+		leanBin = p
+	} else {
+		leanBin, err = resolveLeanBin(leanArg)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+
+	opts := vade.LoopSyncOptions{
+		SubjectRoot: strings.TrimSpace(*subject),
+		InDir:       strings.TrimSpace(*inDir),
+		OutDir:      strings.TrimSpace(*outDir),
+		Generations: *generations,
+		LeanBin:     leanBin,
+		LakeDir:     strings.TrimSpace(*lakeDir),
+		Timeout:     time.Duration(*timeoutSec) * time.Second,
+	}
+
+	rep, err := vade.RunNoetherLoopSync(context.Background(), opts)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error running loop-sync: %v\n", err)
+		return 1
+	}
+
+	if *asJSON {
+		b, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(b))
+		return 0
+	}
+
+	fmt.Printf("Toolchain ID:         %s\n", rep.ToolchainID)
+	fmt.Printf("Loop Sync:            generations=%d proved=%d refuted=%d diagnosed=%d refined_proved=%d library=%d strategies=%d decisions=%d\n",
+		rep.GenerationsRun, rep.ProvedCount, rep.RefutedCount, rep.WallsDiagnosed, rep.RefinedProvedCount,
+		rep.LibraryCount, rep.StrategyCount, len(rep.ComputeDecisions))
+	fmt.Printf("Grow Shell:           form=%s growth=%.4f untouched=%v\n",
+		rep.GrowFinalForm, rep.GrowGrowthPoints, rep.GrowOriginalUntouched)
+	fmt.Printf("Soundness & Truth:    all_gates=%v open_conjecture_honesty=%v\n",
+		rep.AllSoundnessGatesPassed, rep.OpenConjectureHonesty)
+	fmt.Printf("Interchange Bundle:   %s (%d files)\n", rep.BundleDir, len(rep.ExportedFiles))
+	fmt.Printf("Manifest JSON:        %s (sha256=%s)\n", rep.ManifestPath, rep.ManifestSHA256)
+	fmt.Printf("Elapsed:              %dms\n", rep.WallTimeMs)
+	return 0
+}
+
+func cmdVADELoopKernel(args []string) int {
+	fs := flag.NewFlagSet("vade loop-kernel", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	addr := fs.String("addr", "127.0.0.1:8766", "listen address (loopback only unless --allow-non-loopback)")
+	origin := fs.String("origin", "https://noether-loop.apps.grok.bot", "allowed CORS origin")
+	tokenFlag := fs.String("token", "", "bearer/header auth token (falls back to --token-env)")
+	tokenEnv := fs.String("token-env", "NOETHER_LOOP_TOKEN", "environment variable holding auth token when --token is empty")
+	allowNonLoopback := fs.Bool("allow-non-loopback", false, "explicitly allow binding to a non-loopback address")
+	leanBinFlag := fs.String("lean-bin", "lean", "path to Lean 4 binary")
+	lakeDir := fs.String("lake-dir", "substrate", "pinned Lake substrate directory")
+	timeoutSec := fs.Int("timeout", 30, "per-request Lean verification timeout in seconds (>= 1)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	if *timeoutSec < 1 {
+		fmt.Fprintln(os.Stderr, "error: --timeout must be >= 1")
+		return 2
+	}
+
+	tok := strings.TrimSpace(*tokenFlag)
+	if tok == "" {
+		if envName := strings.TrimSpace(*tokenEnv); envName != "" {
+			tok = strings.TrimSpace(os.Getenv(envName))
+		}
+	}
+
+	cfg := vade.LoopKernelConfig{
+		Addr:             strings.TrimSpace(*addr),
+		AllowedOrigin:    strings.TrimSpace(*origin),
+		Token:            tok,
+		AllowNonLoopback: *allowNonLoopback,
+		LeanBin:          strings.TrimSpace(*leanBinFlag),
+		LakeDir:          strings.TrimSpace(*lakeDir),
+		Timeout:          time.Duration(*timeoutSec) * time.Second,
+	}
+
+	normCfg, err := vade.ValidateLoopKernelConfig(cfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+
+	leanArg := normCfg.LeanBin
+	if leanArg == "" || leanArg == "lean" {
+		normCfg.LeanBin, err = resolveLeanBin("")
+	} else if p, lookErr := exec.LookPath(leanArg); lookErr == nil {
+		normCfg.LeanBin = p
+	} else {
+		normCfg.LeanBin, err = resolveLeanBin(leanArg)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+
+	fmt.Fprintf(os.Stderr, "Noether Loop kernel bridge listening on http://%s (origin=%s)\n",
+		normCfg.Addr, normCfg.AllowedOrigin)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	if err := vade.StartLoopKernelServer(ctx, normCfg); err != nil {
+		fmt.Fprintf(os.Stderr, "error running loop-kernel: %v\n", err)
+		return 1
+	}
 	return 0
 }
