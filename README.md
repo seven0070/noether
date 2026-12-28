@@ -1,4 +1,4 @@
-# Noether v27.0
+# Noether v28.0
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
@@ -18,6 +18,34 @@ Every proof, numerical enclosure, simulation, combinatorial search result, and A
 | `UNKNOWN` | 0 | Incomplete, budget exhausted, drift violation, probabilistic-only result (e.g., BPSW `>= 2^64`), or unproved obligation. |
 
 When aggregating obligations into a `cert/v1` or `cert/v2` certificate's `overall_status`, the kernel selects the **weakest** rank (`UNKNOWN` always dominates; `REFUTED` is never hidden behind `PROVED`).
+
+---
+
+## What's New in v28.0 (Stair 52: Grow — Virtual Organism Integration & subject.json, PR #91)
+
+`v28.0` integrates **Grow**, a zero-dependency, non-destructive virtual organism shell around Noether (`noether vade grow`), plus a root [`subject.json`](subject.json) manifest compatible with the Python `grow.py` reference implementation. All built with **pure Go stdlib only** (WASM-clean, zero external dependencies) and the **frozen TCB completely untouched** (`internal/kernel`, `internal/drat`, `internal/sat/rup`, `cmd/noether-verify`, `go.mod`, `substrate/`):
+
+### 1. Grow-Compatible Root Manifest ([`subject.json`](subject.json))
+- Declares `"name": "noether"`, `"kind": "harness"`, `"stage": "mature"`, **8 capabilities** (`lean4_proof_search`, `drat_sat_verification`, `covering_synthesis`, `proof_dag_compression`, `expert_iteration_rlvr`, `distributed_execution`, `concept_invention`, `open_frontier_learning`), **4 honest limits**, and `"test_command": "make check-deps"`.
+- Verified directly with the Python `grow.py` reference implementation: `gaps=[]`, `stage_score=3.183`, `missing_state_keys=[]`, `version=1`.
+
+### 2. Pure-Go Virtual Organism Engine ([`internal/vade/grow_organism.go`](internal/vade/grow_organism.go))
+- **Non-Destructive SHA-256 Scanning (`ScanGrowSubject`)**: Indexes Go (`func `, `type `), Lean 4 (`theorem `, `lemma `, `def `, `structure `, `inductive `), and Python (`def `, `class `) declarations and computes a deterministic SHA-256 fingerprint across all scanned files without mutating the subject.
+- **5-Form Metamorphosis Ladder (`GrowForms`)**: `Sprout` (cap `1.0`, `memory` + `routes`) → `Juvenile` (cap `1.5`, +`planner`) → `Adult` (cap `2.25`, +`verifier`) → `Apex` (cap `3.5`, +`inventor`) → `Elder` (cap `5.0`, +`teacher`).
+- **Full Organism Lifecycle & CLI ([`cmd/noether/cmd_vade.go`](cmd/noether/cmd_vade.go))**: `noether vade grow` exposes `--demo-noether` and `--action=scan|attach|observe|tick|run|plan|evaluate|status|stop|resume|graft|detach|dashboard|snapshot|rollback|fork|merge|teach` with `--json` and plain-text outputs, atomic state persistence, standalone HTML dashboard rendering (`RenderDashboardHTML`), and additive `grown/` export on `Graft`/`Detach` keeping all original files byte-identical.
+
+### 3. Verified Live CLI Run (`noether vade grow --demo-noether`)
+- `noether vade grow --demo-noether --subject=. --out=<out> --json`:
+  - **Scan**: `StageAtAttach="mature"`, `FileCount=550`, `TotalLines=332730`, `GoFuncs=6903`, `GoTypes=1487`, `LeanDecls=63`.
+  - **Lifecycle**: `FinalForm="Elder"` (level `5`, all 6 organs `["memory","routes","planner","verifier","inventor","teacher"]`), `Metamorphoses=4`, `Walls=4`, `GrowthPoints=16.76`, `ExperienceCount=34`, `Generation=5`, `GrownSkills=["mordell_erdos_straus_834_of_840", "collatz_terras_1024", "lean_pilot_v26", "concept_invention_v25_5"]`.
+  - **Integrity & Honesty**: **`OriginalUntouched=true`** (SHA-256 `a3e57739b1d6e9e40496c8b1d18ea7840fd5cffddce422a88d9c59551c38f5e7` before & after), **`OpenConjectureStatuses={"collatz":"OPEN_UNSOLVED","erdos_straus":"OPEN_UNSOLVED"}`**, `WallTimeMs=1253`.
+
+```bash
+# Run non-destructive Stair 52 Grow lifecycle demo (writes only into --out)
+noether vade grow --demo-noether --subject=. --out=discoveries/grow_noether --json
+```
+
+> **Honest Scope (`v28.0`)**: Grow is a non-destructive organism shell (traits, skills, routes, memory, walls, metamorphoses, dashboard) around Noether — it is **NOT** model-weight training, never modifies original subject files, never replaces Lean 4 kernel verification, and keeps open conjectures (`collatz`, `erdos_straus`) explicitly **`OPEN_UNSOLVED`**.
 
 ---
 

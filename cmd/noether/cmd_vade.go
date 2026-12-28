@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -62,6 +63,8 @@ func cmdVADE(args []string) int {
 		return cmdVADELeanPilot(rest)
 	case "lean-covering":
 		return cmdVADELeanCovering(rest)
+	case "grow":
+		return cmdVADEGrow(rest)
 	case "audit":
 		return cmdVADEAudit(rest)
 	case "status":
@@ -81,7 +84,7 @@ func cmdVADE(args []string) int {
 }
 
 func vadeUsage() {
-	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|audit|status|sink|flashback> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|audit|status|sink|flashback> [flags]")
 	fmt.Fprintln(os.Stderr, "subcommands:")
 	fmt.Fprintln(os.Stderr, "  run                --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  evolve             --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
@@ -102,6 +105,7 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  lean-invent        [--demo-invent] [--min-novelty=0.25] [--min-utility=0.5] [--max-promoted=4] [--max-calls=2] [--seed=42] [--out=discoveries/lean_invent] [--lean-bin=lean] [--lake-dir=<dir>] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-pilot         [--demo-pilot] [--workers=4] [--generations=2] [--max-calls=2] [--max-nodes=8] [--lease-ms=15000] [--max-retries=3] [--seed=42] [--simulate-faults] [--blood-url=<url>] [--blood-room=<id>] [--blood-key=<key>] [--out=discoveries/lean_pilot] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-covering      [--target=all|erdos_straus|collatz] [--es-modulus=840] [--collatz-bits=10] [--verify-lean=true] [--out=discoveries/lean_covering] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
+	fmt.Fprintln(os.Stderr, "  grow               [--demo-noether] [--action=scan|attach|observe|tick|run|plan|evaluate|status|stop|resume|graft|detach|dashboard|snapshot|rollback|fork|merge|teach] [--subject=.] [--state=<state.json>] [--out=discoveries/grow_noether] [--steer=k:v,...] [--task=<id>] [--score=0.5] [--tags=a,b] [--cycles=5] [--command=<cmd>] [--timeout=60] [--discard-grown] [--dashboard-out=<file.html>] [--label=snap] [--snapshot=<snap.json>] [--child-state=<file.json>] [--other-state=<file.json>] [--mutation=0.05] [--seed=42] [--json]")
 	fmt.Fprintln(os.Stderr, "  audit      --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  status     --ledger=<path/ledger.jsonl> [--json]")
 	fmt.Fprintln(os.Stderr, "  sink       --workspace=<dir> [--max-cx=32] [--json]")
@@ -2576,4 +2580,526 @@ func cmdVADELeanCovering(args []string) int {
 	fmt.Printf("Report Markdown:    %s\n", rep.ReportMDPath)
 	fmt.Printf("Elapsed:            %dms\n", rep.WallTimeMs)
 	return 0
+}
+
+func parseGrowSteer(raw string) (map[string]float64, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	weights := map[string]float64{}
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		kv := strings.SplitN(part, ":", 2)
+		if len(kv) != 2 {
+			return nil, fmt.Errorf("invalid --steer entry %q (expected key:weight)", part)
+		}
+		k := strings.TrimSpace(kv[0])
+		if k == "" {
+			return nil, fmt.Errorf("empty key in --steer entry %q", part)
+		}
+		v, err := strconv.ParseFloat(strings.TrimSpace(kv[1]), 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid weight in --steer entry %q: %w", part, err)
+		}
+		weights[k] = v
+	}
+	return weights, nil
+}
+
+func splitGrowCSV(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if t := strings.TrimSpace(part); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func cmdVADEGrow(args []string) int {
+	fs := flag.NewFlagSet("vade grow", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	demoNoether := fs.Bool("demo-noether", false, "run full non-destructive Sprout -> Elder Noether lifecycle demo")
+	action := fs.String("action", "", "action: scan|attach|observe|tick|run|plan|evaluate|status|stop|resume|graft|detach|dashboard|snapshot|rollback|fork|merge|teach")
+	subject := fs.String("subject", ".", "subject directory to scan/attach/teach")
+	statePath := fs.String("state", "", "path to Grow organism state JSON file")
+	outDir := fs.String("out", "discoveries/grow_noether", "output directory for --demo-noether")
+	steerRaw := fs.String("steer", "", "comma-separated steering weights (e.g. quality:2,reliability:1)")
+	task := fs.String("task", "", "task/milestone name for --action=observe")
+	score := fs.Float64("score", 0.5, "observation score in [0,1] for --action=observe")
+	tagsRaw := fs.String("tags", "", "comma-separated tags for --action=observe")
+	cycles := fs.Int("cycles", 5, "number of existence heartbeats for --action=run")
+	command := fs.String("command", "", "optional evaluation command override for --action=evaluate")
+	timeoutSec := fs.Int("timeout", 60, "command timeout in seconds for --action=evaluate")
+	discardGrown := fs.Bool("discard-grown", false, "do not export grown/ layer when detaching")
+	dashboardOut := fs.String("dashboard-out", "", "output HTML path for --action=dashboard (defaults next to --state)")
+	label := fs.String("label", "snap", "snapshot label for --action=snapshot")
+	snapshotPath := fs.String("snapshot", "", "snapshot JSON path for --action=rollback")
+	childState := fs.String("child-state", "", "child state JSON path for --action=fork or --action=teach")
+	otherState := fs.String("other-state", "", "other organism state JSON path for --action=merge")
+	mutation := fs.Float64("mutation", 0.05, "trait mutation scale for --action=fork")
+	seed := fs.Int64("seed", 42, "deterministic SHA-256 seed for --action=fork")
+	asJSON := fs.Bool("json", false, "output structured JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	printJSON := func(v any) int {
+		b, err := json.MarshalIndent(v, "", "  ")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error encoding JSON: %v\n", err)
+			return 1
+		}
+		fmt.Println(string(b))
+		return 0
+	}
+
+	act := strings.ToLower(strings.TrimSpace(*action))
+	if *demoNoether && act == "" {
+		rep, err := vade.RunNoetherGrowLifecycleDemo(strings.TrimSpace(*subject), strings.TrimSpace(*outDir))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error running grow demo: %v\n", err)
+			return 1
+		}
+		if *asJSON {
+			return printJSON(rep)
+		}
+		fmt.Printf("GROW DEMO: subject=%s stage=%s files=%d lines=%d go_funcs=%d lean_decls=%d\n",
+			rep.Subject, rep.StageAtAttach, rep.FileCount, rep.TotalLines, rep.GoFuncs, rep.LeanDecls)
+		fmt.Printf("Lifecycle: form=%s (level %d) metamorphoses=%d growth=%.4f exp=%d walls=%d untouched=%v\n",
+			rep.FinalForm, rep.FormLevel, rep.Metamorphoses, rep.GrowthPoints, rep.ExperienceCount, rep.Walls, rep.OriginalUntouched)
+		fmt.Printf("Dashboard: %s\n", rep.DashboardPath)
+		fmt.Printf("Report:    %s\n", filepath.Join(*outDir, "grow_demo_report.json"))
+		fmt.Printf("Elapsed:   %dms\n", rep.WallTimeMs)
+		return 0
+	}
+
+	if act == "" {
+		if strings.TrimSpace(*statePath) != "" {
+			act = "status"
+		} else {
+			fmt.Fprintln(os.Stderr, "error: specify --demo-noether, --action=<action>, or --state=<path>")
+			return 2
+		}
+	}
+
+	requireState := func() (*vade.GrowOrganism, bool) {
+		sp := strings.TrimSpace(*statePath)
+		if sp == "" {
+			fmt.Fprintf(os.Stderr, "error: --state is required for --action=%s\n", act)
+			return nil, false
+		}
+		org, err := vade.LoadGrowOrganism(sp)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error loading grow state %q: %v\n", sp, err)
+			return nil, false
+		}
+		return org, true
+	}
+
+	switch act {
+	case "scan":
+		scan, err := vade.ScanGrowSubject(strings.TrimSpace(*subject))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error scanning subject: %v\n", err)
+			return 1
+		}
+		if *asJSON {
+			return printJSON(scan)
+		}
+		fmt.Printf("GROW SCAN: %s (%s) stage=%s score=%.3f files=%d lines=%d go_funcs=%d lean_decls=%d caps=%d gaps=%d fp=%.12s\n",
+			scan.Name, scan.Kind, scan.Stage, scan.StageScore, scan.FileCount, scan.TotalLines,
+			scan.GoFuncs, scan.LeanDecls, len(scan.Capabilities), len(scan.Gaps), scan.Fingerprint)
+		return 0
+
+	case "attach":
+		sp := strings.TrimSpace(*statePath)
+		if sp == "" {
+			fmt.Fprintln(os.Stderr, "error: --state is required for --action=attach")
+			return 2
+		}
+		weights, err := parseGrowSteer(*steerRaw)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 2
+		}
+		org, err := vade.AttachGrowOrganism(strings.TrimSpace(*subject), sp, weights)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error attaching grow organism: %v\n", err)
+			return 1
+		}
+		st := org.Status()
+		if *asJSON {
+			return printJSON(st)
+		}
+		fmt.Printf("ATTACHED: %s stage=%s form=%s organs=%v state=%s\n",
+			st.Subject, st.StageAtAttach, st.Form, st.Organs, org.StatePath)
+		return 0
+
+	case "observe":
+		if strings.TrimSpace(*statePath) == "" {
+			fmt.Fprintln(os.Stderr, "error: --state is required for --action=observe")
+			return 2
+		}
+		if strings.TrimSpace(*task) == "" {
+			fmt.Fprintln(os.Stderr, "error: --task is required for --action=observe")
+			return 2
+		}
+		org, ok := requireState()
+		if !ok {
+			return 1
+		}
+		rep, err := org.Observe(strings.TrimSpace(*task), *score, splitGrowCSV(*tagsRaw), nil)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error observing task: %v\n", err)
+			return 1
+		}
+		if *asJSON {
+			return printJSON(rep)
+		}
+		fmt.Printf("OBSERVE: task=%s score=%.2f success=%v grew=%v stopped=%v growth=%.4f form=%s\n",
+			rep.Task, rep.Score, rep.Success, rep.Grew, rep.Stopped, rep.GrowthPoints, rep.Form)
+		if rep.Metamorphosis != nil {
+			fmt.Printf("METAMORPHOSIS: %s -> %s (rolled_back=%v untouched=%v)\n",
+				rep.Metamorphosis.From, rep.Metamorphosis.To, rep.Metamorphosis.RolledBack, rep.Metamorphosis.SubjectUntouched)
+		}
+		return 0
+
+	case "tick":
+		if strings.TrimSpace(*statePath) == "" {
+			fmt.Fprintln(os.Stderr, "error: --state is required for --action=tick")
+			return 2
+		}
+		org, ok := requireState()
+		if !ok {
+			return 1
+		}
+		rep, err := org.Tick()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error running tick: %v\n", err)
+			return 1
+		}
+		if *asJSON {
+			return printJSON(rep)
+		}
+		fmt.Printf("TICK: gen=%d grew=%v stopped=%v target=%s %.4f->%.4f growth=%.4f\n",
+			rep.Generation, rep.Grew, rep.Stopped, rep.Target, rep.From, rep.To, rep.GrowthPoints)
+		return 0
+
+	case "run":
+		if strings.TrimSpace(*statePath) == "" {
+			fmt.Fprintln(os.Stderr, "error: --state is required for --action=run")
+			return 2
+		}
+		if *cycles < 1 {
+			fmt.Fprintln(os.Stderr, "error: --cycles must be >= 1")
+			return 2
+		}
+		org, ok := requireState()
+		if !ok {
+			return 1
+		}
+		reps, err := org.Run(*cycles)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error running cycles: %v\n", err)
+			return 1
+		}
+		if *asJSON {
+			return printJSON(reps)
+		}
+		st := org.Status()
+		fmt.Printf("RUN: cycles=%d gen=%d form=%s growth=%.4f stopped=%v\n",
+			len(reps), st.Generation, st.Form, st.GrowthPoints, st.Stopped)
+		return 0
+
+	case "plan":
+		if strings.TrimSpace(*statePath) == "" {
+			fmt.Fprintln(os.Stderr, "error: --state is required for --action=plan")
+			return 2
+		}
+		org, ok := requireState()
+		if !ok {
+			return 1
+		}
+		rep := org.Plan()
+		if *asJSON {
+			return printJSON(rep)
+		}
+		if rep.Locked {
+			fmt.Printf("PLAN: locked (form=%s, needs=%s)\n", rep.Form, rep.Needs)
+		} else {
+			fmt.Printf("PLAN (%s): %d steps\n", rep.Form, len(rep.Steps))
+			for i, step := range rep.Steps {
+				fmt.Printf("  %d. %s\n", i+1, step)
+			}
+		}
+		return 0
+
+	case "evaluate":
+		if strings.TrimSpace(*statePath) == "" {
+			fmt.Fprintln(os.Stderr, "error: --state is required for --action=evaluate")
+			return 2
+		}
+		if *timeoutSec <= 0 {
+			fmt.Fprintln(os.Stderr, "error: --timeout must be > 0")
+			return 2
+		}
+		org, ok := requireState()
+		if !ok {
+			return 1
+		}
+		rep, err := org.Evaluate(context.Background(), strings.TrimSpace(*command), time.Duration(*timeoutSec)*time.Second)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error evaluating subject: %v\n", err)
+			return 1
+		}
+		if *asJSON {
+			return printJSON(rep)
+		}
+		fmt.Printf("EVALUATE: method=%s score=%.4f stopped=%v\n", rep.Method, rep.Score, rep.Stopped)
+		return 0
+
+	case "status":
+		if strings.TrimSpace(*statePath) == "" {
+			fmt.Fprintln(os.Stderr, "error: --state is required for --action=status")
+			return 2
+		}
+		org, ok := requireState()
+		if !ok {
+			return 1
+		}
+		st := org.Status()
+		if *asJSON {
+			return printJSON(st)
+		}
+		fmt.Printf("STATUS: %s (%s) stage=%s form=%s (level %d) gen=%d growth=%.4f exp=%d fitness=%.4f meta=%d stopped=%v\n",
+			st.Subject, st.Kind, st.StageAtAttach, st.Form, st.FormLevel, st.Generation,
+			st.GrowthPoints, st.Experience, st.Fitness, st.Metamorphoses, st.Stopped)
+		return 0
+
+	case "stop":
+		if strings.TrimSpace(*statePath) == "" {
+			fmt.Fprintln(os.Stderr, "error: --state is required for --action=stop")
+			return 2
+		}
+		org, ok := requireState()
+		if !ok {
+			return 1
+		}
+		org.Stop()
+		st := org.Status()
+		if *asJSON {
+			return printJSON(st)
+		}
+		fmt.Printf("STOPPED: %s (stopped=%v)\n", st.Subject, st.Stopped)
+		return 0
+
+	case "resume":
+		if strings.TrimSpace(*statePath) == "" {
+			fmt.Fprintln(os.Stderr, "error: --state is required for --action=resume")
+			return 2
+		}
+		org, ok := requireState()
+		if !ok {
+			return 1
+		}
+		org.Resume()
+		st := org.Status()
+		if *asJSON {
+			return printJSON(st)
+		}
+		fmt.Printf("RESUMED: %s (stopped=%v)\n", st.Subject, st.Stopped)
+		return 0
+
+	case "graft":
+		if strings.TrimSpace(*statePath) == "" {
+			fmt.Fprintln(os.Stderr, "error: --state is required for --action=graft")
+			return 2
+		}
+		org, ok := requireState()
+		if !ok {
+			return 1
+		}
+		rep, err := org.Graft()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error grafting grown layer: %v\n", err)
+			return 1
+		}
+		if *asJSON {
+			return printJSON(rep)
+		}
+		fmt.Printf("GRAFTED: form=%s exported=%d files\n", rep.FinalForm, len(rep.Exported))
+		return 0
+
+	case "detach":
+		if strings.TrimSpace(*statePath) == "" {
+			fmt.Fprintln(os.Stderr, "error: --state is required for --action=detach")
+			return 2
+		}
+		org, ok := requireState()
+		if !ok {
+			return 1
+		}
+		rep, err := org.Detach(!*discardGrown)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error detaching grow organism: %v\n", err)
+			return 1
+		}
+		if *asJSON {
+			return printJSON(rep)
+		}
+		fmt.Printf("DETACHED: form=%s kept_grown=%v exported=%d files\n", rep.FinalForm, rep.KeptGrown, len(rep.Exported))
+		return 0
+
+	case "dashboard":
+		if strings.TrimSpace(*statePath) == "" {
+			fmt.Fprintln(os.Stderr, "error: --state is required for --action=dashboard")
+			return 2
+		}
+		org, ok := requireState()
+		if !ok {
+			return 1
+		}
+		dashPath := strings.TrimSpace(*dashboardOut)
+		if dashPath == "" {
+			dashPath = filepath.Join(filepath.Dir(org.StatePath), "dashboard.html")
+		}
+		out, err := org.RenderDashboardHTML(dashPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error rendering dashboard: %v\n", err)
+			return 1
+		}
+		if *asJSON {
+			return printJSON(map[string]any{"dashboard_path": out, "form": org.Form().Name})
+		}
+		fmt.Printf("DASHBOARD: %s\n", out)
+		return 0
+
+	case "snapshot":
+		if strings.TrimSpace(*statePath) == "" {
+			fmt.Fprintln(os.Stderr, "error: --state is required for --action=snapshot")
+			return 2
+		}
+		org, ok := requireState()
+		if !ok {
+			return 1
+		}
+		snap, err := org.Snapshot(strings.TrimSpace(*label))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error saving snapshot: %v\n", err)
+			return 1
+		}
+		if *asJSON {
+			return printJSON(map[string]any{"snapshot_path": snap, "form": org.Form().Name})
+		}
+		fmt.Printf("SNAPSHOT: %s\n", snap)
+		return 0
+
+	case "rollback":
+		if strings.TrimSpace(*statePath) == "" {
+			fmt.Fprintln(os.Stderr, "error: --state is required for --action=rollback")
+			return 2
+		}
+		if strings.TrimSpace(*snapshotPath) == "" {
+			fmt.Fprintln(os.Stderr, "error: --snapshot is required for --action=rollback")
+			return 2
+		}
+		org, ok := requireState()
+		if !ok {
+			return 1
+		}
+		st, err := org.Rollback(strings.TrimSpace(*snapshotPath))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error rolling back snapshot: %v\n", err)
+			return 1
+		}
+		if *asJSON {
+			return printJSON(st)
+		}
+		fmt.Printf("ROLLBACK: %s form=%s gen=%d growth=%.4f\n", st.Subject, st.Form, st.Generation, st.GrowthPoints)
+		return 0
+
+	case "fork":
+		if strings.TrimSpace(*statePath) == "" {
+			fmt.Fprintln(os.Stderr, "error: --state is required for --action=fork")
+			return 2
+		}
+		if strings.TrimSpace(*childState) == "" {
+			fmt.Fprintln(os.Stderr, "error: --child-state is required for --action=fork")
+			return 2
+		}
+		org, ok := requireState()
+		if !ok {
+			return 1
+		}
+		child, err := org.Fork(strings.TrimSpace(*childState), *mutation, *seed)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error forking organism: %v\n", err)
+			return 1
+		}
+		st := child.Status()
+		if *asJSON {
+			return printJSON(map[string]any{"child_state": child.StatePath, "seed": *seed, "status": st})
+		}
+		fmt.Printf("FORKED: child=%s seed=%d form=%s fitness=%.4f\n", child.StatePath, *seed, st.Form, st.Fitness)
+		return 0
+
+	case "merge":
+		if strings.TrimSpace(*statePath) == "" {
+			fmt.Fprintln(os.Stderr, "error: --state is required for --action=merge")
+			return 2
+		}
+		if strings.TrimSpace(*otherState) == "" {
+			fmt.Fprintln(os.Stderr, "error: --other-state is required for --action=merge")
+			return 2
+		}
+		org, ok := requireState()
+		if !ok {
+			return 1
+		}
+		other, err := vade.LoadGrowOrganism(strings.TrimSpace(*otherState))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error loading other grow state %q: %v\n", *otherState, err)
+			return 1
+		}
+		st := org.Merge(other)
+		if *asJSON {
+			return printJSON(st)
+		}
+		fmt.Printf("MERGED: %s form=%s fitness=%.4f\n", st.Subject, st.Form, st.Fitness)
+		return 0
+
+	case "teach":
+		if strings.TrimSpace(*statePath) == "" {
+			fmt.Fprintln(os.Stderr, "error: --state is required for --action=teach")
+			return 2
+		}
+		if strings.TrimSpace(*childState) == "" {
+			fmt.Fprintln(os.Stderr, "error: --child-state is required for --action=teach")
+			return 2
+		}
+		org, ok := requireState()
+		if !ok {
+			return 1
+		}
+		child, err := org.Teach(strings.TrimSpace(*subject), strings.TrimSpace(*childState))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error teaching child organism: %v\n", err)
+			return 1
+		}
+		st := child.Status()
+		if *asJSON {
+			return printJSON(map[string]any{"child_state": child.StatePath, "status": st})
+		}
+		fmt.Printf("TAUGHT: child=%s subject=%s form=%s\n", child.StatePath, st.Subject, st.Form)
+		return 0
+
+	default:
+		fmt.Fprintf(os.Stderr, "error: unknown grow --action %q\n", act)
+		return 2
+	}
 }
