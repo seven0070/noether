@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -126,6 +127,11 @@ func TestLoopBridgeWallDiagnoserAndComputeScheduler(t *testing.T) {
 }
 
 func TestLoopBridgeSyncAndRoundTripLiveLean(t *testing.T) {
+	leanBin, err := exec.LookPath("lean")
+	if err != nil {
+		t.Skip("lean not installed on PATH; skipping live Lean loop-sync test")
+	}
+
 	subjectDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(subjectDir, "README.md"), []byte("# Noether Loop Subject Fixture\n"), 0o644); err != nil {
 		t.Fatalf("write fixture readme: %v", err)
@@ -142,7 +148,7 @@ func TestLoopBridgeSyncAndRoundTripLiveLean(t *testing.T) {
 		SubjectRoot: subjectDir,
 		OutDir:      outDir,
 		Generations: 2,
-		LeanBin:     "lean",
+		LeanBin:     leanBin,
 		Timeout:     45 * time.Second,
 	})
 	if err != nil {
@@ -313,26 +319,30 @@ func TestLoopBridgeKernelHTTPServer(t *testing.T) {
 	}
 
 	// 5. POST /verify with valid pure-core Lean 4 proof -> verified=true, soundness_passed=true.
-	validPayload, _ := json.Marshal(LoopVerifyRequest{
-		Name:      "loop_bridge_smoke_add_comm",
-		Statement: "∀ a b : Nat, a + b = b + a",
-		ProofBody: "by intro a b; omega",
-	})
-	reqVerify, _ := http.NewRequest(http.MethodPost, srv.URL+"/verify", bytes.NewReader(validPayload))
-	reqVerify.Header.Set("X-Noether-Token", testToken)
-	reqVerify.Header.Set("Content-Type", "application/json")
-	resp, err = client.Do(reqVerify)
-	if err != nil {
-		t.Fatalf("POST /verify (valid): %v", err)
-	}
-	var validResp LoopVerifyResponse
-	if err := json.NewDecoder(resp.Body).Decode(&validResp); err != nil {
+	if _, leanErr := exec.LookPath("lean"); leanErr == nil {
+		validPayload, _ := json.Marshal(LoopVerifyRequest{
+			Name:      "loop_bridge_smoke_add_comm",
+			Statement: "∀ a b : Nat, a + b = b + a",
+			ProofBody: "by intro a b; omega",
+		})
+		reqVerify, _ := http.NewRequest(http.MethodPost, srv.URL+"/verify", bytes.NewReader(validPayload))
+		reqVerify.Header.Set("X-Noether-Token", testToken)
+		reqVerify.Header.Set("Content-Type", "application/json")
+		resp, err = client.Do(reqVerify)
+		if err != nil {
+			t.Fatalf("POST /verify (valid): %v", err)
+		}
+		var validResp LoopVerifyResponse
+		if err := json.NewDecoder(resp.Body).Decode(&validResp); err != nil {
+			resp.Body.Close()
+			t.Fatalf("decode /verify valid: %v", err)
+		}
 		resp.Body.Close()
-		t.Fatalf("decode /verify valid: %v", err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || !validResp.Verified || !validResp.SoundnessPassed {
-		t.Fatalf("expected valid proof to pass kernel & soundness gate, got code=%d resp=%+v", resp.StatusCode, validResp)
+		if resp.StatusCode != http.StatusOK || !validResp.Verified || !validResp.SoundnessPassed {
+			t.Fatalf("expected valid proof to pass kernel & soundness gate, got code=%d resp=%+v", resp.StatusCode, validResp)
+		}
+	} else {
+		t.Log("lean not installed on PATH; skipping live /verify positive proof check")
 	}
 
 	// 6. POST /verify rejects `sorry` and `axiom`.
