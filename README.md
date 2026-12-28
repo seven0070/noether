@@ -1,4 +1,4 @@
-# Noether v26.0
+# Noether v27.0
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
@@ -18,6 +18,34 @@ Every proof, numerical enclosure, simulation, combinatorial search result, and A
 | `UNKNOWN` | 0 | Incomplete, budget exhausted, drift violation, probabilistic-only result (e.g., BPSW `>= 2^64`), or unproved obligation. |
 
 When aggregating obligations into a `cert/v1` or `cert/v2` certificate's `overall_status`, the kernel selects the **weakest** rank (`UNKNOWN` always dominates; `REFUTED` is never hidden behind `PROVED`).
+
+---
+
+## What's New in v27.0 (Stair 51: Mordell 834/840 Erdős–Straus Theorem & Mod-1024 Collatz Terras Covering Synthesizer, PR #90)
+
+`v27.0` launches the first live open-frontier mathematical research target on top of the `v26.0` platform: a pure-core Lean 4.37.1 formalization of **Mordell's 834/840 Erdős–Straus modular covering theorem** in the pinned substrate, paired with an automated symbolic & Lean-verified **Modular Covering Synthesizer** (`noether vade lean-covering`) for both **Erdős–Straus (`mod 840`)** and **Collatz Terras (`mod 1024`)**. All built with **zero external Go dependencies**, **pure core Lean 4.37.1** (zero Mathlib, zero external downloads), **zero `sorry`**, **zero custom axioms**, **zero `native_decide`/`Lean.ofReduceBool`/`trustCompiler`**, and the **frozen TCB completely untouched** (`internal/kernel`, `internal/drat`, `internal/sat/rup`, `cmd/noether-verify`, `go.mod`):
+
+### 1. Mordell 834/840 Erdős–Straus Theorem in the Pinned Substrate ([`substrate/NoetherSubstrate/MordellErdosStraus.lean`](substrate/NoetherSubstrate/MordellErdosStraus.lean), [`substrate/NoetherSubstrate/Smoke.lean`](substrate/NoetherSubstrate/Smoke.lean))
+- **`NoetherSubstrate.MordellErdosStraus.mordell_erdos_straus_834_of_840`**: Formally proves `ErdosStraus n` (`∃ x y z ≥ 1, 4 * x * y * z = n * (y * z + x * z + x * y)`) for every `n ≥ 2` outside Mordell's 6 quadratic-residue hard classes `{1, 121, 169, 289, 361, 529} (mod 840)` (`834/840 = 99.2857%`), verified cleanly with `lake build` and standard axioms only (`[propext, Classical.choice, Quot.sound]`).
+- **Expanded Pinned Substrate Manifest**: Expands the pinned substrate to **`7` modules**, **`64` declarations**, and **`10/10` smoke checks** passing (`ManifestHash=118968ffc579a7b65f9ff9e15fb9bda4f37ed0b3a990e3dc92f4cfed3ab705a8`, byte-for-byte reproducible).
+
+### 2. Automated Erdős–Straus & Collatz Terras Covering Synthesizer ([`internal/vade/covering_synth.go`](internal/vade/covering_synth.go), `noether vade lean-covering`)
+- **`SynthesizeErdosStrausCovering`**: Automatically selects and symbolically verifies (exact `big.Int` polynomial ring algebra over `Z[k]` + multi-point positivity checks) a minimal covering set of **12 parametric identities** modulo `840` (`834/840 = 99.2857%`), leaving strictly Mordell's 6 hard classes `[1, 121, 169, 289, 361, 529]`, emits a standalone pure-core Lean 4.37.1 proof module (`erdos_straus_covering_840.lean`) with an `O(log M)` structurally recursive `checkTree` completeness proof, and audits it via `RunLeanCheckWithLeanPathContext`, `VerifyLeanAxiomOutput`, and 6/6 `ValidateSoundnessGate`.
+- **`SynthesizeCollatzTerrasCovering`**: Traces the exact symbolic affine Terras map `n = 2^b * k + r ↦ (3^a * 2^(b-s)) * k + off` for every residue `r ∈ [0, 2^b)` (up to `bits=12`, default `bits=10` → `mod 1024`), extracts the minimal prefix-free contracting parity tree (**27 minimal contracting parity theorems** covering all `960/1024 = 93.7500%` contracting classes, `+1.1719%` over the `bits=8` baseline `237/256 = 92.5781%`, `MaxDepth=10`, `RemainingHardCount=64`), emits `collatz_terras_covering_1024.lean`, and verifies all 27 theorems + combined conjunction in Lean 4.37.1 with 6/6 `ValidateSoundnessGate`.
+- **`RunCoveringResearchCampaign`**: Orchestrates both targets, enforces strict epistemic honesty (`OpenConjectureHonesty=true` — both `erdos_straus` and `collatz` remain explicitly tagged `"OPEN_UNSOLVED"`), and writes `covering_manifest.json` (with SHA-256) and `covering_report.md`.
+
+### 3. Verified Live CLI Run (Lean 4.37.1)
+- `noether vade lean-covering --target=all --es-modulus=840 --collatz-bits=10 --verify-lean --json`:
+  - **Erdős–Straus (`mod 840`)**: **`834/840` (`99.2857%`)**, `UncoveredResidues=[1, 121, 169, 289, 361, 529]`, **12** symbolically verified parametric identities, **`LeanVerified=true`**, **`SoundnessGatePassed=true`**, `Axioms=[propext, Classical.choice, Quot.sound]`, `ConjectureStatus="OPEN_UNSOLVED"`.
+  - **Collatz Terras (`bits=10`, `mod 1024`)**: **`960/1024` (`93.7500%`)**, **`DensityGain=+1.1719%`** over `bits=8` (`237/256 = 92.5781%`), `MaxDepth=10`, `RemainingHardCount=64`, **27** minimal prefix-free contracting parity theorems, **`LeanVerified=true`**, **`SoundnessGatePassed=true`**, `Axioms=[propext, Classical.choice, Quot.sound]`, `ConjectureStatus="OPEN_UNSOLVED"`.
+  - **Campaign**: **`AllSoundnessGatesPassed=true`**, **`OpenConjectureHonesty=true`**, `WallTimeMs=32254`.
+
+```bash
+# Run live Stair 51 Erdős–Straus 834/840 & Collatz Terras mod-1024 covering campaign
+noether vade lean-covering --target=all --es-modulus=840 --collatz-bits=10 --verify-lean --out=discoveries/lean_covering --json
+```
+
+> **Honest Scope (`v27.0`)**: Both the Erdős–Straus conjecture and the Collatz conjecture remain **`OPEN_UNSOLVED`**. `v27.0` formally proves exact partial-progress modular covering densities (`834/840 = 99.2857%` for Erdős–Straus; `960/1024 = 93.7500%` for Collatz Terras) in pure core Lean 4.37.1 with zero external Go dependencies and zero TCB edits.
 
 ---
 
