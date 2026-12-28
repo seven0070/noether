@@ -3,6 +3,7 @@ import NoetherSubstrate.AnalysisRat
 import NoetherSubstrate.AlgebraBasic
 import NoetherSubstrate.SieveAndResidue
 import NoetherSubstrate.MordellErdosStraus
+import NoetherSubstrate.MordellExtended
 
 namespace NoetherSubstrate.Smoke
 
@@ -11,6 +12,7 @@ open NoetherSubstrate.AnalysisRat
 open NoetherSubstrate.AlgebraBasic
 open NoetherSubstrate.SieveAndResidue
 open NoetherSubstrate.MordellErdosStraus
+open NoetherSubstrate.MordellExtended
 
 /-- Smoke theorem 1: odd square modulo 8 applied to `2 * k + 1`. -/
 theorem smoke_nt_odd_sq_mod8 (k : Nat) : ((2 * k + 1) * (2 * k + 1)) % 8 = 1 :=
@@ -62,6 +64,17 @@ theorem smoke_mordell_erdos_straus_834 (k : Nat) :
     ErdosStraus (840 * k + 145) :=
   mordell_erdos_straus_834_of_840 (840 * k + 145) (by omega) (by omega)
 
+/-- Smoke theorem 11: Universal Mordell parametric family applied to `p = 11` (`b = 3, d = 3, e = 1`). -/
+theorem smoke_mordell_family_p11 (q : Nat) (hq : q ≥ 1) :
+    ErdosStraus (11 * q - 3) :=
+  erdos_straus_mordell_family 3 3 1 q rfl (by omega) (by omega) hq (by omega)
+
+/-- Smoke theorem 12: Extended Mordell covering theorem mod `4,037,880` applied to `n = 4037880 * k + 121`
+(which is exceptional mod `840` but covered via `n ≡ 0 (mod 11)`). -/
+theorem smoke_mordell_extended_4037880 (k : Nat) :
+    ErdosStraus (4037880 * k + 121) :=
+  mordell_extended_covered (4037880 * k + 121) (by omega) (Or.inr (Or.inl (Or.inl (by omega))))
+
 #print axioms NoetherSubstrate.Smoke.smoke_nt_odd_sq_mod8
 #print axioms NoetherSubstrate.Smoke.smoke_nt_fermat_coprime_step
 #print axioms NoetherSubstrate.Smoke.smoke_analysis_triangle
@@ -72,5 +85,7 @@ theorem smoke_mordell_erdos_straus_834 (k : Nat) :
 #print axioms NoetherSubstrate.Smoke.smoke_sieve_sum_two_sq_mod4
 #print axioms NoetherSubstrate.Smoke.smoke_sieve_erdos_straus_mod4_eq3
 #print axioms NoetherSubstrate.Smoke.smoke_mordell_erdos_straus_834
+#print axioms NoetherSubstrate.Smoke.smoke_mordell_family_p11
+#print axioms NoetherSubstrate.Smoke.smoke_mordell_extended_4037880
 
 end NoetherSubstrate.Smoke

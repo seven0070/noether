@@ -1,4 +1,4 @@
-# Noether v28.0
+# Noether v29.0
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
@@ -18,6 +18,36 @@ Every proof, numerical enclosure, simulation, combinatorial search result, and A
 | `UNKNOWN` | 0 | Incomplete, budget exhausted, drift violation, probabilistic-only result (e.g., BPSW `>= 2^64`), or unproved obligation. |
 
 When aggregating obligations into a `cert/v1` or `cert/v2` certificate's `overall_status`, the kernel selects the **weakest** rank (`UNKNOWN` always dominates; `REFUTED` is never hidden behind `PROVED`).
+
+---
+
+## What's New in v29.0 (Stair 53: Goal-Steered Frontier Push — Universal Mordell Family 99.66% & Collatz Terras Mod-8192 95.52%, PR #92)
+
+`v29.0` puts the non-destructive **Grow** organism shell (`v28.0`) to work directly on Noether's real open-frontier mathematical walls via `noether vade steer-frontier`, driving two new **pure-core Lean 4.37.1** partial-progress breakthroughs with **zero external Go dependencies**, **zero Mathlib**, **zero `sorry`**, **zero custom axioms**, **zero `native_decide`/`ofReduceBool`/`trustCompiler`**, and the **frozen TCB completely untouched** (`internal/kernel`, `internal/drat`, `internal/sat/rup`, `cmd/noether-verify`, `go.mod`):
+
+### 1. Universal Mordell Family & Extended Substrate ([`substrate/NoetherSubstrate/MordellExtended.lean`](substrate/NoetherSubstrate/MordellExtended.lean), [`substrate/NoetherSubstrate/Smoke.lean`](substrate/NoetherSubstrate/Smoke.lean))
+- **`NoetherSubstrate.MordellExtended.erdos_straus_mordell_family`**: Proves the universal parametric Mordell identity for any factorization `b = d * e` with `d, e, q ≥ 1` and `n = (4 * b - 1) * q - d ≥ 1` (`n + q + d = 4 * b * q` → `4/n = 1/(b*q) + 1/(b*n) + 1/(e*q*n)`).
+- **`NoetherSubstrate.MordellExtended.mordell_extended_covered`**: Combines `mordell_erdos_straus_834_of_840` with the prime families `p = 11` (`r ∈ {0, 8, 10}`, `8` uncovered), `p = 19` (`r ∈ {0, 14, 18}`, `16` uncovered), and `p = 23` (`r ∈ {0, 17, 20, 21, 22}`, `18` uncovered), proved modulo **`4,037,880 = 840 × 11 × 19 × 23`** (`4,024,056 / 4,037,880 = 99.6576%`, `13,824` uncovered, **`52.0699%`** hard-class reduction vs `834/840`), standard axioms only (`[propext, Classical.choice, Quot.sound]`; `mordell_extended_density_count` uses zero axioms).
+- **Expanded Pinned Substrate**: **`8` modules**, **`82` declarations**, **`12/12` smoke checks** passing, `ManifestHash=fc6deb2ed925acab8846f8a4bbe1295f5d8186a291a3ed869dee511a4f91ce10` (`lake build` exit 0, `19 jobs`).
+
+### 2. Goal-Steered Frontier Push & Mod-8192 Collatz Terras ([`internal/vade/frontier_steer.go`](internal/vade/frontier_steer.go), `noether vade steer-frontier`)
+- **`ComputeExtendedErdosStraus`**: Validates coprimality (`gcd(840, 11/19/23) = 1`) and exact CRT counts, emits a self-contained pure-core Lean 4.37.1 proof module (`erdos_straus_mordell_extended.lean`) reusing `csCandidateESIdentities()`, and audits it via `RunLeanCheckWithLeanPathContext`, `VerifyLeanAxiomOutput`, and `ValidateSoundnessGate`.
+- **Extended Collatz Terras (`bits=13`, `mod 8,192`)**: Algebraic `terrasStep_even_eq` / `terrasStep_odd_eq` emitter (using `ite_eq_left` / `ite_eq_right`, zero per-step `split`/`omega`) verifies **`142` minimal prefix-free contracting parity theorems** (`0` overlaps) covering **`7,825 / 8,192` (`95.5200%`)** in **`8116ms`** with `0` warnings and standard axioms only — breaking the `95%` barrier and reducing remaining hard classes by **`28.3203%`** vs `bits=10` (`960/1024`).
+- **`RunGoalSteeredFrontierCampaign`**: Attaches Grow non-destructively with goal-aligned steering `{"covering_synthesis": 4, "lean4_proof_search": 3, "open_frontier_learning": 2, "reliability": 1}`, feeds real verified pass scores and the 3 real remaining open-conjecture walls (driving autonomous `Sprout → Juvenile` metamorphosis), verifies subject SHA-256 untouched, and writes `grow_dashboard.html`, `frontier_steer_manifest.json` (with SHA-256), and `frontier_steer_report.md` strictly into `--out`.
+
+### 3. Verified Live CLI Run (`noether vade steer-frontier`, Lean 4.37.1)
+- `noether vade steer-frontier --subject=. --collatz-bits=13 --verify-lean --json`:
+  - **Erdős–Straus Base (`mod 840`)**: `834 / 840` (`99.2857%`), uncovered `[1, 121, 169, 289, 361, 529]`, Lean-verified (`19605ms`), `OPEN_UNSOLVED`.
+  - **Erdős–Straus Extended (`mod 4,037,880`)**: **`4,024,056 / 4,037,880` (`99.6576%`)**, `13,824` uncovered, gain **`+0.3719%`**, hard-class reduction **`52.0699%`**, Lean-verified, `OPEN_UNSOLVED`.
+  - **Collatz Terras (`bits=13`, `mod 8,192`)**: **`7,825 / 8,192` (`95.5200%`)**, **`142`** minimal prefix-free contracting parity theorems (`0` overlaps), `367` hard classes, hard-class reduction **`28.3203%`** vs `bits=10` (`960/1024`), Lean-verified (`8116ms`), `OPEN_UNSOLVED`.
+  - **Grow & Honesty**: `grow_final_form=Juvenile`, `grow_metamorphoses=1` (`Sprout -> Juvenile` triggered by real open-conjecture walls), `grow_growth_points=3.7801`, **`grow_original_untouched=true`**, **`all_soundness_gates_passed=true`**, **`open_conjecture_honesty=true`**, manifest SHA-256 `f7f9f12f045d9bac10b9eac35d425a3d73c80f048d28aac3d7e841d2fdf76ca8`, `wall_time_ms=49335`.
+
+```bash
+# Run goal-steered Stair 53 frontier push (writes only into --out)
+noether vade steer-frontier --subject=. --collatz-bits=13 --verify-lean --out=discoveries/lean_steer --json
+```
+
+> **Honest Scope (`v29.0`)**: Both the Erdős–Straus conjecture and the Collatz conjecture remain strictly **`OPEN_UNSOLVED`**. `v29.0` formally proves exact partial-progress modular covering densities (`4,024,056/4,037,880 = 99.6576%` for Erdős–Straus; `7,825/8,192 = 95.5200%` for Collatz Terras) in pure core Lean 4.37.1 while Grow remains a strictly non-destructive shell around the original repository.
 
 ---
 

@@ -65,6 +65,8 @@ func cmdVADE(args []string) int {
 		return cmdVADELeanCovering(rest)
 	case "grow":
 		return cmdVADEGrow(rest)
+	case "steer-frontier":
+		return cmdVADESteerFrontier(rest)
 	case "audit":
 		return cmdVADEAudit(rest)
 	case "status":
@@ -84,7 +86,7 @@ func cmdVADE(args []string) int {
 }
 
 func vadeUsage() {
-	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|audit|status|sink|flashback> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|steer-frontier|audit|status|sink|flashback> [flags]")
 	fmt.Fprintln(os.Stderr, "subcommands:")
 	fmt.Fprintln(os.Stderr, "  run                --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  evolve             --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
@@ -106,6 +108,7 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  lean-pilot         [--demo-pilot] [--workers=4] [--generations=2] [--max-calls=2] [--max-nodes=8] [--lease-ms=15000] [--max-retries=3] [--seed=42] [--simulate-faults] [--blood-url=<url>] [--blood-room=<id>] [--blood-key=<key>] [--out=discoveries/lean_pilot] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
 	fmt.Fprintln(os.Stderr, "  lean-covering      [--target=all|erdos_straus|collatz] [--es-modulus=840] [--collatz-bits=10] [--verify-lean=true] [--out=discoveries/lean_covering] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
 	fmt.Fprintln(os.Stderr, "  grow               [--demo-noether] [--action=scan|attach|observe|tick|run|plan|evaluate|status|stop|resume|graft|detach|dashboard|snapshot|rollback|fork|merge|teach] [--subject=.] [--state=<state.json>] [--out=discoveries/grow_noether] [--steer=k:v,...] [--task=<id>] [--score=0.5] [--tags=a,b] [--cycles=5] [--command=<cmd>] [--timeout=60] [--discard-grown] [--dashboard-out=<file.html>] [--label=snap] [--snapshot=<snap.json>] [--child-state=<file.json>] [--other-state=<file.json>] [--mutation=0.05] [--seed=42] [--json]")
+	fmt.Fprintln(os.Stderr, "  steer-frontier     [--subject=.] [--collatz-bits=13] [--verify-lean=true] [--out=discoveries/lean_steer] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
 	fmt.Fprintln(os.Stderr, "  audit      --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  status     --ledger=<path/ledger.jsonl> [--json]")
 	fmt.Fprintln(os.Stderr, "  sink       --workspace=<dir> [--max-cx=32] [--json]")
@@ -3102,4 +3105,92 @@ func cmdVADEGrow(args []string) int {
 		fmt.Fprintf(os.Stderr, "error: unknown grow --action %q\n", act)
 		return 2
 	}
+}
+
+func cmdVADESteerFrontier(args []string) int {
+	fs := flag.NewFlagSet("vade steer-frontier", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	subject := fs.String("subject", ".", "subject directory to attach Grow non-destructively")
+	collatzBits := fs.Int("collatz-bits", 13, "bit depth b for extended mod-2^b Collatz Terras covering synthesis (1..16)")
+	verifyLean := fs.Bool("verify-lean", true, "verify generated Lean 4.37.1 covering modules and soundness gates")
+	outDir := fs.String("out", "discoveries/lean_steer", "output directory for Lean modules, Grow state/dashboard, manifest, and report")
+	leanBinFlag := fs.String("lean-bin", "lean", "path to Lean 4 binary")
+	lakeDir := fs.String("lake-dir", "substrate", "pinned Lake substrate directory")
+	asJSON := fs.Bool("json", false, "output structured JSON report")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	if *collatzBits < 1 || *collatzBits > 16 {
+		fmt.Fprintln(os.Stderr, "error: --collatz-bits must be between 1 and 16")
+		return 2
+	}
+
+	leanArg := strings.TrimSpace(*leanBinFlag)
+	leanBin := leanArg
+	if *verifyLean {
+		var err error
+		if leanArg == "" || leanArg == "lean" {
+			leanBin, err = resolveLeanBin("")
+		} else if p, lookErr := exec.LookPath(leanArg); lookErr == nil {
+			leanBin = p
+		} else {
+			leanBin, err = resolveLeanBin(leanArg)
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 2
+		}
+	}
+
+	opts := vade.FrontierSteerOptions{
+		SubjectRoot: strings.TrimSpace(*subject),
+		OutDir:      strings.TrimSpace(*outDir),
+		LeanBin:     leanBin,
+		LakeDir:     strings.TrimSpace(*lakeDir),
+		CollatzBits: *collatzBits,
+		VerifyLean:  *verifyLean,
+	}
+
+	rep, err := vade.RunGoalSteeredFrontierCampaign(context.Background(), opts)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error running steer-frontier: %v\n", err)
+		return 1
+	}
+
+	if *asJSON {
+		b, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(b))
+		return 0
+	}
+
+	fmt.Printf("Toolchain ID:         %s\n", rep.ToolchainID)
+	fmt.Printf("Substrate:            decls=%d smoke=%v hash=%.12s\n",
+		rep.SubstrateDeclCount, rep.SubstrateSmokePassed, rep.SubstrateManifestHash)
+	if rep.ErdosStrausBase != nil {
+		es := rep.ErdosStrausBase
+		fmt.Printf("Erdős–Straus (840):   %d/%d (%.4f%%) lean=%v gate=%v status=%s\n",
+			es.CoveredCount, es.TotalClasses, es.Density*100.0, es.LeanVerified, es.SoundnessGatePassed, es.ConjectureStatus)
+	}
+	if rep.ErdosStrausExtended != nil {
+		ex := rep.ErdosStrausExtended
+		fmt.Printf("Erdős–Straus (Ext):   %d/%d (%.4f%%, gain=%+.4f%%, hard_red=%.4f%%) lean=%v gate=%v status=%s\n",
+			ex.CoveredCount, ex.ExtendedModulus, ex.Density*100.0, ex.DensityGain*100.0, ex.HardReductionPct,
+			ex.LeanVerified, ex.SoundnessGatePassed, ex.ConjectureStatus)
+	}
+	if rep.CollatzExtended != nil {
+		col := rep.CollatzExtended
+		fmt.Printf("Collatz Terras (%d):   bits=%d %d/%d (%.4f%%, hard_red=%.4f%%) hard=%d max_depth=%d lean=%v gate=%v status=%s\n",
+			col.Modulus, col.Bits, col.ContractingCount, col.TotalClasses, col.Density*100.0, rep.CollatzHardReductionPct,
+			col.RemainingHardCount, col.MaxDepth, col.LeanVerified, col.SoundnessGatePassed, col.ConjectureStatus)
+	}
+	fmt.Printf("Grow Shell:           form=%s meta=%d growth=%.4f untouched=%v\n",
+		rep.GrowFinalForm, rep.GrowMetamorphoses, rep.GrowGrowthPoints, rep.GrowOriginalUntouched)
+	fmt.Printf("Soundness & Truth:    all_gates=%v open_conjecture_honesty=%v\n",
+		rep.AllSoundnessGatesPassed, rep.OpenConjectureHonesty)
+	fmt.Printf("Dashboard HTML:       %s\n", rep.GrowDashboardPath)
+	fmt.Printf("Manifest JSON:        %s (sha256=%s)\n", rep.ManifestPath, rep.ManifestSHA256)
+	fmt.Printf("Report Markdown:      %s\n", rep.ReportMDPath)
+	fmt.Printf("Elapsed:              %dms\n", rep.WallTimeMs)
+	return 0
 }
