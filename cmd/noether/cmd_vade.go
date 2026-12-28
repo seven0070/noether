@@ -67,6 +67,8 @@ func cmdVADE(args []string) int {
 		return cmdVADEGrow(rest)
 	case "steer-frontier":
 		return cmdVADESteerFrontier(rest)
+	case "prime-tower":
+		return cmdVADEPrimeTower(rest)
 	case "audit":
 		return cmdVADEAudit(rest)
 	case "status":
@@ -86,7 +88,7 @@ func cmdVADE(args []string) int {
 }
 
 func vadeUsage() {
-	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|steer-frontier|audit|status|sink|flashback> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|steer-frontier|prime-tower|audit|status|sink|flashback> [flags]")
 	fmt.Fprintln(os.Stderr, "subcommands:")
 	fmt.Fprintln(os.Stderr, "  run                --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  evolve             --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
@@ -109,6 +111,7 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  lean-covering      [--target=all|erdos_straus|collatz] [--es-modulus=840] [--collatz-bits=10] [--verify-lean=true] [--out=discoveries/lean_covering] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
 	fmt.Fprintln(os.Stderr, "  grow               [--demo-noether] [--action=scan|attach|observe|tick|run|plan|evaluate|status|stop|resume|graft|detach|dashboard|snapshot|rollback|fork|merge|teach] [--subject=.] [--state=<state.json>] [--out=discoveries/grow_noether] [--steer=k:v,...] [--task=<id>] [--score=0.5] [--tags=a,b] [--cycles=5] [--command=<cmd>] [--timeout=60] [--discard-grown] [--dashboard-out=<file.html>] [--label=snap] [--snapshot=<snap.json>] [--child-state=<file.json>] [--other-state=<file.json>] [--mutation=0.05] [--seed=42] [--json]")
 	fmt.Fprintln(os.Stderr, "  steer-frontier     [--subject=.] [--collatz-bits=13] [--verify-lean=true] [--out=discoveries/lean_steer] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
+	fmt.Fprintln(os.Stderr, "  prime-tower        [--subject=.] [--primes=11,19,23,31,47,59,71,79] [--collatz-bits=15] [--verify-lean=true] [--out=discoveries/lean_tower] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
 	fmt.Fprintln(os.Stderr, "  audit      --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  status     --ledger=<path/ledger.jsonl> [--json]")
 	fmt.Fprintln(os.Stderr, "  sink       --workspace=<dir> [--max-cx=32] [--json]")
@@ -3182,6 +3185,109 @@ func cmdVADESteerFrontier(args []string) int {
 		col := rep.CollatzExtended
 		fmt.Printf("Collatz Terras (%d):   bits=%d %d/%d (%.4f%%, hard_red=%.4f%%) hard=%d max_depth=%d lean=%v gate=%v status=%s\n",
 			col.Modulus, col.Bits, col.ContractingCount, col.TotalClasses, col.Density*100.0, rep.CollatzHardReductionPct,
+			col.RemainingHardCount, col.MaxDepth, col.LeanVerified, col.SoundnessGatePassed, col.ConjectureStatus)
+	}
+	fmt.Printf("Grow Shell:           form=%s meta=%d growth=%.4f untouched=%v\n",
+		rep.GrowFinalForm, rep.GrowMetamorphoses, rep.GrowGrowthPoints, rep.GrowOriginalUntouched)
+	fmt.Printf("Soundness & Truth:    all_gates=%v open_conjecture_honesty=%v\n",
+		rep.AllSoundnessGatesPassed, rep.OpenConjectureHonesty)
+	fmt.Printf("Dashboard HTML:       %s\n", rep.GrowDashboardPath)
+	fmt.Printf("Manifest JSON:        %s (sha256=%s)\n", rep.ManifestPath, rep.ManifestSHA256)
+	fmt.Printf("Report Markdown:      %s\n", rep.ReportMDPath)
+	fmt.Printf("Elapsed:              %dms\n", rep.WallTimeMs)
+	return 0
+}
+
+func cmdVADEPrimeTower(args []string) int {
+	fs := flag.NewFlagSet("vade prime-tower", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	subject := fs.String("subject", ".", "subject directory to attach Grow non-destructively")
+	primesFlag := fs.String("primes", "11,19,23,31,47,59,71,79", "comma-separated Mordell primes p ≡ 3 (mod 4) coprime to 840")
+	collatzBits := fs.Int("collatz-bits", 15, "bit depth b for extended mod-2^b Collatz Terras covering synthesis (1..16)")
+	verifyLean := fs.Bool("verify-lean", true, "verify generated Lean 4.37.1 covering modules and soundness gates")
+	outDir := fs.String("out", "discoveries/lean_tower", "output directory for Lean modules, Grow state/dashboard, manifest, and report")
+	leanBinFlag := fs.String("lean-bin", "lean", "path to Lean 4 binary")
+	lakeDir := fs.String("lake-dir", "substrate", "pinned Lake substrate directory")
+	asJSON := fs.Bool("json", false, "output structured JSON report")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	if *collatzBits < 1 || *collatzBits > 16 {
+		fmt.Fprintln(os.Stderr, "error: --collatz-bits must be between 1 and 16")
+		return 2
+	}
+
+	var primes []int
+	rawPrimes := strings.TrimSpace(*primesFlag)
+	if rawPrimes != "" {
+		for _, tok := range strings.Split(rawPrimes, ",") {
+			tok = strings.TrimSpace(tok)
+			if tok == "" {
+				continue
+			}
+			p, err := strconv.Atoi(tok)
+			if err != nil || p < 3 {
+				fmt.Fprintf(os.Stderr, "error: invalid prime %q in --primes\n", tok)
+				return 2
+			}
+			primes = append(primes, p)
+		}
+	}
+
+	leanArg := strings.TrimSpace(*leanBinFlag)
+	leanBin := leanArg
+	if *verifyLean {
+		var err error
+		if leanArg == "" || leanArg == "lean" {
+			leanBin, err = resolveLeanBin("")
+		} else if p, lookErr := exec.LookPath(leanArg); lookErr == nil {
+			leanBin = p
+		} else {
+			leanBin, err = resolveLeanBin(leanArg)
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 2
+		}
+	}
+
+	opts := vade.PrimeTowerOptions{
+		SubjectRoot: strings.TrimSpace(*subject),
+		OutDir:      strings.TrimSpace(*outDir),
+		LeanBin:     leanBin,
+		LakeDir:     strings.TrimSpace(*lakeDir),
+		Primes:      primes,
+		CollatzBits: *collatzBits,
+		VerifyLean:  *verifyLean,
+	}
+
+	rep, err := vade.RunMultiFrontierTowerCampaign(context.Background(), opts)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error running prime-tower: %v\n", err)
+		return 1
+	}
+
+	if *asJSON {
+		b, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(b))
+		return 0
+	}
+
+	fmt.Printf("Toolchain ID:         %s\n", rep.ToolchainID)
+	fmt.Printf("Substrate:            decls=%d smoke=%v beal=%v odd_perfect=%v brocard=%v hash=%.12s\n",
+		rep.SubstrateDeclCount, rep.SubstrateSmokePassed, rep.BealSubstrateVerified,
+		rep.OddPerfectSubstrateVerified, rep.BrocardSubstrateVerified, rep.SubstrateManifestHash)
+	if rep.ErdosStrausTower != nil {
+		es := rep.ErdosStrausTower
+		fmt.Printf("Erdős–Straus (Tower): primes=%v mod=%s density=%.5f%% (hard_red_mordell=%.4f%%, hard_red_v29=%.4f%%) lean=%v gate=%v status=%s\n",
+			es.Primes, es.TotalModulusStr, es.Density*100.0, es.HardReductionVsMordellPct, es.HardReductionVsV29Pct,
+			es.LeanVerified, es.SoundnessGatePassed, es.ConjectureStatus)
+	}
+	if rep.CollatzBits15 != nil {
+		col := rep.CollatzBits15
+		fmt.Printf("Collatz Terras (%d): bits=%d %d/%d (%.4f%%, hard_red_vs_b13=%.4f%%) hard=%d max_depth=%d lean=%v gate=%v status=%s\n",
+			col.Modulus, col.Bits, col.ContractingCount, col.TotalClasses, col.Density*100.0, rep.CollatzHardReductionVsBits13Pct,
 			col.RemainingHardCount, col.MaxDepth, col.LeanVerified, col.SoundnessGatePassed, col.ConjectureStatus)
 	}
 	fmt.Printf("Grow Shell:           form=%s meta=%d growth=%.4f untouched=%v\n",

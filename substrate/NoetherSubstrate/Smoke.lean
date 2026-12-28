@@ -4,6 +4,7 @@ import NoetherSubstrate.AlgebraBasic
 import NoetherSubstrate.SieveAndResidue
 import NoetherSubstrate.MordellErdosStraus
 import NoetherSubstrate.MordellExtended
+import NoetherSubstrate.BealAndOddPerfect
 
 namespace NoetherSubstrate.Smoke
 
@@ -13,6 +14,7 @@ open NoetherSubstrate.AlgebraBasic
 open NoetherSubstrate.SieveAndResidue
 open NoetherSubstrate.MordellErdosStraus
 open NoetherSubstrate.MordellExtended
+open NoetherSubstrate.BealAndOddPerfect
 
 /-- Smoke theorem 1: odd square modulo 8 applied to `2 * k + 1`. -/
 theorem smoke_nt_odd_sq_mod8 (k : Nat) : ((2 * k + 1) * (2 * k + 1)) % 8 = 1 :=
@@ -75,6 +77,21 @@ theorem smoke_mordell_extended_4037880 (k : Nat) :
     ErdosStraus (4037880 * k + 121) :=
   mordell_extended_covered (4037880 * k + 121) (by omega) (Or.inr (Or.inl (Or.inl (by omega))))
 
+/-- Smoke theorem 13: Beal cube-multiple modular obstruction mod `9` for `a^6 + b^9 = c^12`. -/
+theorem smoke_beal_cube_multiple_mod9 (a b c : Nat) (h : a ^ 6 + b ^ 9 = c ^ 12) :
+    a % 3 = 0 ∨ b % 3 = 0 ∨ c % 3 = 0 :=
+  beal_general_cube_multiple_mod9 a b c 2 3 4 (by omega) (by omega) (by omega) h
+
+/-- Smoke theorem 14: Odd perfect Euler mod-4 obstruction for `p = 4 * m + 3` with odd exponent `2 * k + 1`. -/
+theorem smoke_odd_perfect_euler_mod4 (m k : Nat) :
+    geomSum (4 * m + 3) (2 * k + 1) % 4 = 0 :=
+  geomSum_mod4_eq3_odd_exp_div4 (4 * m + 3) k (by omega)
+
+/-- Smoke theorem 15: Brocard's problem last-digit filter for `n ≥ 5`. -/
+theorem smoke_brocard_ge5_last_digit (n m : Nat) (hn : n ≥ 5) (h : fact n + 1 = m * m) :
+    m % 10 = 1 ∨ m % 10 = 9 :=
+  brocard_ge5_last_digit n m hn h
+
 #print axioms NoetherSubstrate.Smoke.smoke_nt_odd_sq_mod8
 #print axioms NoetherSubstrate.Smoke.smoke_nt_fermat_coprime_step
 #print axioms NoetherSubstrate.Smoke.smoke_analysis_triangle
@@ -87,5 +104,8 @@ theorem smoke_mordell_extended_4037880 (k : Nat) :
 #print axioms NoetherSubstrate.Smoke.smoke_mordell_erdos_straus_834
 #print axioms NoetherSubstrate.Smoke.smoke_mordell_family_p11
 #print axioms NoetherSubstrate.Smoke.smoke_mordell_extended_4037880
+#print axioms NoetherSubstrate.Smoke.smoke_beal_cube_multiple_mod9
+#print axioms NoetherSubstrate.Smoke.smoke_odd_perfect_euler_mod4
+#print axioms NoetherSubstrate.Smoke.smoke_brocard_ge5_last_digit
 
 end NoetherSubstrate.Smoke
