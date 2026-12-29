@@ -47,6 +47,7 @@ type GrandUnifyOptions struct {
 	OutDir      string        `json:"out_dir"`
 	LeanBin     string        `json:"lean_bin"`
 	LakeDir     string        `json:"lake_dir"`
+	LibraryHome string        `json:"library_home,omitempty"`
 	VerifyLean  bool          `json:"verify_lean"`
 	Timeout     time.Duration `json:"timeout"`
 }
@@ -73,6 +74,9 @@ type GrandUnifyReport struct {
 	SubstrateSmokeChecks     int                      `json:"substrate_smoke_checks"`
 	SubstrateSmokePassed     bool                     `json:"substrate_smoke_passed"`
 	SubstrateManifestHash    string                   `json:"substrate_manifest_hash"`
+	ActiveLibraryHash        string                   `json:"active_library_hash"`
+	ActiveLibraryModules     int                      `json:"active_library_modules"`
+	ActiveLibraryIntact      bool                     `json:"active_library_intact"`
 	FrontiersCovered         int                      `json:"frontiers_covered"`
 	FrontiersTotal           int                      `json:"frontiers_total"`
 	Frontiers                []GrandUnifyFrontierCard `json:"frontiers"`
@@ -330,6 +334,12 @@ func RenderGrandUnifyDashboardHTML(rep *GrandUnifyReport, outPath string) (strin
 		guBadgeClass(rep.ChamberLedgerIntact),
 		esc(guBoolLabel(rep.ChamberLedgerIntact, "INTACT", "UNVERIFIED")),
 		esc(guShortHash(rep.ChamberLedgerHeadHash)),
+	)
+	fmt.Fprintf(&b, "<div class=\"kpi\"><div class=\"kpi-label\">Verified Library</div><div class=\"kpi-val\"><span class=\"badge %s\">%s</span> <span class=\"mono\">%s</span> (%d mods)</div></div>\n",
+		guBadgeClass(rep.ActiveLibraryIntact),
+		esc(guBoolLabel(rep.ActiveLibraryIntact, "INTACT", "TAMPERED")),
+		esc(guShortHash(rep.ActiveLibraryHash)),
+		rep.ActiveLibraryModules,
 	)
 	b.WriteString("</div>\n")
 
@@ -731,8 +741,12 @@ func RunGrandUnifiedCampaign(ctx context.Context, opts GrandUnifyOptions) (*Gran
 		toolchainID = csDetectToolchainID(ctx, leanBin)
 	}
 
+	libStatus := InspectVerifiedLibrary(ResolveNoetherHome(opts.LibraryHome))
 	rep := &GrandUnifyReport{
 		ToolchainID:            toolchainID,
+		ActiveLibraryHash:      libStatus.ActiveLibraryHash,
+		ActiveLibraryModules:   libStatus.ModuleCount,
+		ActiveLibraryIntact:    libStatus.Intact,
 		FrontiersTotal:         len(frontiers),
 		Frontiers:              frontiers,
 		BloodPruningClass:      guBloodPruningClass,

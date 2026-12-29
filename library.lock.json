@@ -1,0 +1,25 @@
+{
+  "schema": "noether.library-lock/v1",
+  "active_library_hash": "",
+  "parent_hash": "",
+  "module_hashes": {},
+  "lean_toolchain": "leanprover/lean4:v4.37.1",
+  "substrate_manifest_hash": "4b85b60ce24062d8257e001a4692073c1ef6cea328b46e416fdeaab66989572a",
+  "receipt_refs": [],
+  "open_conjecture_statuses": {
+    "beal": "OPEN_UNSOLVED",
+    "brocard": "OPEN_UNSOLVED",
+    "bunyakovsky_sq1": "OPEN_UNSOLVED",
+    "collatz": "OPEN_UNSOLVED",
+    "erdos_straus": "OPEN_UNSOLVED",
+    "fermat_composites": "OPEN_UNSOLVED",
+    "goldbach": "OPEN_UNSOLVED",
+    "legendre": "OPEN_UNSOLVED",
+    "mersenne_primes": "OPEN_UNSOLVED",
+    "odd_perfect": "OPEN_UNSOLVED",
+    "sophie_germain": "OPEN_UNSOLVED",
+    "twin_primes": "OPEN_UNSOLVED"
+  },
+  "generated_at": "2026-12-29T03:23:02Z",
+  "lock_sha256": "bcb8a07eb27b63549b637604ed6b3c420bfb1965784d488cc3b2f1956ade9725"
+}

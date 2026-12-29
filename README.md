@@ -1,4 +1,4 @@
-# Noether v37.0
+# Noether v38.0
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
@@ -18,6 +18,34 @@ Every proof, numerical enclosure, simulation, combinatorial search result, and A
 | `UNKNOWN` | 0 | Incomplete, budget exhausted, drift violation, probabilistic-only result (e.g., BPSW `>= 2^64`), or unproved obligation. |
 
 When aggregating obligations into a `cert/v1` or `cert/v2` certificate's `overall_status`, the kernel selects the **weakest** rank (`UNKNOWN` always dominates; `REFUTED` is never hidden behind `PROVED`).
+
+---
+
+## What's New in v38.0 (Stair 62: Runtime-First Persistent Verified Lean Library & Release Lock Manifest, PR #101)
+
+`v38.0` introduces a **Runtime-First Persistent Verified Lean Library** under `$NOETHER_HOME/library/` plus a Git-tracked reproducible release lock manifest ([`library.lock.json`](library.lock.json)), enabling promoted pure-core Lean 4.37.1 lemmas to compound across process restarts with **zero Git in the runtime trust boundary**, **100% immutable `substrate/`**, **pure Go stdlib** (zero external Go dependencies), **zero Mathlib**, **zero `sorry`** in production proofs, **zero custom axioms**, **zero `native_decide`/`ofReduceBool`/`trustCompiler`**, and the **frozen TCB completely untouched** (`internal/kernel`, `internal/drat`, `internal/sat/rup`, `cmd/noether-verify`, `go.mod`):
+
+### 1. Immutable Pinned Substrate & Reproducible Release Lock Manifest ([`library.lock.json`](library.lock.json))
+- **100% Immutable `substrate/` (`noether vade lean-substrate --lake-dir=substrate --verify-smoke`)**: Pinned pure-core Lean 4.37.1 substrate remains completely untouched (**`13` modules / `179` declarations / `27/27` smoke checks**, `no_sorry_clean=true`, `ManifestHash=4b85b60ce24062d8257e001a4692073c1ef6cea328b46e416fdeaab66989572a`).
+- **Committed Baseline Release Lock ([`library.lock.json`](library.lock.json))**: Pins `schema=noether.library-lock/v1`, `lean_toolchain=leanprover/lean4:v4.37.1`, `substrate_manifest_hash=4b85b60ce24062d8257e001a4692073c1ef6cea328b46e416fdeaab66989572a`, all 12 open conjectures strictly tagged `OPEN_UNSOLVED`, and `lock_sha256=bcb8a07eb27b63549b637604ed6b3c420bfb1965784d488cc3b2f1956ade9725`.
+
+### 2. Runtime Content-Addressed Verified Library & CLI ([`internal/vade/verified_library.go`](internal/vade/verified_library.go), [`cmd/noether/cmd_vade.go`](cmd/noether/cmd_vade.go))
+- **Runtime Layout (`$NOETHER_HOME/library/`)**: Stores read-only content-addressed versions in `versions/<library-hash>/` (`NoetherLib/*.lean`, `olean/NoetherLib/*.olean`, `manifest.json`), activates via atomic relative symlink swap (`current -> versions/<library-hash>`), and appends SHA-256 hash-chained provenance records to `ledger.jsonl`.
+- **Fail-Closed Promotion Pipeline (`PromoteLibraryModule`, `VerifyActiveLibrary`, `RollbackVerifiedLibrary`, `ExportLibraryReleaseLock`)**:
+  1. Stage candidate + verify active library integrity first (fail closed on tamper).
+  2. Enforce strict purity & import allowlist (`NoetherLib.<Mod>` and `NoetherSubstrate.<Mod>` only; rejects `sorry`, `sorryAx`, `admit`, `native_decide`, `ofReduceBool`, `trustCompiler`, `axiom`, `partial`, `unsafe`, `extern`, `implemented_by`, `macro`, `elab`, `syntax`, `set_option`, `#exit`).
+  3. Topologically sort and cold-rebuild every module in Lean 4.37.1 (`-R`/`-o`) + cold `#print axioms` audit (`VerifyLeanAxiomOutput`, standard axioms only).
+  4. Persist immutable `versions/<library-hash>/` → optional human-approval activation gate (`--require-approval` / `--human-approved`) → atomic `current` symlink swap → append hash-chained `PROMOTE`/`ROLLBACK` provenance record.
+- **CLI Subcommands**: `noether vade lib-promote`, `noether vade lib-status`, `noether vade lib-rollback`, and `noether vade lib-lock`.
+- **`grand-unify` Integration ([`internal/vade/grand_unify.go`](internal/vade/grand_unify.go))**: Reports `ActiveLibraryHash`, `ActiveLibraryModules`, and `ActiveLibraryIntact` (CLI, JSON report, and HTML Command Center dashboard) via `--home` / `NOETHER_HOME` while keeping promoted helper lemmas strictly separate from all 12 registered open conjectures (`OPEN_UNSOLVED`).
+
+### 3. Verified Live Cross-Restart Compounding, Tamper Fail-Closed & Rollback (`CGO_ENABLED=0`, Lean 4.37.1)
+- **Process 1 (`lib-promote`, `HelperA` / `helper_a_sq_mod4`)**: `hashA=83279070d66e4a2bc6060a51480c500c6e1a3953afaed7659553194e22eda325`, `axioms=[Classical.choice, Quot.sound, propext]`, `elapsed_ms=1352`.
+- **Process 2 (fresh OS process, `lib-promote`, `DependentB` importing `NoetherLib.HelperA` / `dependent_b_sum_two_sq`)**: `parent_hash == hashA`, `hashB=55df164b7e0a5696618d768c5c0fe7b3ec54d8c6c2f86b6ebb6cfec70a962bb2`, `axioms=[Classical.choice, Quot.sound, propext]`, `elapsed_ms=1951`.
+- **Process 3 (`grand-unify --subject=. --verify-lean --json`)**: `active_library_hash == hashB`, `active_library_modules=2`, `active_library_intact=true`, **12/12 open conjectures strictly `OPEN_UNSOLVED`**.
+- **Process 4 (Tamper `DependentB.lean` → `lib-status --verify --json`)**: **Fails closed** (`exit=1`, `intact=false`, exact SHA-256 mismatch detected).
+- **Process 5 (`lib-rollback --to=<hashA> --json`)**: Atomically reactivates `hashA` (`active_library_hash == hashA`, `module_count=1`, `intact=true`, `ledger_intact=true`, `ledger_entries=3`).
+- **Process 6 (`lib-lock --json`)**: Exports valid `noether.library-lock/v1` (`lock_sha256=fe138e30848b6a6ca2f653ba803463ff20f8f3a86da29c8b6bb66411d0ceb619`).
 
 ---
 
