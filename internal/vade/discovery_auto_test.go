@@ -278,6 +278,9 @@ func TestDiscoveryAutoConfigLoadAndInboxAlias(t *testing.T) {
 }
 
 func TestDiscoveryAutoLiveLeanSessionAndReplay(t *testing.T) {
+	if testing.Short() || os.Getenv("NOETHER_FAST_TESTS") == "1" {
+		t.Skip("skipping live Lean 4 test in short/fast mode")
+	}
 	leanBin, err := exec.LookPath("lean")
 	if err != nil {
 		t.Skip("lean not found on PATH; skipping live-Lean autonomous discovery test")

@@ -10,6 +10,9 @@ import (
 
 func ciFindLeanForTest(t *testing.T) string {
 	t.Helper()
+	if testing.Short() || os.Getenv("NOETHER_FAST_TESTS") == "1" {
+		t.Skip("skipping live Lean 4 concept invention test in short/fast mode")
+	}
 	leanBin, err := ciResolveLeanBin("")
 	if err != nil {
 		t.Skipf("Lean 4 binary not available: %v", err)

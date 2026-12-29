@@ -127,6 +127,9 @@ func TestLoopBridgeWallDiagnoserAndComputeScheduler(t *testing.T) {
 }
 
 func TestLoopBridgeSyncAndRoundTripLiveLean(t *testing.T) {
+	if testing.Short() || os.Getenv("NOETHER_FAST_TESTS") == "1" {
+		t.Skip("skipping live Lean 4 test in short/fast mode")
+	}
 	leanBin, err := exec.LookPath("lean")
 	if err != nil {
 		t.Skip("lean not installed on PATH; skipping live Lean loop-sync test")

@@ -179,7 +179,7 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  uncovered-demo     [--home=<dir>] [--out=discoveries/uncovered] [--use-lean=true] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
 	fmt.Fprintln(os.Stderr, "  unify-loop         [--home=<dir>] [--out=discoveries/unify_loop] [--use-lean=true] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
 	fmt.Fprintln(os.Stderr, "  eval-proposer      [--mode=replay|live|record] [--cassette=<file.json>] [--max-rounds=3] [--max-requests=16] [--max-tokens=32000] [--max-cost-usd=0.50] [--home=<dir>] [--out=discoveries/eval_proposer] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
-	fmt.Fprintln(os.Stderr, "  frontier-synth     [--es-min-prime=137] [--es-count=2] [--collatz-max-k=5] [--verify-lean=true] [--home=<dir>] [--out=discoveries/frontier_synth] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
+	fmt.Fprintln(os.Stderr, "  frontier-synth     [--es-min-prime=137] [--es-count=2] [--type2-primes=csv] [--collatz-max-k=5] [--sieve-count=0] [--verify-lean=true] [--home=<dir>] [--out=discoveries/frontier_synth] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
 	fmt.Fprintln(os.Stderr, "  lib-audit          (--export=<bundle.tar.gz|dir> | --bundle=<path> | --lock=<library.lock.json>) [--verify-lean=true] [--home=<dir>] [--lake-dir=substrate] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  swarm-run          [--workers=2] [--es-min-prime=137] [--es-count=2] [--collatz-max-k=4] [--verify-lean=true] [--export-bundle=<path>] [--home=<dir>] [--out=discoveries/swarm_run] [--lake-dir=substrate] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  discover-gate      (--problem=<spec.json> | --demo-adversarial | --replay=<run-id>) [--store=<dir>] [--out=discoveries/discover_gate] [--lean-bin=lean] [--json]")
@@ -5004,7 +5004,9 @@ func cmdVADEFrontierSynth(args []string) int {
 	fs := flag.NewFlagSet("vade frontier-synth", flag.ContinueOnError)
 	esMinPrime := fs.Int("es-min-prime", 137, "minimum prime p ≡ 1 (mod 4) to search")
 	esCount := fs.Int("es-count", 2, "number of new Erdős–Straus primes to synthesize")
+	type2PrimesStr := fs.String("type2-primes", "", "comma-separated Type-II Salez-Mordell primes (e.g. 137)")
 	collatzMaxK := fs.Int("collatz-max-k", 5, "maximum Collatz modulus exponent k (2^k)")
+	sieveCount := fs.Int("sieve-count", 0, "number of modular prime-sieve composite helper primes to synthesize")
 	verifyLean := fs.Bool("verify-lean", true, "cold-verify and promote emitted Lean 4.37.1 modules")
 	home := fs.String("home", "", "NOETHER_HOME override")
 	outDir := fs.String("out", "discoveries/frontier_synth", "output directory for frontier-synth-report.json")
@@ -5022,6 +5024,21 @@ func cmdVADEFrontierSynth(args []string) int {
 		fmt.Fprintln(os.Stderr, "error: --collatz-max-k must be between 2 and 10")
 		return 2
 	}
+	var type2Primes []int
+	if trimmed := strings.TrimSpace(*type2PrimesStr); trimmed != "" {
+		for _, tok := range strings.Split(trimmed, ",") {
+			tok = strings.TrimSpace(tok)
+			if tok == "" {
+				continue
+			}
+			var p int
+			if _, err := fmt.Sscanf(tok, "%d", &p); err != nil || p < 11 {
+				fmt.Fprintf(os.Stderr, "error: invalid --type2-primes entry %q\n", tok)
+				return 2
+			}
+			type2Primes = append(type2Primes, p)
+		}
+	}
 	resolvedLean := *leanBin
 	if *verifyLean {
 		if p, err := exec.LookPath(*leanBin); err == nil {
@@ -5029,14 +5046,16 @@ func cmdVADEFrontierSynth(args []string) int {
 		}
 	}
 	rep, err := vade.RunFrontierSynthesis(context.Background(), vade.FrontierSynthOptions{
-		Home:        *home,
-		OutDir:      *outDir,
-		LakeDir:     *lakeDir,
-		LeanBin:     resolvedLean,
-		ESMinPrime:  *esMinPrime,
-		ESCount:     *esCount,
-		CollatzMaxK: *collatzMaxK,
-		VerifyLean:  *verifyLean,
+		Home:           *home,
+		OutDir:         *outDir,
+		LakeDir:        *lakeDir,
+		LeanBin:        resolvedLean,
+		ESMinPrime:     *esMinPrime,
+		ESCount:        *esCount,
+		ESTypeIIPrimes: type2Primes,
+		CollatzMaxK:    *collatzMaxK,
+		SieveCount:     *sieveCount,
+		VerifyLean:     *verifyLean,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "frontier-synth error: %v\n", err)
@@ -5047,10 +5066,10 @@ func cmdVADEFrontierSynth(args []string) int {
 		fmt.Println(string(b))
 		return 0
 	}
-	fmt.Printf("Noether v43.0 Frontier Synth: es_primes=%v es_combined=%.6f%% collatz_mod%d=%.4f%% ledger=%s honesty=%v (12/12 OPEN_UNSOLVED)\n",
-		rep.LedgerEntry.ESPrimes, rep.LedgerEntry.ESTowerCombined.CoveredPct,
+	fmt.Printf("Noether v45.0 Frontier Synth: es_primes=%v es_type2=%v es_combined=%.6f%% collatz_mod%d=%.4f%% sieve=%v ledger=%s honesty=%v (12/12 OPEN_UNSOLVED)\n",
+		rep.LedgerEntry.ESPrimes, rep.LedgerEntry.ESTypeIIPrimes, rep.LedgerEntry.ESTowerCombined.CoveredPct,
 		rep.LedgerEntry.CollatzModulus, rep.LedgerEntry.CollatzCoveredPct,
-		rep.LedgerPath, rep.LedgerEntry.OpenConjectureHonesty)
+		rep.LedgerEntry.SievePrimes, rep.LedgerPath, rep.LedgerEntry.OpenConjectureHonesty)
 	return 0
 }
 

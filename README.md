@@ -1,10 +1,10 @@
-# Noether v44.0
+# Noether v45.0
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
 > *"Every mathematical answer should come with evidence of why it is correct."*
 
-> **What's new in `v44.0` (Stair 68):** Independent zero-trust audit bundles (`noether vade lib-audit` — deterministic `.tar.gz`/dir export & clean-temp-dir cold Lean 4.37.1 rebuild, SHA-256 chain checks for `library.lock.json`, `library_ledger.jsonl`, and `frontier_coverage.jsonl`, plus exact `math/big.Rat` coverage recomputation) and concurrent multi-branch discovery (`noether vade swarm-run` — parallel worker goroutines synthesizing onto isolated `BranchDAGStore` branches, merging via `KernelGatedThreeWayMerge` with deterministic conflict retry, and streaming OTLP spans/graphs to `chamber-ui`). Frozen TCB, zero external Go deps, and pinned `substrate/` (`13` modules, `179` decls, `27/27` smoke) remain untouched.
+> **What's new in `v45.0` (Stair 69):** Second-order pure math depth — Type-II Salez–Mordell (`7p+1=4B`, `n mod 7 ∈ {1,2,4}`, `NoetherLib.MordellTypeII`) cracking previously skipped primes like `p = 137`, modular Collatz congruence-lifting certifying `k = 6..8` (`237/256 = 92.5781%` Terras density), a third parametric modular prime-sieve frontier (`SynthSieveBase` / `SynthSieveMod<p>`), independent `lib-audit` exact `math/big.Rat` recomputation for all three frontiers, and `-short`/`NOETHER_FAST_TESTS=1` hygiene cleanup across legacy live-Lean tests. Frozen TCB, zero external Go deps, and pinned `substrate/` (`13` modules, `179` decls, `27/27` smoke) remain untouched.
 
 **Noether** (`.noe`) is a statically typed, zero-dependency language for Mathematics, Physics, Certified Combinatorial Search, Lean 4 Theorem Compounding, Autonomous Multi-Domain Research Campaigns, and Trustworthy AI Verification. Implemented in pure **Go 1.27.5** (`CGO_ENABLED=0`, zero external modules in [`go.mod`](go.mod)), it compiles into two static `linux/amd64` binaries: the full language/solver runtime **`bin/noether`** (`~24M`) and the isolated minimal verifier **`bin/noether-verify`** (`~5.6M`), plus a browser WebAssembly build (`tools/noether-symbiote/wasm/noether.wasm`, `~8.8M`).
 

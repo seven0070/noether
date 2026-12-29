@@ -91,6 +91,9 @@ func TestFrontierDiscoveryTower30MathAndAdversarialNoLean(t *testing.T) {
 }
 
 func TestFrontierDiscoverySessionLiveLean(t *testing.T) {
+	if testing.Short() || os.Getenv("NOETHER_FAST_TESTS") == "1" {
+		t.Skip("skipping live Lean 4 test in short/fast mode")
+	}
 	leanBin, err := exec.LookPath("lean")
 	if err != nil {
 		t.Skipf("lean binary not in PATH, skipping live Lean frontier discovery test: %v", err)
