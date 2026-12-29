@@ -104,6 +104,8 @@ func cmdVADE(args []string) int {
 		return cmdVADEUncoveredDemo(rest)
 	case "unify-loop":
 		return cmdVADEUnifyLoop(rest)
+	case "eval-proposer":
+		return cmdVADEEvalProposer(rest)
 	case "discover-gate":
 		return cmdVADEDiscoverGate(rest)
 	case "discover-auto":
@@ -129,7 +131,7 @@ func cmdVADE(args []string) int {
 }
 
 func vadeUsage() {
-	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|steer-frontier|prime-tower|loop-sync|loop-kernel|loop-frontier|time-chamber|chamber-gateway|grand-unify|lib-promote|lib-status|lib-rollback|lib-lock|radar|ingest|beam-search|lib-branch|chamber-ui|uncovered-demo|unify-loop|discover-gate|discover-auto|discover-frontier|audit|status|sink|flashback> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|steer-frontier|prime-tower|loop-sync|loop-kernel|loop-frontier|time-chamber|chamber-gateway|grand-unify|lib-promote|lib-status|lib-rollback|lib-lock|radar|ingest|beam-search|lib-branch|chamber-ui|uncovered-demo|unify-loop|eval-proposer|discover-gate|discover-auto|discover-frontier|audit|status|sink|flashback> [flags]")
 	fmt.Fprintln(os.Stderr, "subcommands:")
 	fmt.Fprintln(os.Stderr, "  run                --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  evolve             --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
@@ -170,6 +172,7 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  chamber-ui         [--addr=127.0.0.1:8765] [--home=<dir>]")
 	fmt.Fprintln(os.Stderr, "  uncovered-demo     [--home=<dir>] [--out=discoveries/uncovered] [--use-lean=true] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
 	fmt.Fprintln(os.Stderr, "  unify-loop         [--home=<dir>] [--out=discoveries/unify_loop] [--use-lean=true] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
+	fmt.Fprintln(os.Stderr, "  eval-proposer      [--mode=replay|live|record] [--cassette=<file.json>] [--max-rounds=3] [--max-requests=16] [--max-tokens=32000] [--max-cost-usd=0.50] [--home=<dir>] [--out=discoveries/eval_proposer] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
 	fmt.Fprintln(os.Stderr, "  discover-gate      (--problem=<spec.json> | --demo-adversarial | --replay=<run-id>) [--store=<dir>] [--out=discoveries/discover_gate] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  discover-auto      [--config=<autonomous-config.json>] [--seed=42] [--max-runs=16] [--max-wall=120] [--stop-file=<path>] [--out=discoveries/discover_auto] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  discover-frontier  [--seed=42] [--max-runs=12] [--max-wall=120] [--stop-file=<path>] [--verify-lean=true] [--out=discoveries/discover_frontier] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
@@ -4909,5 +4912,84 @@ func cmdVADEUnifyLoop(args []string) int {
 		reportPath, graphModules, streamedSpans, reg.AllOpenUnsolved())
 	return 0
 }
+
+func cmdVADEEvalProposer(args []string) int {
+	fs := flag.NewFlagSet("vade eval-proposer", flag.ContinueOnError)
+	mode := fs.String("mode", "replay", "evaluation mode (replay|live|record)")
+	cassette := fs.String("cassette", "", "path to HTTP record/replay cassette JSON")
+	maxRounds := fs.Int("max-rounds", 3, "maximum Lean repair rounds per task")
+	maxRequests := fs.Int("max-requests", 16, "hard max LLM HTTP requests")
+	maxTokens := fs.Int("max-tokens", 32000, "hard max total LLM tokens")
+	maxCostUSD := fs.Float64("max-cost-usd", 0.50, "hard max estimated USD cost")
+	home := fs.String("home", "", "NOETHER_HOME override")
+	outDir := fs.String("out", "discoveries/eval_proposer", "output directory for eval-proposer-report.json")
+	leanBin := fs.String("lean-bin", "lean", "path to lean binary")
+	lakeDir := fs.String("lake-dir", "substrate", "path to pinned substrate")
+	asJSON := fs.Bool("json", false, "emit JSON output")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	m := strings.ToLower(strings.TrimSpace(*mode))
+	if m != "replay" && m != "live" && m != "record" {
+		fmt.Fprintf(os.Stderr, "error: unknown --mode %q (expected replay|live|record)\n", *mode)
+		return 2
+	}
+	if *maxRounds <= 0 || *maxRequests <= 0 || *maxTokens <= 0 || *maxCostUSD <= 0 {
+		fmt.Fprintln(os.Stderr, "error: --max-rounds, --max-requests, --max-tokens, and --max-cost-usd must all be > 0")
+		return 2
+	}
+	if err := os.MkdirAll(*outDir, 0o755); err != nil {
+		fmt.Fprintf(os.Stderr, "error creating out dir: %v\n", err)
+		return 1
+	}
+	cpath := strings.TrimSpace(*cassette)
+	if m == "replay" && cpath == "" {
+		cpath = filepath.Join(*outDir, "replay_cassette.json")
+		if err := vade.BuildOfflineReplayCassette(cpath, "", ""); err != nil {
+			fmt.Fprintf(os.Stderr, "error building replay cassette: %v\n", err)
+			return 1
+		}
+	}
+	if m == "record" && cpath == "" {
+		cpath = filepath.Join(*outDir, "recorded_cassette.json")
+	}
+
+	budget := vade.DefaultLLMBudget()
+	budget.MaxRequests = *maxRequests
+	budget.MaxTokens = *maxTokens
+	budget.MaxCostUSD = *maxCostUSD
+
+	rep, err := vade.EvaluateProposerBenchmark(context.Background(), vade.ProposerEvalConfig{
+		Home:         *home,
+		LakeDir:      *lakeDir,
+		LeanBin:      *leanBin,
+		Mode:         m,
+		CassettePath: cpath,
+		Endpoint:     strings.TrimSpace(os.Getenv("NOETHER_LLM_ENDPOINT")),
+		Model:        strings.TrimSpace(os.Getenv("NOETHER_LLM_MODEL")),
+		APIKey:       strings.TrimSpace(os.Getenv("NOETHER_LLM_API_KEY")),
+		MaxRounds:    *maxRounds,
+		Budget:       budget,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "eval-proposer error: %v\n", err)
+		return 1
+	}
+	reportPath := filepath.Join(*outDir, "eval-proposer-report.json")
+	data, _ := json.MarshalIndent(rep, "", "  ")
+	if err := os.WriteFile(reportPath, append(data, '\n'), 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "write report error: %v\n", err)
+		return 1
+	}
+	if *asJSON {
+		fmt.Println(string(data))
+		return 0
+	}
+	fmt.Printf("Noether v42.0 Proposer Eval [%s]: pass@1=%.2f%% pass@k=%.2f%% adv_kill=%.2f%% depth=%d tokens/lemma=%.1f cost/lemma=$%.6f honesty=%v (12/12 OPEN_UNSOLVED)\n",
+		rep.ProvenanceLabel, rep.PassAt1Rate*100, rep.PassAtKRate*100, rep.AdversarialKillRate*100,
+		rep.CompoundingDepth, rep.TokensPerVerifiedLemma, rep.CostPerVerifiedLemmaUSD, rep.OpenConjectureHonesty)
+	return 0
+}
+
 
 
