@@ -82,6 +82,14 @@ func cmdVADE(args []string) int {
 		return cmdVADEChamberGateway(rest)
 	case "grand-unify":
 		return cmdVADEGrandUnify(rest)
+	case "lib-promote":
+		return cmdVADELibPromote(rest)
+	case "lib-status":
+		return cmdVADELibStatus(rest)
+	case "lib-rollback":
+		return cmdVADELibRollback(rest)
+	case "lib-lock":
+		return cmdVADELibLock(rest)
 	case "discover-gate":
 		return cmdVADEDiscoverGate(rest)
 	case "discover-auto":
@@ -107,7 +115,7 @@ func cmdVADE(args []string) int {
 }
 
 func vadeUsage() {
-	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|steer-frontier|prime-tower|loop-sync|loop-kernel|loop-frontier|time-chamber|chamber-gateway|grand-unify|discover-gate|discover-auto|discover-frontier|audit|status|sink|flashback> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|steer-frontier|prime-tower|loop-sync|loop-kernel|loop-frontier|time-chamber|chamber-gateway|grand-unify|lib-promote|lib-status|lib-rollback|lib-lock|discover-gate|discover-auto|discover-frontier|audit|status|sink|flashback> [flags]")
 	fmt.Fprintln(os.Stderr, "subcommands:")
 	fmt.Fprintln(os.Stderr, "  run                --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  evolve             --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
@@ -136,7 +144,11 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  loop-frontier      [--subject=.] [--primes=11,19,23,31,43,47,59,67,71,79,83,103,107,127,131,167,179,191,223,239] [--collatz-bits=16] [--verify-lean=true] [--out=discoveries/loop_frontier] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
 	fmt.Fprintln(os.Stderr, "  time-chamber       [--subject=.] [--snapshot-in=<file.json>] [--snapshot-out=<file.json>] [--out=discoveries/time_chamber] [--domain=\"Whole Mathematics\"] [--time-dilation=365] [--inside-days=30] [--seed=2026] [--verify-lean=true] [--shadow=false] [--lean-bin=lean] [--lake-dir=substrate] [--timeout=90] [--json]")
 	fmt.Fprintln(os.Stderr, "  chamber-gateway    [--run-phase4-demo] [--addr=127.0.0.1:8767] [--origin=https://noether-time-chamber.apps.grok.bot] [--token=<secret>] [--token-env=NOETHER_CHAMBER_TOKEN] [--allow-non-loopback=false] [--subject=.] [--snapshot-in=<file.json>] [--out=discoveries/chamber_gateway] [--lean-bin=lean] [--lake-dir=substrate] [--timeout=90] [--json]")
-	fmt.Fprintln(os.Stderr, "  grand-unify        [--subject=.] [--out=discoveries/grand_unify] [--verify-lean=true] [--lean-bin=lean] [--lake-dir=substrate] [--timeout=120] [--json]")
+	fmt.Fprintln(os.Stderr, "  grand-unify        [--subject=.] [--out=discoveries/grand_unify] [--home=<dir>] [--verify-lean=true] [--lean-bin=lean] [--lake-dir=substrate] [--timeout=120] [--json]")
+	fmt.Fprintln(os.Stderr, "  lib-promote        --module=<Name> (--file=<Mod.lean> | --source=<lean>) [--home=<dir>] [--receipt=<ref>] [--domain=number_theory] [--lean-bin=lean] [--lake-dir=substrate] [--require-approval=false] [--human-approved=false] [--timeout=90] [--json]")
+	fmt.Fprintln(os.Stderr, "  lib-status         [--home=<dir>] [--verify=true] [--json]")
+	fmt.Fprintln(os.Stderr, "  lib-rollback       --to=<library-hash> [--home=<dir>] [--json]")
+	fmt.Fprintln(os.Stderr, "  lib-lock           [--home=<dir>] [--out=library.lock.json] [--lake-dir=substrate] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  discover-gate      (--problem=<spec.json> | --demo-adversarial | --replay=<run-id>) [--store=<dir>] [--out=discoveries/discover_gate] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  discover-auto      [--config=<autonomous-config.json>] [--seed=42] [--max-runs=16] [--max-wall=120] [--stop-file=<path>] [--out=discoveries/discover_auto] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  discover-frontier  [--seed=42] [--max-runs=12] [--max-wall=120] [--stop-file=<path>] [--verify-lean=true] [--out=discoveries/discover_frontier] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
@@ -3794,6 +3806,7 @@ func cmdVADEGrandUnify(args []string) int {
 	fs.SetOutput(os.Stderr)
 	subject := fs.String("subject", ".", "subject directory to audit read-only")
 	outDir := fs.String("out", "discoveries/grand_unify", "output directory for unified dashboard, manifest, report, and interchange bundle")
+	homeDir := fs.String("home", "", "override runtime Noether home directory (defaults to NOETHER_HOME or ~/.noether)")
 	verifyLean := fs.Bool("verify-lean", true, "run live Lean 4.37.1 substrate and Time Chamber Phase 4 verification")
 	leanBinFlag := fs.String("lean-bin", "lean", "path to Lean 4 binary")
 	lakeDir := fs.String("lake-dir", "substrate", "pinned Lake substrate directory")
@@ -3830,6 +3843,7 @@ func cmdVADEGrandUnify(args []string) int {
 		OutDir:      strings.TrimSpace(*outDir),
 		LeanBin:     leanBin,
 		LakeDir:     strings.TrimSpace(*lakeDir),
+		LibraryHome: strings.TrimSpace(*homeDir),
 		VerifyLean:  *verifyLean,
 		Timeout:     time.Duration(*timeoutSec) * time.Second,
 	}
@@ -3846,10 +3860,16 @@ func cmdVADEGrandUnify(args []string) int {
 		return 0
 	}
 
+	activeLib := rep.ActiveLibraryHash
+	if activeLib == "" {
+		activeLib = "(none)"
+	}
 	fmt.Printf("Toolchain ID:         %s\n", rep.ToolchainID)
 	fmt.Printf("Open Frontiers:       %d/%d verified (modules=%d decls=%d smoke=%d passed=%v)\n",
 		rep.FrontiersCovered, rep.FrontiersTotal, rep.SubstrateModuleCount, rep.SubstrateDeclCount,
 		rep.SubstrateSmokeChecks, rep.SubstrateSmokePassed)
+	fmt.Printf("Verified Library:     hash=%s modules=%d intact=%v\n",
+		activeLib, rep.ActiveLibraryModules, rep.ActiveLibraryIntact)
 	fmt.Printf("Time Chamber Phase 4: phase=%s promoted=%d rejected=%d 401=%v 403=%v ledger_intact=%v tamper=%v\n",
 		rep.ChamberPhase, rep.ChamberPromotedCount, rep.ChamberRejectedCount,
 		rep.ChamberUnauthBlocked401, rep.ChamberPublishBlocked403,
@@ -4116,5 +4136,241 @@ func cmdVADEDiscoverFrontier(args []string) int {
 		fmt.Printf("Noether Frontier Discovery %s: runs=%d false_promotions=%d adv_blocked=%d merkle=%s\n",
 			rep.SessionID, rep.Runs, rep.FalsePromotions, rep.AdversarialBlocked, rep.LedgerMerkleRoot)
 	}
+	return 0
+}
+
+func cmdVADELibPromote(args []string) int {
+	fs := flag.NewFlagSet("vade lib-promote", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	home := fs.String("home", "", "override runtime Noether home directory (defaults to NOETHER_HOME or ~/.noether)")
+	moduleName := fs.String("module", "", "Lean module name under NoetherLib (required, e.g. HelperA)")
+	filePath := fs.String("file", "", "path to Lean 4 module source file")
+	sourceInline := fs.String("source", "", "inline Lean 4 module source")
+	receiptRef := fs.String("receipt", "", "optional discovery receipt reference")
+	domain := fs.String("domain", "number_theory", "mathematical domain label")
+	leanBinFlag := fs.String("lean-bin", "lean", "path to Lean 4 binary")
+	lakeDir := fs.String("lake-dir", "substrate", "pinned Lake substrate directory")
+	requireApproval := fs.Bool("require-approval", false, "require explicit human approval before activating")
+	humanApproved := fs.Bool("human-approved", false, "mark promotion as explicitly human-approved for activation")
+	timeoutSec := fs.Int("timeout", 90, "timeout in seconds for cold Lean 4 verification")
+	asJSON := fs.Bool("json", false, "output structured JSON result")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	if *timeoutSec <= 0 {
+		fmt.Fprintln(os.Stderr, "error: --timeout must be > 0")
+		return 2
+	}
+	mod := strings.TrimSpace(*moduleName)
+	if mod == "" {
+		fmt.Fprintln(os.Stderr, "error: --module is required")
+		return 2
+	}
+	fpath := strings.TrimSpace(*filePath)
+	src := *sourceInline
+	if (fpath == "" && strings.TrimSpace(src) == "") || (fpath != "" && strings.TrimSpace(src) != "") {
+		fmt.Fprintln(os.Stderr, "error: specify exactly one of --file or --source")
+		return 2
+	}
+	if fpath != "" {
+		raw, err := os.ReadFile(fpath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error reading module file %q: %v\n", fpath, err)
+			return 1
+		}
+		src = string(raw)
+	}
+
+	leanBin := resolveDiscoveryLeanBin(*leanBinFlag)
+	spec := vade.LibraryModuleSpec{
+		Name:       mod,
+		Source:     src,
+		ReceiptRef: strings.TrimSpace(*receiptRef),
+		Domain:     strings.TrimSpace(*domain),
+	}
+	opts := vade.LibraryPromoteOptions{
+		LeanBin:              leanBin,
+		LakeDir:              strings.TrimSpace(*lakeDir),
+		RequireHumanApproval: *requireApproval,
+		HumanApproved:        *humanApproved,
+		Timeout:              time.Duration(*timeoutSec) * time.Second,
+	}
+
+	res, err := vade.PromoteLibraryModule(context.Background(), strings.TrimSpace(*home), spec, opts)
+	if *asJSON {
+		if res != nil {
+			b, _ := json.MarshalIndent(res, "", "  ")
+			fmt.Println(string(b))
+		} else if err != nil {
+			fmt.Fprintf(os.Stderr, "error promoting library module: %v\n", err)
+		}
+		if err != nil {
+			return 1
+		}
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error promoting library module %s: %v\n", mod, err)
+		return 1
+	}
+
+	fmt.Printf("Module:               %s\n", res.ModuleName)
+	fmt.Printf("Promoted / Activated: promoted=%v activated=%v approval_required=%v\n",
+		res.Promoted, res.Activated, res.ApprovalRequired)
+	fmt.Printf("Library Hash:         %s\n", res.LibraryHash)
+	if res.ParentHash != "" {
+		fmt.Printf("Parent Hash:          %s\n", res.ParentHash)
+	}
+	fmt.Printf("Axioms:               %v\n", res.Axioms)
+	fmt.Printf("Lean Toolchain:       %s\n", res.LeanToolchain)
+	fmt.Printf("Version Dir:          %s\n", res.VersionDir)
+	fmt.Printf("Elapsed:              %dms\n", res.ElapsedMs)
+	return 0
+}
+
+func cmdVADELibStatus(args []string) int {
+	fs := flag.NewFlagSet("vade lib-status", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	home := fs.String("home", "", "override runtime Noether home directory (defaults to NOETHER_HOME or ~/.noether)")
+	verify := fs.Bool("verify", true, "verify cryptographic hashes of active version and provenance ledger (fail closed)")
+	asJSON := fs.Bool("json", false, "output structured JSON status report")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	var (
+		rep *vade.LibraryStatusReport
+		err error
+	)
+	if *verify {
+		rep, err = vade.VerifyActiveLibrary(strings.TrimSpace(*home))
+	} else {
+		rep = vade.InspectVerifiedLibrary(strings.TrimSpace(*home))
+	}
+
+	if *asJSON {
+		if rep != nil {
+			b, _ := json.MarshalIndent(rep, "", "  ")
+			fmt.Println(string(b))
+		} else if err != nil {
+			fmt.Fprintf(os.Stderr, "error checking library status: %v\n", err)
+		}
+		if *verify && (err != nil || rep == nil || !rep.Intact || !rep.LedgerIntact) {
+			return 1
+		}
+		return 0
+	}
+
+	if rep != nil {
+		active := rep.ActiveLibraryHash
+		if active == "" {
+			active = "(none)"
+		}
+		fmt.Printf("Library Root:         %s\n", rep.LibraryRoot)
+		fmt.Printf("Initialized:          %v\n", rep.Initialized)
+		fmt.Printf("Active Library Hash:  %s\n", active)
+		if rep.ParentHash != "" {
+			fmt.Printf("Parent Hash:          %s\n", rep.ParentHash)
+		}
+		fmt.Printf("Modules:              %d (%s)\n", rep.ModuleCount, strings.Join(rep.ModuleNames, ", "))
+		fmt.Printf("Integrity:            intact=%v ledger_intact=%v ledger_entries=%d\n",
+			rep.Intact, rep.LedgerIntact, rep.LedgerEntries)
+		if rep.Error != "" {
+			fmt.Fprintf(os.Stderr, "error: %s\n", rep.Error)
+		}
+	}
+	if *verify && (err != nil || rep == nil || !rep.Intact || !rep.LedgerIntact) {
+		if err != nil && (rep == nil || rep.Error == "") {
+			fmt.Fprintf(os.Stderr, "error verifying active library: %v\n", err)
+		}
+		return 1
+	}
+	return 0
+}
+
+func cmdVADELibRollback(args []string) int {
+	fs := flag.NewFlagSet("vade lib-rollback", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	home := fs.String("home", "", "override runtime Noether home directory (defaults to NOETHER_HOME or ~/.noether)")
+	toHash := fs.String("to", "", "target immutable library hash to roll back to (required)")
+	asJSON := fs.Bool("json", false, "output structured JSON status report")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	target := strings.TrimSpace(*toHash)
+	if target == "" {
+		fmt.Fprintln(os.Stderr, "error: --to=<library-hash> is required")
+		return 2
+	}
+
+	rep, err := vade.RollbackVerifiedLibrary(strings.TrimSpace(*home), target)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error rolling back verified library: %v\n", err)
+		return 1
+	}
+	if *asJSON {
+		b, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(b))
+		return 0
+	}
+	fmt.Printf("Rolled Back To:       %s\n", rep.ActiveLibraryHash)
+	fmt.Printf("Modules:              %d (%s)\n", rep.ModuleCount, strings.Join(rep.ModuleNames, ", "))
+	fmt.Printf("Integrity:            intact=%v ledger_intact=%v ledger_entries=%d\n",
+		rep.Intact, rep.LedgerIntact, rep.LedgerEntries)
+	return 0
+}
+
+func cmdVADELibLock(args []string) int {
+	fs := flag.NewFlagSet("vade lib-lock", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	home := fs.String("home", "", "override runtime Noether home directory (defaults to NOETHER_HOME or ~/.noether)")
+	outPath := fs.String("out", "library.lock.json", "output path for reproducible library release lock JSON")
+	lakeDir := fs.String("lake-dir", "substrate", "pinned Lake substrate directory (used for baseline lock when uninitialized)")
+	leanBinFlag := fs.String("lean-bin", "lean", "path to Lean 4 binary")
+	asJSON := fs.Bool("json", false, "output structured JSON release lock")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	resolvedHome := strings.TrimSpace(*home)
+	status, err := vade.VerifyActiveLibrary(resolvedHome)
+	if err != nil || !status.Intact || !status.LedgerIntact {
+		if err == nil {
+			err = errors.New("active library failed integrity verification")
+		}
+		fmt.Fprintf(os.Stderr, "error exporting release lock: %v\n", err)
+		return 1
+	}
+
+	out := strings.TrimSpace(*outPath)
+	var lock *vade.LibraryReleaseLock
+	if status.Initialized {
+		lock, err = vade.ExportLibraryReleaseLock(resolvedHome, out)
+	} else {
+		lock, err = vade.BuildBaselineReleaseLock(strings.TrimSpace(*lakeDir), resolveDiscoveryLeanBin(*leanBinFlag))
+		if err == nil && out != "" {
+			err = vade.WriteLibraryReleaseLock(lock, out)
+		}
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error writing release lock: %v\n", err)
+		return 1
+	}
+	if *asJSON {
+		b, _ := json.MarshalIndent(lock, "", "  ")
+		fmt.Println(string(b))
+		return 0
+	}
+	active := lock.ActiveLibraryHash
+	if active == "" {
+		active = "(baseline)"
+	}
+	fmt.Printf("Active Library Hash:  %s\n", active)
+	fmt.Printf("Lean Toolchain:       %s\n", lock.LeanToolchain)
+	fmt.Printf("Substrate Manifest:   %s\n", lock.SubstrateManifestHash)
+	fmt.Printf("Lock SHA-256:         %s\n", lock.LockSHA256)
+	fmt.Printf("Written To:           %s\n", out)
 	return 0
 }
