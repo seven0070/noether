@@ -1,4 +1,4 @@
-# Noether v38.0
+# Noether v39.0
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
@@ -18,6 +18,27 @@ Every proof, numerical enclosure, simulation, combinatorial search result, and A
 | `UNKNOWN` | 0 | Incomplete, budget exhausted, drift violation, probabilistic-only result (e.g., BPSW `>= 2^64`), or unproved obligation. |
 
 When aggregating obligations into a `cert/v1` or `cert/v2` certificate's `overall_status`, the kernel selects the **weakest** rank (`UNKNOWN` always dominates; `REFUTED` is never hidden behind `PROVED`).
+
+---
+
+## What's New in v39.0 (Stair 63: OTLP Agent Telemetry, Verified Research Radar & Discovery-to-Library Compounding, PR #102)
+
+`v39.0` introduces **Loglane-inspired zero-dependency W3C/OTLP-JSON agent telemetry**, a **Horizon-inspired Verified Research Radar**, and a fail-closed **Discovery-to-Library compounding bridge** (`noether vade radar`), connecting the `v36.0` Frozen-Statement Acceptance Gate directly to the `v38.0` persistent runtime verified library under `$NOETHER_HOME/library/` — in **pure Go stdlib** with **zero external Go dependencies**, **100% immutable `substrate/`**, **zero Mathlib**, **zero `sorry`** in production proofs, **zero custom axioms**, **zero `native_decide`/`ofReduceBool`/`trustCompiler`**, and the **frozen TCB completely untouched** (`internal/kernel`, `internal/drat`, `internal/sat/rup`, `cmd/noether-verify`, `go.mod`):
+
+### 1. Loglane-Inspired W3C/OTLP-JSON Agent Telemetry ([`internal/vade/telemetry_otel.go`](internal/vade/telemetry_otel.go))
+- **Thread-Safe Zero-Dependency Tracer (`NewAgentTelemetryTracer`)**: Emits standard OTLP/JSON `resourceSpans` envelopes (`traces.otlp.json`) with W3C 32-hex `traceId` and 16-hex `spanId` parent-child linkage (deterministic under non-zero `--seed`, `crypto/rand` when `--seed=0`), plus structured `metrics.otlp.json` counters, gauges, and millisecond histograms (`WriteOTLPFiles`).
+- **Deterministic Alerting & Optional Collector Export (`EvaluateAlerts`, `PostOTLPTraces`)**: Surfaces `CRITICAL` alerts on `false_promotions > 0` or `library_tamper_detected > 0` and `WARN` alerts on `unknown_rate > 0.5` or `gate_rejections > 0`, with optional explicit OTLP/HTTP POST export (`--otlp-endpoint`, 10s timeout, optional bearer token via `OTEL_EXPORTER_OTLP_BEARER_TOKEN`).
+
+### 2. Horizon-Inspired Verified Research Radar & Discovery-to-Library Bridge ([`internal/vade/research_radar.go`](internal/vade/research_radar.go), [`cmd/noether/cmd_vade.go`](cmd/noether/cmd_vade.go))
+- **Fail-Closed Discovery-to-Library Bridge (`PromoteFromDiscoveryReceipt`)**: Rejects any receipt where `!receipt.Promoted`, `receipt.Verdict != PROVED`, or `receipt.ReceiptHash == ""` before delegating to `v38.0`'s cold Lean 4.37.1 rebuild, `#print axioms` audit, immutable content-addressed version persistence, atomic `current` activation, and SHA-256 hash-chained `ledger.jsonl`.
+- **Sealed Research Radar Digest (`GenerateResearchRadarDigest`, `VerifyResearchRadarDigest`, `noether vade radar`)**: Inspects the active `$NOETHER_HOME/library/` and pinned `substrate/`, evaluates telemetry alerts, and emits `traces.otlp.json`, `metrics.otlp.json`, `radar_digest.json` (with `digest_sha256`), and zero-noise `radar_digest.md` while keeping all 12 registered open conjectures strictly `OPEN_UNSOLVED`.
+
+### 3. Verified Live Traced Compounding Demo (`CGO_ENABLED=0`, Lean 4.37.1)
+- **Live `noether vade radar --run-compound-demo --json` (`wall_time_ms=5816`)**:
+  - **Chained Runtime Library**: `active_library_hash=9e81ec7abb4f136c3cce50ce79bfc215752b314897bd6249e84f4e755f57a276` (chained onto `parent_hash=13023beb0893a77e8211ad376ae2724a5cb137a3365a7ae9eb01e59392d36925`), `active_library_modules=2` (`RadarHelperA`, `RadarDependentB` importing `NoetherLib.RadarHelperA`), `active_library_intact=true`.
+  - **Signals & Adversarial Guard**: `verified_wins=2`, `blocked_traps=1` (lying-worker incomplete-proof trap rejected at both Acceptance Gate and Discovery-to-Library Bridge), **`false_promotions=0`**.
+  - **OTLP Telemetry & Sealed Digest**: `span_count=7` (`gate.eval.A`, `library.promote.A`, `gate.eval.B`, `library.promote.B`, `gate.adversarial_guard`, `radar.digest`, `radar.campaign`; W3C `traceId=b0fe09eea607308758df542a70570541`), `metrics=12` points, `digest_sha256=34056a7f9cfb3dc2970e5ffbd788404b22514fa36625f9e3ad8d31ad924e66fd`.
+  - **Runtime Provenance & Epistemic Honesty**: `noether vade lib-status --verify --json` PASS (`intact=true`, `module_count=2`, `ledger_entries=2`, `ledger_intact=true`, `ledger_head_hash=c8f8bd709ce7917abd68ae52b591446a4bd953432ff20b6c81bc395f0fd51059`); `open_conjecture_honesty=true` (**all 12/12 registered open conjectures strictly `OPEN_UNSOLVED`**); `substrate/` kept **100% immutable**.
 
 ---
 
