@@ -80,6 +80,8 @@ func cmdVADE(args []string) int {
 		return cmdVADETimeChamber(rest)
 	case "chamber-gateway":
 		return cmdVADEChamberGateway(rest)
+	case "grand-unify":
+		return cmdVADEGrandUnify(rest)
 	case "audit":
 		return cmdVADEAudit(rest)
 	case "status":
@@ -99,7 +101,7 @@ func cmdVADE(args []string) int {
 }
 
 func vadeUsage() {
-	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|steer-frontier|prime-tower|loop-sync|loop-kernel|loop-frontier|time-chamber|chamber-gateway|audit|status|sink|flashback> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|steer-frontier|prime-tower|loop-sync|loop-kernel|loop-frontier|time-chamber|chamber-gateway|grand-unify|audit|status|sink|flashback> [flags]")
 	fmt.Fprintln(os.Stderr, "subcommands:")
 	fmt.Fprintln(os.Stderr, "  run                --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  evolve             --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
@@ -128,6 +130,7 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  loop-frontier      [--subject=.] [--primes=11,19,23,31,43,47,59,67,71,79,83,103,107,127,131,167,179,191,223,239] [--collatz-bits=16] [--verify-lean=true] [--out=discoveries/loop_frontier] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
 	fmt.Fprintln(os.Stderr, "  time-chamber       [--subject=.] [--snapshot-in=<file.json>] [--snapshot-out=<file.json>] [--out=discoveries/time_chamber] [--domain=\"Whole Mathematics\"] [--time-dilation=365] [--inside-days=30] [--seed=2026] [--verify-lean=true] [--shadow=false] [--lean-bin=lean] [--lake-dir=substrate] [--timeout=90] [--json]")
 	fmt.Fprintln(os.Stderr, "  chamber-gateway    [--run-phase4-demo] [--addr=127.0.0.1:8767] [--origin=https://noether-time-chamber.apps.grok.bot] [--token=<secret>] [--token-env=NOETHER_CHAMBER_TOKEN] [--allow-non-loopback=false] [--subject=.] [--snapshot-in=<file.json>] [--out=discoveries/chamber_gateway] [--lean-bin=lean] [--lake-dir=substrate] [--timeout=90] [--json]")
+	fmt.Fprintln(os.Stderr, "  grand-unify        [--subject=.] [--out=discoveries/grand_unify] [--verify-lean=true] [--lean-bin=lean] [--lake-dir=substrate] [--timeout=120] [--json]")
 	fmt.Fprintln(os.Stderr, "  audit      --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  status     --ledger=<path/ledger.jsonl> [--json]")
 	fmt.Fprintln(os.Stderr, "  sink       --workspace=<dir> [--max-cx=32] [--json]")
@@ -3774,5 +3777,84 @@ func cmdVADEChamberGateway(args []string) int {
 		fmt.Fprintf(os.Stderr, "error running chamber-gateway: %v\n", err)
 		return 1
 	}
+	return 0
+}
+
+func cmdVADEGrandUnify(args []string) int {
+	fs := flag.NewFlagSet("vade grand-unify", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	subject := fs.String("subject", ".", "subject directory to audit read-only")
+	outDir := fs.String("out", "discoveries/grand_unify", "output directory for unified dashboard, manifest, report, and interchange bundle")
+	verifyLean := fs.Bool("verify-lean", true, "run live Lean 4.37.1 substrate and Time Chamber Phase 4 verification")
+	leanBinFlag := fs.String("lean-bin", "lean", "path to Lean 4 binary")
+	lakeDir := fs.String("lake-dir", "substrate", "pinned Lake substrate directory")
+	timeoutSec := fs.Int("timeout", 120, "timeout in seconds for Lean verification calls")
+	asJSON := fs.Bool("json", false, "output structured JSON report")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	if *timeoutSec <= 0 {
+		fmt.Fprintln(os.Stderr, "error: --timeout must be > 0")
+		return 2
+	}
+
+	leanArg := strings.TrimSpace(*leanBinFlag)
+	leanBin := leanArg
+	if *verifyLean {
+		var err error
+		if leanArg == "" || leanArg == "lean" {
+			leanBin, err = resolveLeanBin("")
+		} else if p, lookErr := exec.LookPath(leanArg); lookErr == nil {
+			leanBin = p
+		} else {
+			leanBin, err = resolveLeanBin(leanArg)
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 2
+		}
+	}
+
+	opts := vade.GrandUnifyOptions{
+		SubjectRoot: strings.TrimSpace(*subject),
+		OutDir:      strings.TrimSpace(*outDir),
+		LeanBin:     leanBin,
+		LakeDir:     strings.TrimSpace(*lakeDir),
+		VerifyLean:  *verifyLean,
+		Timeout:     time.Duration(*timeoutSec) * time.Second,
+	}
+
+	rep, err := vade.RunGrandUnifiedCampaign(context.Background(), opts)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error running grand-unify: %v\n", err)
+		return 1
+	}
+
+	if *asJSON {
+		b, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(b))
+		return 0
+	}
+
+	fmt.Printf("Toolchain ID:         %s\n", rep.ToolchainID)
+	fmt.Printf("Open Frontiers:       %d/%d verified (modules=%d decls=%d smoke=%d passed=%v)\n",
+		rep.FrontiersCovered, rep.FrontiersTotal, rep.SubstrateModuleCount, rep.SubstrateDeclCount,
+		rep.SubstrateSmokeChecks, rep.SubstrateSmokePassed)
+	fmt.Printf("Time Chamber Phase 4: phase=%s promoted=%d rejected=%d 401=%v 403=%v ledger_intact=%v tamper=%v\n",
+		rep.ChamberPhase, rep.ChamberPromotedCount, rep.ChamberRejectedCount,
+		rep.ChamberUnauthBlocked401, rep.ChamberPublishBlocked403,
+		rep.ChamberLedgerIntact, rep.ChamberTamperDetected)
+	fmt.Printf("Noether Loop Bridge:  decisions=%d exported_files=%d\n",
+		len(rep.LoopComputeDecisions), len(rep.LoopExportedFiles))
+	fmt.Printf("Grow Shell:           form=%s meta=%d growth=%.4f untouched=%v\n",
+		rep.GrowFinalForm, rep.GrowMetamorphoses, rep.GrowGrowthPoints, rep.GrowOriginalUntouched)
+	fmt.Printf("Blood Compute:        %s (advisory only)\n", rep.BloodPruningClass)
+	fmt.Printf("Soundness & Truth:    all_gates=%v open_conjecture_honesty=%v\n",
+		rep.AllSoundnessGatesPassed, rep.OpenConjectureHonesty)
+	fmt.Printf("Dashboard HTML:       %s\n", rep.DashboardHTMLPath)
+	fmt.Printf("Manifest JSON:        %s (sha256=%s)\n", rep.ManifestPath, rep.ManifestSHA256)
+	fmt.Printf("Report Markdown:      %s\n", rep.ReportMDPath)
+	fmt.Printf("Elapsed:              %dms\n", rep.WallTimeMs)
 	return 0
 }

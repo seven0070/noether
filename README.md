@@ -1,4 +1,4 @@
-# Noether v34.0
+# Noether v35.0
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
@@ -18,6 +18,24 @@ Every proof, numerical enclosure, simulation, combinatorial search result, and A
 | `UNKNOWN` | 0 | Incomplete, budget exhausted, drift violation, probabilistic-only result (e.g., BPSW `>= 2^64`), or unproved obligation. |
 
 When aggregating obligations into a `cert/v1` or `cert/v2` certificate's `overall_status`, the kernel selects the **weakest** rank (`UNKNOWN` always dominates; `REFUTED` is never hidden behind `PROVED`).
+
+---
+
+## What's New in v35.0 (Stair 59: 12/12 Open-Frontier Substrate & Grand Unified Research Command, PR #98)
+
+`v35.0` completes **12/12 formal pure-core Lean 4.37.1 substrate coverage** across all 12 registered open mathematical conjectures and introduces **`noether vade grand-unify`**, uniting the 12/12 substrate with all 4 integrated research tools (**Grow**, **Noether Loop**, **Time Chamber Phase 4**, and **Blood Compute [heuristic-only]**) in a single deterministic, zero-mutation campaign — in **pure Go stdlib** with **zero external Go dependencies**, **zero Mathlib**, **zero `sorry`** in production proofs, **zero custom axioms**, **zero `native_decide`/`ofReduceBool`/`trustCompiler`**, and the **frozen TCB completely untouched** (`internal/kernel`, `internal/drat`, `internal/sat/rup`, `cmd/noether-verify`, `go.mod`):
+
+### 1. Bunyakovsky $n^2 + 1$ Pure-Core Lean 4.37.1 Substrate ([`substrate/NoetherSubstrate/BunyakovskySq1.lean`](substrate/NoetherSubstrate/BunyakovskySq1.lean))
+- **Module 12 (`NoetherSubstrate.BunyakovskySq1`)**: Completes **12/12** formal substrate coverage of all registered open conjectures with pure-core Lean 4.37.1 proofs (standard axioms only) of `sq_plus_one_never_div3`, `sq_plus_one_never_div4`, `sq_plus_one_never_div7`, `sq_plus_one_never_div11`, `sq_plus_one_mod5_div`, `sq_plus_one_mod13_div`, `sq_plus_one_prime_ge5_even`, and `sq_plus_one_prime_ge17_mod10` (proving $n \equiv 0, 4, \text{or } 6 \pmod{10}$ whenever $n^2+1 \ge 17$ is prime, eliminating 70% of all $n \ge 4$).
+- **Expanded Substrate Index (`noether vade lean-substrate --lake-dir=substrate --verify-smoke`)**: **`12` modules / `155` declarations / `24/24` smoke checks**, `no_sorry_clean=true`, `ManifestHash=e82a6c4a943ff6bb8c1428df1183d6630fb35041c0973e0eead758e5f5f244cc`.
+
+### 2. Grand Unified Research Command & HTML Command Center ([`internal/vade/grand_unify.go`](internal/vade/grand_unify.go), `noether vade grand-unify`)
+- **Single Unified Entrypoint (`DefaultGrandUnifyFrontiers`, `RunGrandUnifiedCampaign`, `RenderGrandUnifyDashboardHTML`)**: Indexes & smoke-verifies all 12/12 open-frontier substrate modules, exercises the **Time Chamber Phase 4** live gateway in-process (`httptest.NewServer`), diagnoses open walls and exports 5 drop-ready **Noether Loop** interchange files (`conjectures.json`, `library.jsonl`, `strategy_memory.jsonl`, `plan.json`, `grow_state.json`), attaches **Grow** non-destructively (SHA-256 subject fingerprint verified before & after), enforces **Blood Compute** as strictly `heuristic`-only (advisory, never bypassing Lean 4), and renders a standalone dark-mode HTML Command Center (`grand_unify_dashboard.html`, escaped via `html.EscapeString`) plus SHA-256 sealed `grand_unify_manifest.json` and `grand_unify_report.md`.
+- **Verified Live CLI Run (`noether vade grand-unify --subject=. --verify-lean --json`, `wall_time_ms=7791`)**:
+  - **Substrate & Frontiers**: `frontiers=12/12`, `modules=12`, `declarations=155`, `smoke=24/24`, `manifest_hash=e82a6c4a943ff6bb8c1428df1183d6630fb35041c0973e0eead758e5f5f244cc`.
+  - **Time Chamber Phase 4**: `chamber_phase=PHASE_4_LIVE_NOETHER`, `promoted=5`, `rejected=1` (deliberate `sorry` trap blocked), `401=true`, `403=true`, `ledger_intact=true` (head `6e16db297002...`), `tamper=true`.
+  - **Grow, Noether Loop & Blood Compute**: `grow_form=Elder` (`meta=4`, `growth=12.25`, `untouched=true`), `loop_files=5` (`conjectures=13 ∩ library=12 == ∅`), `blood=heuristic`, `all_soundness_gates_passed=true`, `manifest_sha256=46359da4f5750b74264de76cc64f44a28ee32945e0c5f73dc1b6615f5160e3ef`.
+  - **Strict Epistemic Honesty (`open_conjecture_honesty=true`)**: All 12 registered open conjectures (`collatz`, `erdos_straus`, `goldbach`, `legendre`, `twin_primes`, `odd_perfect`, `brocard`, `beal`, `bunyakovsky_sq1`, `sophie_germain`, `mersenne_primes`, `fermat_composites`) remain strictly tagged `OPEN_UNSOLVED`.
 
 ---
 
