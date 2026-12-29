@@ -266,3 +266,68 @@ func TestBranchDAGScale1200LemmasAndGC(t *testing.T) {
 		t.Fatalf("integrity failed after scale GC: %+v", vr)
 	}
 }
+
+func TestKernelGatedThreeWayMergeCleanAndFailClosed(t *testing.T) {
+	if testing.Short() || os.Getenv("NOETHER_FAST_TESTS") == "1" {
+		t.Skip("skipping live Lean 4 kernel-gated merge test in short/fast mode")
+	}
+	leanBin, err := exec.LookPath("lean")
+	if err != nil {
+		t.Skip("lean not installed; skipping kernel-gated merge test")
+	}
+	ctx := t.Context()
+	home := t.TempDir()
+	opts := LibraryPromoteOptions{LeanBin: leanBin, LakeDir: "../../substrate"}
+
+	// Seed base active library with FrontierESMod101.
+	seed, err := PromoteLibraryModule(ctx, home, LibraryModuleSpec{
+		Name:   "FrontierESMod101",
+		Source: FrontierESMod101Source(),
+		Domain: "erdos_straus",
+	}, opts)
+	if err != nil || !seed.Promoted {
+		t.Fatalf("seed promote failed: %v", err)
+	}
+	dag, err := InitBranchDAG(home)
+	if err != nil {
+		t.Fatalf("InitBranchDAG: %v", err)
+	}
+	baseHash, err := SyncVerifiedLibraryToDAG(home, dag, "main", "base")
+	if err != nil {
+		t.Fatalf("SyncVerifiedLibraryToDAG: %v", err)
+	}
+	baseSnap, _ := dag.GetSnapshot(baseHash)
+
+	// 1. Bad merge with sorry MUST fail closed and preserve active library hash + main head.
+	badSnap := map[string]string{}
+	for k, v := range baseSnap {
+		badSnap[k] = v
+	}
+	badSnap["BadMergeMod"] = "theorem bad : False := by sorry\n"
+	badHash, _ := dag.CommitBranchSnapshot(badSnap, []string{baseHash}, "bad-branch", "bad")
+	if _, err := KernelGatedThreeWayMerge(ctx, home, dag, baseHash, badHash, "main", nil, opts); err == nil {
+		t.Fatal("expected kernel-gated merge to reject sorry module")
+	}
+	if got := InspectVerifiedLibrary(home).ActiveLibraryHash; got != seed.LibraryHash {
+		t.Fatalf("active library changed after failed merge: got %s want %s", got, seed.LibraryHash)
+	}
+	if dag.Head("main") != baseHash {
+		t.Fatalf("main branch advanced despite failed kernel-gated merge")
+	}
+
+	// 2. Clean merge with FrontierESMod109 MUST succeed and advance both active library + main.
+	goodSnap := map[string]string{}
+	for k, v := range baseSnap {
+		goodSnap[k] = v
+	}
+	goodSnap["FrontierESMod109"] = FrontierESMod109Source()
+	goodHash, _ := dag.CommitBranchSnapshot(goodSnap, []string{baseHash}, "good-branch", "good")
+	res, err := KernelGatedThreeWayMerge(ctx, home, dag, baseHash, goodHash, "main", nil, opts)
+	if err != nil || !res.DAGMerge.Merged || res.ActiveLibraryHash == seed.LibraryHash {
+		t.Fatalf("clean kernel-gated merge failed: res=%+v err=%v", res, err)
+	}
+	if st := InspectVerifiedLibrary(home); st.ModuleCount != 2 || !st.Intact {
+		t.Fatalf("expected 2 intact verified modules after merge, got %+v", st)
+	}
+}
+

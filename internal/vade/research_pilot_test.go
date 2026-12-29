@@ -16,6 +16,9 @@ import (
 
 func rpFindLeanBinForTest(t *testing.T) string {
 	t.Helper()
+	if testing.Short() || os.Getenv("NOETHER_FAST_TESTS") == "1" {
+		t.Skip("skipping live Lean 4 test in short/fast mode")
+	}
 	if env := strings.TrimSpace(os.Getenv("NOETHER_LEAN_BIN")); env != "" {
 		if _, err := os.Stat(env); err == nil {
 			return env

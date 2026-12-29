@@ -22,7 +22,7 @@ func TestCmdVADEUncoveredHelpAndSubcommands(t *testing.T) {
 		t.Fatalf("expected help exit 0, got %d", code)
 	}
 	usage := buf.String()
-	for _, cmd := range []string{"ingest", "beam-search", "lib-branch", "chamber-ui", "uncovered-demo"} {
+	for _, cmd := range []string{"ingest", "beam-search", "lib-branch", "chamber-ui", "uncovered-demo", "unify-loop"} {
 		if !strings.Contains(usage, cmd) {
 			t.Fatalf("expected usage to mention %q", cmd)
 		}
@@ -83,6 +83,15 @@ func TestCmdVADEUncoveredHelpAndSubcommands(t *testing.T) {
 	}
 	if !strings.Contains(udBuf.String(), `"open_conjecture_honesty": true`) {
 		t.Fatalf("expected 12/12 OPEN_UNSOLVED honesty in uncovered-demo report: %s", udBuf.String())
+	}
+
+	// Test unify-loop offline.
+	unifyOut := filepath.Join(t.TempDir(), "unify_loop")
+	if code := cmdVADE([]string{"unify-loop", "--home=" + home, "--out=" + unifyOut, "--use-lean=false", "--json"}); code != 0 {
+		t.Fatalf("unify-loop --use-lean=false failed: %d", code)
+	}
+	if _, err := os.Stat(filepath.Join(unifyOut, "unify-loop-report.json")); err != nil {
+		t.Fatalf("expected unify-loop-report.json: %v", err)
 	}
 }
 

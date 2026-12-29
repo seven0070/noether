@@ -10,6 +10,9 @@ import (
 
 func requireStair38Lean(t *testing.T) string {
 	t.Helper()
+	if testing.Short() || os.Getenv("NOETHER_FAST_TESTS") == "1" {
+		t.Skip("skipping live Lean 4 test in short/fast mode")
+	}
 	leanBin, err := exec.LookPath("lean")
 	if err != nil {
 		if home, herr := os.UserHomeDir(); herr == nil {
