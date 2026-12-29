@@ -106,6 +106,8 @@ func cmdVADE(args []string) int {
 		return cmdVADEUnifyLoop(rest)
 	case "eval-proposer":
 		return cmdVADEEvalProposer(rest)
+	case "frontier-synth":
+		return cmdVADEFrontierSynth(rest)
 	case "discover-gate":
 		return cmdVADEDiscoverGate(rest)
 	case "discover-auto":
@@ -131,7 +133,7 @@ func cmdVADE(args []string) int {
 }
 
 func vadeUsage() {
-	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|steer-frontier|prime-tower|loop-sync|loop-kernel|loop-frontier|time-chamber|chamber-gateway|grand-unify|lib-promote|lib-status|lib-rollback|lib-lock|radar|ingest|beam-search|lib-branch|chamber-ui|uncovered-demo|unify-loop|eval-proposer|discover-gate|discover-auto|discover-frontier|audit|status|sink|flashback> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|steer-frontier|prime-tower|loop-sync|loop-kernel|loop-frontier|time-chamber|chamber-gateway|grand-unify|lib-promote|lib-status|lib-rollback|lib-lock|radar|ingest|beam-search|lib-branch|chamber-ui|uncovered-demo|unify-loop|eval-proposer|frontier-synth|discover-gate|discover-auto|discover-frontier|audit|status|sink|flashback> [flags]")
 	fmt.Fprintln(os.Stderr, "subcommands:")
 	fmt.Fprintln(os.Stderr, "  run                --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  evolve             --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
@@ -173,6 +175,7 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  uncovered-demo     [--home=<dir>] [--out=discoveries/uncovered] [--use-lean=true] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
 	fmt.Fprintln(os.Stderr, "  unify-loop         [--home=<dir>] [--out=discoveries/unify_loop] [--use-lean=true] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
 	fmt.Fprintln(os.Stderr, "  eval-proposer      [--mode=replay|live|record] [--cassette=<file.json>] [--max-rounds=3] [--max-requests=16] [--max-tokens=32000] [--max-cost-usd=0.50] [--home=<dir>] [--out=discoveries/eval_proposer] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
+	fmt.Fprintln(os.Stderr, "  frontier-synth     [--es-min-prime=137] [--es-count=2] [--collatz-max-k=5] [--verify-lean=true] [--home=<dir>] [--out=discoveries/frontier_synth] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
 	fmt.Fprintln(os.Stderr, "  discover-gate      (--problem=<spec.json> | --demo-adversarial | --replay=<run-id>) [--store=<dir>] [--out=discoveries/discover_gate] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  discover-auto      [--config=<autonomous-config.json>] [--seed=42] [--max-runs=16] [--max-wall=120] [--stop-file=<path>] [--out=discoveries/discover_auto] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  discover-frontier  [--seed=42] [--max-runs=12] [--max-wall=120] [--stop-file=<path>] [--verify-lean=true] [--out=discoveries/discover_frontier] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
@@ -4990,6 +4993,61 @@ func cmdVADEEvalProposer(args []string) int {
 		rep.CompoundingDepth, rep.TokensPerVerifiedLemma, rep.CostPerVerifiedLemmaUSD, rep.OpenConjectureHonesty)
 	return 0
 }
+
+func cmdVADEFrontierSynth(args []string) int {
+	fs := flag.NewFlagSet("vade frontier-synth", flag.ContinueOnError)
+	esMinPrime := fs.Int("es-min-prime", 137, "minimum prime p ≡ 1 (mod 4) to search")
+	esCount := fs.Int("es-count", 2, "number of new Erdős–Straus primes to synthesize")
+	collatzMaxK := fs.Int("collatz-max-k", 5, "maximum Collatz modulus exponent k (2^k)")
+	verifyLean := fs.Bool("verify-lean", true, "cold-verify and promote emitted Lean 4.37.1 modules")
+	home := fs.String("home", "", "NOETHER_HOME override")
+	outDir := fs.String("out", "discoveries/frontier_synth", "output directory for frontier-synth-report.json")
+	leanBin := fs.String("lean-bin", "lean", "path to lean binary")
+	lakeDir := fs.String("lake-dir", "substrate", "path to pinned substrate")
+	asJSON := fs.Bool("json", false, "emit JSON output")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *esCount <= 0 {
+		fmt.Fprintln(os.Stderr, "error: --es-count must be >= 1")
+		return 2
+	}
+	if *collatzMaxK < 2 || *collatzMaxK > 10 {
+		fmt.Fprintln(os.Stderr, "error: --collatz-max-k must be between 2 and 10")
+		return 2
+	}
+	resolvedLean := *leanBin
+	if *verifyLean {
+		if p, err := exec.LookPath(*leanBin); err == nil {
+			resolvedLean = p
+		}
+	}
+	rep, err := vade.RunFrontierSynthesis(context.Background(), vade.FrontierSynthOptions{
+		Home:        *home,
+		OutDir:      *outDir,
+		LakeDir:     *lakeDir,
+		LeanBin:     resolvedLean,
+		ESMinPrime:  *esMinPrime,
+		ESCount:     *esCount,
+		CollatzMaxK: *collatzMaxK,
+		VerifyLean:  *verifyLean,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "frontier-synth error: %v\n", err)
+		return 1
+	}
+	if *asJSON {
+		b, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(b))
+		return 0
+	}
+	fmt.Printf("Noether v43.0 Frontier Synth: es_primes=%v es_combined=%.6f%% collatz_mod%d=%.4f%% ledger=%s honesty=%v (12/12 OPEN_UNSOLVED)\n",
+		rep.LedgerEntry.ESPrimes, rep.LedgerEntry.ESTowerCombined.CoveredPct,
+		rep.LedgerEntry.CollatzModulus, rep.LedgerEntry.CollatzCoveredPct,
+		rep.LedgerPath, rep.LedgerEntry.OpenConjectureHonesty)
+	return 0
+}
+
 
 
 
