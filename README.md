@@ -1,10 +1,10 @@
-# Noether v35.0
+# Noether v36.0
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
 > *"Every mathematical answer should come with evidence of why it is correct."*
 
-**Noether** (`.noe`) is a statically typed, zero-dependency language for Mathematics, Physics, Certified Combinatorial Search, Lean 4 Theorem Compounding, Autonomous Multi-Domain Research Campaigns, and Trustworthy AI Verification. Implemented in pure **Go 1.27.5** (`CGO_ENABLED=0`, zero external modules in [`go.mod`](go.mod)), it compiles into two static `linux/amd64` binaries: the full language/solver runtime **`bin/noether`** (`~24M`) and the isolated minimal verifier **`bin/noether-verify`** (`~5.6M`), plus a browser WebAssembly build (`tools/noether-symbiote/wasm/noether.wasm`, `~8.7M`).
+**Noether** (`.noe`) is a statically typed, zero-dependency language for Mathematics, Physics, Certified Combinatorial Search, Lean 4 Theorem Compounding, Autonomous Multi-Domain Research Campaigns, and Trustworthy AI Verification. Implemented in pure **Go 1.27.5** (`CGO_ENABLED=0`, zero external modules in [`go.mod`](go.mod)), it compiles into two static `linux/amd64` binaries: the full language/solver runtime **`bin/noether`** (`~24M`) and the isolated minimal verifier **`bin/noether-verify`** (`~5.6M`), plus a browser WebAssembly build (`tools/noether-symbiote/wasm/noether.wasm`, `~8.8M`).
 
 Every proof, numerical enclosure, simulation, combinatorial search result, and AI-proposed conjecture carries an honest epistemic status from a strict lattice enforced by the trusted kernel ([`internal/kernel/status.go`](internal/kernel/status.go)):
 
@@ -18,6 +18,33 @@ Every proof, numerical enclosure, simulation, combinatorial search result, and A
 | `UNKNOWN` | 0 | Incomplete, budget exhausted, drift violation, probabilistic-only result (e.g., BPSW `>= 2^64`), or unproved obligation. |
 
 When aggregating obligations into a `cert/v1` or `cert/v2` certificate's `overall_status`, the kernel selects the **weakest** rank (`UNKNOWN` always dominates; `REFUTED` is never hidden behind `PROVED`).
+
+---
+
+## What's New in v36.0 (Stair 60: Noether Discovery Engine — Frozen-Statement Receipt Gate, Interactive lean-searchd & Bounded UCB Autonomous Discovery, PR #99)
+
+`v36.0` delivers a native, zero-dependency Go port and integration of **Noether Discovery** ([`internal/vade/discovery_gate.go`](internal/vade/discovery_gate.go), [`internal/vade/discovery_auto.go`](internal/vade/discovery_auto.go), `noether vade discover-gate`, and `noether vade discover-auto`), 100% compatible with `noether.problem-spec/v1` and `noether.autonomous-config/v1` — in **pure Go stdlib** with **zero external Go dependencies**, **zero Mathlib**, **zero `sorry`** in production proofs, **zero custom axioms**, **zero `native_decide`/`ofReduceBool`/`trustCompiler`**, and the **frozen TCB completely untouched** (`internal/kernel`, `internal/drat`, `internal/sat/rup`, `cmd/noether-verify`, `go.mod`):
+
+### 1. Frozen-Statement Receipt Gate, Independent Checkers & Interactive `lean-searchd` ([`internal/vade/discovery_gate.go`](internal/vade/discovery_gate.go), `noether vade discover-gate`)
+- **Single Authoritative Promoter (`FreezeProblemSpec`, `EvaluateCandidateAtGate`, `ReplayDiscoveryRun`)**: Every problem is canonicalized and SHA-256 hashed (`ProblemHash`) strictly **before** any search starts. Workers emit untrusted `CandidateEnvelope` artifacts (`verification_status: "unverified"`); only `EvaluateCandidateAtGate` may emit hash-sealed `VerificationReceipt` promotions (`PROVED`, `REFUTED`, or `CERTIFIED`) into a content-addressed artifact store with a Merkle ledger (`ComputeDiscoveryMerkleRoot`) and cold read-only replay (`ReplayDiscoveryRun`).
+- **Distinct Gate-Side Independent Checkers**:
+  - **Lean 4.37.1**: Cold pure-core Lean verification + `#print axioms` standard-axiom enforcement + forbidden-token anti-cheat gate (`sorry`, `admit`, `axiom`, `native_decide`, `ofReduceBool`, `trustCompiler`, `implemented_by`, `extern`, `unsafe`).
+  - **Safe-AST Bounded Enumerator**: Independent finite-domain quantifier evaluator supporting multi-variable `forall`/`exists` bindings and explicit counterexample witness extraction.
+  - **Exact Multivariate Polynomial Normalizer**: Symbolic ring normalization in $\mathbb{Z}[x_1,\dots,x_n]$ certifying exact identities (`CERTIFIED`) and refuting false identities with concrete integer counterexamples (`REFUTED`).
+  - **Independent SAT & DRAT RUP Checker**: Model-checks satisfying assignments and independently verifies DRAT UNSAT proofs via pure-Go Reverse Unit Propagation (`dgVerifyDRATRUP`).
+- **Interactive Goal-State `lean-searchd` (`DiscoveryLeanSession`, `RunLeanSearchD`)**: Pure-core tactic search with `ApplyTactic`, `Checkpoint`, `Restore`, and failed-tactic caching that exports unverified candidates exclusively to the cold Acceptance Gate.
+
+### 2. Bounded UCB1 Yield-Bandit Autonomous Discovery ([`internal/vade/discovery_auto.go`](internal/vade/discovery_auto.go), `noether vade discover-auto`)
+- **Bounded, Checkpointed Session Engine (`RunAutonomousDiscovery`)**: Refuses uncapped runs unless a `STOP` file is explicitly configured; enforces `max_runs` and `max_wall_seconds` caps, checks `STOP` files every cycle, performs atomic checkpointing (`checkpoint.json`), deduplicates by `ProblemHash` idempotency key on resume, and quarantines corrupt checkpoints (`checkpoint.corrupt.<ts>.json`) while rebuilding cleanly from committed store receipts.
+- **UCB1 Yield Bandit**: Explores all 6 seeded problem families (`bounded_forall_exists`, `identity_polynomial`, `counterexample_hunt`, `sat_random`, `sat_pigeonhole`, `lean_nat_templates`) plus optional `inbox_dir` specs, learning **only** from gate-verified outcomes (`PROVED`/`REFUTED`/`CERTIFIED` = yield `1.0`, `UNKNOWN` = cost `0.0`, never evidence of falsity).
+
+### 3. Verified Live CLI Results (`CGO_ENABLED=0`, Lean 4.37.1)
+- **Real `Noether Discovery` Example Compatibility**:
+  - `lean-theorem.json`: `verdict=PROVED`, `promoted=true`, `claim_scope=lean4_kernel_core`, standard axioms only (`1708ms`).
+  - `bounded-certified.json`: `verdict=CERTIFIED`, `promoted=true`, `claim_scope=bounded_exhaustive_domain(441_points)`.
+  - `finite-sat.json`: `verdict=CERTIFIED`, `promoted=true`; `identity-certified.json`: `verdict=CERTIFIED`, `promoted=true`; `counterexample-refuted.json`: `verdict=REFUTED`, `promoted=true` (`x=10`).
+- **Adversarial Gate Demo (`noether vade discover-gate --demo-adversarial --json`)**: **`7/7` adversarial attacks rejected**, **`false_promotions=0`**, `4/4` positive checks passed, `all_passed=true`.
+- **Bounded Autonomous Session (`noether vade discover-auto --config=autonomous-config.json --max-runs=16 --json`)**: `runs=16`, **`false_promotions=0`**, `PROVED=3`, `CERTIFIED=11`, `REFUTED=1`, `UNKNOWN=1`, `ledger_merkle_root=sha256:a682740d387e0dcf635461ee83e7ab7cc4556e2c3dd32e8ba0f64f6ff081f931`; cold `--replay=auto-session-1-0004` reverified `PROVED` with `problem_hash_ok=true`, `artifact_hash_ok=true`, `merkle_ok=true`, axioms `["propext","Classical.choice","Quot.sound"]`.
 
 ---
 

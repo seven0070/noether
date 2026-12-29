@@ -82,6 +82,10 @@ func cmdVADE(args []string) int {
 		return cmdVADEChamberGateway(rest)
 	case "grand-unify":
 		return cmdVADEGrandUnify(rest)
+	case "discover-gate":
+		return cmdVADEDiscoverGate(rest)
+	case "discover-auto":
+		return cmdVADEDiscoverAuto(rest)
 	case "audit":
 		return cmdVADEAudit(rest)
 	case "status":
@@ -101,7 +105,7 @@ func cmdVADE(args []string) int {
 }
 
 func vadeUsage() {
-	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|steer-frontier|prime-tower|loop-sync|loop-kernel|loop-frontier|time-chamber|chamber-gateway|grand-unify|audit|status|sink|flashback> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|steer-frontier|prime-tower|loop-sync|loop-kernel|loop-frontier|time-chamber|chamber-gateway|grand-unify|discover-gate|discover-auto|audit|status|sink|flashback> [flags]")
 	fmt.Fprintln(os.Stderr, "subcommands:")
 	fmt.Fprintln(os.Stderr, "  run                --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  evolve             --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
@@ -131,6 +135,8 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  time-chamber       [--subject=.] [--snapshot-in=<file.json>] [--snapshot-out=<file.json>] [--out=discoveries/time_chamber] [--domain=\"Whole Mathematics\"] [--time-dilation=365] [--inside-days=30] [--seed=2026] [--verify-lean=true] [--shadow=false] [--lean-bin=lean] [--lake-dir=substrate] [--timeout=90] [--json]")
 	fmt.Fprintln(os.Stderr, "  chamber-gateway    [--run-phase4-demo] [--addr=127.0.0.1:8767] [--origin=https://noether-time-chamber.apps.grok.bot] [--token=<secret>] [--token-env=NOETHER_CHAMBER_TOKEN] [--allow-non-loopback=false] [--subject=.] [--snapshot-in=<file.json>] [--out=discoveries/chamber_gateway] [--lean-bin=lean] [--lake-dir=substrate] [--timeout=90] [--json]")
 	fmt.Fprintln(os.Stderr, "  grand-unify        [--subject=.] [--out=discoveries/grand_unify] [--verify-lean=true] [--lean-bin=lean] [--lake-dir=substrate] [--timeout=120] [--json]")
+	fmt.Fprintln(os.Stderr, "  discover-gate      (--problem=<spec.json> | --demo-adversarial | --replay=<run-id>) [--store=<dir>] [--out=discoveries/discover_gate] [--lean-bin=lean] [--json]")
+	fmt.Fprintln(os.Stderr, "  discover-auto      [--config=<autonomous-config.json>] [--seed=42] [--max-runs=16] [--max-wall=120] [--stop-file=<path>] [--out=discoveries/discover_auto] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  audit      --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  status     --ledger=<path/ledger.jsonl> [--json]")
 	fmt.Fprintln(os.Stderr, "  sink       --workspace=<dir> [--max-cx=32] [--json]")
@@ -3856,5 +3862,201 @@ func cmdVADEGrandUnify(args []string) int {
 	fmt.Printf("Manifest JSON:        %s (sha256=%s)\n", rep.ManifestPath, rep.ManifestSHA256)
 	fmt.Printf("Report Markdown:      %s\n", rep.ReportMDPath)
 	fmt.Printf("Elapsed:              %dms\n", rep.WallTimeMs)
+	return 0
+}
+
+func resolveDiscoveryLeanBin(leanBinFlag string) string {
+	leanArg := strings.TrimSpace(leanBinFlag)
+	if leanArg == "" || leanArg == "lean" {
+		if p, err := exec.LookPath("lean"); err == nil {
+			return p
+		}
+		if p, err := resolveLeanBin(""); err == nil {
+			return p
+		}
+		return "lean"
+	}
+	if p, err := exec.LookPath(leanArg); err == nil {
+		return p
+	}
+	return leanArg
+}
+
+func cmdVADEDiscoverGate(args []string) int {
+	fs := flag.NewFlagSet("vade discover-gate", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	problemPath := fs.String("problem", "", "path to DiscoveryProblemSpec JSON file")
+	demoAdversarial := fs.Bool("demo-adversarial", false, "run the 7-attack adversarial Acceptance Gate demo")
+	replayID := fs.String("replay", "", "run ID to cold-replay from store")
+	storeDir := fs.String("store", "", "discovery store directory for --replay (defaults to --out)")
+	outDir := fs.String("out", "discoveries/discover_gate", "output/store directory for gate artifacts and receipt ledger")
+	leanBinFlag := fs.String("lean-bin", "lean", "path to Lean 4 binary")
+	asJSON := fs.Bool("json", false, "output structured JSON report")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	leanBin := resolveDiscoveryLeanBin(*leanBinFlag)
+
+	modes := 0
+	if strings.TrimSpace(*problemPath) != "" {
+		modes++
+	}
+	if *demoAdversarial {
+		modes++
+	}
+	if strings.TrimSpace(*replayID) != "" {
+		modes++
+	}
+	if modes != 1 {
+		fmt.Fprintln(os.Stderr, "error: specify exactly one of --problem, --demo-adversarial, or --replay")
+		return 2
+	}
+
+	if *demoAdversarial {
+		rep, err := vade.RunDiscoveryAdversarialDemo(context.Background(), strings.TrimSpace(*outDir), leanBin)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error running discover-gate --demo-adversarial: %v\n", err)
+			return 1
+		}
+		if *asJSON {
+			b, _ := json.MarshalIndent(rep, "", "  ")
+			fmt.Println(string(b))
+		} else {
+			fmt.Printf("Discovery Gate Adversarial Demo: rejected=%d/%d false_promotions=%d positive=%d/%d lean=%v all_passed=%v\n",
+				rep.AdversarialRejected, rep.AdversarialTotal, rep.FalsePromotions,
+				rep.PositivePassed, rep.PositiveTotal, rep.LeanAvailable, rep.AllPassed)
+			fmt.Printf("Ledger Merkle Root:              %s\n", rep.MerkleRoot)
+			fmt.Printf("Store Dir:                       %s\n", rep.StoreDir)
+		}
+		if !rep.AllPassed {
+			return 1
+		}
+		return 0
+	}
+
+	if strings.TrimSpace(*replayID) != "" {
+		sdir := strings.TrimSpace(*storeDir)
+		if sdir == "" {
+			sdir = strings.TrimSpace(*outDir)
+		}
+		rep, err := vade.ReplayDiscoveryRun(context.Background(), sdir, strings.TrimSpace(*replayID), leanBin)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error replaying run %q: %v\n", *replayID, err)
+			return 1
+		}
+		if *asJSON {
+			b, _ := json.MarshalIndent(rep, "", "  ")
+			fmt.Println(string(b))
+		} else {
+			fmt.Printf("Discovery Gate Replay: run_id=%s original=%s replayed=%s match=%v problem_hash_ok=%v artifact_hash_ok=%v merkle_ok=%v all_ok=%v\n",
+				rep.RunID, rep.OriginalVerdict, rep.ReplayedVerdict, rep.VerdictMatch,
+				rep.ProblemHashOK, rep.ArtifactHashOK, rep.MerkleOK, rep.AllOK)
+			fmt.Printf("Ledger Merkle Root:    %s\n", rep.MerkleRoot)
+		}
+		if !rep.AllOK {
+			return 1
+		}
+		return 0
+	}
+
+	spec, err := vade.LoadDiscoveryProblemSpec(strings.TrimSpace(*problemPath))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error loading problem spec: %v\n", err)
+		return 1
+	}
+	rec, err := vade.EvaluateDiscoveryProblem(context.Background(), spec, strings.TrimSpace(*outDir), leanBin)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error evaluating problem at gate: %v\n", err)
+		return 1
+	}
+	if *asJSON {
+		b, _ := json.MarshalIndent(rec, "", "  ")
+		fmt.Println(string(b))
+		return 0
+	}
+	fmt.Printf("Discovery Gate Receipt: run_id=%s kind=%s verdict=%s promoted=%v elapsed=%dms\n",
+		rec.RunID, rec.Kind, rec.Verdict, rec.Promoted, rec.ElapsedMs)
+	if rec.ClaimScope != "" {
+		fmt.Printf("Claim Scope:            %s\n", rec.ClaimScope)
+	}
+	if rec.RejectReason != "" {
+		fmt.Printf("Reject Reason:          %s\n", rec.RejectReason)
+	}
+	fmt.Printf("Problem Hash:           %s\n", rec.ProblemHash)
+	fmt.Printf("Receipt Hash:           %s\n", rec.ReceiptHash)
+	return 0
+}
+
+func cmdVADEDiscoverAuto(args []string) int {
+	fs := flag.NewFlagSet("vade discover-auto", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	configPath := fs.String("config", "", "path to autonomous-config.json (schema noether.autonomous-config/v1)")
+	seed := fs.Int64("seed", 42, "deterministic RNG seed")
+	maxRuns := fs.Int("max-runs", 16, "maximum number of runs in this session")
+	maxWall := fs.Float64("max-wall", 120, "maximum wall-clock seconds in this session")
+	stopFile := fs.String("stop-file", "", "path to STOP sentinel file checked every cycle")
+	outDir := fs.String("out", "discoveries/discover_auto", "output directory for state, store, session-report.json, and session-summary.txt")
+	leanBinFlag := fs.String("lean-bin", "lean", "path to Lean 4 binary")
+	asJSON := fs.Bool("json", false, "output structured JSON session report")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	explicit := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		explicit[f.Name] = true
+	})
+
+	cfg := vade.DefaultAutonomousDiscoveryConfig(strings.TrimSpace(*outDir))
+	if strings.TrimSpace(*configPath) != "" {
+		loaded, err := vade.LoadAutonomousDiscoveryConfig(strings.TrimSpace(*configPath))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error loading autonomous config: %v\n", err)
+			return 2
+		}
+		cfg = loaded
+	}
+
+	if explicit["seed"] {
+		cfg.Seed = *seed
+	}
+	if explicit["max-runs"] {
+		cfg.MaxRuns = *maxRuns
+	}
+	if explicit["max-wall"] {
+		cfg.MaxWallSeconds = *maxWall
+	}
+	if explicit["stop-file"] {
+		cfg.StopFile = strings.TrimSpace(*stopFile)
+	}
+	if explicit["out"] || strings.TrimSpace(cfg.StateDir) == "" {
+		cfg.StateDir = strings.TrimSpace(*outDir)
+		cfg.StoreDir = filepath.Join(cfg.StateDir, "store")
+	}
+	if explicit["lean-bin"] || strings.TrimSpace(cfg.LeanBin) == "" || strings.TrimSpace(cfg.LeanBin) == "lean" {
+		cfg.LeanBin = resolveDiscoveryLeanBin(*leanBinFlag)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	rep, err := vade.RunAutonomousDiscovery(ctx, cfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error running discover-auto: %v\n", err)
+		return 1
+	}
+
+	if *asJSON {
+		b, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(b))
+		return 0
+	}
+	if summaryBytes, rerr := os.ReadFile(rep.SummaryPath); rerr == nil {
+		fmt.Print(string(summaryBytes))
+	} else {
+		fmt.Printf("Noether Discovery autonomous session %s: state=%s runs=%d false_promotions=%d merkle=%s\n",
+			rep.SessionID, rep.State, rep.Runs, rep.FalsePromotions, rep.LedgerMerkleRoot)
+	}
 	return 0
 }
