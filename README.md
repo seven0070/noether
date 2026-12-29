@@ -1,4 +1,4 @@
-# Noether v33.0
+# Noether v34.0
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
@@ -18,6 +18,28 @@ Every proof, numerical enclosure, simulation, combinatorial search result, and A
 | `UNKNOWN` | 0 | Incomplete, budget exhausted, drift violation, probabilistic-only result (e.g., BPSW `>= 2^64`), or unproved obligation. |
 
 When aggregating obligations into a `cert/v1` or `cert/v2` certificate's `overall_status`, the kernel selects the **weakest** rank (`UNKNOWN` always dominates; `REFUTED` is never hidden behind `PROVED`).
+
+---
+
+## What's New in v34.0 (Stair 58: Time Chamber Phase 4 Live Gateway, Head Master Edicts & Fermat/Mersenne Lean Substrate, PR #97)
+
+`v34.0` advances **Noether Time Chamber** integration to **Phase 4 (`PHASE_4_LIVE_NOETHER`)** and expands the pinned pure-core Lean 4.37.1 substrate to **11 modules / 140 declarations** — in **pure Go stdlib** with **zero external Go dependencies**, **zero Mathlib**, **zero `sorry`** in production proofs, **zero custom axioms**, **zero `native_decide`/`ofReduceBool`/`trustCompiler`**, and the **frozen TCB completely untouched** (`internal/kernel`, `internal/drat`, `internal/sat/rup`, `cmd/noether-verify`, `go.mod`):
+
+### 1. Fermat & Mersenne Pure-Core Lean 4.37.1 Substrate ([`substrate/NoetherSubstrate/FermatAndMersenne.lean`](substrate/NoetherSubstrate/FermatAndMersenne.lean))
+- **Module 11 (`NoetherSubstrate.FermatAndMersenne`)**: Adds 11 pure-core Lean 4.37.1 declarations (`fermat`, `mersenne`, `fermat_odd`, `fermat_ge_three`, `fermat_recurrence`, `fermat_mod3_eq2`, `fermat_5_euler_factor` [`641 * 6700417`], `mersenne_odd`, `mersenne_mod8_eq7`, `mersenne_div_mul`, `mersenne_prime_exp_composite_witness`) plus 3 smoke theorems in [`substrate/NoetherSubstrate/Smoke.lean`](substrate/NoetherSubstrate/Smoke.lean) (`smoke_fermat_5_euler` `[propext]`; `smoke_fermat_mod3`, `smoke_mersenne_div_mul` `[propext, Classical.choice, Quot.sound]`).
+- **Expanded Substrate Index (`noether vade lean-substrate --lake-dir=substrate --verify-smoke`)**: `modules=11`, `declarations=140`, `no_sorry_clean=true`, `smoke=21/21`, `ManifestHash=7cb02c17ce38acce4eedc17c5d211c315083af96302fb974999674bec88e900e` (`elapsed=1896ms`).
+
+### 2. Phase 4 Live Gateway, Head Master Edicts & Human Approval Gate ([`internal/vade/chamber_gateway.go`](internal/vade/chamber_gateway.go), `noether vade chamber-gateway`)
+- **6 Head Master Edicts (`DefaultHeadMasterEdicts`, `ApplyHeadMasterEdict`)**: `deploy_verification_guild`, `research_sprint`, `festival_of_rest`, `climate_shield`, `austerity`, and `open_frontier`.
+- **Hardened Local HTTP Gateway (`NewChamberGatewayHandler`, `StartChamberGatewayServer`)**: Loopback-only default bind (`127.0.0.1:8767`, `ValidateChamberGatewayConfig` rejects empty tokens and non-loopback hosts unless `AllowNonLoopback=true`), constant-time auth (`crypto/subtle.ConstantTimeCompare` on `Authorization: Bearer` or `X-Noether-Token`), strict CORS locked to `https://noether-time-chamber.apps.grok.bot`, `1 MiB` body cap, and `10s` `ReadHeaderTimeout`.
+- **Endpoints**: `GET /health`, `GET /edicts`, `GET /status`, `GET /ledger`, and `POST /dispatch` (routing to all 5 Guild specialists and chaining canonical sorted-key SHA-256 Merkle-DAG entries via `ComputeChamberLedgerHash` / `VerifyChamberLedgerChain`).
+- **Fail-Closed Human Approval Gate**: Any `POST /dispatch` with `action_kind` of `external_write`, `publish`, or `spend` without `human_approved=true` is strictly refused with HTTP `403` (`APPROVAL_REQUIRED`), leaving the ledger untouched.
+
+### 3. Verified Live CLI Demo (`noether vade chamber-gateway --run-phase4-demo --subject=. --json`, Lean 4.37.1)
+- **End-to-End Phase 4 Results (`wall_time_ms=3029`)**: `phase=PHASE_4_LIVE_NOETHER`, `toolchain_id=leanprover/lean4:v4.37.1`, `edicts_count=6`, `health_ok=true`, `unauth_blocked_401=true`, `publish_approval_blocked_403=true`.
+- **All 5 Guild Specialists**: `promoted_count=5`, `rejected_count=1` (deliberate `sorry` trap blocked), `proof=true` (`0` custom axioms), `atp=true`, `tcb=true` (`tcb_files=19`, `decls=140`, `smoke=21/21`, `fermat_module=true`), `nt=true` (`es_20p_digits=41`, `es_density=99.901668%`, `collatz_16=63422/65536`, `fermat_mersenne_exact=true`), `sec=true`.
+- **Ledger & Safety Invariants**: `ledger_intact=true` (`ledger_entries=6`, head `7fa14a01d290f34f99daf76e83e7e3d171d64ce34e5bad9a0a9b0dfb97983e8d`), `tamper_check_detected=true`, `subject_untouched=true`, `all_soundness_gates_passed=true`, `manifest_sha256=cc722765513c3b0a354571c528406aece013241e8b12b344c759e4a53edce33f`.
+- **Strict Epistemic Honesty (`open_conjecture_honesty=true`)**: All 10 tracked open conjectures (`erdos_straus`, `collatz`, `beal`, `odd_perfect`, `brocard`, `goldbach`, `twin_primes`, `legendre`, `fermat_primes`, `mersenne_primes`) remain strictly `OPEN_UNSOLVED`.
 
 ---
 

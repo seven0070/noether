@@ -704,3 +704,111 @@ func TestSubstrateIndexPrimeGapAndGoldbach(t *testing.T) {
 	t.Logf("prime gap & goldbach substrate index verified: modules=%d decls=%d smoke=%d manifest_hash=%s",
 		idx1.ModuleCount, idx1.DeclCount, len(rep1.SmokeChecks), rep1.ManifestHash)
 }
+
+func TestSubstrateIndexFermatAndMersenne(t *testing.T) {
+	lakeDir := filepath.Join("..", "..", "substrate")
+
+	idx1, err := BuildDeclarationIndex(lakeDir)
+	if err != nil {
+		t.Fatalf("BuildDeclarationIndex(1) failed: %v", err)
+	}
+	idx2, err := BuildDeclarationIndex(lakeDir)
+	if err != nil {
+		t.Fatalf("BuildDeclarationIndex(2) failed: %v", err)
+	}
+	if idx1.ManifestHash == "" || idx1.ManifestHash != idx2.ManifestHash {
+		t.Fatalf("ManifestHash not reproducible: %q vs %q", idx1.ManifestHash, idx2.ManifestHash)
+	}
+
+	foundModule := false
+	for _, m := range idx1.Modules {
+		if m.Module == "NoetherSubstrate.FermatAndMersenne" {
+			foundModule = true
+			break
+		}
+	}
+	if !foundModule {
+		t.Fatalf("expected module NoetherSubstrate.FermatAndMersenne in %v", idx1.Modules)
+	}
+
+	wantDecls := map[string]bool{
+		"NoetherSubstrate.FermatAndMersenne.fermat":                               false,
+		"NoetherSubstrate.FermatAndMersenne.mersenne":                             false,
+		"NoetherSubstrate.FermatAndMersenne.fermat_odd":                           false,
+		"NoetherSubstrate.FermatAndMersenne.fermat_ge_three":                      false,
+		"NoetherSubstrate.FermatAndMersenne.fermat_recurrence":                    false,
+		"NoetherSubstrate.FermatAndMersenne.fermat_mod3_eq2":                      false,
+		"NoetherSubstrate.FermatAndMersenne.fermat_5_euler_factor":                false,
+		"NoetherSubstrate.FermatAndMersenne.mersenne_odd":                         false,
+		"NoetherSubstrate.FermatAndMersenne.mersenne_mod8_eq7":                    false,
+		"NoetherSubstrate.FermatAndMersenne.mersenne_div_mul":                     false,
+		"NoetherSubstrate.FermatAndMersenne.mersenne_prime_exp_composite_witness": false,
+	}
+	for _, d := range idx1.Declarations {
+		if _, ok := wantDecls[d.Name]; ok {
+			wantDecls[d.Name] = true
+		}
+	}
+	for name, seen := range wantDecls {
+		if !seen {
+			t.Errorf("expected declaration %q to be indexed", name)
+		}
+	}
+
+	leanBin := findLeanBinary(t)
+	out1 := filepath.Join(t.TempDir(), "manifest1.json")
+	out2 := filepath.Join(t.TempDir(), "manifest2.json")
+
+	rep1, err := VerifySubstrateSmoke(context.Background(), leanBin, lakeDir, out1)
+	if err != nil {
+		t.Fatalf("VerifySubstrateSmoke(1) failed: %v", err)
+	}
+	rep2, err := VerifySubstrateSmoke(context.Background(), leanBin, lakeDir, out2)
+	if err != nil {
+		t.Fatalf("VerifySubstrateSmoke(2) failed: %v", err)
+	}
+	if !rep1.LakeBuildPassed || !rep1.SmokePassed || !rep1.NoSorryClean {
+		t.Fatalf("unexpected smoke report state: %+v", rep1)
+	}
+	if len(rep1.SmokeChecks) < 21 {
+		t.Fatalf("expected expanded SmokeChecks >= 21, got %d", len(rep1.SmokeChecks))
+	}
+	if rep1.ManifestHash != idx1.ManifestHash || rep1.ManifestHash != rep2.ManifestHash {
+		t.Fatalf("ManifestHash mismatch across index and smoke runs: idx=%q rep1=%q rep2=%q",
+			idx1.ManifestHash, rep1.ManifestHash, rep2.ManifestHash)
+	}
+
+	wantSmoke := map[string]bool{
+		"NoetherSubstrate.Smoke.smoke_fermat_5_euler":   false,
+		"NoetherSubstrate.Smoke.smoke_fermat_mod3":      false,
+		"NoetherSubstrate.Smoke.smoke_mersenne_div_mul": false,
+	}
+	for _, sc := range rep1.SmokeChecks {
+		if !sc.Passed {
+			t.Fatalf("smoke check failed: %+v", sc)
+		}
+		if _, ok := wantSmoke[sc.Symbol]; ok {
+			wantSmoke[sc.Symbol] = true
+		}
+	}
+	for sym, seen := range wantSmoke {
+		if !seen {
+			t.Errorf("expected smoke check %q to be verified", sym)
+		}
+	}
+
+	raw1, err := os.ReadFile(out1)
+	if err != nil {
+		t.Fatalf("read manifest1: %v", err)
+	}
+	raw2, err := os.ReadFile(out2)
+	if err != nil {
+		t.Fatalf("read manifest2: %v", err)
+	}
+	if string(raw1) != string(raw2) {
+		t.Fatalf("written library_manifest.json is not byte-for-byte reproducible")
+	}
+
+	t.Logf("fermat & mersenne substrate index verified: modules=%d decls=%d smoke=%d manifest_hash=%s",
+		idx1.ModuleCount, idx1.DeclCount, len(rep1.SmokeChecks), rep1.ManifestHash)
+}
