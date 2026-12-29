@@ -86,6 +86,8 @@ func cmdVADE(args []string) int {
 		return cmdVADEDiscoverGate(rest)
 	case "discover-auto":
 		return cmdVADEDiscoverAuto(rest)
+	case "discover-frontier":
+		return cmdVADEDiscoverFrontier(rest)
 	case "audit":
 		return cmdVADEAudit(rest)
 	case "status":
@@ -105,7 +107,7 @@ func cmdVADE(args []string) int {
 }
 
 func vadeUsage() {
-	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|steer-frontier|prime-tower|loop-sync|loop-kernel|loop-frontier|time-chamber|chamber-gateway|grand-unify|discover-gate|discover-auto|audit|status|sink|flashback> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|steer-frontier|prime-tower|loop-sync|loop-kernel|loop-frontier|time-chamber|chamber-gateway|grand-unify|discover-gate|discover-auto|discover-frontier|audit|status|sink|flashback> [flags]")
 	fmt.Fprintln(os.Stderr, "subcommands:")
 	fmt.Fprintln(os.Stderr, "  run                --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  evolve             --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
@@ -137,6 +139,7 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  grand-unify        [--subject=.] [--out=discoveries/grand_unify] [--verify-lean=true] [--lean-bin=lean] [--lake-dir=substrate] [--timeout=120] [--json]")
 	fmt.Fprintln(os.Stderr, "  discover-gate      (--problem=<spec.json> | --demo-adversarial | --replay=<run-id>) [--store=<dir>] [--out=discoveries/discover_gate] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  discover-auto      [--config=<autonomous-config.json>] [--seed=42] [--max-runs=16] [--max-wall=120] [--stop-file=<path>] [--out=discoveries/discover_auto] [--lean-bin=lean] [--json]")
+	fmt.Fprintln(os.Stderr, "  discover-frontier  [--seed=42] [--max-runs=12] [--max-wall=120] [--stop-file=<path>] [--verify-lean=true] [--out=discoveries/discover_frontier] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
 	fmt.Fprintln(os.Stderr, "  audit      --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  status     --ledger=<path/ledger.jsonl> [--json]")
 	fmt.Fprintln(os.Stderr, "  sink       --workspace=<dir> [--max-cx=32] [--json]")
@@ -4057,6 +4060,61 @@ func cmdVADEDiscoverAuto(args []string) int {
 	} else {
 		fmt.Printf("Noether Discovery autonomous session %s: state=%s runs=%d false_promotions=%d merkle=%s\n",
 			rep.SessionID, rep.State, rep.Runs, rep.FalsePromotions, rep.LedgerMerkleRoot)
+	}
+	return 0
+}
+
+func cmdVADEDiscoverFrontier(args []string) int {
+	fs := flag.NewFlagSet("vade discover-frontier", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	seed := fs.Int64("seed", 42, "deterministic RNG seed")
+	maxRuns := fs.Int("max-runs", 12, "maximum number of frontier discovery runs")
+	maxWall := fs.Float64("max-wall", 120, "maximum wall-clock seconds for the session")
+	stopFile := fs.String("stop-file", "", "optional STOP sentinel file checked every cycle")
+	verifyLean := fs.Bool("verify-lean", true, "verify generated Lean 4 modules, theorems, and substrate smoke")
+	outDir := fs.String("out", "discoveries/discover_frontier", "output directory for store, tower30, report, and summary")
+	leanBinFlag := fs.String("lean-bin", "lean", "path to Lean 4 binary")
+	lakeDir := fs.String("lake-dir", "substrate", "path to pinned Lean 4 Lake substrate directory")
+	asJSON := fs.Bool("json", false, "output structured JSON report")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	leanBin := strings.TrimSpace(*leanBinFlag)
+	if *verifyLean {
+		leanBin = resolveDiscoveryLeanBin(leanBin)
+	}
+
+	opts := vade.FrontierDiscoveryOptions{
+		Seed:           *seed,
+		MaxRuns:        *maxRuns,
+		MaxWallSeconds: *maxWall,
+		StopFile:       strings.TrimSpace(*stopFile),
+		VerifyLean:     *verifyLean,
+		OutDir:         strings.TrimSpace(*outDir),
+		LeanBin:        leanBin,
+		LakeDir:        strings.TrimSpace(*lakeDir),
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	rep, err := vade.RunFrontierDiscoverySession(ctx, opts)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error running discover-frontier: %v\n", err)
+		return 1
+	}
+
+	if *asJSON {
+		b, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(b))
+		return 0
+	}
+	if summaryBytes, rerr := os.ReadFile(rep.SummaryPath); rerr == nil {
+		fmt.Print(string(summaryBytes))
+	} else {
+		fmt.Printf("Noether Frontier Discovery %s: runs=%d false_promotions=%d adv_blocked=%d merkle=%s\n",
+			rep.SessionID, rep.Runs, rep.FalsePromotions, rep.AdversarialBlocked, rep.LedgerMerkleRoot)
 	}
 	return 0
 }

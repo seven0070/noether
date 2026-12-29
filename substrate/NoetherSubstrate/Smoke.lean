@@ -8,6 +8,7 @@ import NoetherSubstrate.BealAndOddPerfect
 import NoetherSubstrate.PrimeGapAndGoldbach
 import NoetherSubstrate.FermatAndMersenne
 import NoetherSubstrate.BunyakovskySq1
+import NoetherSubstrate.MordellMod1
 
 namespace NoetherSubstrate.Smoke
 
@@ -21,6 +22,7 @@ open NoetherSubstrate.BealAndOddPerfect
 open NoetherSubstrate.PrimeGapAndGoldbach
 open NoetherSubstrate.FermatAndMersenne
 open NoetherSubstrate.BunyakovskySq1
+open NoetherSubstrate.MordellMod1
 
 /-- Smoke theorem 1: odd square modulo 8 applied to `2 * k + 1`. -/
 theorem smoke_nt_odd_sq_mod8 (k : Nat) : ((2 * k + 1) * (2 * k + 1)) % 8 = 1 :=
@@ -147,6 +149,21 @@ theorem smoke_bunya_prime_ge17_mod10 (n : Nat) (hn : n ≥ 4)
     n % 10 = 0 ∨ n % 10 = 4 ∨ n % 10 = 6 :=
   sq_plus_one_prime_ge17_mod10 n hn hp
 
+/-- Smoke theorem 25: `p = 13 ≡ 1 (mod 4)` Mordell family applied to `n = 39 * k + 34`. -/
+theorem smoke_mordell_mod1_p13 (k : Nat) :
+    ErdosStraus (39 * k + 34) :=
+  es_mod13_8 (39 * k + 34) (by omega) (by omega) (by omega)
+
+/-- Smoke theorem 26: `p = 53 ≡ 1 (mod 4)` Mordell family applied to `n = 159 * k + 139`. -/
+theorem smoke_mordell_mod1_p53 (k : Nat) :
+    ErdosStraus (159 * k + 139) :=
+  es_mod53_33 (159 * k + 139) (by omega) (by omega) (by omega)
+
+/-- Smoke theorem 27: `p = 73 ≡ 1 (mod 4)` Mordell family applied to `n = 219 * k + 208`. -/
+theorem smoke_mordell_mod1_p73 (k : Nat) :
+    ErdosStraus (219 * k + 208) :=
+  es_mod73_62 (219 * k + 208) (by omega) (by omega) (by omega)
+
 #print axioms NoetherSubstrate.Smoke.smoke_nt_odd_sq_mod8
 #print axioms NoetherSubstrate.Smoke.smoke_nt_fermat_coprime_step
 #print axioms NoetherSubstrate.Smoke.smoke_analysis_triangle
@@ -171,5 +188,8 @@ theorem smoke_bunya_prime_ge17_mod10 (n : Nat) (hn : n ≥ 4)
 #print axioms NoetherSubstrate.Smoke.smoke_bunya_never_div_3_7_11
 #print axioms NoetherSubstrate.Smoke.smoke_bunya_mod5_div
 #print axioms NoetherSubstrate.Smoke.smoke_bunya_prime_ge17_mod10
+#print axioms NoetherSubstrate.Smoke.smoke_mordell_mod1_p13
+#print axioms NoetherSubstrate.Smoke.smoke_mordell_mod1_p53
+#print axioms NoetherSubstrate.Smoke.smoke_mordell_mod1_p73
 
 end NoetherSubstrate.Smoke

@@ -920,3 +920,121 @@ func TestSubstrateIndexBunyakovskySq1(t *testing.T) {
 	t.Logf("bunyakovsky sq+1 substrate index verified: modules=%d decls=%d smoke=%d manifest_hash=%s",
 		idx1.ModuleCount, idx1.DeclCount, len(rep1.SmokeChecks), rep1.ManifestHash)
 }
+
+func TestSubstrateIndexMordellMod1(t *testing.T) {
+	lakeDir := filepath.Join("..", "..", "substrate")
+
+	idx1, err := BuildDeclarationIndex(lakeDir)
+	if err != nil {
+		t.Fatalf("BuildDeclarationIndex(1) failed: %v", err)
+	}
+	idx2, err := BuildDeclarationIndex(lakeDir)
+	if err != nil {
+		t.Fatalf("BuildDeclarationIndex(2) failed: %v", err)
+	}
+	if idx1.ManifestHash == "" || idx1.ManifestHash != idx2.ManifestHash {
+		t.Fatalf("ManifestHash not reproducible: %q vs %q", idx1.ManifestHash, idx2.ManifestHash)
+	}
+
+	foundModule := false
+	for _, m := range idx1.Modules {
+		if m.Module == "NoetherSubstrate.MordellMod1" {
+			foundModule = true
+			break
+		}
+	}
+	if !foundModule {
+		t.Fatalf("expected module NoetherSubstrate.MordellMod1 in %v", idx1.Modules)
+	}
+
+	wantDecls := map[string]bool{
+		"NoetherSubstrate.MordellMod1.erdos_straus_mordell_mod1_family": false,
+		"NoetherSubstrate.MordellMod1.es_mod13_0":                       false,
+		"NoetherSubstrate.MordellMod1.es_mod13_8":                       false,
+		"NoetherSubstrate.MordellMod1.es_mod13_11":                      false,
+		"NoetherSubstrate.MordellMod1.es_mod29_0":                       false,
+		"NoetherSubstrate.MordellMod1.es_mod29_18":                      false,
+		"NoetherSubstrate.MordellMod1.es_mod29_27":                      false,
+		"NoetherSubstrate.MordellMod1.es_mod37_0":                       false,
+		"NoetherSubstrate.MordellMod1.es_mod37_23":                      false,
+		"NoetherSubstrate.MordellMod1.es_mod37_35":                      false,
+		"NoetherSubstrate.MordellMod1.es_mod53_0":                       false,
+		"NoetherSubstrate.MordellMod1.es_mod53_33":                      false,
+		"NoetherSubstrate.MordellMod1.es_mod53_45":                      false,
+		"NoetherSubstrate.MordellMod1.es_mod53_48":                      false,
+		"NoetherSubstrate.MordellMod1.es_mod53_51":                      false,
+		"NoetherSubstrate.MordellMod1.es_mod61_0":                       false,
+		"NoetherSubstrate.MordellMod1.es_mod61_38":                      false,
+		"NoetherSubstrate.MordellMod1.es_mod61_59":                      false,
+		"NoetherSubstrate.MordellMod1.es_mod73_0":                       false,
+		"NoetherSubstrate.MordellMod1.es_mod73_62":                      false,
+		"NoetherSubstrate.MordellMod1.es_mod73_68":                      false,
+	}
+	for _, d := range idx1.Declarations {
+		if _, ok := wantDecls[d.Name]; ok {
+			wantDecls[d.Name] = true
+		}
+	}
+	for name, seen := range wantDecls {
+		if !seen {
+			t.Errorf("expected declaration %q to be indexed", name)
+		}
+	}
+
+	leanBin := findLeanBinary(t)
+	out1 := filepath.Join(t.TempDir(), "manifest1.json")
+	out2 := filepath.Join(t.TempDir(), "manifest2.json")
+
+	rep1, err := VerifySubstrateSmoke(context.Background(), leanBin, lakeDir, out1)
+	if err != nil {
+		t.Fatalf("VerifySubstrateSmoke(1) failed: %v", err)
+	}
+	rep2, err := VerifySubstrateSmoke(context.Background(), leanBin, lakeDir, out2)
+	if err != nil {
+		t.Fatalf("VerifySubstrateSmoke(2) failed: %v", err)
+	}
+	if !rep1.LakeBuildPassed || !rep1.SmokePassed || !rep1.NoSorryClean {
+		t.Fatalf("unexpected smoke report state: %+v", rep1)
+	}
+	if len(rep1.SmokeChecks) < 27 {
+		t.Fatalf("expected expanded SmokeChecks >= 27, got %d", len(rep1.SmokeChecks))
+	}
+	if rep1.ManifestHash != idx1.ManifestHash || rep1.ManifestHash != rep2.ManifestHash {
+		t.Fatalf("ManifestHash mismatch across index and smoke runs: idx=%q rep1=%q rep2=%q",
+			idx1.ManifestHash, rep1.ManifestHash, rep2.ManifestHash)
+	}
+
+	wantSmoke := map[string]bool{
+		"NoetherSubstrate.Smoke.smoke_mordell_mod1_p13": false,
+		"NoetherSubstrate.Smoke.smoke_mordell_mod1_p53": false,
+		"NoetherSubstrate.Smoke.smoke_mordell_mod1_p73": false,
+	}
+	for _, sc := range rep1.SmokeChecks {
+		if !sc.Passed {
+			t.Fatalf("smoke check failed: %+v", sc)
+		}
+		if _, ok := wantSmoke[sc.Symbol]; ok {
+			wantSmoke[sc.Symbol] = true
+		}
+	}
+	for sym, seen := range wantSmoke {
+		if !seen {
+			t.Errorf("expected smoke check %q to be verified", sym)
+		}
+	}
+
+	raw1, err := os.ReadFile(out1)
+	if err != nil {
+		t.Fatalf("read manifest1: %v", err)
+	}
+	raw2, err := os.ReadFile(out2)
+	if err != nil {
+		t.Fatalf("read manifest2: %v", err)
+	}
+	if string(raw1) != string(raw2) {
+		t.Fatalf("written library_manifest.json is not byte-for-byte reproducible")
+	}
+
+	t.Logf("mordell mod1 substrate index verified: modules=%d decls=%d smoke=%d manifest_hash=%s",
+		idx1.ModuleCount, idx1.DeclCount, len(rep1.SmokeChecks), rep1.ManifestHash)
+}
