@@ -84,6 +84,7 @@ type AuditVerifyReport struct {
 	CoverageMathRecomputed bool     `json:"coverage_math_recomputed"`
 	ESCombinedPct          float64  `json:"es_combined_pct,omitempty"`
 	CollatzCoveredPct      float64  `json:"collatz_covered_pct,omitempty"`
+	SieveCoveredPct        float64  `json:"sieve_covered_pct,omitempty"`
 	OpenConjectureCount    int      `json:"open_conjecture_count"`
 	OpenConjectureHonesty  bool     `json:"open_conjecture_honesty"`
 	Errors                 []string `json:"errors,omitempty"`
@@ -757,12 +758,31 @@ func AuditBundle(ctx context.Context, opts AuditVerifyOptions) (*AuditVerifyRepo
 					esSpecs = append(esSpecs, sp)
 				}
 				if recompOK {
-					_, combined := ComputeExactESCoverage(esSpecs)
-					if combined.CoveredRat != last.ESTowerCombined.CoveredRat || combined.UncoveredRat != last.ESTowerCombined.UncoveredRat {
-						addErr("ES combined coverage ratio mismatch: ledger=%s recomputed=%s", last.ESTowerCombined.CoveredRat, combined.CoveredRat)
-						recompOK = false
+					var combined ExactCoverageRatio
+					if len(last.ESTypeIIPrimes) > 0 {
+						t2Specs := make([]ESTypeIIPrimeSpec, 0, len(last.ESTypeIIPrimes))
+						for _, p := range last.ESTypeIIPrimes {
+							sp2, sp2Err := SynthesizeESTypeIIPrime(p)
+							if sp2Err != nil {
+								addErr("recompute Type-II ES prime %d: %v", p, sp2Err)
+								recompOK = false
+								break
+							}
+							t2Specs = append(t2Specs, sp2)
+						}
+						if recompOK {
+							combined = ComputeExactESCombinedWithTypeII(esSpecs, t2Specs)
+						}
 					} else {
-						report.ESCombinedPct = combined.CoveredPct
+						_, combined = ComputeExactESCoverage(esSpecs)
+					}
+					if recompOK {
+						if combined.CoveredRat != last.ESTowerCombined.CoveredRat || combined.UncoveredRat != last.ESTowerCombined.UncoveredRat {
+							addErr("ES combined coverage ratio mismatch: ledger=%s recomputed=%s", last.ESTowerCombined.CoveredRat, combined.CoveredRat)
+							recompOK = false
+						} else {
+							report.ESCombinedPct = combined.CoveredPct
+						}
 					}
 				}
 				if last.CollatzMaxK >= 2 {
@@ -776,6 +796,15 @@ func AuditBundle(ctx context.Context, opts AuditVerifyOptions) (*AuditVerifyRepo
 						recompOK = false
 					} else {
 						report.CollatzCoveredPct = colSpec.CoveredPct
+					}
+				}
+				if len(last.SievePrimes) > 0 && last.SieveCoverage != nil {
+					sSpec := ComputeExactSieveCoverage(last.SievePrimes)
+					if sSpec.CoveredRat != last.SieveCoverage.CoveredRat || sSpec.UncoveredRat != last.SieveCoverage.UncoveredRat {
+						addErr("Sieve coverage ratio mismatch: ledger=%s recomputed=%s", last.SieveCoverage.CoveredRat, sSpec.CoveredRat)
+						recompOK = false
+					} else {
+						report.SieveCoveredPct = sSpec.CoveredPct
 					}
 				}
 				report.CoverageMathRecomputed = recompOK
@@ -856,24 +885,26 @@ func AuditBundle(ctx context.Context, opts AuditVerifyOptions) (*AuditVerifyRepo
 			LakeDir: opts.LakeDir,
 			Timeout: 90 * time.Second,
 		}
+		batch := make([]LibraryModuleSpec, 0, len(order))
 		for _, mod := range order {
-			res, pErr := PromoteLibraryModule(ctx, rebuildHome, LibraryModuleSpec{
+			batch = append(batch, LibraryModuleSpec{
 				Name:   mod,
 				Source: sources[mod],
 				Domain: "audit_rebuild",
-			}, promoteOpts)
-			if pErr != nil || res == nil || !res.Promoted {
-				addErr("cold Lean rebuild failed for %s: %v", mod, pErr)
-				return finish()
-			}
-			for _, ax := range res.Axioms {
-				if !isStandardLeanAxiom(ax) {
-					report.NonStandardAxioms++
-					addErr("module %s uses non-standard axiom %q", mod, ax)
-				}
-			}
-			report.ModulesVerified = append(report.ModulesVerified, mod)
+			})
 		}
+		res, pErr := PromoteLibraryBatch(ctx, rebuildHome, batch, promoteOpts)
+		if pErr != nil || res == nil || !res.Promoted {
+			addErr("cold Lean rebuild failed: %v", pErr)
+			return finish()
+		}
+		for _, ax := range res.Axioms {
+			if !isStandardLeanAxiom(ax) {
+				report.NonStandardAxioms++
+				addErr("bundle uses non-standard axiom %q", ax)
+			}
+		}
+		report.ModulesVerified = append(report.ModulesVerified, order...)
 		report.LeanRebuilt = true
 	}
 

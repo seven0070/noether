@@ -1,6 +1,7 @@
 package vade
 
 import (
+	"os"
 	"context"
 	"os/exec"
 	"strings"
@@ -49,6 +50,9 @@ func TestParseGeneratedConjecturesFiltersUnsafe(t *testing.T) {
 }
 
 func TestRunDiscoveryLoopOfflineEndToEnd(t *testing.T) {
+	if testing.Short() || os.Getenv("NOETHER_FAST_TESTS") == "1" {
+		t.Skip("skipping live Lean 4 test in short/fast mode")
+	}
 	leanBin, err := exec.LookPath("lean")
 	if err != nil {
 		t.Skip("lean not installed on PATH")
@@ -100,6 +104,9 @@ func TestRunDiscoveryLoopOfflineEndToEnd(t *testing.T) {
 }
 
 func TestRunDiscoveryLoopDeduplicatesRenamedStatements(t *testing.T) {
+	if testing.Short() || os.Getenv("NOETHER_FAST_TESTS") == "1" {
+		t.Skip("skipping live Lean 4 test in short/fast mode")
+	}
 	leanBin, err := exec.LookPath("lean")
 	if err != nil {
 		t.Skip("lean not installed on PATH")

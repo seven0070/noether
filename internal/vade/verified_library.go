@@ -162,6 +162,13 @@ func VerifiedLibraryRoot(home string) string {
 // persists as an immutable content-addressed version, and (when approved)
 // atomically activates a pure-core Lean 4 module in $NOETHER_HOME/library/.
 func PromoteLibraryModule(ctx context.Context, home string, spec LibraryModuleSpec, opts LibraryPromoteOptions) (*LibraryPromoteResult, error) {
+	return PromoteLibraryBatch(ctx, home, []LibraryModuleSpec{spec}, opts)
+}
+
+// PromoteLibraryBatch validates, cold-rebuilds in one O(N) topological pass,
+// axiom-audits every new module, persists one immutable content-addressed
+// version, and (when approved) atomically activates the batch in $NOETHER_HOME/library/.
+func PromoteLibraryBatch(ctx context.Context, home string, specs []LibraryModuleSpec, opts LibraryPromoteOptions) (*LibraryPromoteResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -170,7 +177,6 @@ func PromoteLibraryModule(ctx context.Context, home string, spec LibraryModuleSp
 	libRoot := VerifiedLibraryRoot(resolvedHome)
 
 	res := &LibraryPromoteResult{
-		ModuleName:   strings.TrimSpace(spec.Name),
 		ModuleHashes: map[string]string{},
 		Axioms:       []string{},
 	}
@@ -179,22 +185,44 @@ func PromoteLibraryModule(ctx context.Context, home string, spec LibraryModuleSp
 		res.ElapsedMs = time.Since(start).Milliseconds()
 		return res, err
 	}
+	if len(specs) == 0 {
+		return fail(errors.New("vade: PromoteLibraryBatch requires at least one module spec"))
+	}
 
-	// Step 1: Strict module name, purity, and import validation.
-	modName := strings.TrimSpace(spec.Name)
-	if err := vlValidateModuleName(modName); err != nil {
-		return fail(err)
+	// Step 1: Strict module name, purity, and import validation for every spec.
+	type validatedSpec struct {
+		name       string
+		source     string
+		deps       []string
+		decls      []string
+		receiptRef string
 	}
-	res.ModuleName = modName
-
-	strippedSrc, newDeps, err := vlValidateModuleSource(spec.Source)
-	if err != nil {
-		return fail(fmt.Errorf("vade: module %s rejected: %w", modName, err))
+	newSpecs := make([]validatedSpec, 0, len(specs))
+	newByName := make(map[string]validatedSpec, len(specs))
+	for _, spec := range specs {
+		modName := strings.TrimSpace(spec.Name)
+		if err := vlValidateModuleName(modName); err != nil {
+			return fail(err)
+		}
+		strippedSrc, newDeps, err := vlValidateModuleSource(spec.Source)
+		if err != nil {
+			return fail(fmt.Errorf("vade: module %s rejected: %w", modName, err))
+		}
+		decls := vlExtractPublicDecls(strippedSrc)
+		if len(decls) == 0 {
+			return fail(fmt.Errorf("vade: module %s declares no public theorem, lemma, or def", modName))
+		}
+		vs := validatedSpec{
+			name:       modName,
+			source:     spec.Source,
+			deps:       newDeps,
+			decls:      decls,
+			receiptRef: spec.ReceiptRef,
+		}
+		newSpecs = append(newSpecs, vs)
+		newByName[modName] = vs
 	}
-	decls := vlExtractPublicDecls(strippedSrc)
-	if len(decls) == 0 {
-		return fail(fmt.Errorf("vade: module %s declares no public theorem, lemma, or def", modName))
-	}
+	res.ModuleName = newSpecs[len(newSpecs)-1].name
 
 	// Step 2: If an active library exists, verify its integrity FIRST (fail closed).
 	parentHash := ""
@@ -256,20 +284,22 @@ func PromoteLibraryModule(ctx context.Context, home string, spec LibraryModuleSp
 	}
 
 	// Step 3: Populate staged modules and topologically sort by NoetherLib.<Dep>.
-	allSources := make(map[string]string, len(existingModules)+1)
-	allDeps := make(map[string][]string, len(existingModules)+1)
+	allSources := make(map[string]string, len(existingModules)+len(newByName))
+	allDeps := make(map[string][]string, len(existingModules)+len(newByName))
 	for k, v := range existingModules {
 		allSources[k] = v
 	}
-	allSources[modName] = spec.Source
+	for k, vs := range newByName {
+		allSources[k] = vs.source
+	}
 
 	for name, src := range allSources {
 		if err := vlValidateModuleName(name); err != nil {
 			return fail(err)
 		}
 		var deps []string
-		if name == modName {
-			deps = newDeps
+		if vs, ok := newByName[name]; ok {
+			deps = vs.deps
 		} else {
 			_, d, verr := vlValidateModuleSource(src)
 			if verr != nil {
@@ -289,7 +319,7 @@ func PromoteLibraryModule(ctx context.Context, home string, spec LibraryModuleSp
 		return fail(fmt.Errorf("vade: module dependency order failed: %w", err))
 	}
 
-	// Step 4: Cold Lean 4.37.1 rebuild of every module + cold axiom audit.
+	// Step 4: Cold Lean 4.37.1 rebuild of every module ONCE + cold axiom audit.
 	leanBin, err := vlResolveLeanBin(opts.LeanBin)
 	if err != nil {
 		return fail(err)
@@ -338,11 +368,26 @@ func PromoteLibraryModule(ctx context.Context, home string, spec LibraryModuleSp
 		}
 	}
 
-	// Cold axiom audit for every declared theorem/lemma/def in spec.Source.
-	axioms, err := vlAuditModuleAxioms(ctx, timeout, leanBin, cleanEnv, modName, decls)
-	if err != nil {
-		return fail(fmt.Errorf("vade: cold axiom audit failed for %s: %w", modName, err))
+	// Cold axiom audit for every declared theorem/lemma/def across all new specs.
+	axiomSet := map[string]bool{}
+	for _, mod := range topoOrder {
+		vs, ok := newByName[mod]
+		if !ok {
+			continue
+		}
+		modAxioms, aerr := vlAuditModuleAxioms(ctx, timeout, leanBin, cleanEnv, mod, vs.decls)
+		if aerr != nil {
+			return fail(fmt.Errorf("vade: cold axiom audit failed for %s: %w", mod, aerr))
+		}
+		for _, ax := range modAxioms {
+			axiomSet[ax] = true
+		}
 	}
+	axioms := make([]string, 0, len(axiomSet))
+	for ax := range axiomSet {
+		axioms = append(axioms, ax)
+	}
+	sort.Strings(axioms)
 
 	// Step 5: Compute SHA-256 hashes, canonical LibraryHash, write manifest.json,
 	// and persist into immutable versions/<library-hash>/.
@@ -361,7 +406,10 @@ func PromoteLibraryModule(ctx context.Context, home string, spec LibraryModuleSp
 		oleanHashes[mod] = oh
 	}
 
-	receiptRefs := vlMergeReceiptRefs(existingReceipts, spec.ReceiptRef)
+	receiptRefs := existingReceipts
+	for _, vs := range newSpecs {
+		receiptRefs = vlMergeReceiptRefs(receiptRefs, vs.receiptRef)
+	}
 	manifest := LibraryVersionManifest{
 		Schema:                vlManifestSchema,
 		ParentHash:            parentHash,

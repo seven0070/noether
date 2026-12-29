@@ -261,6 +261,9 @@ func TestVerifiedLibraryReleaseLockOpenConjectureSeparation(t *testing.T) {
 }
 
 func TestVerifiedLibraryPromoteCompoundTamperRollbackLiveLean(t *testing.T) {
+	if testing.Short() || os.Getenv("NOETHER_FAST_TESTS") == "1" {
+		t.Skip("skipping live Lean 4 test in short/fast mode")
+	}
 	leanBin, err := exec.LookPath("lean")
 	if err != nil {
 		t.Skipf("lean binary not available in PATH; skipping live-Lean verified library test: %v", err)

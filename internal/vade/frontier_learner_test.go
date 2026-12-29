@@ -265,6 +265,9 @@ func flAssertTaxonomy(t *testing.T, rep *FrontierLearnReport) {
 }
 
 func TestFrontierLearnerCollatzMultiRoundPersistence(t *testing.T) {
+	if testing.Short() || os.Getenv("NOETHER_FAST_TESTS") == "1" {
+		t.Skip("skipping live Lean 4 frontier learner test in short/fast mode")
+	}
 	leanBin := flTestLeanBin(t)
 	outDir := t.TempDir()
 
@@ -382,6 +385,9 @@ func TestFrontierLearnerCollatzMultiRoundPersistence(t *testing.T) {
 }
 
 func TestFrontierLearnerGoldbachAndLegendreSmoke(t *testing.T) {
+	if testing.Short() || os.Getenv("NOETHER_FAST_TESTS") == "1" {
+		t.Skip("skipping live Lean 4 frontier learner test in short/fast mode")
+	}
 	leanBin := flTestLeanBin(t)
 
 	for _, targetID := range []string{"goldbach", "legendre"} {
@@ -423,6 +429,9 @@ func TestFrontierLearnerGoldbachAndLegendreSmoke(t *testing.T) {
 }
 
 func TestFrontierLearnerTwinOddPerfectBrocardSmoke(t *testing.T) {
+	if testing.Short() || os.Getenv("NOETHER_FAST_TESTS") == "1" {
+		t.Skip("skipping live Lean 4 frontier learner test in short/fast mode")
+	}
 	leanBin := flTestLeanBin(t)
 
 	for _, targetID := range []string{"twin_primes", "odd_perfect", "brocard"} {
@@ -520,6 +529,9 @@ func TestFrontierLearnerTwinOddPerfectBrocardSmoke(t *testing.T) {
 }
 
 func TestFrontierLearnerErdosBealBunyakovskySmoke(t *testing.T) {
+	if testing.Short() || os.Getenv("NOETHER_FAST_TESTS") == "1" {
+		t.Skip("skipping live Lean 4 frontier learner test in short/fast mode")
+	}
 	leanBin := flTestLeanBin(t)
 
 	t.Run("erdos_straus", func(t *testing.T) {
@@ -647,6 +659,9 @@ func TestFrontierLearnerErdosBealBunyakovskySmoke(t *testing.T) {
 }
 
 func TestFrontierLearnerCrossProblemMetaPriors(t *testing.T) {
+	if testing.Short() || os.Getenv("NOETHER_FAST_TESTS") == "1" {
+		t.Skip("skipping live Lean 4 frontier learner test in short/fast mode")
+	}
 	// Unit-check cold-start vs local-evidence ordering precedence.
 	metaOrder := []StrategyPathStats{
 		{Kind: "congruence_descent", Attempted: 4, Verified: 4, DensityGainPct: 90.0},
@@ -820,6 +835,9 @@ func TestFrontierLearnerCrossProblemMetaPriors(t *testing.T) {
 }
 
 func TestFrontierLearnerSophieMersenneFermatSmoke(t *testing.T) {
+	if testing.Short() || os.Getenv("NOETHER_FAST_TESTS") == "1" {
+		t.Skip("skipping live Lean 4 frontier learner test in short/fast mode")
+	}
 	leanBin := flTestLeanBin(t)
 
 	for _, targetID := range []string{"sophie_germain", "mersenne_primes", "fermat_composites"} {

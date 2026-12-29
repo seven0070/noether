@@ -123,6 +123,9 @@ func TestGrandUnifyFrontierRegistryAndDashboardNoLean(t *testing.T) {
 }
 
 func TestGrandUnifyCampaignLiveLean(t *testing.T) {
+	if testing.Short() || os.Getenv("NOETHER_FAST_TESTS") == "1" {
+		t.Skip("skipping live Lean 4 test in short/fast mode")
+	}
 	leanBin, err := exec.LookPath("lean")
 	if err != nil {
 		t.Skipf("lean binary not found on PATH (Lean-less CI environment): %v", err)

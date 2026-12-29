@@ -1,6 +1,7 @@
 package vade
 
 import (
+	"os"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -215,6 +216,9 @@ func TestChamberGatewayAuthCORSAndApprovalGate(t *testing.T) {
 }
 
 func TestChamberGatewayPhase4DemoLiveLean(t *testing.T) {
+	if testing.Short() || os.Getenv("NOETHER_FAST_TESTS") == "1" {
+		t.Skip("skipping live Lean 4 test in short/fast mode")
+	}
 	leanBin, err := exec.LookPath("lean")
 	if err != nil {
 		t.Skip("lean not found in PATH; skipping live Phase 4 gateway demo test")

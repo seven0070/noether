@@ -398,6 +398,8 @@ func EmitCollatzMod2kLeanModule(spec CollatzMod2kSpec, prevModule string) (strin
 	var sb strings.Builder
 	if prevModule != "" {
 		fmt.Fprintf(&sb, "import NoetherLib.%s\n\n", prevModule)
+		fmt.Fprintf(&sb, "theorem collatz_synth_mod%d_lift (n r : Nat) (h : n %% %d = r) : n %% %d = r %% %d := by omega\n\n",
+			spec.Modulus, spec.Modulus, spec.Modulus/2, spec.Modulus/2)
 	} else {
 		sb.WriteString("def synthCollatzStep (n : Nat) : Nat :=\n  if n % 2 = 0 then n / 2 else 3 * n + 1\n\n")
 	}
@@ -439,50 +441,59 @@ func EmitCollatzMod2kLeanModule(spec CollatzMod2kSpec, prevModule string) (strin
 
 // FrontierSynthOptions configures RunFrontierSynthesis.
 type FrontierSynthOptions struct {
-	Home        string
-	OutDir      string
-	LakeDir     string
-	LeanBin     string
-	ESMinPrime  int
-	ESCount     int
-	CollatzMaxK int
-	VerifyLean  bool
-	Tracer      *AgentTelemetryTracer
-	Chamber     *ChamberUIServer
+	Home           string
+	OutDir         string
+	LakeDir        string
+	LeanBin        string
+	ESMinPrime     int
+	ESCount        int
+	ESTypeIIPrimes []int
+	CollatzMaxK    int
+	SieveCount     int
+	VerifyLean     bool
+	Tracer         *AgentTelemetryTracer
+	Chamber        *ChamberUIServer
 }
 
 // FrontierCoverageEntry is one SHA-256 hash-chained row in frontier_coverage.jsonl.
 type FrontierCoverageEntry struct {
-	Seq                    int                `json:"seq"`
-	Timestamp              string             `json:"timestamp"`
-	ActiveLibraryHash      string             `json:"active_library_hash,omitempty"`
-	ESPrimes               []int              `json:"es_primes"`
-	ESVerifiedModules      []string           `json:"es_verified_modules"`
-	ESStandaloneCoverage   ExactCoverageRatio `json:"es_standalone_coverage"`
-	ESTowerCombined        ExactCoverageRatio `json:"es_tower_combined"`
-	CollatzMaxK            int                `json:"collatz_max_k"`
-	CollatzModulus         int                `json:"collatz_modulus"`
-	CollatzCoveredClasses  int                `json:"collatz_covered_classes"`
-	CollatzCoveredPct      float64            `json:"collatz_covered_pct"`
-	CollatzVerifiedModules []string           `json:"collatz_verified_modules"`
-	LeanVerified           bool               `json:"lean_verified"`
-	NonStandardAxioms      int                `json:"non_standard_axioms"`
-	OpenConjectureCount    int                `json:"open_conjecture_count"`
-	OpenConjectureHonesty  bool               `json:"open_conjecture_honesty"`
-	PrevHash               string             `json:"prev_hash"`
-	EntryHash              string             `json:"entry_hash"`
+	Seq                     int                 `json:"seq"`
+	Timestamp               string              `json:"timestamp"`
+	ActiveLibraryHash       string              `json:"active_library_hash,omitempty"`
+	ESPrimes                []int               `json:"es_primes"`
+	ESVerifiedModules       []string            `json:"es_verified_modules"`
+	ESTypeIIPrimes          []int               `json:"es_type2_primes,omitempty"`
+	ESTypeIIVerifiedModules []string            `json:"es_type2_verified_modules,omitempty"`
+	ESStandaloneCoverage    ExactCoverageRatio  `json:"es_standalone_coverage"`
+	ESTowerCombined         ExactCoverageRatio  `json:"es_tower_combined"`
+	CollatzMaxK             int                 `json:"collatz_max_k"`
+	CollatzModulus          int                 `json:"collatz_modulus"`
+	CollatzCoveredClasses   int                 `json:"collatz_covered_classes"`
+	CollatzCoveredPct       float64             `json:"collatz_covered_pct"`
+	CollatzVerifiedModules  []string            `json:"collatz_verified_modules"`
+	SievePrimes             []int               `json:"sieve_primes,omitempty"`
+	SieveVerifiedModules    []string            `json:"sieve_verified_modules,omitempty"`
+	SieveCoverage           *ExactCoverageRatio `json:"sieve_coverage,omitempty"`
+	LeanVerified            bool                `json:"lean_verified"`
+	NonStandardAxioms       int                 `json:"non_standard_axioms"`
+	OpenConjectureCount     int                 `json:"open_conjecture_count"`
+	OpenConjectureHonesty   bool                `json:"open_conjecture_honesty"`
+	PrevHash                string              `json:"prev_hash"`
+	EntryHash               string              `json:"entry_hash"`
 }
 
 // FrontierSynthReport wraps the synthesis output and sealed ledger entry.
 type FrontierSynthReport struct {
-	Schema         string                `json:"schema"`
-	GeneratedAt    string                `json:"generated_at"`
-	ESSpecs        []ESMod1PrimeSpec     `json:"es_specs"`
-	CollatzLevels  []CollatzMod2kSpec    `json:"collatz_levels"`
-	LedgerEntry    FrontierCoverageEntry `json:"ledger_entry"`
-	LedgerPath     string                `json:"ledger_path"`
-	DAGSyncHash    string                `json:"dag_sync_hash,omitempty"`
-	ReportPath     string                `json:"report_path,omitempty"`
+	Schema        string                `json:"schema"`
+	GeneratedAt   string                `json:"generated_at"`
+	ESSpecs       []ESMod1PrimeSpec     `json:"es_specs"`
+	ESTypeIISpecs []ESTypeIIPrimeSpec   `json:"es_type2_specs,omitempty"`
+	CollatzLevels []CollatzMod2kSpec    `json:"collatz_levels"`
+	SieveSpec     *SieveFrontierSpec    `json:"sieve_spec,omitempty"`
+	LedgerEntry   FrontierCoverageEntry `json:"ledger_entry"`
+	LedgerPath    string                `json:"ledger_path"`
+	DAGSyncHash   string                `json:"dag_sync_hash,omitempty"`
+	ReportPath    string                `json:"report_path,omitempty"`
 }
 
 func computeCoverageEntryHash(e FrontierCoverageEntry) string {
@@ -623,24 +634,16 @@ func RunFrontierSynthesis(ctx context.Context, opts FrontierSynthOptions) (*Fron
 		Timeout: 90 * time.Second,
 	}
 
+	batch := make([]LibraryModuleSpec, 0, len(esSpecs)+len(colLevels)+len(opts.ESTypeIIPrimes)+opts.SieveCount+2)
 	prevESMod := ""
 	for _, spec := range esSpecs {
 		modName, src := EmitESMod1LeanModule(spec, prevESMod)
 		if opts.VerifyLean {
-			res, pErr := PromoteLibraryModule(ctx, home, LibraryModuleSpec{
+			batch = append(batch, LibraryModuleSpec{
 				Name:   modName,
 				Source: src,
 				Domain: "erdos_straus",
-			}, promoteOpts)
-			if pErr != nil || res == nil || !res.Promoted {
-				rootSpan.End(false, fmt.Sprintf("ES %s failed", modName), nil)
-				return nil, fmt.Errorf("vade: promote %s failed: %w", modName, pErr)
-			}
-			for _, ax := range res.Axioms {
-				if !isStandardLeanAxiom(ax) {
-					nonStdAxioms++
-				}
-			}
+			})
 			esModules = append(esModules, modName)
 			prevESMod = modName
 		}
@@ -651,29 +654,110 @@ func RunFrontierSynthesis(ctx context.Context, opts FrontierSynthOptions) (*Fron
 	for _, lv := range colLevels {
 		modName, src := EmitCollatzMod2kLeanModule(lv, prevColMod)
 		if opts.VerifyLean {
-			res, pErr := PromoteLibraryModule(ctx, home, LibraryModuleSpec{
+			batch = append(batch, LibraryModuleSpec{
 				Name:   modName,
 				Source: src,
 				Domain: "collatz",
-			}, promoteOpts)
-			if pErr != nil || res == nil || !res.Promoted {
-				rootSpan.End(false, fmt.Sprintf("Collatz %s failed", modName), nil)
-				return nil, fmt.Errorf("vade: promote %s failed: %w", modName, pErr)
-			}
-			for _, ax := range res.Axioms {
-				if !isStandardLeanAxiom(ax) {
-					nonStdAxioms++
-				}
-			}
+			})
 			colModules = append(colModules, modName)
 			prevColMod = modName
 		}
 	}
 
+	// Optional Type-II Salez–Mordell primes (cracking p = 137+ without touching substrate/).
+	typeIISpecs := make([]ESTypeIIPrimeSpec, 0, len(opts.ESTypeIIPrimes))
+	typeIIModules := make([]string, 0, len(opts.ESTypeIIPrimes)+1)
+	if len(opts.ESTypeIIPrimes) > 0 {
+		for _, p := range opts.ESTypeIIPrimes {
+			sp2, t2Err := SynthesizeESTypeIIPrime(p)
+			if t2Err != nil {
+				rootSpan.End(false, t2Err.Error(), nil)
+				return nil, t2Err
+			}
+			typeIISpecs = append(typeIISpecs, sp2)
+		}
+		if opts.VerifyLean {
+			baseName, baseSrc := EmitMordellTypeIILeanModule()
+			batch = append(batch, LibraryModuleSpec{
+				Name:   baseName,
+				Source: baseSrc,
+				Domain: "erdos_straus_type2",
+			})
+			typeIIModules = append(typeIIModules, baseName)
+			for _, sp2 := range typeIISpecs {
+				modName, src := EmitESTypeIILeanModule(sp2)
+				batch = append(batch, LibraryModuleSpec{
+					Name:   modName,
+					Source: src,
+					Domain: "erdos_straus_type2",
+				})
+				typeIIModules = append(typeIIModules, modName)
+			}
+		}
+	}
+
+	// Optional third frontier: modular prime-sieve composite helpers.
+	var sieveSpec *SieveFrontierSpec
+	var sieveModules []string
+	if opts.SieveCount > 0 {
+		sPrimes := DefaultSievePrimes(opts.SieveCount)
+		sc := ComputeExactSieveCoverage(sPrimes)
+		sieveSpec = &sc
+		if opts.VerifyLean {
+			baseName, baseSrc := EmitSieveBaseLeanModule()
+			batch = append(batch, LibraryModuleSpec{
+				Name:   baseName,
+				Source: baseSrc,
+				Domain: "prime_sieve",
+			})
+			sieveModules = append(sieveModules, baseName)
+			for _, p := range sPrimes {
+				modName, src := EmitSievePrimeLeanModule(p)
+				batch = append(batch, LibraryModuleSpec{
+					Name:   modName,
+					Source: src,
+					Domain: "prime_sieve",
+				})
+				sieveModules = append(sieveModules, modName)
+			}
+		}
+	}
+
+	if opts.VerifyLean && len(batch) > 0 {
+		res, pErr := PromoteLibraryBatch(ctx, home, batch, promoteOpts)
+		if pErr != nil || res == nil || !res.Promoted {
+			rootSpan.End(false, "frontier batch promote failed", nil)
+			return nil, fmt.Errorf("vade: promote frontier batch failed: %w", pErr)
+		}
+		for _, ax := range res.Axioms {
+			if !isStandardLeanAxiom(ax) {
+				nonStdAxioms++
+			}
+		}
+	}
+
 	standalone, combined := ComputeExactESCoverage(esVerified)
+	if len(typeIISpecs) > 0 {
+		combined = ComputeExactESCombinedWithTypeII(esVerified, typeIISpecs)
+	}
 	esPrimes := make([]int, len(esVerified))
 	for i, s := range esVerified {
 		esPrimes[i] = s.Prime
+	}
+	typeIIPrimeIDs := make([]int, len(typeIISpecs))
+	for i, s := range typeIISpecs {
+		typeIIPrimeIDs[i] = s.Prime
+	}
+	var sieveCov *ExactCoverageRatio
+	var sievePrimes []int
+	if sieveSpec != nil {
+		sievePrimes = sieveSpec.Primes
+		sieveCov = &ExactCoverageRatio{
+			UncoveredRat:  sieveSpec.UncoveredRat,
+			CoveredRat:    sieveSpec.CoveredRat,
+			CoveredPct:    sieveSpec.CoveredPct,
+			ModulusDigits: sieveSpec.ModulusDigits,
+		}
 	}
 	lastCol := colLevels[len(colLevels)-1]
 	activeHash := ""
@@ -681,27 +765,32 @@ func RunFrontierSynthesis(ctx context.Context, opts FrontierSynthOptions) (*Fron
 	if st := InspectVerifiedLibrary(home); st != nil && st.Initialized {
 		activeHash = st.ActiveLibraryHash
 		if dag, dErr := InitBranchDAG(home); dErr == nil {
-			dagHash, _ = SyncVerifiedLibraryToDAG(home, dag, "main", "frontier-synth v43.0")
+			dagHash, _ = SyncVerifiedLibraryToDAG(home, dag, "main", "frontier-synth v45.0")
 		}
 	}
 
 	reg := NewConjectureRegistry()
 	entry := FrontierCoverageEntry{
-		Timestamp:              time.Now().UTC().Format(time.RFC3339),
-		ActiveLibraryHash:      activeHash,
-		ESPrimes:               esPrimes,
-		ESVerifiedModules:      esModules,
-		ESStandaloneCoverage:   standalone,
-		ESTowerCombined:        combined,
-		CollatzMaxK:            lastCol.K,
-		CollatzModulus:         lastCol.Modulus,
-		CollatzCoveredClasses:  lastCol.TotalCovered,
-		CollatzCoveredPct:      lastCol.CoveredPct,
-		CollatzVerifiedModules: colModules,
-		LeanVerified:           opts.VerifyLean,
-		NonStandardAxioms:      nonStdAxioms,
-		OpenConjectureCount:    len(reg.StatusMap()),
-		OpenConjectureHonesty:  reg.AllOpenUnsolved(),
+		Timestamp:               time.Now().UTC().Format(time.RFC3339),
+		ActiveLibraryHash:       activeHash,
+		ESPrimes:                esPrimes,
+		ESVerifiedModules:       esModules,
+		ESTypeIIPrimes:          typeIIPrimeIDs,
+		ESTypeIIVerifiedModules: typeIIModules,
+		ESStandaloneCoverage:    standalone,
+		ESTowerCombined:         combined,
+		CollatzMaxK:             lastCol.K,
+		CollatzModulus:          lastCol.Modulus,
+		CollatzCoveredClasses:   lastCol.TotalCovered,
+		CollatzCoveredPct:       lastCol.CoveredPct,
+		CollatzVerifiedModules:  colModules,
+		SievePrimes:             sievePrimes,
+		SieveVerifiedModules:    sieveModules,
+		SieveCoverage:           sieveCov,
+		LeanVerified:            opts.VerifyLean,
+		NonStandardAxioms:       nonStdAxioms,
+		OpenConjectureCount:     len(reg.StatusMap()),
+		OpenConjectureHonesty:   reg.AllOpenUnsolved(),
 	}
 	sealedEntry, ledgerPath, err := appendCoverageLedgerEntry(home, entry)
 	if err != nil {
@@ -712,7 +801,9 @@ func RunFrontierSynthesis(ctx context.Context, opts FrontierSynthOptions) (*Fron
 		"es_combined_pct": combined.CoveredPct,
 		"collatz_pct":     lastCol.CoveredPct,
 		"es_modules":      len(esModules),
+		"type2_modules":   len(typeIIModules),
 		"collatz_modules": len(colModules),
+		"sieve_modules":   len(sieveModules),
 	})
 	if opts.Chamber != nil {
 		StreamTracerToChamber(tracer, opts.Chamber)
@@ -723,7 +814,9 @@ func RunFrontierSynthesis(ctx context.Context, opts FrontierSynthOptions) (*Fron
 		Schema:        fsReportSchema,
 		GeneratedAt:   sealedEntry.Timestamp,
 		ESSpecs:       esSpecs,
+		ESTypeIISpecs: typeIISpecs,
 		CollatzLevels: colLevels,
+		SieveSpec:     sieveSpec,
 		LedgerEntry:   sealedEntry,
 		LedgerPath:    ledgerPath,
 		DAGSyncHash:   dagHash,

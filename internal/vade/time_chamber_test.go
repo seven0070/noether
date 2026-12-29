@@ -258,6 +258,9 @@ func TestTimeChamberGuildShadowNoLean(t *testing.T) {
 }
 
 func TestTimeChamberGuildLiveLean(t *testing.T) {
+	if testing.Short() || os.Getenv("NOETHER_FAST_TESTS") == "1" {
+		t.Skip("skipping live Lean 4 test in short/fast mode")
+	}
 	leanBin, err := exec.LookPath("lean")
 	if err != nil {
 		t.Skipf("lean not found in PATH; skipping live Lean 4.37.1 Phase 3 test: %v", err)
