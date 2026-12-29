@@ -90,6 +90,8 @@ func cmdVADE(args []string) int {
 		return cmdVADELibRollback(rest)
 	case "lib-lock":
 		return cmdVADELibLock(rest)
+	case "radar":
+		return cmdVADERadar(rest)
 	case "discover-gate":
 		return cmdVADEDiscoverGate(rest)
 	case "discover-auto":
@@ -115,7 +117,7 @@ func cmdVADE(args []string) int {
 }
 
 func vadeUsage() {
-	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|steer-frontier|prime-tower|loop-sync|loop-kernel|loop-frontier|time-chamber|chamber-gateway|grand-unify|lib-promote|lib-status|lib-rollback|lib-lock|discover-gate|discover-auto|discover-frontier|audit|status|sink|flashback> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|steer-frontier|prime-tower|loop-sync|loop-kernel|loop-frontier|time-chamber|chamber-gateway|grand-unify|lib-promote|lib-status|lib-rollback|lib-lock|radar|discover-gate|discover-auto|discover-frontier|audit|status|sink|flashback> [flags]")
 	fmt.Fprintln(os.Stderr, "subcommands:")
 	fmt.Fprintln(os.Stderr, "  run                --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  evolve             --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
@@ -149,6 +151,7 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  lib-status         [--home=<dir>] [--verify=true] [--json]")
 	fmt.Fprintln(os.Stderr, "  lib-rollback       --to=<library-hash> [--home=<dir>] [--json]")
 	fmt.Fprintln(os.Stderr, "  lib-lock           [--home=<dir>] [--out=library.lock.json] [--lake-dir=substrate] [--lean-bin=lean] [--json]")
+	fmt.Fprintln(os.Stderr, "  radar              [--home=<dir>] [--run-compound-demo=false] [--out=discoveries/radar] [--lean-bin=lean] [--lake-dir=substrate] [--otlp-endpoint=<url>] [--seed=42] [--timeout=90] [--json]")
 	fmt.Fprintln(os.Stderr, "  discover-gate      (--problem=<spec.json> | --demo-adversarial | --replay=<run-id>) [--store=<dir>] [--out=discoveries/discover_gate] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  discover-auto      [--config=<autonomous-config.json>] [--seed=42] [--max-runs=16] [--max-wall=120] [--stop-file=<path>] [--out=discoveries/discover_auto] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  discover-frontier  [--seed=42] [--max-runs=12] [--max-wall=120] [--stop-file=<path>] [--verify-lean=true] [--out=discoveries/discover_frontier] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
@@ -4372,5 +4375,87 @@ func cmdVADELibLock(args []string) int {
 	fmt.Printf("Substrate Manifest:   %s\n", lock.SubstrateManifestHash)
 	fmt.Printf("Lock SHA-256:         %s\n", lock.LockSHA256)
 	fmt.Printf("Written To:           %s\n", out)
+	return 0
+}
+
+func cmdVADERadar(args []string) int {
+	fs := flag.NewFlagSet("vade radar", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	home := fs.String("home", "", "override runtime Noether home directory (defaults to NOETHER_HOME or ~/.noether)")
+	runDemo := fs.Bool("run-compound-demo", false, "run end-to-end OTLP-traced discovery-to-library compounding demo (requires Lean 4)")
+	outDir := fs.String("out", "discoveries/radar", "output directory for OTLP traces, metrics, and radar digest artifacts")
+	leanBinFlag := fs.String("lean-bin", "lean", "path to Lean 4 binary")
+	lakeDir := fs.String("lake-dir", "substrate", "pinned Lake substrate directory")
+	otlpEndpoint := fs.String("otlp-endpoint", "", "optional OTLP/HTTP traces endpoint URL")
+	seed := fs.Int64("seed", 42, "deterministic W3C trace/span seed (0 for crypto/rand)")
+	timeoutSec := fs.Int("timeout", 90, "Lean verification timeout in seconds")
+	asJSON := fs.Bool("json", false, "output structured JSON radar digest")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *timeoutSec <= 0 {
+		fmt.Fprintln(os.Stderr, "error: --timeout must be > 0")
+		return 2
+	}
+
+	resolvedHome := strings.TrimSpace(*home)
+	resolvedOut := strings.TrimSpace(*outDir)
+	resolvedLake := strings.TrimSpace(*lakeDir)
+	resolvedEndpoint := strings.TrimSpace(*otlpEndpoint)
+	bearerToken := strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_BEARER_TOKEN"))
+
+	var (
+		digest *vade.ResearchRadarDigest
+		err    error
+	)
+	if *runDemo {
+		opts := vade.ResearchRadarOptions{
+			Home:            resolvedHome,
+			OutDir:          resolvedOut,
+			LeanBin:         resolveDiscoveryLeanBin(*leanBinFlag),
+			LakeDir:         resolvedLake,
+			OTLPEndpoint:    resolvedEndpoint,
+			OTLPBearerToken: bearerToken,
+			Seed:            *seed,
+			Timeout:         time.Duration(*timeoutSec) * time.Second,
+		}
+		digest, err = vade.RunTracedCompoundingRadarDemo(context.Background(), opts)
+	} else {
+		tracer := vade.NewAgentTelemetryTracer(vade.OTLPDefaultServiceName, vade.OTLPDefaultVersion, *seed)
+		span := tracer.StartSpan("", "radar.readonly", map[string]any{
+			"noether.mode": "readonly",
+			"out_dir":      resolvedOut,
+		})
+		span.End(true, "INSPECTED", nil)
+		digest, err = vade.GenerateResearchRadarDigest(resolvedHome, resolvedOut, tracer, nil, resolvedLake)
+		if err == nil && resolvedEndpoint != "" {
+			err = tracer.PostOTLPTraces(context.Background(), resolvedEndpoint, bearerToken)
+		}
+	}
+
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error running vade radar: %v\n", err)
+		return 1
+	}
+
+	if *asJSON {
+		b, _ := json.MarshalIndent(digest, "", "  ")
+		fmt.Println(string(b))
+		return 0
+	}
+
+	active := digest.ActiveLibraryHash
+	if active == "" {
+		active = "(uninitialized)"
+	}
+	fmt.Printf("Trace ID:             %s\n", digest.TraceID)
+	fmt.Printf("Active Library Hash:  %s (modules=%d intact=%v)\n", active, digest.ActiveLibraryModules, digest.ActiveLibraryIntact)
+	fmt.Printf("Substrate Manifest:   %s (modules=%d decls=%d)\n", digest.SubstrateManifestHash, digest.SubstrateModuleCount, digest.SubstrateDeclCount)
+	fmt.Printf("Signals:              wins=%d blocked=%d false_promotions=%d spans=%d alerts=%d\n",
+		digest.VerifiedWins, digest.BlockedTraps, digest.FalsePromotions, digest.SpanCount, len(digest.Alerts))
+	fmt.Printf("Open Conjectures:     honesty=%v (12/12 OPEN_UNSOLVED)\n", digest.OpenConjectureHonesty)
+	fmt.Printf("Digest SHA-256:       %s\n", digest.DigestSHA256)
+	fmt.Printf("Artifacts:            %s | %s | %s | %s\n",
+		digest.TracesPath, digest.MetricsPath, digest.DigestJSONPath, digest.DigestMDPath)
 	return 0
 }
