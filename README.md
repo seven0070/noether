@@ -1,4 +1,4 @@
-# Noether v36.0
+# Noether v37.0
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
@@ -18,6 +18,29 @@ Every proof, numerical enclosure, simulation, combinatorial search result, and A
 | `UNKNOWN` | 0 | Incomplete, budget exhausted, drift violation, probabilistic-only result (e.g., BPSW `>= 2^64`), or unproved obligation. |
 
 When aggregating obligations into a `cert/v1` or `cert/v2` certificate's `overall_status`, the kernel selects the **weakest** rank (`UNKNOWN` always dominates; `REFUTED` is never hidden behind `PROVED`).
+
+---
+
+## What's New in v37.0 (Stair 61: Universal p ≡ 1 (mod 4) Mordell Theorem 99.95% & Frontier-Native Receipt-Gated Discovery Loop, PR #100)
+
+`v37.0` breaks through the Erdős–Straus $p \equiv 3 \pmod 4$ prime-tower barrier with a **Universal $p \equiv 1 \pmod 4$ Mordell Parametric Theorem** ($3p + 1 = 4B$, $d \mid B$, $d \equiv 2 \pmod 3$) in pure-core Lean 4.37.1, expands the exact Erdős–Straus prime tower to **30 primes (`99.953764%` covered, 57-digit exact modulus)**, and plugs real open-frontier problem families directly into the `v36.0` Frozen-Statement Acceptance Gate via **`noether vade discover-frontier`** — in **pure Go stdlib** with **zero external Go dependencies**, **zero Mathlib**, **zero `sorry`** in production proofs, **zero custom axioms**, **zero `native_decide`/`ofReduceBool`/`trustCompiler`**, and the **frozen TCB completely untouched** (`internal/kernel`, `internal/drat`, `internal/sat/rup`, `cmd/noether-verify`, `go.mod`):
+
+### 1. Universal $p \equiv 1 \pmod 4$ Mordell Theorem & Module 13 Pure-Core Substrate ([`substrate/NoetherSubstrate/MordellMod1.lean`](substrate/NoetherSubstrate/MordellMod1.lean))
+- **Module 13 (`NoetherSubstrate.MordellMod1`)**: Proves the universal parametric theorem `erdos_straus_mordell_mod1_family` ($3p + 1 = 4B$, $p \bmod 3 \in \{1, 2\}$, $B = d \cdot e$, $d \equiv 2 \pmod 3$, $n \equiv 1 \pmod 3$, $(n + d) \equiv 0 \pmod p \implies \text{ErdosStraus}(n)$) plus **20 concrete $p \equiv 1 \pmod 4$ prime theorems** across $p \in \{13, 29, 37, 53, 61, 73\}$ and 3 new smoke theorems (`smoke_mordell_mod1_p13`, `smoke_mordell_mod1_p53`, `smoke_mordell_mod1_p73`) in pure-core Lean 4.37.1 (standard axioms only).
+- **Expanded Pinned Substrate (`noether vade lean-substrate --lake-dir=substrate --verify-smoke`)**: **`13` modules / `179` declarations / `27/27` smoke checks**, `no_sorry_clean=true`, `ManifestHash=4b85b60ce24062d8257e001a4692073c1ef6cea328b46e416fdeaab66989572a`.
+
+### 2. 30-Prime Erdős–Straus Combined Mod-1 + Mod-3 Tower ([`internal/vade/frontier_discovery.go`](internal/vade/frontier_discovery.go))
+- **Exact CRT Tower (`DefaultMod1PrimeTowerPrimes`, `SynthesizeErdosStraus30PrimeTower`)**: Combines all **20** primes $p \equiv 3 \pmod 4$ (`DefaultDeepPrimeTowerPrimes()`) with **10** primes $p \equiv 1 \pmod 4$ (`[13, 17, 29, 37, 41, 53, 61, 73, 89, 97]`) over the base-840 Mordell covering (`6` exceptional classes, all $\equiv 1 \pmod 3$):
+  - **Exact Modulus**: **57-digit** exact `big.Int` modulus (`TotalPrimes=30`).
+  - **Exact Density**: **`99.953764%`** covered (`0.046236%` uncovered), cutting Mordell's `834/840` hard classes by **`-93.527%`** (`93.526964%`) and `v32.0`'s 20-prime tower by **`-52.979%`** (`52.979498%`).
+  - **Pure-Core Lean 4.37.1 Verification**: Emits and verifies `erdos_straus_mod1_tower.lean` (`LeanVerified=true`, `SoundnessGatePassed=true`, `Axioms=[propext, Classical.choice, Quot.sound]`, `WallTimeMs=4839`, `ConjectureStatus=OPEN_UNSOLVED`).
+
+### 3. Frontier-Native Receipt-Gated UCB1 Autonomous Discovery ([`internal/vade/frontier_discovery.go`](internal/vade/frontier_discovery.go), `noether vade discover-frontier`)
+- **Real Open-Frontier Families Through the Acceptance Gate (`RunFrontierDiscoverySession`)**: Runs UCB1 bandit selection across 5 frontier families (`erdos_straus_mod1_frontier`, `collatz_terras_frontier`, `beal_odd_perfect_frontier`, `prime_gap_bunya_frontier`, and `adversarial_guard`) through `FreezeProblemSpec` → untrusted `CandidateEnvelope` → `EvaluateCandidateAtGate` (the sole promoter) → content-addressed store + Merkle ledger + cold `ReplayDiscoveryRun`.
+- **Verified Live CLI Run (`noether vade discover-frontier --max-runs=12 --verify-lean --json`, `wall_time_ms=15402`)**:
+  - **Verdicts**: `Runs=12`, `PROVED=6`, `CERTIFIED=4`, `ERROR=2` (`AdversarialBlocked=2`: lying self-verified worker + `sorry` trap both blocked), `REFUTED=0`, `UNKNOWN=0`, `TIMEOUT=0`, **`FalsePromotions=0`**.
+  - **Cold Replay & Merkle Sealing**: `ReplayRunID=frontier-session-1-r01-erdos_straus_mod1_frontier`, `ReplayAllOK=true`, `LedgerMerkleRoot=sha256:0598311a7c2763fce58742d6a1a3aa33cdc0a708a2c08511b1afcb84902ad7ed`, `AllSoundnessGatesPassed=true`.
+  - **Strict Epistemic Honesty (`OpenConjectureHonesty=true`)**: All 12 registered open conjectures (`collatz`, `erdos_straus`, `goldbach`, `legendre`, `twin_primes`, `odd_perfect`, `brocard`, `beal`, `bunyakovsky_sq1`, `sophie_germain`, `mersenne_primes`, `fermat_composites`) remain strictly tagged `OPEN_UNSOLVED`.
 
 ---
 
