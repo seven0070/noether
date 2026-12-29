@@ -547,6 +547,9 @@ func (s scriptedProposer) Propose(ctx context.Context, conj LeanConjecture, prio
 
 func findLeanBinary(t *testing.T) string {
 	t.Helper()
+	if testing.Short() || os.Getenv("NOETHER_FAST_TESTS") == "1" {
+		t.Skip("skipping live Lean 4 test in short/fast mode")
+	}
 	if p, err := exec.LookPath("lean"); err == nil {
 		return p
 	}

@@ -1,6 +1,7 @@
 package vade
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -663,3 +664,156 @@ func (r *ConjectureRegistry) AllOpenUnsolved() bool {
 	}
 	return true
 }
+
+// KernelGatedMergeResult reports the outcome of a cold-Lean-gated 3-way branch merge.
+type KernelGatedMergeResult struct {
+	DAGMerge          *ThreeWayMergeResult `json:"dag_merge"`
+	PromotedModules   []string             `json:"promoted_modules,omitempty"`
+	ActiveLibraryHash string               `json:"active_library_hash,omitempty"`
+	LockPath          string               `json:"lock_path,omitempty"`
+	Error             string               `json:"error,omitempty"`
+}
+
+// SyncVerifiedLibraryToDAG reads all verified .lean modules from
+// $NOETHER_HOME/library/current and commits them as a snapshot on branch in dag.
+func SyncVerifiedLibraryToDAG(home string, dag *BranchDAGStore, branch, message string) (string, error) {
+	if dag == nil {
+		return "", errors.New("vade: dag store required")
+	}
+	status := InspectVerifiedLibrary(home)
+	snap := make(map[string]string)
+	if status != nil && status.Initialized && status.ActiveLibraryHash != "" {
+		modDir := filepath.Join(VerifiedLibraryRoot(home), "versions", status.ActiveLibraryHash, "NoetherLib")
+		entries, err := os.ReadDir(modDir)
+		if err != nil {
+			return "", fmt.Errorf("vade: read active library modules: %w", err)
+		}
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".lean") {
+				continue
+			}
+			modName := strings.TrimSuffix(e.Name(), ".lean")
+			raw, err := os.ReadFile(filepath.Join(modDir, e.Name()))
+			if err != nil {
+				return "", err
+			}
+			snap[modName] = string(raw)
+		}
+	}
+	var parents []string
+	if prev := dag.Head(branch); prev != "" {
+		parents = []string{prev}
+	}
+	if strings.TrimSpace(message) == "" {
+		message = "sync verified library"
+	}
+	h, err := dag.CommitBranchSnapshot(snap, parents, branch, message)
+	if err != nil {
+		return "", err
+	}
+	_ = dag.SetCurrent(h)
+	return h, nil
+}
+
+// KernelGatedThreeWayMerge unifies BranchDAGStore and the cold-verified Lean 4 library.
+// It checks 3-way conflicts without advancing targetBranch, promotes every merged
+// Lean module in topological import order through cold Lean 4.37.1 + axiom audit,
+// rolls back the active library on ANY failure (never advancing targetBranch), and
+// only commits the merge onto targetBranch once every module passes verification.
+func KernelGatedThreeWayMerge(
+	ctx context.Context,
+	home string,
+	dag *BranchDAGStore,
+	oursHash, theirsHash, targetBranch string,
+	resolutions map[string]string,
+	opts LibraryPromoteOptions,
+) (*KernelGatedMergeResult, error) {
+	if dag == nil {
+		return nil, errors.New("vade: dag store required")
+	}
+	// Stage merge WITHOUT advancing targetBranch yet.
+	dagMerge, err := dag.ThreeWayMerge(oursHash, theirsHash, "", resolutions)
+	if err != nil {
+		return nil, err
+	}
+	out := &KernelGatedMergeResult{DAGMerge: dagMerge}
+	if !dagMerge.Merged {
+		out.Error = "3-way merge has unresolved conflicts"
+		return out, fmt.Errorf("vade: %s (%d conflicts)", out.Error, len(dagMerge.Conflicts))
+	}
+	snap, err := dag.GetSnapshot(dagMerge.Hash)
+	if err != nil {
+		return out, err
+	}
+
+	// Parse dependencies for topological ordering across NoetherLib.<Dep> imports.
+	deps := make(map[string][]string, len(snap))
+	for mod, src := range snap {
+		if err := vlValidateModuleName(mod); err != nil {
+			out.Error = fmt.Sprintf("invalid module name %q: %v", mod, err)
+			return out, errors.New("vade: " + out.Error)
+		}
+		_, modDeps, err := vlValidateModuleSource(src)
+		if err != nil {
+			out.Error = fmt.Sprintf("module %s rejected before build: %v", mod, err)
+			return out, errors.New("vade: " + out.Error)
+		}
+		filtered := make([]string, 0, len(modDeps))
+		for _, d := range modDeps {
+			if _, inSnap := snap[d]; inSnap {
+				filtered = append(filtered, d)
+			}
+		}
+		deps[mod] = filtered
+	}
+	order, err := vlTopoSortModules(deps)
+	if err != nil {
+		out.Error = err.Error()
+		return out, err
+	}
+
+	preStatus := InspectVerifiedLibrary(home)
+	preHash := ""
+	if preStatus != nil && preStatus.Initialized {
+		preHash = preStatus.ActiveLibraryHash
+	}
+
+	promoted := make([]string, 0, len(order))
+	latestHash := preHash
+	for _, mod := range order {
+		res, pErr := PromoteLibraryModule(ctx, home, LibraryModuleSpec{
+			Name:   mod,
+			Source: snap[mod],
+			Domain: "branch_merge",
+		}, opts)
+		if pErr != nil || res == nil || !res.Promoted {
+			// Fail closed: restore pre-merge active version if one existed.
+			if preHash != "" {
+				_, _ = RollbackVerifiedLibrary(home, preHash)
+			}
+			msg := "cold Lean verification failed"
+			if pErr != nil {
+				msg = pErr.Error()
+			} else if res != nil && res.Error != "" {
+				msg = res.Error
+			}
+			out.Error = fmt.Sprintf("merge blocked on %s: %s", mod, msg)
+			out.ActiveLibraryHash = preHash
+			return out, errors.New("vade: " + out.Error)
+		}
+		promoted = append(promoted, mod)
+		latestHash = res.LibraryHash
+	}
+
+	// Only now advance targetBranch and current pointer in the DAG.
+	if targetBranch != "" {
+		if _, err := dag.CommitBranchSnapshot(snap, []string{oursHash, theirsHash}, targetBranch, "kernel-gated merge"); err != nil {
+			return out, err
+		}
+		_ = dag.SetCurrent(dagMerge.Hash)
+	}
+	out.PromotedModules = promoted
+	out.ActiveLibraryHash = latestHash
+	return out, nil
+}
+

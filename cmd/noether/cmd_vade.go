@@ -102,6 +102,8 @@ func cmdVADE(args []string) int {
 		return cmdVADEChamberUI(rest)
 	case "uncovered-demo":
 		return cmdVADEUncoveredDemo(rest)
+	case "unify-loop":
+		return cmdVADEUnifyLoop(rest)
 	case "discover-gate":
 		return cmdVADEDiscoverGate(rest)
 	case "discover-auto":
@@ -127,7 +129,7 @@ func cmdVADE(args []string) int {
 }
 
 func vadeUsage() {
-	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|steer-frontier|prime-tower|loop-sync|loop-kernel|loop-frontier|time-chamber|chamber-gateway|grand-unify|lib-promote|lib-status|lib-rollback|lib-lock|radar|ingest|beam-search|lib-branch|chamber-ui|uncovered-demo|discover-gate|discover-auto|discover-frontier|audit|status|sink|flashback> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|steer-frontier|prime-tower|loop-sync|loop-kernel|loop-frontier|time-chamber|chamber-gateway|grand-unify|lib-promote|lib-status|lib-rollback|lib-lock|radar|ingest|beam-search|lib-branch|chamber-ui|uncovered-demo|unify-loop|discover-gate|discover-auto|discover-frontier|audit|status|sink|flashback> [flags]")
 	fmt.Fprintln(os.Stderr, "subcommands:")
 	fmt.Fprintln(os.Stderr, "  run                --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  evolve             --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
@@ -163,10 +165,11 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  lib-lock           [--home=<dir>] [--out=library.lock.json] [--lake-dir=substrate] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  radar              [--home=<dir>] [--run-compound-demo=false] [--out=discoveries/radar] [--lean-bin=lean] [--lake-dir=substrate] [--otlp-endpoint=<url>] [--seed=42] [--timeout=90] [--json]")
 	fmt.Fprintln(os.Stderr, "  ingest             --url=<allowlisted-url> --kind=arxiv|mathoverflow|zulip|github|web [--home=<dir>] [--json]")
-	fmt.Fprintln(os.Stderr, "  beam-search        [--gate=poly|lean] [--goals=chain1,chain2,chain3,chain4] [--beam-width=3] [--home=<dir>] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
+	fmt.Fprintln(os.Stderr, "  beam-search        [--frontier] [--gate=poly|lean] [--goals=chain1,chain2,chain3,chain4] [--beam-width=3] [--home=<dir>] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
 	fmt.Fprintln(os.Stderr, "  lib-branch         [--action=init|verify|gc-plan|gc-apply|lock] [--keep-last=3] [--home=<dir>] [--json]")
 	fmt.Fprintln(os.Stderr, "  chamber-ui         [--addr=127.0.0.1:8765] [--home=<dir>]")
 	fmt.Fprintln(os.Stderr, "  uncovered-demo     [--home=<dir>] [--out=discoveries/uncovered] [--use-lean=true] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
+	fmt.Fprintln(os.Stderr, "  unify-loop         [--home=<dir>] [--out=discoveries/unify_loop] [--use-lean=true] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
 	fmt.Fprintln(os.Stderr, "  discover-gate      (--problem=<spec.json> | --demo-adversarial | --replay=<run-id>) [--store=<dir>] [--out=discoveries/discover_gate] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  discover-auto      [--config=<autonomous-config.json>] [--seed=42] [--max-runs=16] [--max-wall=120] [--stop-file=<path>] [--out=discoveries/discover_auto] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  discover-frontier  [--seed=42] [--max-runs=12] [--max-wall=120] [--stop-file=<path>] [--verify-lean=true] [--out=discoveries/discover_frontier] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
@@ -4519,8 +4522,9 @@ func cmdVADEIngest(args []string) int {
 
 func cmdVADEBeamSearch(args []string) int {
 	fs := flag.NewFlagSet("vade beam-search", flag.ContinueOnError)
+	frontier := fs.Bool("frontier", false, "run real Erdos-Straus p=101,109,113 compounding frontier beam")
 	gateKind := fs.String("gate", "poly", "verifier gate (poly|lean)")
-	goalsStr := fs.String("goals", "chain1,chain2,chain3,chain4", "comma-separated goal IDs")
+	goalsStr := fs.String("goals", "", "comma-separated goal IDs")
 	beamWidth := fs.Int("beam-width", 3, "beam width per level")
 	home := fs.String("home", "", "NOETHER_HOME override")
 	leanBin := fs.String("lean-bin", "lean", "path to lean binary")
@@ -4530,11 +4534,32 @@ func cmdVADEBeamSearch(args []string) int {
 		return 2
 	}
 	goals := make([]string, 0)
-	for _, g := range strings.Split(*goalsStr, ",") {
-		g = strings.TrimSpace(g)
-		if g != "" {
-			goals = append(goals, g)
+	if strings.TrimSpace(*goalsStr) != "" {
+		for _, g := range strings.Split(*goalsStr, ",") {
+			g = strings.TrimSpace(g)
+			if g != "" {
+				goals = append(goals, g)
+			}
 		}
+	}
+	if *frontier {
+		tracer := vade.NewAgentTelemetryTracer("noether", "41.0.0", 41)
+		rep, err := vade.RunFrontierCompoundingBeam(context.Background(), *home, *leanBin, *lakeDir, goals, tracer)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error running frontier beam search: %v\n", err)
+			return 1
+		}
+		if *asJSON {
+			b, _ := json.MarshalIndent(rep, "", "  ")
+			fmt.Println(string(b))
+			return 0
+		}
+		fmt.Printf("FrontierBeam [%s/lean]: tried=%d kept=%d killed=%d kill_rate=%.4f chain_depth=%d\n",
+			rep.ProposerLabel, rep.Tried, rep.Kept, rep.Killed, rep.KillRate, rep.ChainDepth)
+		return 0
+	}
+	if len(goals) == 0 {
+		goals = vade.DefaultChainGoals()
 	}
 	var gate vade.BeamGate
 	switch strings.ToLower(strings.TrimSpace(*gateKind)) {
@@ -4754,4 +4779,135 @@ func cmdVADEUncoveredDemo(args []string) int {
 	fmt.Printf("Noether v40.0 Uncovered Stack Demo: report=%s honesty=%v (12/12 OPEN_UNSOLVED)\n", reportPath, reg.AllOpenUnsolved())
 	return 0
 }
+
+func cmdVADEUnifyLoop(args []string) int {
+	fs := flag.NewFlagSet("vade unify-loop", flag.ContinueOnError)
+	home := fs.String("home", "", "NOETHER_HOME override")
+	outDir := fs.String("out", "discoveries/unify_loop", "output directory for unify-loop-report.json")
+	useLean := fs.Bool("use-lean", true, "run live Lean 4.37.1 frontier compounding & kernel-gated merge when lean is available")
+	leanBin := fs.String("lean-bin", "lean", "path to lean binary")
+	lakeDir := fs.String("lake-dir", "substrate", "path to pinned substrate")
+	asJSON := fs.Bool("json", false, "emit JSON output")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	resolvedHome := vade.ResolveNoetherHome(*home)
+	if err := os.MkdirAll(*outDir, 0o755); err != nil {
+		fmt.Fprintf(os.Stderr, "error creating out dir: %v\n", err)
+		return 1
+	}
+
+	ctx := context.Background()
+	tracer := vade.NewAgentTelemetryTracer("noether", "41.0.0", 65)
+
+	// 1. Offline ingestion fixture -> quarantine gate.
+	ing, err := vade.NewLiteratureIngestor(vade.IngestOptions{
+		Home: resolvedHome,
+		Fetcher: func(_ context.Context, _ string) ([]byte, int, error) {
+			return []byte(`<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>v41:1</id><title>Mordell p mod 4 Frontier</title><summary>Offline fixture for unified v41.0 loop.</summary></entry></feed>`), 200, nil
+		},
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ingest init error: %v\n", err)
+		return 1
+	}
+	ingItems, _, err := ing.Ingest(ctx, vade.ArxivLiveSampleURL, "arxiv")
+	if err != nil || len(ingItems) == 0 {
+		fmt.Fprintf(os.Stderr, "ingest error: %v\n", err)
+		return 1
+	}
+	refusedWithoutHuman := ing.Store().PromoteQuarantinedItem(ingItems[0].ID, true, false, "unify") != nil
+
+	// 2. Frontier beam + kernel-gated branch merge (when Lean 4 is available and enabled).
+	frontierSummary := map[string]any{"ran": false}
+	activeLibraryHash := ""
+	if *useLean {
+		if resolvedLean, lErr := exec.LookPath(*leanBin); lErr == nil {
+			beamRep, err := vade.RunFrontierCompoundingBeam(ctx, resolvedHome, resolvedLean, *lakeDir, []string{"frontier_es101", "frontier_es109_chain"}, tracer)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "frontier beam error: %v\n", err)
+				return 1
+			}
+			dag, err := vade.InitBranchDAG(resolvedHome)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "dag init error: %v\n", err)
+				return 1
+			}
+			baseHash, err := vade.SyncVerifiedLibraryToDAG(resolvedHome, dag, "main", "sync p=101,109")
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "dag sync error: %v\n", err)
+				return 1
+			}
+			baseSnap, _ := dag.GetSnapshot(baseHash)
+			branchSnap := make(map[string]string, len(baseSnap)+1)
+			for k, v := range baseSnap {
+				branchSnap[k] = v
+			}
+			branchSnap["FrontierESMod113"] = vade.FrontierESMod113Source()
+			theirsHash, _ := dag.CommitBranchSnapshot(branchSnap, []string{baseHash}, "feat-113", "add p=113")
+			mergeRes, err := vade.KernelGatedThreeWayMerge(ctx, resolvedHome, dag, baseHash, theirsHash, "main", nil, vade.LibraryPromoteOptions{
+				LeanBin: resolvedLean,
+				LakeDir: *lakeDir,
+			})
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "kernel-gated merge error: %v\n", err)
+				return 1
+			}
+			activeLibraryHash = mergeRes.ActiveLibraryHash
+			frontierSummary = map[string]any{
+				"ran":                 true,
+				"beam_tried":          beamRep.Tried,
+				"beam_kept":           beamRep.Kept,
+				"beam_killed":         beamRep.Killed,
+				"beam_chain_depth":    beamRep.ChainDepth,
+				"merged_modules":      mergeRes.PromotedModules,
+				"active_library_hash": activeLibraryHash,
+			}
+		} else {
+			frontierSummary["reason"] = "lean not in PATH"
+		}
+	} else {
+		frontierSummary["reason"] = "disabled via --use-lean=false"
+	}
+
+	// 3. Unified telemetry bridge + library-driven chamber-ui refresh.
+	srv, err := vade.NewChamberUIServer(resolvedHome)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "chamber-ui init error: %v\n", err)
+		return 1
+	}
+	streamedSpans := vade.StreamTracerToChamber(tracer, srv)
+	graphModules, err := vade.RefreshChamberFromLibrary(srv, resolvedHome, *lakeDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "chamber refresh error: %v\n", err)
+		return 1
+	}
+
+	reg := vade.NewConjectureRegistry()
+	report := map[string]any{
+		"schema":                  "noether.unify-loop/v1",
+		"version":                 "41.0.0",
+		"quarantine_refused_bare": refusedWithoutHuman,
+		"frontier_compounding":    frontierSummary,
+		"chamber_streamed_spans":  streamedSpans,
+		"chamber_graph_modules":   graphModules,
+		"active_library_hash":     activeLibraryHash,
+		"open_conjecture_count":   len(reg.StatusMap()),
+		"open_conjecture_honesty": reg.AllOpenUnsolved(),
+	}
+	reportPath := filepath.Join(*outDir, "unify-loop-report.json")
+	data, _ := json.MarshalIndent(report, "", "  ")
+	if err := os.WriteFile(reportPath, append(data, '\n'), 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "write report error: %v\n", err)
+		return 1
+	}
+	if *asJSON {
+		fmt.Println(string(data))
+		return 0
+	}
+	fmt.Printf("Noether v41.0 Unified Loop: report=%s graph_modules=%d spans=%d honesty=%v (12/12 OPEN_UNSOLVED)\n",
+		reportPath, graphModules, streamedSpans, reg.AllOpenUnsolved())
+	return 0
+}
+
 
