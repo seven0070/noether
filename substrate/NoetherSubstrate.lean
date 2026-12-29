@@ -7,4 +7,5 @@ import NoetherSubstrate.MordellExtended
 import NoetherSubstrate.BealAndOddPerfect
 import NoetherSubstrate.PrimeGapAndGoldbach
 import NoetherSubstrate.FermatAndMersenne
+import NoetherSubstrate.BunyakovskySq1
 import NoetherSubstrate.Smoke

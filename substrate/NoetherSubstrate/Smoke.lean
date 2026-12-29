@@ -7,6 +7,7 @@ import NoetherSubstrate.MordellExtended
 import NoetherSubstrate.BealAndOddPerfect
 import NoetherSubstrate.PrimeGapAndGoldbach
 import NoetherSubstrate.FermatAndMersenne
+import NoetherSubstrate.BunyakovskySq1
 
 namespace NoetherSubstrate.Smoke
 
@@ -19,6 +20,7 @@ open NoetherSubstrate.MordellExtended
 open NoetherSubstrate.BealAndOddPerfect
 open NoetherSubstrate.PrimeGapAndGoldbach
 open NoetherSubstrate.FermatAndMersenne
+open NoetherSubstrate.BunyakovskySq1
 
 /-- Smoke theorem 1: odd square modulo 8 applied to `2 * k + 1`. -/
 theorem smoke_nt_odd_sq_mod8 (k : Nat) : ((2 * k + 1) * (2 * k + 1)) % 8 = 1 :=
@@ -129,6 +131,22 @@ theorem smoke_fermat_mod3 (n : Nat) (hn : n ≥ 1) : fermat n % 3 = 2 :=
 theorem smoke_mersenne_div_mul (a b : Nat) : mersenne a ∣ mersenne (a * b) :=
   mersenne_div_mul a b
 
+/-- Smoke theorem 22: `n^2 + 1` is never divisible by `3`, `7`, or `11`. -/
+theorem smoke_bunya_never_div_3_7_11 (n : Nat) :
+    sqPlusOne n % 3 ≠ 0 ∧ sqPlusOne n % 7 ≠ 0 ∧ sqPlusOne n % 11 ≠ 0 :=
+  ⟨sq_plus_one_never_div3 n, sq_plus_one_never_div7 n, sq_plus_one_never_div11 n⟩
+
+/-- Smoke theorem 23: exact mod-5 divisibility criterion for `n^2 + 1`. -/
+theorem smoke_bunya_mod5_div (n : Nat) :
+    sqPlusOne n % 5 = 0 ↔ n % 5 = 2 ∨ n % 5 = 3 :=
+  sq_plus_one_mod5_div n
+
+/-- Smoke theorem 24: mod-10 prime filter for `n^2 + 1` with `n ≥ 4`. -/
+theorem smoke_bunya_prime_ge17_mod10 (n : Nat) (hn : n ≥ 4)
+    (hp : PrimeGapAndGoldbach.IsPrime (sqPlusOne n)) :
+    n % 10 = 0 ∨ n % 10 = 4 ∨ n % 10 = 6 :=
+  sq_plus_one_prime_ge17_mod10 n hn hp
+
 #print axioms NoetherSubstrate.Smoke.smoke_nt_odd_sq_mod8
 #print axioms NoetherSubstrate.Smoke.smoke_nt_fermat_coprime_step
 #print axioms NoetherSubstrate.Smoke.smoke_analysis_triangle
@@ -150,5 +168,8 @@ theorem smoke_mersenne_div_mul (a b : Nat) : mersenne a ∣ mersenne (a * b) :=
 #print axioms NoetherSubstrate.Smoke.smoke_fermat_5_euler
 #print axioms NoetherSubstrate.Smoke.smoke_fermat_mod3
 #print axioms NoetherSubstrate.Smoke.smoke_mersenne_div_mul
+#print axioms NoetherSubstrate.Smoke.smoke_bunya_never_div_3_7_11
+#print axioms NoetherSubstrate.Smoke.smoke_bunya_mod5_div
+#print axioms NoetherSubstrate.Smoke.smoke_bunya_prime_ge17_mod10
 
 end NoetherSubstrate.Smoke
