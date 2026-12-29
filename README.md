@@ -1,8 +1,10 @@
-# Noether v39.0
+# Noether v40.0
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
 > *"Every mathematical answer should come with evidence of why it is correct."*
+
+> **What's new in `v40.0` (Stair 64):** Native zero-dependency integration of the five-pillar `Stair 63 Uncovered` stack — allowlisted literature ingestion & fail-closed quarantine (`noether vade ingest`), pluggable beam proposer + exact rational polynomial gate + live Lean 4 kernel gate (`noether vade beam-search`), hand-written OTLP protobuf/gRPC wire codec + trace waterfall + stateful `firing→resolved` alert lifecycle, zero-CDN Live Visual Time Chamber & collector server (`noether vade chamber-ui`), and content-addressed library branch DAG with 3-way merge conflict detection, GC, optional auto-git (default OFF), and 12/12 `OPEN_UNSOLVED` registry (`noether vade lib-branch`, `noether vade uncovered-demo`). Frozen TCB, zero external Go deps, and pinned `substrate/` (`13` modules, `179` declarations, `27/27` smoke) remain untouched.
 
 **Noether** (`.noe`) is a statically typed, zero-dependency language for Mathematics, Physics, Certified Combinatorial Search, Lean 4 Theorem Compounding, Autonomous Multi-Domain Research Campaigns, and Trustworthy AI Verification. Implemented in pure **Go 1.27.5** (`CGO_ENABLED=0`, zero external modules in [`go.mod`](go.mod)), it compiles into two static `linux/amd64` binaries: the full language/solver runtime **`bin/noether`** (`~24M`) and the isolated minimal verifier **`bin/noether-verify`** (`~5.6M`), plus a browser WebAssembly build (`tools/noether-symbiote/wasm/noether.wasm`, `~8.8M`).
 
