@@ -6,6 +6,7 @@ import NoetherSubstrate.MordellErdosStraus
 import NoetherSubstrate.MordellExtended
 import NoetherSubstrate.BealAndOddPerfect
 import NoetherSubstrate.PrimeGapAndGoldbach
+import NoetherSubstrate.FermatAndMersenne
 
 namespace NoetherSubstrate.Smoke
 
@@ -17,6 +18,7 @@ open NoetherSubstrate.MordellErdosStraus
 open NoetherSubstrate.MordellExtended
 open NoetherSubstrate.BealAndOddPerfect
 open NoetherSubstrate.PrimeGapAndGoldbach
+open NoetherSubstrate.FermatAndMersenne
 
 /-- Smoke theorem 1: odd square modulo 8 applied to `2 * k + 1`. -/
 theorem smoke_nt_odd_sq_mod8 (k : Nat) : ((2 * k + 1) * (2 * k + 1)) % 8 = 1 :=
@@ -115,6 +117,18 @@ theorem smoke_sophie_germain_mod6 (p : Nat)
     (h5 : p ≥ 5) : p % 6 = 5 :=
   sophie_germain_ge5_mod6 p hp hsg h5
 
+/-- Smoke theorem 19: Euler's 1732 factorization of the Fermat number `F_5`. -/
+theorem smoke_fermat_5_euler : fermat 5 = 641 * 6700417 :=
+  fermat_5_euler_factor
+
+/-- Smoke theorem 20: Fermat numbers `F_n` (`n ≥ 1`) are congruent to `2` modulo `3`. -/
+theorem smoke_fermat_mod3 (n : Nat) (hn : n ≥ 1) : fermat n % 3 = 2 :=
+  fermat_mod3_eq2 n hn
+
+/-- Smoke theorem 21: Mersenne divisibility `M_a ∣ M_(a * b)`. -/
+theorem smoke_mersenne_div_mul (a b : Nat) : mersenne a ∣ mersenne (a * b) :=
+  mersenne_div_mul a b
+
 #print axioms NoetherSubstrate.Smoke.smoke_nt_odd_sq_mod8
 #print axioms NoetherSubstrate.Smoke.smoke_nt_fermat_coprime_step
 #print axioms NoetherSubstrate.Smoke.smoke_analysis_triangle
@@ -133,5 +147,8 @@ theorem smoke_sophie_germain_mod6 (p : Nat)
 #print axioms NoetherSubstrate.Smoke.smoke_twin_prime_mid_div6
 #print axioms NoetherSubstrate.Smoke.smoke_goldbach_mod6
 #print axioms NoetherSubstrate.Smoke.smoke_sophie_germain_mod6
+#print axioms NoetherSubstrate.Smoke.smoke_fermat_5_euler
+#print axioms NoetherSubstrate.Smoke.smoke_fermat_mod3
+#print axioms NoetherSubstrate.Smoke.smoke_mersenne_div_mul
 
 end NoetherSubstrate.Smoke

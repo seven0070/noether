@@ -78,6 +78,8 @@ func cmdVADE(args []string) int {
 		return cmdVADELoopFrontier(rest)
 	case "time-chamber":
 		return cmdVADETimeChamber(rest)
+	case "chamber-gateway":
+		return cmdVADEChamberGateway(rest)
 	case "audit":
 		return cmdVADEAudit(rest)
 	case "status":
@@ -97,7 +99,7 @@ func cmdVADE(args []string) int {
 }
 
 func vadeUsage() {
-	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|steer-frontier|prime-tower|loop-sync|loop-kernel|loop-frontier|time-chamber|audit|status|sink|flashback> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|steer-frontier|prime-tower|loop-sync|loop-kernel|loop-frontier|time-chamber|chamber-gateway|audit|status|sink|flashback> [flags]")
 	fmt.Fprintln(os.Stderr, "subcommands:")
 	fmt.Fprintln(os.Stderr, "  run                --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  evolve             --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
@@ -125,6 +127,7 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  loop-kernel        [--addr=127.0.0.1:8766] [--origin=https://noether-loop.apps.grok.bot] [--token=<secret>] [--token-env=NOETHER_LOOP_TOKEN] [--allow-non-loopback=false] [--lean-bin=lean] [--lake-dir=substrate] [--timeout=30]")
 	fmt.Fprintln(os.Stderr, "  loop-frontier      [--subject=.] [--primes=11,19,23,31,43,47,59,67,71,79,83,103,107,127,131,167,179,191,223,239] [--collatz-bits=16] [--verify-lean=true] [--out=discoveries/loop_frontier] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
 	fmt.Fprintln(os.Stderr, "  time-chamber       [--subject=.] [--snapshot-in=<file.json>] [--snapshot-out=<file.json>] [--out=discoveries/time_chamber] [--domain=\"Whole Mathematics\"] [--time-dilation=365] [--inside-days=30] [--seed=2026] [--verify-lean=true] [--shadow=false] [--lean-bin=lean] [--lake-dir=substrate] [--timeout=90] [--json]")
+	fmt.Fprintln(os.Stderr, "  chamber-gateway    [--run-phase4-demo] [--addr=127.0.0.1:8767] [--origin=https://noether-time-chamber.apps.grok.bot] [--token=<secret>] [--token-env=NOETHER_CHAMBER_TOKEN] [--allow-non-loopback=false] [--subject=.] [--snapshot-in=<file.json>] [--out=discoveries/chamber_gateway] [--lean-bin=lean] [--lake-dir=substrate] [--timeout=90] [--json]")
 	fmt.Fprintln(os.Stderr, "  audit      --ledger=<path/ledger.jsonl> [--check-drat=true] [--cross-check=false] [--check-lean=false] [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  status     --ledger=<path/ledger.jsonl> [--json]")
 	fmt.Fprintln(os.Stderr, "  sink       --workspace=<dir> [--max-cx=32] [--json]")
@@ -3664,5 +3667,112 @@ func cmdVADETimeChamber(args []string) int {
 	fmt.Printf("Report JSON:          %s (sha256=%.12s)\n", rep.ReportJSONPath, rep.ManifestSHA256)
 	fmt.Printf("Report Markdown:      %s\n", rep.ReportMDPath)
 	fmt.Printf("Elapsed:              %dms\n", rep.WallTimeMs)
+	return 0
+}
+
+func cmdVADEChamberGateway(args []string) int {
+	fs := flag.NewFlagSet("vade chamber-gateway", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	runDemo := fs.Bool("run-phase4-demo", false, "run reproducible in-process Phase 4 gateway end-to-end demo")
+	addr := fs.String("addr", "127.0.0.1:8767", "listen address (loopback only unless --allow-non-loopback)")
+	origin := fs.String("origin", "https://noether-time-chamber.apps.grok.bot", "allowed CORS origin")
+	tokenFlag := fs.String("token", "", "bearer/header auth token (falls back to --token-env)")
+	tokenEnv := fs.String("token-env", "NOETHER_CHAMBER_TOKEN", "environment variable holding auth token when --token is empty")
+	allowNonLoopback := fs.Bool("allow-non-loopback", false, "explicitly allow binding to a non-loopback address")
+	subject := fs.String("subject", ".", "subject directory to audit read-only")
+	snapshotIn := fs.String("snapshot-in", "", "optional Time Chamber snapshot JSON to import on startup")
+	outDir := fs.String("out", "discoveries/chamber_gateway", "output directory for Phase 4 demo report and snapshot")
+	leanBinFlag := fs.String("lean-bin", "lean", "path to Lean 4 binary")
+	lakeDir := fs.String("lake-dir", "substrate", "pinned Lake substrate directory")
+	timeoutSec := fs.Int("timeout", 90, "timeout in seconds for Lean verification calls")
+	asJSON := fs.Bool("json", false, "output structured JSON report for --run-phase4-demo")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	if *timeoutSec <= 0 {
+		fmt.Fprintln(os.Stderr, "error: --timeout must be > 0")
+		return 2
+	}
+
+	tok := strings.TrimSpace(*tokenFlag)
+	if tok == "" {
+		if envName := strings.TrimSpace(*tokenEnv); envName != "" {
+			tok = strings.TrimSpace(os.Getenv(envName))
+		}
+	}
+
+	leanArg := strings.TrimSpace(*leanBinFlag)
+	leanBin := leanArg
+	var err error
+	if leanArg == "" || leanArg == "lean" {
+		leanBin, err = resolveLeanBin("")
+	} else if p, lookErr := exec.LookPath(leanArg); lookErr == nil {
+		leanBin = p
+	} else {
+		leanBin, err = resolveLeanBin(leanArg)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+
+	cfg := vade.ChamberGatewayConfig{
+		Addr:                 strings.TrimSpace(*addr),
+		AllowedOrigin:        strings.TrimSpace(*origin),
+		Token:                tok,
+		AllowNonLoopback:     *allowNonLoopback,
+		SubjectRoot:          strings.TrimSpace(*subject),
+		SnapshotPath:         strings.TrimSpace(*snapshotIn),
+		OutDir:               strings.TrimSpace(*outDir),
+		LeanBin:              leanBin,
+		LakeDir:              strings.TrimSpace(*lakeDir),
+		RequireHumanApproval: true,
+		Timeout:              time.Duration(*timeoutSec) * time.Second,
+	}
+
+	if *runDemo {
+		rep, err := vade.RunChamberPhase4Demo(context.Background(), cfg)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error running chamber-gateway demo: %v\n", err)
+			return 1
+		}
+		if *asJSON {
+			b, _ := json.MarshalIndent(rep, "", "  ")
+			fmt.Println(string(b))
+			return 0
+		}
+		fmt.Printf("Phase:                %s\n", rep.Phase)
+		fmt.Printf("Toolchain ID:         %s\n", rep.ToolchainID)
+		fmt.Printf("Security Gates:       health=%v edicts=%d unauth_401=%v publish_403=%v\n",
+			rep.HealthOK, rep.EdictsCount, rep.UnauthBlocked401, rep.PublishApprovalBlocked403)
+		fmt.Printf("Guild Dispatches:     proof=%v sorry_rejected=%v atp=%v tcb=%v nt=%v fermat_mersenne=%v sec=%v\n",
+			rep.ProofEngineerPassed, rep.SorryTrapRejected, rep.ATPResearcherPassed,
+			rep.TCBAuditorPassed, rep.NumberTheoristPassed, rep.FermatMersenneVerified, rep.SecurityEngineerPassed)
+		fmt.Printf("Substrate:            decls=%d smoke=%v\n", rep.SubstrateDeclCount, rep.SubstrateSmokePassed)
+		fmt.Printf("Merkle-DAG Ledger:    intact=%v entries=%d tamper_detected=%v head=%.12s\n",
+			rep.LedgerIntact, rep.LedgerEntries, rep.TamperCheckDetected, rep.LedgerHeadHash)
+		fmt.Printf("Soundness & Safety:   subject_untouched=%v all_gates=%v open_conjecture_honesty=%v\n",
+			rep.SubjectUntouched, rep.AllSoundnessGatesPassed, rep.OpenConjectureHonesty)
+		fmt.Printf("Report JSON:          %s (sha256=%.12s)\n", rep.ReportJSONPath, rep.ManifestSHA256)
+		fmt.Printf("Snapshot JSON:        %s\n", rep.SnapshotOutPath)
+		fmt.Printf("Elapsed:              %dms\n", rep.WallTimeMs)
+		return 0
+	}
+
+	if err := vade.ValidateChamberGatewayConfig(cfg); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+	fmt.Fprintf(os.Stderr, "Noether Time Chamber Phase 4 gateway listening on http://%s (origin=%s, require_human_approval=true)\n",
+		cfg.Addr, cfg.AllowedOrigin)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	if err := vade.StartChamberGatewayServer(ctx, cfg); err != nil {
+		fmt.Fprintf(os.Stderr, "error running chamber-gateway: %v\n", err)
+		return 1
+	}
 	return 0
 }
