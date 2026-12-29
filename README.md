@@ -1,10 +1,10 @@
-# Noether v41.0
+# Noether v42.0
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
 > *"Every mathematical answer should come with evidence of why it is correct."*
 
-> **What's new in `v41.0` (Stair 65):** Unifies the `v38–v40` subsystems into one kernel-gated frontier compounding loop — cold Lean 4.37.1-gated 3-way branch merge & library sync (`KernelGatedThreeWayMerge`, `SyncVerifiedLibraryToDAG`), real Erdős–Straus $p \equiv 1 \pmod 4$ frontier beam proposer extending `MordellMod1.lean` (`p = 101, 109, 113` via `noether vade beam-search --frontier`), unified OTLP telemetry bridge & library-driven `chamber-ui` human-approval control plane (`StreamTracerToChamber`, `RefreshChamberFromLibrary`, `EnqueueLibraryApproval`, `DecideLibraryApproval`), fast local `-short` / `NOETHER_FAST_TESTS=1` test discipline, canonical Proof-to-UI E2E test, and `noether vade unify-loop`. Frozen TCB, zero external Go deps, and pinned `substrate/` (`13` modules, `179` decls, `27/27` smoke) remain untouched.
+> **What's new in `v42.0` (Stair 66):** Multi-turn Lean 4.37.1 compiler-feedback LLM repair loop with hard per-run request/token/USD budget guardrails and strict provenance separation (`LIVE_LLM` vs `REPLAYED_TRANSCRIPT` vs `NOT_AN_LLM`), untrusted-data prompt-injection isolation for quarantined literature (`FrameQuarantinedContext`), secret-stripping zero-dependency HTTP record/replay cassettes (`CassetteTransport`), Collatz `mod 4` pure-core descent lemmas (`FrontierCollatzMod4`), and the honest `noether vade eval-proposer` benchmark CLI (`pass@1`, `pass@k`, adversarial kill rate, compounding depth, tokens/cost per verified lemma). Frozen TCB, zero external Go deps, and pinned `substrate/` (`13` modules, `179` decls, `27/27` smoke) remain untouched.
 
 **Noether** (`.noe`) is a statically typed, zero-dependency language for Mathematics, Physics, Certified Combinatorial Search, Lean 4 Theorem Compounding, Autonomous Multi-Domain Research Campaigns, and Trustworthy AI Verification. Implemented in pure **Go 1.27.5** (`CGO_ENABLED=0`, zero external modules in [`go.mod`](go.mod)), it compiles into two static `linux/amd64` binaries: the full language/solver runtime **`bin/noether`** (`~24M`) and the isolated minimal verifier **`bin/noether-verify`** (`~5.6M`), plus a browser WebAssembly build (`tools/noether-symbiote/wasm/noether.wasm`, `~8.8M`).
 
