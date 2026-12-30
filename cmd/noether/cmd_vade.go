@@ -116,6 +116,12 @@ func cmdVADE(args []string) int {
 		return cmdVADEConsoleSync(rest)
 	case "premise":
 		return cmdVADEPremise(rest)
+	case "lean-goal":
+		return cmdVADELeanGoal(rest)
+	case "inbox":
+		return cmdVADEInbox(rest)
+	case "organs-sync":
+		return cmdVADEOrgansSync(rest)
 	case "discover-gate":
 		return cmdVADEDiscoverGate(rest)
 	case "discover-auto":
@@ -141,7 +147,7 @@ func cmdVADE(args []string) int {
 }
 
 func vadeUsage() {
-	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|steer-frontier|prime-tower|loop-sync|loop-kernel|loop-frontier|time-chamber|chamber-gateway|grand-unify|lib-promote|lib-status|lib-rollback|lib-lock|radar|ingest|beam-search|lib-branch|chamber-ui|uncovered-demo|unify-loop|eval-proposer|frontier-synth|lib-audit|swarm-run|console-sync|premise|discover-gate|discover-auto|discover-frontier|audit|status|sink|flashback> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|steer-frontier|prime-tower|loop-sync|loop-kernel|loop-frontier|time-chamber|chamber-gateway|grand-unify|lib-promote|lib-status|lib-rollback|lib-lock|radar|ingest|beam-search|lib-branch|chamber-ui|uncovered-demo|unify-loop|eval-proposer|frontier-synth|lib-audit|swarm-run|console-sync|premise|lean-goal|inbox|organs-sync|discover-gate|discover-auto|discover-frontier|audit|status|sink|flashback> [flags]")
 	fmt.Fprintln(os.Stderr, "subcommands:")
 	fmt.Fprintln(os.Stderr, "  run                --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  evolve             --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
@@ -187,7 +193,10 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  lib-audit          (--export=<bundle.tar.gz|dir> | --bundle=<path> | --lock=<library.lock.json>) [--verify-lean=true] [--home=<dir>] [--lake-dir=substrate] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  swarm-run          [--workers=2] [--es-min-prime=137] [--es-count=2] [--collatz-max-k=4] [--verify-lean=true] [--export-bundle=<path>] [--home=<dir>] [--out=discoveries/swarm_run] [--lake-dir=substrate] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  console-sync       [--url=https://noether-console.apps.grok.bot] [--fixture=<file.json>] [--offline=false] [--max-concepts=8] [--verify-lean=true] [--export-bundle=<path>] [--home=<dir>] [--out=discoveries/console_sync] [--lake-dir=substrate] [--lean-bin=lean] [--json]")
-	fmt.Fprintln(os.Stderr, "  premise            --q=<query> [--limit=10] [--home=<dir>] [--lake-dir=substrate] [--console-url=<url>] [--json]")
+	fmt.Fprintln(os.Stderr, "  premise            (--q=<query> | --dump=<path.jsonl>) [--limit=10] [--home=<dir>] [--lake-dir=substrate] [--console-url=<url>] [--json]")
+	fmt.Fprintln(os.Stderr, "  lean-goal          --stmt=<prop> (--tactic=<tac> | --tactics=<t1;t2>) [--imports=<csv>] [--home=<dir>] [--lake-dir=substrate] [--lean-bin=lean] [--json]")
+	fmt.Fprintln(os.Stderr, "  inbox              [--action=list|sync] [--home=<dir>] [--json]")
+	fmt.Fprintln(os.Stderr, "  organs-sync        [--url=https://noether-organs.apps.grok.bot] [--offline=false] [--verify-lean=true] [--dump-premises=<path.jsonl>] [--home=<dir>] [--out=discoveries/organs_sync] [--lake-dir=substrate] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  discover-gate      (--problem=<spec.json> | --demo-adversarial | --replay=<run-id>) [--store=<dir>] [--out=discoveries/discover_gate] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  discover-auto      [--config=<autonomous-config.json>] [--seed=42] [--max-runs=16] [--max-wall=120] [--stop-file=<path>] [--out=discoveries/discover_auto] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  discover-frontier  [--seed=42] [--max-runs=12] [--max-wall=120] [--stop-file=<path>] [--verify-lean=true] [--out=discoveries/discover_frontier] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
@@ -5262,6 +5271,7 @@ func cmdVADEConsoleSync(args []string) int {
 func cmdVADEPremise(args []string) int {
 	fs := flag.NewFlagSet("vade premise", flag.ContinueOnError)
 	query := fs.String("q", "", "premise search query (max 200 chars)")
+	dumpPath := fs.String("dump", "", "optional JSONL output path to dump full indexed premise corpus")
 	limit := fs.Int("limit", 10, "maximum results to return (1..100)")
 	home := fs.String("home", "", "NOETHER_HOME override")
 	lakeDir := fs.String("lake-dir", "substrate", "path to pinned substrate")
@@ -5270,12 +5280,38 @@ func cmdVADEPremise(args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	if dp := strings.TrimSpace(*dumpPath); dp != "" {
+		idx, err := vade.BuildLocalPremiseIndex(*home, *lakeDir)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "premise index error: %v\n", err)
+			return 1
+		}
+		cnt, sha, err := idx.DumpJSONL(dp)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "premise dump error: %v\n", err)
+			return 1
+		}
+		out := map[string]any{
+			"ok":        true,
+			"method":    "bm25_fields",
+			"dump_path": dp,
+			"count":     cnt,
+			"sha256":    sha,
+		}
+		if *asJSON {
+			b, _ := json.MarshalIndent(out, "", "  ")
+			fmt.Println(string(b))
+			return 0
+		}
+		fmt.Printf("Noether v47.0 Premise Dump: path=%s count=%d sha256=%s\n", dp, cnt, sha)
+		return 0
+	}
 	q := strings.TrimSpace(*query)
 	if q == "" && fs.NArg() > 0 {
 		q = strings.TrimSpace(strings.Join(fs.Args(), " "))
 	}
 	if q == "" {
-		fmt.Fprintln(os.Stderr, "error: --q=<query> is required")
+		fmt.Fprintln(os.Stderr, "error: --q=<query> or --dump=<path.jsonl> is required")
 		return 2
 	}
 	idx, err := vade.BuildLocalPremiseIndex(*home, *lakeDir)
@@ -5302,10 +5338,169 @@ func cmdVADEPremise(args []string) int {
 		fmt.Println(string(b))
 		return 0
 	}
-	fmt.Printf("Noether v46.0 Premise Search (method=%s indexed=%d query=%q): %d hit(s)\n",
+	fmt.Printf("Noether v47.0 Premise Search (method=%s indexed=%d query=%q): %d hit(s)\n",
 		res.Method, res.IndexedDocs, res.Query, len(res.Results))
 	for i, h := range res.Results {
 		fmt.Printf("  %2d. [%.4f] (%s/%s) %s — %s:%d\n", i+1, h.Score, h.Source, h.Kind, h.Name, h.File, h.Line)
+	}
+	return 0
+}
+
+func cmdVADELeanGoal(args []string) int {
+	fs := flag.NewFlagSet("vade lean-goal", flag.ContinueOnError)
+	stmt := fs.String("stmt", "", "Lean 4 proposition statement to probe")
+	tactic := fs.String("tactic", "", "single Lean 4 tactic to apply")
+	tacticsStr := fs.String("tactics", "", "semicolon-separated Lean 4 tactics to apply")
+	importsStr := fs.String("imports", "", "optional comma-separated NoetherSubstrate.* or NoetherLib.* imports")
+	home := fs.String("home", "", "NOETHER_HOME override")
+	lakeDir := fs.String("lake-dir", "substrate", "path to pinned substrate")
+	leanBin := fs.String("lean-bin", "lean", "path to lean binary")
+	asJSON := fs.Bool("json", false, "emit JSON output")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if strings.TrimSpace(*stmt) == "" {
+		fmt.Fprintln(os.Stderr, "error: --stmt=<prop> is required")
+		return 2
+	}
+	var tactics []string
+	if strings.TrimSpace(*tactic) != "" {
+		tactics = append(tactics, strings.TrimSpace(*tactic))
+	}
+	if strings.TrimSpace(*tacticsStr) != "" {
+		for _, tok := range strings.Split(*tacticsStr, ";") {
+			if tt := strings.TrimSpace(tok); tt != "" {
+				tactics = append(tactics, tt)
+			}
+		}
+	}
+	if len(tactics) == 0 {
+		fmt.Fprintln(os.Stderr, "error: --tactic or --tactics is required")
+		return 2
+	}
+	var imports []string
+	if strings.TrimSpace(*importsStr) != "" {
+		for _, tok := range strings.Split(*importsStr, ",") {
+			if it := strings.TrimSpace(tok); it != "" {
+				imports = append(imports, it)
+			}
+		}
+	}
+	resolvedLean := *leanBin
+	if p, err := exec.LookPath(*leanBin); err == nil {
+		resolvedLean = p
+	}
+	res, err := vade.EvaluateLeanGoalStep(context.Background(), vade.LeanGoalRequest{
+		Statement: *stmt,
+		Tactics:   tactics,
+		Imports:   imports,
+		Home:      *home,
+		LakeDir:   *lakeDir,
+		LeanBin:   resolvedLean,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "lean-goal error: %v\n", err)
+		return 1
+	}
+	if *asJSON {
+		b, _ := json.MarshalIndent(res, "", "  ")
+		fmt.Println(string(b))
+		return 0
+	}
+	fmt.Printf("Noether v47.0 Lean Goal: ok=%v solved=%v remaining=%d\n", res.OK, res.Solved, len(res.RemainingGoals))
+	for i, g := range res.RemainingGoals {
+		fmt.Printf("Goal %d:\n%s\n", i+1, g)
+	}
+	if res.CompilerErrors != "" {
+		fmt.Fprintf(os.Stderr, "%s\n", res.CompilerErrors)
+	}
+	return 0
+}
+
+func cmdVADEInbox(args []string) int {
+	fs := flag.NewFlagSet("vade inbox", flag.ContinueOnError)
+	action := fs.String("action", "list", "inbox action: list | sync")
+	home := fs.String("home", "", "NOETHER_HOME override")
+	asJSON := fs.Bool("json", false, "emit JSON output")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	switch strings.TrimSpace(*action) {
+	case "sync":
+		added, total, path, err := vade.SyncQuarantineToInbox(*home)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "inbox sync error: %v\n", err)
+			return 1
+		}
+		out := map[string]any{"ok": true, "action": "sync", "added": added, "total": total, "path": path, "label": vade.ExternalUnverifiedLabel}
+		if *asJSON {
+			b, _ := json.MarshalIndent(out, "", "  ")
+			fmt.Println(string(b))
+			return 0
+		}
+		fmt.Printf("Noether v47.0 Inbox Sync: added=%d total=%d path=%s (label=%s)\n", added, total, path, vade.ExternalUnverifiedLabel)
+		return 0
+	case "list":
+		items, err := vade.ListInbox(*home)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "inbox list error: %v\n", err)
+			return 1
+		}
+		out := map[string]any{"ok": true, "action": "list", "total": len(items), "path": vade.InboxPath(*home), "items": items}
+		if *asJSON {
+			b, _ := json.MarshalIndent(out, "", "  ")
+			fmt.Println(string(b))
+			return 0
+		}
+		fmt.Printf("Noether v47.0 Inbox: %d item(s) at %s\n", len(items), vade.InboxPath(*home))
+		return 0
+	default:
+		fmt.Fprintf(os.Stderr, "error: unknown --action %q (want list|sync)\n", *action)
+		return 2
+	}
+}
+
+func cmdVADEOrgansSync(args []string) int {
+	fs := flag.NewFlagSet("vade organs-sync", flag.ContinueOnError)
+	baseURL := fs.String("url", "https://noether-organs.apps.grok.bot", "Noether Organs base URL")
+	offline := fs.Bool("offline", false, "use built-in offline fixture without network")
+	verifyLean := fs.Bool("verify-lean", true, "run live Lean 4.37.1 lean-goal probe")
+	dumpPremises := fs.String("dump-premises", "", "optional JSONL output path for premise corpus dump")
+	home := fs.String("home", "", "NOETHER_HOME override")
+	outDir := fs.String("out", "discoveries/organs_sync", "output directory for organs-sync-report.json")
+	lakeDir := fs.String("lake-dir", "substrate", "path to pinned substrate")
+	leanBin := fs.String("lean-bin", "lean", "path to lean binary")
+	asJSON := fs.Bool("json", false, "emit JSON output")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	resolvedLean := *leanBin
+	if *verifyLean {
+		if p, err := exec.LookPath(*leanBin); err == nil {
+			resolvedLean = p
+		}
+	}
+	rep, err := vade.RunOrgansSync(context.Background(), vade.OrgansSyncOptions{
+		BaseURL:          *baseURL,
+		Offline:          *offline,
+		VerifyLean:       *verifyLean,
+		DumpPremisesPath: *dumpPremises,
+		Home:             *home,
+		OutDir:           *outDir,
+		LakeDir:          *lakeDir,
+		LeanBin:          resolvedLean,
+	})
+	if *asJSON && rep != nil {
+		b, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(b))
+	} else if rep != nil {
+		fmt.Printf("Noether v47.0 Organs Sync: mode=%s parity=%d/%d inbox=%d premises=%d goal_probe_ok=%v honesty=%v (12/12 OPEN_UNSOLVED)\n",
+			rep.SourceMode, rep.ParityClosedCount, len(rep.ParityMatrix), rep.InboxTotal,
+			rep.PremiseDumpCount, rep.GoalProbeOK, rep.OpenConjectureHonesty)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "organs-sync error: %v\n", err)
+		return 1
 	}
 	return 0
 }
