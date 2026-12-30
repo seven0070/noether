@@ -112,6 +112,10 @@ func cmdVADE(args []string) int {
 		return cmdVADELibAudit(rest)
 	case "swarm-run":
 		return cmdVADESwarmRun(rest)
+	case "console-sync":
+		return cmdVADEConsoleSync(rest)
+	case "premise":
+		return cmdVADEPremise(rest)
 	case "discover-gate":
 		return cmdVADEDiscoverGate(rest)
 	case "discover-auto":
@@ -137,7 +141,7 @@ func cmdVADE(args []string) int {
 }
 
 func vadeUsage() {
-	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|steer-frontier|prime-tower|loop-sync|loop-kernel|loop-frontier|time-chamber|chamber-gateway|grand-unify|lib-promote|lib-status|lib-rollback|lib-lock|radar|ingest|beam-search|lib-branch|chamber-ui|uncovered-demo|unify-loop|eval-proposer|frontier-synth|lib-audit|swarm-run|discover-gate|discover-auto|discover-frontier|audit|status|sink|flashback> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|steer-frontier|prime-tower|loop-sync|loop-kernel|loop-frontier|time-chamber|chamber-gateway|grand-unify|lib-promote|lib-status|lib-rollback|lib-lock|radar|ingest|beam-search|lib-branch|chamber-ui|uncovered-demo|unify-loop|eval-proposer|frontier-synth|lib-audit|swarm-run|console-sync|premise|discover-gate|discover-auto|discover-frontier|audit|status|sink|flashback> [flags]")
 	fmt.Fprintln(os.Stderr, "subcommands:")
 	fmt.Fprintln(os.Stderr, "  run                --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  evolve             --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
@@ -182,6 +186,8 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  frontier-synth     [--es-min-prime=137] [--es-count=2] [--type2-primes=csv] [--collatz-max-k=5] [--sieve-count=0] [--verify-lean=true] [--home=<dir>] [--out=discoveries/frontier_synth] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
 	fmt.Fprintln(os.Stderr, "  lib-audit          (--export=<bundle.tar.gz|dir> | --bundle=<path> | --lock=<library.lock.json>) [--verify-lean=true] [--home=<dir>] [--lake-dir=substrate] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  swarm-run          [--workers=2] [--es-min-prime=137] [--es-count=2] [--collatz-max-k=4] [--verify-lean=true] [--export-bundle=<path>] [--home=<dir>] [--out=discoveries/swarm_run] [--lake-dir=substrate] [--lean-bin=lean] [--json]")
+	fmt.Fprintln(os.Stderr, "  console-sync       [--url=https://noether-console.apps.grok.bot] [--fixture=<file.json>] [--offline=false] [--max-concepts=8] [--verify-lean=true] [--export-bundle=<path>] [--home=<dir>] [--out=discoveries/console_sync] [--lake-dir=substrate] [--lean-bin=lean] [--json]")
+	fmt.Fprintln(os.Stderr, "  premise            --q=<query> [--limit=10] [--home=<dir>] [--lake-dir=substrate] [--console-url=<url>] [--json]")
 	fmt.Fprintln(os.Stderr, "  discover-gate      (--problem=<spec.json> | --demo-adversarial | --replay=<run-id>) [--store=<dir>] [--out=discoveries/discover_gate] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  discover-auto      [--config=<autonomous-config.json>] [--seed=42] [--max-runs=16] [--max-wall=120] [--stop-file=<path>] [--out=discoveries/discover_auto] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  discover-frontier  [--seed=42] [--max-runs=12] [--max-wall=120] [--stop-file=<path>] [--verify-lean=true] [--out=discoveries/discover_frontier] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
@@ -5195,6 +5201,111 @@ func cmdVADESwarmRun(args []string) int {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "swarm-run error: %v\n", err)
 		return 1
+	}
+	return 0
+}
+
+func cmdVADEConsoleSync(args []string) int {
+	fs := flag.NewFlagSet("vade console-sync", flag.ContinueOnError)
+	baseURL := fs.String("url", "https://noether-console.apps.grok.bot", "Noether Console base URL")
+	fixturePath := fs.String("fixture", "", "path to offline ConsoleSnapshotFixture JSON")
+	offline := fs.Bool("offline", false, "use built-in verbatim Console snapshot fixture without network")
+	maxConcepts := fs.Int("max-concepts", 8, "maximum external concepts to harvest (1..40)")
+	verifyLean := fs.Bool("verify-lean", true, "cold-verify normalized pure-core Lean 4.37.1 concepts into library")
+	exportBundle := fs.String("export-bundle", "", "optional .tar.gz or dir path to export portable audit bundle")
+	home := fs.String("home", "", "NOETHER_HOME override")
+	outDir := fs.String("out", "discoveries/console_sync", "output directory for console-sync-report.json")
+	lakeDir := fs.String("lake-dir", "substrate", "path to pinned substrate")
+	leanBin := fs.String("lean-bin", "lean", "path to lean binary")
+	asJSON := fs.Bool("json", false, "emit JSON output")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *maxConcepts < 1 || *maxConcepts > 40 {
+		fmt.Fprintln(os.Stderr, "error: --max-concepts must be between 1 and 40")
+		return 2
+	}
+	resolvedLean := *leanBin
+	if *verifyLean {
+		if p, err := exec.LookPath(*leanBin); err == nil {
+			resolvedLean = p
+		}
+	}
+	rep, err := vade.RunConsoleSync(context.Background(), vade.ConsoleSyncOptions{
+		BaseURL:          *baseURL,
+		FixturePath:      *fixturePath,
+		Offline:          *offline,
+		MaxConcepts:      *maxConcepts,
+		VerifyLean:       *verifyLean,
+		ExportBundlePath: *exportBundle,
+		Home:             *home,
+		OutDir:           *outDir,
+		LakeDir:          *lakeDir,
+		LeanBin:          resolvedLean,
+	})
+	if *asJSON && rep != nil {
+		b, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(b))
+	} else if rep != nil {
+		fmt.Printf("Noether v46.0 Console Sync: mode=%s gen=%d stage=%s quarantined=%d promoted=%d rejected=%d non_std_axioms=%d premises=%d honesty=%v (12/12 OPEN_UNSOLVED)\n",
+			rep.SourceMode, rep.RemoteGeneration, rep.RemoteStage, rep.QuarantinedCount,
+			rep.PromotedCount, rep.RejectedCount, rep.NonStandardAxioms,
+			rep.LocalPremiseIndexCount, rep.OpenConjectureHonesty)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "console-sync error: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func cmdVADEPremise(args []string) int {
+	fs := flag.NewFlagSet("vade premise", flag.ContinueOnError)
+	query := fs.String("q", "", "premise search query (max 200 chars)")
+	limit := fs.Int("limit", 10, "maximum results to return (1..100)")
+	home := fs.String("home", "", "NOETHER_HOME override")
+	lakeDir := fs.String("lake-dir", "substrate", "path to pinned substrate")
+	consoleURL := fs.String("console-url", "", "optional Noether Console URL to federate EXTERNAL_REMOTE_HINT results")
+	asJSON := fs.Bool("json", false, "emit JSON output")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	q := strings.TrimSpace(*query)
+	if q == "" && fs.NArg() > 0 {
+		q = strings.TrimSpace(strings.Join(fs.Args(), " "))
+	}
+	if q == "" {
+		fmt.Fprintln(os.Stderr, "error: --q=<query> is required")
+		return 2
+	}
+	idx, err := vade.BuildLocalPremiseIndex(*home, *lakeDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "premise index error: %v\n", err)
+		return 1
+	}
+	res := idx.Search(q, *limit)
+	if trimmedURL := strings.TrimSpace(*consoleURL); trimmedURL != "" {
+		client, cErr := vade.NewConsoleClient(trimmedURL)
+		if cErr != nil {
+			fmt.Fprintf(os.Stderr, "premise remote client error: %v\n", cErr)
+			return 1
+		}
+		if remote, rErr := client.GetPremise(context.Background(), q); rErr == nil && remote != nil {
+			res.Results = append(res.Results, remote.Data.Results...)
+			if len(res.Results) > *limit {
+				res.Results = res.Results[:*limit]
+			}
+		}
+	}
+	if *asJSON {
+		b, _ := json.MarshalIndent(res, "", "  ")
+		fmt.Println(string(b))
+		return 0
+	}
+	fmt.Printf("Noether v46.0 Premise Search (method=%s indexed=%d query=%q): %d hit(s)\n",
+		res.Method, res.IndexedDocs, res.Query, len(res.Results))
+	for i, h := range res.Results {
+		fmt.Printf("  %2d. [%.4f] (%s/%s) %s — %s:%d\n", i+1, h.Score, h.Source, h.Kind, h.Name, h.File, h.Line)
 	}
 	return 0
 }
