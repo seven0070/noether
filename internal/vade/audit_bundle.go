@@ -39,13 +39,18 @@ type AuditBundleManifest struct {
 	HasCoverageLedger     bool              `json:"has_coverage_ledger"`
 	OpenConjectureHonesty bool              `json:"open_conjecture_honesty"`
 	BundleSHA256          string            `json:"bundle_sha256"`
+	VerifierID            string            `json:"verifier_id,omitempty"`
+	SignerKeyID           string            `json:"signer_key_id,omitempty"`
+	SignerPub             string            `json:"signer_pub,omitempty"`
+	Signature             string            `json:"signature,omitempty"`
 }
 
 // AuditExportOptions configures ExportAuditBundle.
 type AuditExportOptions struct {
-	Home    string `json:"home,omitempty"`
-	OutPath string `json:"out_path"`
-	LakeDir string `json:"lake_dir,omitempty"`
+	Home       string `json:"home,omitempty"`
+	OutPath    string `json:"out_path"`
+	LakeDir    string `json:"lake_dir,omitempty"`
+	VerifierID string `json:"verifier_id,omitempty"`
 }
 
 // AuditExportResult reports the exported portable audit bundle metadata.
@@ -217,6 +222,13 @@ func ExportAuditBundle(opts AuditExportOptions) (*AuditExportResult, error) {
 		FileHashes:            fileHashes,
 		HasCoverageLedger:     hasCoverage,
 		OpenConjectureHonesty: reg.AllOpenUnsolved(),
+	}
+	if key, kErr := LoadIdentityIfPresent(home); kErr != nil {
+		return nil, fmt.Errorf("vade: load identity for audit bundle: %w", kErr)
+	} else if key != nil {
+		if err := signAuditBundleManifest(key, &manifest, opts.VerifierID); err != nil {
+			return nil, fmt.Errorf("vade: sign audit bundle: %w", err)
+		}
 	}
 	bundleSHA, err := abComputeBundleSHA256(manifest)
 	if err != nil {
@@ -621,6 +633,9 @@ func AuditBundle(ctx context.Context, opts AuditVerifyOptions) (*AuditVerifyRepo
 	}
 	if !manifest.OpenConjectureHonesty {
 		addErr("bundle manifest reports open_conjecture_honesty=false")
+	}
+	if err := verifyAuditBundleManifestSignature(manifest); err != nil {
+		addErr("audit bundle signature invalid: %v", err)
 	}
 	report.BundleSHA256 = manifest.BundleSHA256
 	report.ActiveLibraryHash = manifest.ActiveLibraryHash

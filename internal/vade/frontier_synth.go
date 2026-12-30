@@ -18,9 +18,9 @@ import (
 )
 
 const (
-	fsLedgerSchema  = "noether.frontier-coverage/v1"
-	fsReportSchema  = "noether.frontier-synth/v1"
-	fsGenesisPrev   = "0000000000000000000000000000000000000000000000000000000000000000"
+	fsLedgerSchema = "noether.frontier-coverage/v1"
+	fsReportSchema = "noether.frontier-synth/v1"
+	fsGenesisPrev  = "0000000000000000000000000000000000000000000000000000000000000000"
 )
 
 // ---------------------------------------------------------------- Erdős–Straus p ≡ 1 (mod 4) synthesizer
@@ -126,7 +126,7 @@ func fsFindESWitness(p int) (int, int, int, error) {
 		}
 		px := int64(p) * int64(x)
 		yMin := int(px/int64(num)) + 1
-		yMax := int((2 * px) / int64(num)) + 2
+		yMax := int((2*px)/int64(num)) + 2
 		for y := yMin; y <= yMax; y++ {
 			den := int64(num)*int64(y) - px
 			if den <= 0 {
@@ -321,7 +321,7 @@ func findCollatzDescent(mod, r, maxSteps int) (CollatzResidueCert, bool) {
 			diff := int64(mod) - a
 			var minQ int64
 			if b >= int64(r) {
-				minQ = (b - int64(r))/diff + 1
+				minQ = (b-int64(r))/diff + 1
 			}
 			minN := int(int64(mod)*minQ + int64(r))
 			if minN < 2 {
@@ -480,6 +480,9 @@ type FrontierCoverageEntry struct {
 	OpenConjectureHonesty   bool                `json:"open_conjecture_honesty"`
 	PrevHash                string              `json:"prev_hash"`
 	EntryHash               string              `json:"entry_hash"`
+	SignerKeyID             string              `json:"signer_key_id,omitempty"`
+	SignerPub               string              `json:"signer_pub,omitempty"`
+	Signature               string              `json:"signature,omitempty"`
 }
 
 // FrontierSynthReport wraps the synthesis output and sealed ledger entry.
@@ -535,6 +538,9 @@ func VerifyFrontierCoverageLedger(home string) (int, bool, error) {
 		if e.PrevHash != prev || e.EntryHash != computeCoverageEntryHash(e) {
 			return count, false, fmt.Errorf("vade: ledger hash chain broken at seq=%d", e.Seq)
 		}
+		if err := verifyCoverageLedgerEntrySignature(e); err != nil {
+			return count, false, fmt.Errorf("vade: coverage ledger signature invalid at seq=%d: %w", e.Seq, err)
+		}
 		prev = e.EntryHash
 		count++
 	}
@@ -567,6 +573,9 @@ func appendCoverageLedgerEntry(home string, e FrontierCoverageEntry) (FrontierCo
 	}
 	e.Seq = seq
 	e.PrevHash = prev
+	if err := maybeSignCoverageLedgerEntry(home, &e); err != nil {
+		return e, path, err
+	}
 	e.EntryHash = computeCoverageEntryHash(e)
 	line, err := json.Marshal(e)
 	if err != nil {
