@@ -112,6 +112,20 @@ func cmdVADE(args []string) int {
 		return cmdVADELibAudit(rest)
 	case "swarm-run":
 		return cmdVADESwarmRun(rest)
+	case "identity-keygen":
+		return cmdVADEIdentityKeygen(rest)
+	case "identity-sign":
+		return cmdVADEIdentitySign(rest)
+	case "identity-verify":
+		return cmdVADEIdentityVerify(rest)
+	case "ledger-verify":
+		return cmdVADELedgerVerify(rest)
+	case "swarm-coord":
+		return cmdVADESwarmCoord(rest)
+	case "swarm-worker":
+		return cmdVADESwarmWorker(rest)
+	case "swarm-net":
+		return cmdVADESwarmNet(rest)
 	case "console-sync":
 		return cmdVADEConsoleSync(rest)
 	case "premise":
@@ -141,7 +155,7 @@ func cmdVADE(args []string) int {
 }
 
 func vadeUsage() {
-	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|steer-frontier|prime-tower|loop-sync|loop-kernel|loop-frontier|time-chamber|chamber-gateway|grand-unify|lib-promote|lib-status|lib-rollback|lib-lock|radar|ingest|beam-search|lib-branch|chamber-ui|uncovered-demo|unify-loop|eval-proposer|frontier-synth|lib-audit|swarm-run|console-sync|premise|discover-gate|discover-auto|discover-frontier|audit|status|sink|flashback> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|steer-frontier|prime-tower|loop-sync|loop-kernel|loop-frontier|time-chamber|chamber-gateway|grand-unify|lib-promote|lib-status|lib-rollback|lib-lock|radar|ingest|beam-search|lib-branch|chamber-ui|uncovered-demo|unify-loop|eval-proposer|frontier-synth|lib-audit|swarm-run|identity-keygen|identity-sign|identity-verify|ledger-verify|swarm-coord|swarm-worker|swarm-net|console-sync|premise|discover-gate|discover-auto|discover-frontier|audit|status|sink|flashback> [flags]")
 	fmt.Fprintln(os.Stderr, "subcommands:")
 	fmt.Fprintln(os.Stderr, "  run                --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  evolve             --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
@@ -186,6 +200,13 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  frontier-synth     [--es-min-prime=137] [--es-count=2] [--type2-primes=csv] [--collatz-max-k=5] [--sieve-count=0] [--verify-lean=true] [--home=<dir>] [--out=discoveries/frontier_synth] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
 	fmt.Fprintln(os.Stderr, "  lib-audit          (--export=<bundle.tar.gz|dir> | --bundle=<path> | --lock=<library.lock.json>) [--verify-lean=true] [--home=<dir>] [--lake-dir=substrate] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  swarm-run          [--workers=2] [--es-min-prime=137] [--es-count=2] [--collatz-max-k=4] [--verify-lean=true] [--export-bundle=<path>] [--home=<dir>] [--out=discoveries/swarm_run] [--lake-dir=substrate] [--lean-bin=lean] [--json]")
+	fmt.Fprintln(os.Stderr, "  identity-keygen    [--home=<dir>] [--label=<name>] [--out=<ed25519.json>] [--json]")
+	fmt.Fprintln(os.Stderr, "  identity-sign      --kind=human_gate_promotion|audit_bundle|worker_result --payload=<text> [--subject=<hash>] [--approver=<name>] [--verifier=<id>] [--worker=<id>] [--home=<dir>] [--key=<ed25519.json>] [--json]")
+	fmt.Fprintln(os.Stderr, "  identity-verify    --attestation=<file.json> [--json]")
+	fmt.Fprintln(os.Stderr, "  ledger-verify      [--home=<dir>] [--json]")
+	fmt.Fprintln(os.Stderr, "  swarm-coord        [--addr=127.0.0.1:8770] [--home=<dir>] [--queue=<path>] [--lease-ms=15000] [--jobs=<file.json>] [--verify-lean=false] [--json]")
+	fmt.Fprintln(os.Stderr, "  swarm-worker       --coord=<url> --id=<worker-id> [--home=<dir>] [--key=<ed25519.json>] [--verify-lean=false] [--die-after-lease=false]")
+	fmt.Fprintln(os.Stderr, "  swarm-net          [--workers=3] [--lease-ms=400] [--die-worker=worker-00] [--home=<dir>] [--verify-lean=false] [--json]")
 	fmt.Fprintln(os.Stderr, "  console-sync       [--url=https://noether-console.apps.grok.bot] [--fixture=<file.json>] [--offline=false] [--max-concepts=8] [--verify-lean=true] [--export-bundle=<path>] [--home=<dir>] [--out=discoveries/console_sync] [--lake-dir=substrate] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  premise            --q=<query> [--limit=10] [--home=<dir>] [--lake-dir=substrate] [--console-url=<url>] [--json]")
 	fmt.Fprintln(os.Stderr, "  discover-gate      (--problem=<spec.json> | --demo-adversarial | --replay=<run-id>) [--store=<dir>] [--out=discoveries/discover_gate] [--lean-bin=lean] [--json]")
@@ -5309,7 +5330,3 @@ func cmdVADEPremise(args []string) int {
 	}
 	return 0
 }
-
-
-
-

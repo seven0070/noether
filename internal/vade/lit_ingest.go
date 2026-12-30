@@ -88,22 +88,23 @@ type ParsedLiteratureRecord struct {
 
 // ExternalItem represents a quarantined external web/literature artifact with provenance.
 type ExternalItem struct {
-	ID            string         `json:"id"`
-	Kind          string         `json:"kind"`
-	Title         string         `json:"title"`
-	Body          string         `json:"body"`
-	URL           string         `json:"url"`
-	SourceHost    string         `json:"source_host"`
-	FetchedAt     string         `json:"fetched_at"`
-	SHA256        string         `json:"sha256"`
-	ContentSHA256 string         `json:"content_sha256"`
-	Label         string         `json:"label"`
-	Status        string         `json:"status"`
-	Relevance     RelevanceScore `json:"relevance"`
-	Extra         map[string]any `json:"extra,omitempty"`
-	Reviewer      string         `json:"reviewer,omitempty"`
-	PromotedAt    string         `json:"promoted_at,omitempty"`
-	PromotedBy    string         `json:"promoted_by,omitempty"`
+	ID            string             `json:"id"`
+	Kind          string             `json:"kind"`
+	Title         string             `json:"title"`
+	Body          string             `json:"body"`
+	URL           string             `json:"url"`
+	SourceHost    string             `json:"source_host"`
+	FetchedAt     string             `json:"fetched_at"`
+	SHA256        string             `json:"sha256"`
+	ContentSHA256 string             `json:"content_sha256"`
+	Label         string             `json:"label"`
+	Status        string             `json:"status"`
+	Relevance     RelevanceScore     `json:"relevance"`
+	Extra         map[string]any     `json:"extra,omitempty"`
+	Reviewer      string             `json:"reviewer,omitempty"`
+	PromotedAt    string             `json:"promoted_at,omitempty"`
+	PromotedBy    string             `json:"promoted_by,omitempty"`
+	Attestation   *SignedAttestation `json:"attestation,omitempty"`
 }
 
 // RelevanceScore holds the transparent keyword triage score and per-term hit counts.
