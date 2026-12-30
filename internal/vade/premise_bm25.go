@@ -2,6 +2,11 @@ package vade
 
 import (
 	"bufio"
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -151,6 +156,52 @@ func (idx *LocalPremiseIndex) Count() int {
 		return 0
 	}
 	return len(idx.docs)
+}
+
+// DumpJSONL writes all indexed declarations deterministically sorted by
+// (Source, File, Line, Name) as compact JSONL and returns (count, sha256Hex, err).
+func (idx *LocalPremiseIndex) DumpJSONL(outPath string) (int, string, error) {
+	if idx == nil {
+		return 0, "", errors.New("vade: premise index is nil")
+	}
+	outPath = strings.TrimSpace(outPath)
+	if outPath == "" {
+		return 0, "", errors.New("vade: premise dump output path is required")
+	}
+	hits := make([]PremiseHit, len(idx.docs))
+	for i, d := range idx.docs {
+		hits[i] = d.hit
+	}
+	sort.Slice(hits, func(i, j int) bool {
+		if hits[i].Source != hits[j].Source {
+			return hits[i].Source < hits[j].Source
+		}
+		if hits[i].File != hits[j].File {
+			return hits[i].File < hits[j].File
+		}
+		if hits[i].Line != hits[j].Line {
+			return hits[i].Line < hits[j].Line
+		}
+		return hits[i].Name < hits[j].Name
+	})
+	var buf bytes.Buffer
+	for _, h := range hits {
+		raw, err := json.Marshal(h)
+		if err != nil {
+			return 0, "", err
+		}
+		buf.Write(raw)
+		buf.WriteByte('\n')
+	}
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+		return 0, "", err
+	}
+	data := buf.Bytes()
+	if err := grWriteFileAtomic(outPath, data); err != nil {
+		return 0, "", err
+	}
+	sum := sha256.Sum256(data)
+	return len(hits), hex.EncodeToString(sum[:]), nil
 }
 
 // Search scores all indexed declarations against query using field-weighted BM25
