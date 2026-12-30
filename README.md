@@ -1,10 +1,10 @@
-# Noether v47.0
+# Noether v48.0
 
 [![verify](https://github.com/seven0070/noether/actions/workflows/verify.yml/badge.svg)](https://github.com/seven0070/noether/actions/workflows/verify.yml)
 
 > *"Every mathematical answer should come with evidence of why it is correct."*
 
-> **What's new in `v47.0` (Stair 71):** **Noether Organs** bridge & **Craft-Anything** 4/4 surface parity — real pure-core Lean 4.37.1 one-tactic goal server (`noether vade lean-goal`), deterministic SHA-256-sealed BM25 premise corpus dump (`noether vade premise --dump=<path.jsonl>`), durable deduplicated `EXTERNAL_UNVERIFIED` paper/concept inbox (`noether vade inbox` → `$NOETHER_HOME/inbox/inbox.jsonl`), stdlib `crypto/ed25519` attestation verifier, and `noether vade organs-sync` checking `https://noether-organs.apps.grok.bot` + closing all 4 `missing_surfaces`. Frozen TCB, zero external Go deps, and pinned `substrate/` (`13` modules, `179` decls, `27/27` smoke) remain untouched.
+> **What's new in `v48.0` (Stair 72):** **MathBench** bridge, Erdős target catalog sync, & stateful local core-Lean 4.37.1 workbench sessions — allowlisted HTTPS client for `https://mathbench.apps.grok.bot` (`noether vade mathbench-sync`, syncing `1,221` `teorth/erdosproblems` targets & `43` tags into the durable `EXTERNAL_UNVERIFIED` inbox without changing open status), strict `/llms.txt` input guards (blocking `#eval`, `run_cmd`, `run_tac`, `IO`, `pickle`, `native_decide`, client imports, and multi-line inputs), stateful backtrackable local Lean 4.37.1 sessions with cold `#print axioms` verification + core automation (`noether vade mathbench-session`), and a SHA-256 hash-chained local leaderboard. Frozen TCB, zero external Go deps, and pinned `substrate/` (`13` modules, `179` decls, `27/27` smoke) remain untouched.
 
 **Noether** (`.noe`) is a statically typed, zero-dependency language for Mathematics, Physics, Certified Combinatorial Search, Lean 4 Theorem Compounding, Autonomous Multi-Domain Research Campaigns, and Trustworthy AI Verification. Implemented in pure **Go 1.27.5** (`CGO_ENABLED=0`, zero external modules in [`go.mod`](go.mod)), it compiles into two static `linux/amd64` binaries: the full language/solver runtime **`bin/noether`** (`~24M`) and the isolated minimal verifier **`bin/noether-verify`** (`~5.6M`), plus a browser WebAssembly build (`tools/noether-symbiote/wasm/noether.wasm`, `~8.8M`).
 
