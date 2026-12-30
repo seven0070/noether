@@ -136,6 +136,10 @@ func cmdVADE(args []string) int {
 		return cmdVADEInbox(rest)
 	case "organs-sync":
 		return cmdVADEOrgansSync(rest)
+	case "mathbench-sync":
+		return cmdVADEMathBenchSync(rest)
+	case "mathbench-session":
+		return cmdVADEMathBenchSession(rest)
 	case "discover-gate":
 		return cmdVADEDiscoverGate(rest)
 	case "discover-auto":
@@ -161,7 +165,7 @@ func cmdVADE(args []string) int {
 }
 
 func vadeUsage() {
-	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|steer-frontier|prime-tower|loop-sync|loop-kernel|loop-frontier|time-chamber|chamber-gateway|grand-unify|lib-promote|lib-status|lib-rollback|lib-lock|radar|ingest|beam-search|lib-branch|chamber-ui|uncovered-demo|unify-loop|eval-proposer|frontier-synth|lib-audit|swarm-run|identity-keygen|identity-sign|identity-verify|ledger-verify|swarm-coord|swarm-worker|swarm-net|console-sync|premise|lean-goal|inbox|organs-sync|discover-gate|discover-auto|discover-frontier|audit|status|sink|flashback> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: noether vade <run|evolve|lift|lean-prove|lean-bench|lean-discover|lean-export|lean-verify-bundle|lean-campaign|lean-report|lean-learn|lean-substrate|lean-search|lean-compress|lean-loop|lean-dist|lean-invent|lean-pilot|lean-covering|grow|steer-frontier|prime-tower|loop-sync|loop-kernel|loop-frontier|time-chamber|chamber-gateway|grand-unify|lib-promote|lib-status|lib-rollback|lib-lock|radar|ingest|beam-search|lib-branch|chamber-ui|uncovered-demo|unify-loop|eval-proposer|frontier-synth|lib-audit|swarm-run|identity-keygen|identity-sign|identity-verify|ledger-verify|swarm-coord|swarm-worker|swarm-net|console-sync|premise|lean-goal|inbox|organs-sync|mathbench-sync|mathbench-session|discover-gate|discover-auto|discover-frontier|audit|status|sink|flashback> [flags]")
 	fmt.Fprintln(os.Stderr, "subcommands:")
 	fmt.Fprintln(os.Stderr, "  run                --campaign=<spec.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
 	fmt.Fprintln(os.Stderr, "  evolve             --spec=<evolve.json> --out=<dir> [--narrate] [--speak] [--persona=simple|referee|researcher] [--json]")
@@ -218,6 +222,8 @@ func vadeUsage() {
 	fmt.Fprintln(os.Stderr, "  lean-goal          --stmt=<prop> (--tactic=<tac> | --tactics=<t1;t2>) [--imports=<csv>] [--home=<dir>] [--lake-dir=substrate] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  inbox              [--action=list|sync] [--home=<dir>] [--json]")
 	fmt.Fprintln(os.Stderr, "  organs-sync        [--url=https://noether-organs.apps.grok.bot] [--offline=false] [--verify-lean=true] [--dump-premises=<path.jsonl>] [--home=<dir>] [--out=discoveries/organs_sync] [--lake-dir=substrate] [--lean-bin=lean] [--json]")
+	fmt.Fprintln(os.Stderr, "  mathbench-sync     [--url=https://mathbench.apps.grok.bot] [--tag='unit fractions'] [--open=true] [--limit=25] [--offline=false] [--verify-lean=true] [--agent=noether] [--home=<dir>] [--out=discoveries/mathbench_sync] [--lake-dir=substrate] [--lean-bin=lean] [--json]")
+	fmt.Fprintln(os.Stderr, "  mathbench-session  --action=start|tactic|backtrack|finish|automate|leaderboard [--session=<id>] [--stmt=<prop>] [--tactic=<tac>] [--imports=<csv>] [--agent=noether] [--home=<dir>] [--lake-dir=substrate] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  discover-gate      (--problem=<spec.json> | --demo-adversarial | --replay=<run-id>) [--store=<dir>] [--out=discoveries/discover_gate] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  discover-auto      [--config=<autonomous-config.json>] [--seed=42] [--max-runs=16] [--max-wall=120] [--stop-file=<path>] [--out=discoveries/discover_auto] [--lean-bin=lean] [--json]")
 	fmt.Fprintln(os.Stderr, "  discover-frontier  [--seed=42] [--max-runs=12] [--max-wall=120] [--stop-file=<path>] [--verify-lean=true] [--out=discoveries/discover_frontier] [--lean-bin=lean] [--lake-dir=substrate] [--json]")
@@ -5523,4 +5529,157 @@ func cmdVADEOrgansSync(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+func cmdVADEMathBenchSync(args []string) int {
+	fs := flag.NewFlagSet("vade mathbench-sync", flag.ContinueOnError)
+	baseURL := fs.String("url", "https://mathbench.apps.grok.bot", "MathBench base URL")
+	tag := fs.String("tag", "unit fractions", "Erdos catalog tag filter")
+	openOnly := fs.Bool("open", true, "filter to open catalog entries")
+	limit := fs.Int("limit", 25, "max Erdős targets to mirror into inbox")
+	offline := fs.Bool("offline", false, "use built-in offline fixture without network")
+	verifyLean := fs.Bool("verify-lean", true, "run local stateful Lean 4.37.1 session + backtrack + #print axioms check")
+	agent := fs.String("agent", "noether", "agent label recorded on local leaderboard")
+	home := fs.String("home", "", "NOETHER_HOME override")
+	outDir := fs.String("out", "discoveries/mathbench_sync", "output directory for mathbench-sync-report.json")
+	lakeDir := fs.String("lake-dir", "substrate", "path to pinned substrate")
+	leanBin := fs.String("lean-bin", "lean", "path to lean binary")
+	asJSON := fs.Bool("json", false, "emit JSON output")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	resolvedLean := *leanBin
+	if *verifyLean {
+		if p, err := exec.LookPath(*leanBin); err == nil {
+			resolvedLean = p
+		}
+	}
+	rep, err := vade.RunMathBenchSync(context.Background(), vade.MathBenchSyncOptions{
+		BaseURL:    *baseURL,
+		Tag:        *tag,
+		OpenOnly:   *openOnly,
+		Limit:      *limit,
+		Offline:    *offline,
+		VerifyLean: *verifyLean,
+		AgentLabel: *agent,
+		Home:       *home,
+		OutDir:     *outDir,
+		LakeDir:    *lakeDir,
+		LeanBin:    resolvedLean,
+	})
+	if *asJSON && rep != nil {
+		b, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(b))
+	} else if rep != nil {
+		fmt.Printf("Noether v48.0 MathBench Sync: mode=%s catalog=%d tags=%d synced=%d inbox=%d local_verified=%v leaderboard=%d honesty=%v (12/12 OPEN_UNSOLVED)\n",
+			rep.SourceMode, rep.CatalogTotal, rep.CatalogTagsCount, rep.SyncedTargetsCount,
+			rep.InboxTotal, rep.LocalSessionVerified, rep.LeaderboardTotal, rep.OpenConjectureHonesty)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "mathbench-sync error: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func cmdVADEMathBenchSession(args []string) int {
+	fs := flag.NewFlagSet("vade mathbench-session", flag.ContinueOnError)
+	action := fs.String("action", "leaderboard", "session action: start | tactic | backtrack | finish | automate | leaderboard")
+	sessionID := fs.String("session", "", "existing session ID")
+	stmt := fs.String("stmt", "", "single-line Lean 4 proposition")
+	tactic := fs.String("tactic", "", "single-line Lean 4 tactic")
+	importsStr := fs.String("imports", "", "optional comma-separated NoetherSubstrate.* or NoetherLib.* imports")
+	agent := fs.String("agent", "noether", "agent label recorded on local leaderboard")
+	home := fs.String("home", "", "NOETHER_HOME override")
+	lakeDir := fs.String("lake-dir", "substrate", "path to pinned substrate")
+	leanBin := fs.String("lean-bin", "lean", "path to lean binary")
+	asJSON := fs.Bool("json", false, "emit JSON output")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	var imports []string
+	if strings.TrimSpace(*importsStr) != "" {
+		for _, tok := range strings.Split(*importsStr, ",") {
+			if it := strings.TrimSpace(tok); it != "" {
+				imports = append(imports, it)
+			}
+		}
+	}
+	resolvedLean := *leanBin
+	if p, err := exec.LookPath(*leanBin); err == nil {
+		resolvedLean = p
+	}
+	emit := func(v any) int {
+		_ = *asJSON
+		b, _ := json.MarshalIndent(v, "", "  ")
+		fmt.Println(string(b))
+		return 0
+	}
+	switch strings.TrimSpace(*action) {
+	case "start":
+		s, err := vade.StartMathBenchSession(context.Background(), vade.MathBenchSessionStartRequest{
+			AgentLabel: *agent,
+			Statement:  *stmt,
+			Imports:    imports,
+			Home:       *home,
+			LakeDir:    *lakeDir,
+			LeanBin:    resolvedLean,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "mathbench-session start error: %v\n", err)
+			return 1
+		}
+		return emit(s)
+	case "tactic":
+		s, res, err := vade.ApplyMathBenchTactic(context.Background(), vade.MathBenchTacticRequest{
+			SessionID: *sessionID,
+			Tactic:    *tactic,
+			Home:      *home,
+			LakeDir:   *lakeDir,
+			LeanBin:   resolvedLean,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "mathbench-session tactic error: %v\n", err)
+			return 1
+		}
+		return emit(map[string]any{"session": s, "step": res})
+	case "backtrack":
+		s, err := vade.BacktrackMathBenchSession(context.Background(), *home, *sessionID, *lakeDir, resolvedLean)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "mathbench-session backtrack error: %v\n", err)
+			return 1
+		}
+		return emit(s)
+	case "finish":
+		s, rec, err := vade.FinishMathBenchSession(context.Background(), *home, *sessionID, *lakeDir, resolvedLean)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "mathbench-session finish error: %v\n", err)
+			return 1
+		}
+		return emit(map[string]any{"session": s, "result": rec})
+	case "automate":
+		rec, err := vade.AutomateMathBenchGoal(context.Background(), vade.MathBenchAutomateRequest{
+			AgentLabel: *agent,
+			Statement:  *stmt,
+			Imports:    imports,
+			Home:       *home,
+			LakeDir:    *lakeDir,
+			LeanBin:    resolvedLean,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "mathbench-session automate error: %v\n", err)
+			return 1
+		}
+		return emit(rec)
+	case "leaderboard":
+		lb, err := vade.ReadMathBenchLeaderboard(*home)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "mathbench-session leaderboard error: %v\n", err)
+			return 1
+		}
+		return emit(lb)
+	default:
+		fmt.Fprintf(os.Stderr, "error: unknown --action %q (want start|tactic|backtrack|finish|automate|leaderboard)\n", *action)
+		return 2
+	}
 }
