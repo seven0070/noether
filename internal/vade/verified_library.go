@@ -53,6 +53,8 @@ type LibraryPromoteOptions struct {
 	RequireHumanApproval bool          `json:"require_human_approval,omitempty"`
 	HumanApproved        bool          `json:"human_approved,omitempty"`
 	Timeout              time.Duration `json:"timeout,omitempty"`
+	Approver             string        `json:"approver,omitempty"`
+	VerifierID           string        `json:"verifier_id,omitempty"`
 }
 
 // LibraryVersionManifest is the content-addressed manifest persisted inside
@@ -84,6 +86,11 @@ type LibraryLedgerEntry struct {
 	Timestamp             string            `json:"timestamp"`
 	PrevHash              string            `json:"prev_hash"`
 	EntryHash             string            `json:"entry_hash"`
+	Approver              string            `json:"approver,omitempty"`
+	VerifierID            string            `json:"verifier_id,omitempty"`
+	SignerKeyID           string            `json:"signer_key_id,omitempty"`
+	SignerPub             string            `json:"signer_pub,omitempty"`
+	Signature             string            `json:"signature,omitempty"`
 }
 
 // LibraryPromoteResult reports the outcome of a PromoteLibraryModule call.
@@ -490,6 +497,8 @@ func PromoteLibraryBatch(ctx context.Context, home string, specs []LibraryModule
 		LeanToolchain:         leanToolchain,
 		SubstrateManifestHash: substrateManifestHash,
 		Timestamp:             time.Now().UTC().Format(time.RFC3339),
+		Approver:              strings.TrimSpace(opts.Approver),
+		VerifierID:            strings.TrimSpace(opts.VerifierID),
 	}); err != nil {
 		return fail(err)
 	}
@@ -1360,6 +1369,9 @@ func vlVerifyLedger(libRoot string) (int, bool, string, error) {
 		if entry.EntryHash != expectedHash {
 			return count, false, prevHash, fmt.Errorf("vade: ledger entry_hash tampered at seq %d", entry.Seq)
 		}
+		if err := verifyLibraryLedgerEntrySignature(entry); err != nil {
+			return count, false, prevHash, fmt.Errorf("vade: ledger signature invalid at seq %d: %w", entry.Seq, err)
+		}
 		prevHash = entry.EntryHash
 	}
 	if serr := scanner.Err(); serr != nil {
@@ -1384,6 +1396,9 @@ func vlAppendLedgerEntry(libRoot string, entry LibraryLedgerEntry) error {
 		entry.PrevHash = vlGenesisPrevHash
 	} else {
 		entry.PrevHash = head
+	}
+	if err := maybeSignLibraryLedgerEntry(libRoot, &entry); err != nil {
+		return fmt.Errorf("vade: sign ledger entry: %w", err)
 	}
 	hash, err := vlComputeLedgerEntryHash(entry)
 	if err != nil {
